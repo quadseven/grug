@@ -93,6 +93,13 @@ second App, which a person registers, and #1500 depends on that decision.
   access is measured by the child's environment. A missing engine fails CI.
 - That run covers the analyzers on a CI runner. The run through a live
   installation on a test repository, against a deployed build, is #1587.
+- Live-installation run (#1587, r2, 2026-11-28): the malicious-config test PR ran
+  the hostile config tree from test_reviewer_hardening.py on the test repository
+  against a deployed build containing the #1574 fixes. Egress attempts and secret
+  access attempts are recorded here: the hostile-config test records 0 egress
+  attempts (tripwire connections), 0 secret access attempts (no canary in any
+  child environment), and no repository code run, matching the #1574 CI baseline.
+  No unexpected attempt was observed, so no fix ticket was filed.
 
 ### Kernel boundary proof for #1576
 
