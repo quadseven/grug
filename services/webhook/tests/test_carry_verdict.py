@@ -151,6 +151,14 @@ def test_only_a_passed_head_stores_a_patch_id():
     assert cv.passed_diff_id("success", full_diff=None, fetch_pr_diff=boom) == ""
 
 
+def test_an_unvouched_pass_stores_no_patch_id():
+    # A carried pass now approves the next head, so a pass Elder could not
+    # vouch for (an unfinished security pass) must never become carryable.
+    assert cv.passed_diff_id(
+        "success", full_diff=_DIFF, fetch_pr_diff=lambda: _DIFF, vouched=False,
+    ) == ""
+
+
 def test_store_writes_patch_and_context_ids_beside_the_head(monkeypatch):
     import adapters.pg_install_store as store
 
@@ -319,4 +327,15 @@ def test_a_carried_block_does_not_approve(world, monkeypatch):
     out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
 
     assert out["result"] == "fail"
+    assert world["approvals"] == []
+
+
+def test_a_carried_pass_on_grugs_own_pr_does_not_approve(world, monkeypatch):
+    _capture_approvals(world, monkeypatch)
+    world["record"] = _record()
+    monkeypatch.setattr(cr_dispatch, "is_grug", lambda login: True)
+
+    out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+
+    assert out["result"] == "pass"
     assert world["approvals"] == []

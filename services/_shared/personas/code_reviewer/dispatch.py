@@ -2707,10 +2707,12 @@ def _review_pass(
     )
     if carried is not None:
         check_id = carried.pop("check_id", None)
-        if carried.get("result") == "pass":
+        if carried.get("result") == "pass" and not is_grug(run.author_login):
             # The re-review withdrew Elder's older approvals before the
             # carry, so a carried pass approves the head itself; otherwise
-            # the merge gate never sees a grug APPROVE on it.
+            # the merge gate never sees a grug APPROVE on it. Only a vouched
+            # pass stores a carryable patch-id (`passed_diff_id`), and the
+            # app never approves its own PR (`_own_pr_event`).
             _post_deferred_approval(
                 installation_id=run.installation_id, owner=run.owner,
                 repo_name=run.repo_name, pull_number=run.pull_number,
@@ -4181,6 +4183,7 @@ def _remember_review_baseline(
                 carry_verdict.store_record(carry_request, diff_id=carry_verdict.passed_diff_id(
                     conclusion, full_diff=None if diff.living.prior_sha else diff.text,
                     fetch_pr_diff=full_pr_diff,
+                    vouched=not assessment.quarantine_gap,
                 ))
                 if diff.living.range:
                     log.info(
