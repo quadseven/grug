@@ -1056,6 +1056,26 @@ def test_go_last_resort_refuses_a_free_model(monkeypatch) -> None:
     assert lc._go_last_resort_config() is None
 
 
+def test_go_last_resort_refuses_a_model_off_the_approved_list(monkeypatch) -> None:
+    # A typo or an unvetted name never reaches the paid key: the tier is off.
+    monkeypatch.setenv("GRUG_ELDER_GO_LAST_RESORT", "true")
+    for name in ("deepseek-v4.1-flsh", "some-paid-model", "deepseek-v4.1-flash; DROP"):
+        monkeypatch.setenv("GRUG_ELDER_GO_LAST_RESORT_MODEL", name)
+        assert lc._go_last_resort_config() is None, name
+    recorder = _all_down_but_go(_finding_body())
+    with patch.object(httpx, "post", side_effect=recorder):
+        resp = review_diff(assemble_evidence([_hunk()]), installation_id=1)
+    assert resp.tier_served != "go-last-resort"
+    assert _GO_URL not in recorder.called_urls
+
+
+def test_go_last_resort_takes_an_approved_paid_model(monkeypatch) -> None:
+    monkeypatch.setenv("GRUG_ELDER_GO_LAST_RESORT", "true")
+    monkeypatch.setenv("GRUG_ELDER_GO_LAST_RESORT_MODEL", "deepseek-v4.1-flash")
+    config = lc._go_last_resort_config()
+    assert config is not None and config.model == "deepseek-v4.1-flash"
+
+
 def test_go_last_resort_stops_at_the_daily_cap(monkeypatch) -> None:
     monkeypatch.setenv("GRUG_ELDER_GO_LAST_RESORT", "true")
 

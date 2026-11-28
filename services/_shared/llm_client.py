@@ -6232,12 +6232,21 @@ def _go_last_resort_enabled() -> bool:
 
 def _go_last_resort_config() -> BackendConfig | None:
     """The OpenCode Go model the last-resort tier calls, or None when the tier
-    is off, the model is a free one (the free pool already covers those), or
-    the Go breaker is open. It rides the existing key and the existing daily
-    cap (`GRUG_OPENCODE_GO_DAILY_CAP`), so it adds no spend of its own."""
+    is off, the model is not one of the Go models approved for private code,
+    the model is a free one (the free pool already covers those), or the Go
+    breaker is open. It rides the existing key and the existing daily cap
+    (`GRUG_OPENCODE_GO_DAILY_CAP`), so it adds no spend of its own.
+
+    The name comes from the environment, so it is checked against the
+    approved list (`_OPENCODE_GO_PRIVATE_SAFE_MODELS`) before anything is
+    built from it: a misspelled or unvetted name turns the tier off with one
+    warning rather than calling an unknown model on the paid key."""
     if not _go_last_resort_enabled():
         return None
     model = os.getenv("GRUG_ELDER_GO_LAST_RESORT_MODEL", "").strip() or _OPENCODE_GO_MODEL
+    if model not in availability._OPENCODE_GO_PRIVATE_SAFE_MODELS:
+        log.warning("elder_go_last_resort_model_not_approved", extra={"model": model[:80]})
+        return None
     if availability._opencode_go_model_is_free(model):
         log.warning("elder_go_last_resort_model_is_free", extra={"model": model})
         return None
