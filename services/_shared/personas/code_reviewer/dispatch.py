@@ -2706,6 +2706,18 @@ def _review_pass(
         carry_request, fetch_pr_diff=full_pr_diff, timing=run.timing,
     )
     if carried is not None:
+        check_id = carried.pop("check_id", None)
+        if carried.get("result") == "pass":
+            # The re-review withdrew Elder's older approvals before the
+            # carry, so a carried pass approves the head itself; otherwise
+            # the merge gate never sees a grug APPROVE on it.
+            _post_deferred_approval(
+                installation_id=run.installation_id, owner=run.owner,
+                repo_name=run.repo_name, pull_number=run.pull_number,
+                head_sha=run.head_sha, run_started_at=run.run_started_at,
+                own_check_ids=frozenset({int(check_id)}) if check_id is not None else frozenset(),
+                vouched=True,
+            )
         run.publish_timing()
         return carried
 

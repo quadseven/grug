@@ -223,7 +223,9 @@ def carry_if_unchanged(
     """Publish the carried check and return the dispatch result, or None.
 
     None means the caller runs the normal review. A check publish failure
-    returns `publish_failed`, so the durable consumer redrives."""
+    returns `publish_failed`, so the durable consumer redrives. The result
+    carries the published check's `check_id` so the caller can approve the
+    head as this run's own word."""
     carried = _carried_from(req, fetch_pr_diff)
     if carried is None:
         return None
@@ -276,4 +278,8 @@ def carry_if_unchanged(
         log.warning("elder_carry_record_failed", extra={"pr": req.pr, "kind": type(e).__name__})
     log.info("elder_verdict_carried", extra={"pr": req.pr, "from": prior[:8], "conclusion": conclusion})
     result = "pass" if conclusion == "success" else "fail"
-    return {"persona": "code_reviewer", "result": result, "carried_from": prior}
+    out: dict[str, Any] = {"persona": "code_reviewer", "result": result, "carried_from": prior}
+    check_id = (response or {}).get("id") if isinstance(response, dict) else None
+    if check_id is not None:
+        out["check_id"] = check_id
+    return out
