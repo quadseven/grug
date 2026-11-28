@@ -328,30 +328,45 @@ def _with_reraised_explanation(finding: Finding, earlier_answer: str | None) -> 
 class _ThreadBuckets:
     dismissed: list[tuple[str, str, int]]
     resolved_unchanged: list[tuple[str, str, int]]
+    author_resolved_unchanged: list[tuple[str, str, int]]
     resolved_outdated: list[tuple[str, str, int, str | None]]
 
     @property
     def has_matches(self) -> bool:
-        return bool(self.dismissed or self.resolved_unchanged or self.resolved_outdated)
+        return bool(
+            self.dismissed or self.resolved_unchanged
+            or self.author_resolved_unchanged or self.resolved_outdated
+        )
 
 
 def _resolved_by_author_on_unchanged_file(
     thread: dict, pr_author: str, path: str,
     unchanged: Callable[[str, str], bool] | None,
 ) -> bool:
-    """True when the PR author resolved the thread and the file it names is
-    as the review saw it, so the earlier finding still stands settled.
+    """True when the PR author replied and resolved an unchanged file's thread.
 
-    An author resolve alone never hides a finding (#1582). Once the file is
-    unchanged since the thread's commit, the author has changed nothing the
-    finding is about, so re-posting it only costs another round. A changed
-    or unreadable file keeps the finding (#1582)."""
+    An author resolve without a reply remains inconclusive. Once the author
+    answered and the file is unchanged since the thread's commit, re-posting
+    the finding only costs another round. A changed or unreadable file keeps
+    the finding."""
     if unchanged is None or thread.get("isOutdated"):
         return False
     if not _thread_is_resolved(thread) or not _is_pr_author(thread.get("resolvedBy"), pr_author):
         return False
+    if not _author_replied(thread, pr_author):
+        return False
     commit = (_first_node(thread).get("originalCommit") or {}).get("oid")
     return bool(commit) and unchanged(commit, path)
+
+
+def _author_replied(thread: dict, pr_author: str) -> bool:
+    """Whether the PR author left a non-empty reply in the Elder thread."""
+    nodes = ((thread.get("comments") or {}).get("nodes") or [])[1:]
+    return any(
+        _is_pr_author(comment.get("author"), pr_author)
+        and bool(str(comment.get("body") or "").strip())
+        for comment in nodes
+    )
 
 
 def _first_node(thread: dict) -> dict:
@@ -362,9 +377,10 @@ def _partition_threads(
     threads: list[dict], pr_author: str,
     unchanged: Callable[[str, str], bool] | None = None,
 ) -> _ThreadBuckets:
-    """Classify threads into dismissed, maintainer-resolved unchanged, and outdated."""
+    """Classify threads into dismissed, resolved unchanged, and outdated."""
     dismissed: list[tuple[str, str, int]] = []
     resolved_unchanged: list[tuple[str, str, int]] = []
+    author_resolved_unchanged: list[tuple[str, str, int]] = []
     resolved_outdated: list[tuple[str, str, int, str | None]] = []
 
     for t in threads:
@@ -379,7 +395,7 @@ def _partition_threads(
 
         if not _thread_resolver_counts(t, pr_author=pr_author):
             if _resolved_by_author_on_unchanged_file(t, pr_author, path, unchanged):
-                resolved_unchanged.append((rule, path, line))
+                author_resolved_unchanged.append((rule, path, line))
             continue
 
         if t.get("isOutdated"):
@@ -387,13 +403,23 @@ def _partition_threads(
         else:
             resolved_unchanged.append((rule, path, line))
 
-    return _ThreadBuckets(dismissed, resolved_unchanged, resolved_outdated)
+    return _ThreadBuckets(
+        dismissed, resolved_unchanged, author_resolved_unchanged, resolved_outdated,
+    )
 
 
 def _matches_any(finding: Finding, targets: list[tuple[str, str, int]]) -> bool:
     """True when finding matches any (rule, path, line) within _NEARBY_LINES."""
     return any(
         finding.rule_name == rule and finding.file == path and abs(finding.line - line) <= _NEARBY_LINES
+        for rule, path, line in targets
+    )
+
+
+def _matches_fingerprint(finding: Finding, targets: list[tuple[str, str, int]]) -> bool:
+    """True when finding exactly matches an earlier (rule, path, line) key."""
+    return any(
+        finding.rule_name == rule and finding.file == path and finding.line == line
         for rule, path, line in targets
     )
 
@@ -407,6 +433,9 @@ def _filter_one_finding(finding: Finding, buckets: _ThreadBuckets) -> Finding | 
         return finding
 
     if _matches_any(finding, buckets.resolved_unchanged):
+        return None
+
+    if _matches_fingerprint(finding, buckets.author_resolved_unchanged):
         return None
 
     for rule, path, line, ans in buckets.resolved_outdated:
@@ -501,9 +530,10 @@ def filter_findings_against_resolved_threads(
     by a thread resolve alone: only code changes or maintainer dismissal
     (living review) can clear it.
 
-    A thread the PR author resolved hides its finding only when `unchanged`
-    says the thread's file is as the review saw it (see
-    `_resolved_by_author_on_unchanged_file`); without `unchanged`, it never does.
+    A thread the PR author replied to and resolved hides its finding only when
+    `unchanged` says the thread's file is as the review saw it (see
+    `_resolved_by_author_on_unchanged_file`) and the finding has the exact same
+    rule, path, and line; without `unchanged`, it never does.
 
     If `threads` is provided, it is used instead of fetching a new listing.
     """

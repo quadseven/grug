@@ -141,14 +141,15 @@ _UNSET = object()
 
 def _thread_for_filter(*, resolved=False, dismissed=False, outdated=False,
                        rule="weakened-test", path="tests/test_foo.py", line=20,
-                       author="grug-tribe", reply=None, resolved_by=_UNSET):
+                       author="grug-tribe", reply=None,
+                       reply_author="human-reviewer", resolved_by=_UNSET):
     """Thread helper for filter tests."""
     from personas.code_reviewer import living_review as lr
     nodes = [_comment(severity="🔥 high", rule=rule, path=path, line=line, author=author)]
     if reply is not None:
         nodes.append({
             "id": "C2", "databaseId": 2, "isMinimized": False, "url": "https://example.test/t1#c2",
-            "author": {"login": "human-reviewer"}, "path": path, "line": line,
+            "author": {"login": reply_author}, "path": path, "line": line,
             "originalLine": line, "originalCommit": {"oid": "c0ffee"},
             "body": reply,
         })
@@ -316,24 +317,53 @@ def test_author_resolved_finding_is_not_reraised_when_its_file_is_unchanged():
     """A finding the author answered and resolved is not posted again on a
     later head whose changes leave the finding's file as the review saw it."""
     thread = _thread_for_filter(
-        resolved=True, resolved_by={"login": "alice"}, rule="weakened-test", line=20,
+        resolved=True, resolved_by={"login": "contributor"}, rule="weakened-test", line=20,
+        reply="The replacement tests cover this case.", reply_author="contributor",
     )
     finding = _finding(rule="weakened-test", file="tests/test_foo.py", line=20)
     filtered = cf.filter_findings_against_resolved_threads(
-        (finding,), 1, "o", "r", 2, threads=[thread], pr_author="alice",
+        (finding,), 1, "o", "r", 2, threads=[thread], pr_author="contributor",
         unchanged=lambda commit, path: (commit, path) == ("c0ffee", "tests/test_foo.py"),
     )
     assert filtered == ()
 
 
-def test_author_resolved_finding_is_reraised_when_its_file_changed():
-    """The same author-resolved thread is still re-raised when its file changed."""
+def test_unchanged_author_resolve_only_deduplicates_the_same_fingerprint():
+    """A nearby finding with the same rule is distinct when its line differs."""
     thread = _thread_for_filter(
-        resolved=True, resolved_by={"login": "alice"}, rule="weakened-test", line=20,
+        resolved=True, resolved_by={"login": "contributor"}, rule="weakened-test", line=20,
+        reply="The replacement tests cover this case.", reply_author="contributor",
+    )
+    nearby = _finding(rule="weakened-test", file="tests/test_foo.py", line=21)
+    filtered = cf.filter_findings_against_resolved_threads(
+        (nearby,), 1, "o", "r", 2, threads=[thread], pr_author="contributor",
+        unchanged=lambda commit, path: True,
+    )
+    assert filtered == (nearby,)
+
+
+def test_author_resolve_without_reply_does_not_hide_an_unchanged_finding():
+    """An unchanged file alone does not make a bare author resolve decisive."""
+    thread = _thread_for_filter(
+        resolved=True, resolved_by={"login": "contributor"}, rule="weakened-test", line=20,
     )
     finding = _finding(rule="weakened-test", file="tests/test_foo.py", line=20)
     filtered = cf.filter_findings_against_resolved_threads(
-        (finding,), 1, "o", "r", 2, threads=[thread], pr_author="alice",
+        (finding,), 1, "o", "r", 2, threads=[thread], pr_author="contributor",
+        unchanged=lambda commit, path: True,
+    )
+    assert filtered == (finding,)
+
+
+def test_author_resolved_finding_is_reraised_when_its_file_changed():
+    """The same author-resolved thread is still re-raised when its file changed."""
+    thread = _thread_for_filter(
+        resolved=True, resolved_by={"login": "contributor"}, rule="weakened-test", line=20,
+        reply="The replacement tests cover this case.", reply_author="contributor",
+    )
+    finding = _finding(rule="weakened-test", file="tests/test_foo.py", line=20)
+    filtered = cf.filter_findings_against_resolved_threads(
+        (finding,), 1, "o", "r", 2, threads=[thread], pr_author="contributor",
         unchanged=lambda commit, path: False,
     )
     assert filtered == (finding,)
