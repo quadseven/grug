@@ -105,16 +105,28 @@ def prior_keys_from_comments(comments: list[dict]) -> set[str]:
     set → post-extra, never skip-a-real-finding."""
     keys: set[str] = set()
     for c in comments:
-        # GitHub clears `line` when a push moves the anchor, but preserves
-        # `original_line`; complexity identity remains useful in that case.
-        line = c.get("line") or c.get("original_line")
         path = c.get("path")
-        if line is None or path is None:
+        if path is None:
             continue
         if c.get("side", "RIGHT") == "LEFT":  # see docstring: not ours
             continue
         rule = parse_rule(c.get("body", ""))
         if rule is None:
+            continue
+        # GitHub clears `line` when a push moves or edits the anchor, while
+        # preserving `original_line`. Outdated comments must not suppress
+        # line-keyed re-reports on a changed file (#1897), but high-complexity
+        # function identity still applies across anchor moves (#1145).
+        line = c.get("line")
+        if rule == "high-complexity" and (line is not None or c.get("original_line") is not None):
+            body = c.get("body", "") or ""
+            function_match = (
+                _COMPLEXITY_FUNCTION_RE.search(body)
+                or _LEGACY_COMPLEXITY_MESSAGE_RE.search(body)
+            )
+            if function_match:
+                keys.add(complexity_function_key(path, function_match.group(1)))
+        if line is None:
             continue
         try:
             line_int = int(line)
@@ -128,14 +140,6 @@ def prior_keys_from_comments(comments: list[dict]) -> set[str]:
         start = c.get("start_line") or c.get("original_start_line")
         if isinstance(start, int) and 0 < line_int - start < 6:
             keys.update(finding_key(path, n, rule) for n in range(start, line_int))
-        if rule == "high-complexity":
-            body = c.get("body", "") or ""
-            function_match = (
-                _COMPLEXITY_FUNCTION_RE.search(body)
-                or _LEGACY_COMPLEXITY_MESSAGE_RE.search(body)
-            )
-            if function_match:
-                keys.add(complexity_function_key(path, function_match.group(1)))
     return keys
 
 
