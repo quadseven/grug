@@ -34,7 +34,10 @@ from __future__ import annotations
 import logging
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+
+import httpx
 
 from github_app_auth import with_install_token_retry
 from personas.code_reviewer import deferred_ruff, living_review
@@ -52,6 +55,10 @@ log = logging.getLogger(
 )
 
 MAX_LISTED = 10
+# GitHub's compare API lists at most this many files; a full list cannot
+# show that a path is absent from the change.
+_COMPARE_FILE_CAP = 300
+_TIMEOUT = 10
 _BLOCKING = ("critical", "high")
 _RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 _CLEAR_TITLE_RE = re.compile(r"Elder clear - .*$")
@@ -321,17 +328,59 @@ def _with_reraised_explanation(finding: Finding, earlier_answer: str | None) -> 
 class _ThreadBuckets:
     dismissed: list[tuple[str, str, int]]
     resolved_unchanged: list[tuple[str, str, int]]
+    author_resolved_unchanged: list[tuple[str, str, int]]
     resolved_outdated: list[tuple[str, str, int, str | None]]
 
     @property
     def has_matches(self) -> bool:
-        return bool(self.dismissed or self.resolved_unchanged or self.resolved_outdated)
+        return bool(
+            self.dismissed or self.resolved_unchanged
+            or self.author_resolved_unchanged or self.resolved_outdated
+        )
 
 
-def _partition_threads(threads: list[dict], pr_author: str) -> _ThreadBuckets:
-    """Classify threads into dismissed, maintainer-resolved unchanged, and outdated."""
+def _resolved_by_author_on_unchanged_file(
+    thread: dict, pr_author: str, path: str,
+    unchanged: Callable[[str, str], bool] | None,
+) -> bool:
+    """True when the PR author replied and resolved an unchanged file's thread.
+
+    An author resolve without a reply remains inconclusive. Once the author
+    answered and the file is unchanged since the thread's commit, re-posting
+    the finding only costs another round. A changed or unreadable file keeps
+    the finding."""
+    if unchanged is None or thread.get("isOutdated"):
+        return False
+    if not _thread_is_resolved(thread) or not _is_pr_author(thread.get("resolvedBy"), pr_author):
+        return False
+    if not _author_replied(thread, pr_author):
+        return False
+    commit = (_first_node(thread).get("originalCommit") or {}).get("oid")
+    return bool(commit) and unchanged(commit, path)
+
+
+def _author_replied(thread: dict, pr_author: str) -> bool:
+    """Whether the PR author left a non-empty reply in the Elder thread."""
+    nodes = ((thread.get("comments") or {}).get("nodes") or [])[1:]
+    return any(
+        _is_pr_author(comment.get("author"), pr_author)
+        and bool(str(comment.get("body") or "").strip())
+        for comment in nodes
+    )
+
+
+def _first_node(thread: dict) -> dict:
+    return (((thread.get("comments") or {}).get("nodes") or [{}])[0])
+
+
+def _partition_threads(
+    threads: list[dict], pr_author: str,
+    unchanged: Callable[[str, str], bool] | None = None,
+) -> _ThreadBuckets:
+    """Classify threads into dismissed, resolved unchanged, and outdated."""
     dismissed: list[tuple[str, str, int]] = []
     resolved_unchanged: list[tuple[str, str, int]] = []
+    author_resolved_unchanged: list[tuple[str, str, int]] = []
     resolved_outdated: list[tuple[str, str, int, str | None]] = []
 
     for t in threads:
@@ -345,6 +394,8 @@ def _partition_threads(threads: list[dict], pr_author: str) -> _ThreadBuckets:
             continue
 
         if not _thread_resolver_counts(t, pr_author=pr_author):
+            if _resolved_by_author_on_unchanged_file(t, pr_author, path, unchanged):
+                author_resolved_unchanged.append((rule, path, line))
             continue
 
         if t.get("isOutdated"):
@@ -352,13 +403,23 @@ def _partition_threads(threads: list[dict], pr_author: str) -> _ThreadBuckets:
         else:
             resolved_unchanged.append((rule, path, line))
 
-    return _ThreadBuckets(dismissed, resolved_unchanged, resolved_outdated)
+    return _ThreadBuckets(
+        dismissed, resolved_unchanged, author_resolved_unchanged, resolved_outdated,
+    )
 
 
 def _matches_any(finding: Finding, targets: list[tuple[str, str, int]]) -> bool:
     """True when finding matches any (rule, path, line) within _NEARBY_LINES."""
     return any(
         finding.rule_name == rule and finding.file == path and abs(finding.line - line) <= _NEARBY_LINES
+        for rule, path, line in targets
+    )
+
+
+def _matches_fingerprint(finding: Finding, targets: list[tuple[str, str, int]]) -> bool:
+    """True when finding exactly matches an earlier (rule, path, line) key."""
+    return any(
+        finding.rule_name == rule and finding.file == path and finding.line == line
         for rule, path, line in targets
     )
 
@@ -374,6 +435,9 @@ def _filter_one_finding(finding: Finding, buckets: _ThreadBuckets) -> Finding | 
     if _matches_any(finding, buckets.resolved_unchanged):
         return None
 
+    if _matches_fingerprint(finding, buckets.author_resolved_unchanged):
+        return None
+
     for rule, path, line, ans in buckets.resolved_outdated:
         if (
             finding.rule_name == rule
@@ -385,12 +449,72 @@ def _filter_one_finding(finding: Finding, buckets: _ThreadBuckets) -> Finding | 
     return finding
 
 
+def _compare_paths(token: str, owner: str, repo: str, base: str, head: str) -> frozenset[str] | None:
+    """Paths the compare `base...head` touches, or None when the list is capped."""
+    resp = httpx.get(
+        f"https://api.github.com/repos/{owner}/{repo}/compare/{base}...{head}",
+        params={"per_page": _COMPARE_FILE_CAP},
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        timeout=_TIMEOUT,
+    )
+    resp.raise_for_status()
+    files = resp.json().get("files") or []
+    if len(files) >= _COMPARE_FILE_CAP:
+        return None
+    paths: set[str] = set()
+    for f in files:
+        paths.add(f["filename"])
+        if f.get("previous_filename"):
+            paths.add(f["previous_filename"])
+    return frozenset(paths)
+
+
+def changed_paths_since(
+    installation_id: int, owner: str, repo: str, base: str, head: str,
+) -> frozenset[str] | None:
+    """Paths changed between `base` and `head`, or None (logged) when unknown."""
+    try:
+        return with_install_token_retry(
+            installation_id,
+            lambda tok: _compare_paths(tok, owner, repo, base, head),
+        )
+    except Exception as e:  # noqa: BLE001 - unknown means the finding is posted
+        log.warning(
+            "elder_carry_compare_failed",
+            extra={"pr": f"{owner}/{repo}", "kind": type(e).__name__},
+        )
+        return None
+
+
+def unchanged_checker(
+    installation_id: int, owner: str, repo: str, head: str,
+) -> Callable[[str, str], bool]:
+    """`(commit, path) -> bool`: whether `path` is as it was at `commit`.
+
+    One compare per distinct commit, read only when asked. A path the
+    compare cannot prove unchanged reads as changed."""
+    cache: dict[str, frozenset[str] | None] = {}
+
+    def unchanged(commit: str, path: str) -> bool:
+        if commit not in cache:
+            cache[commit] = changed_paths_since(installation_id, owner, repo, commit, head)
+        changed = cache[commit]
+        return changed is not None and path not in changed
+
+    return unchanged
+
+
 def filter_findings_against_resolved_threads(
     findings: tuple[Finding, ...],
     installation_id: int, owner: str, repo: str, pull_number: int,
     *,
     pr_author: str,
     threads: list[dict] | None = None,
+    unchanged: Callable[[str, str], bool] | None = None,
 ) -> tuple[Finding, ...]:
     """Remove findings that match resolved or dismissed Elder threads.
 
@@ -406,6 +530,11 @@ def filter_findings_against_resolved_threads(
     by a thread resolve alone: only code changes or maintainer dismissal
     (living review) can clear it.
 
+    A thread the PR author replied to and resolved hides its finding only when
+    `unchanged` says the thread's file is as the review saw it (see
+    `_resolved_by_author_on_unchanged_file`) and the finding has the exact same
+    rule, path, and line; without `unchanged`, it never does.
+
     If `threads` is provided, it is used instead of fetching a new listing.
     """
     if threads is None:
@@ -413,7 +542,7 @@ def filter_findings_against_resolved_threads(
     if threads is None:
         return findings
 
-    buckets = _partition_threads(threads, pr_author)
+    buckets = _partition_threads(threads, pr_author, unchanged)
     if not buckets.has_matches:
         return findings
 
