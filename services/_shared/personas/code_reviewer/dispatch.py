@@ -3676,7 +3676,7 @@ def _plan_review_comments(
     dedup_degraded = False
     budget_on = budget_enabled() and bool(evaluation.findings)
     prior_keys_read = False
-    if budget_on and run.action in {"synchronize", "reopened", "review", "rerun"}:
+    if budget_on and run.action in _RE_REVIEW_ACTIONS:
         prior_keys, dedup_degraded = prior_finding_keys(
             run.installation_id, run.owner, run.repo_name, run.pull_number,
         )
@@ -3879,7 +3879,7 @@ def _post_tier1_check(run: _ReviewRun, plan: _Tier1Publication) -> _PostedCheck:
 
 
 def _read_prior_comments(run: _ReviewRun, comments: _ReviewComments) -> _ReviewComments:
-    if not comments.budget_on and run.action in {"synchronize", "reopened", "review"}:
+    if not comments.budget_on and run.action in _RE_REVIEW_ACTIONS:
         prior_keys, dedup_degraded = prior_finding_keys(
             run.installation_id, run.owner, run.repo_name, run.pull_number,
         )
