@@ -208,3 +208,70 @@ def test_module_level_constant_is_read_by_the_rule():
     so the allow-list case above is a real skip, not an unread constant."""
     diff = _diff(_MODULE_LINK_STRIPPER, _POSITIVE_TESTS_ONLY)
     assert RULE_EATS_TEXT in _names(_scan(diff))
+
+
+_REPORT_ESCAPE = [
+    "def escape(text: str) -> str:",
+    '    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")',
+]
+
+
+def _lane_diff(tests: list[str]) -> str:
+    return _added_file("lane/report.py", _REPORT_ESCAPE) + _added_file(
+        "tests/test_lane.py", tests,
+    )
+
+
+def test_unittest_assert_equal_single_line_passthrough_silences_missing_test():
+    """Single-line unittest assertEqual passthrough satisfies negative test."""
+    tests = [
+        "import unittest",
+        "from lane import report",
+        "",
+        "class TestLane(unittest.TestCase):",
+        "    def test_escape_leaves_plain_text_unchanged(self):",
+        '        self.assertEqual(report.escape("plain, (text)"), "plain, (text)")',
+    ]
+    assert _scan(_lane_diff(tests)) == ()
+
+
+def test_unittest_assert_equal_multiline_passthrough_silences_missing_test():
+    """Multi-line unittest assertEqual/assertEquals passthrough satisfies negative test."""
+    tests = [
+        "import unittest",
+        "from lane import report",
+        "",
+        "class TestLane(unittest.TestCase):",
+        "    def test_escape_leaves_plain_text_unchanged(self):",
+        "        self.assertEqual(",
+        '            report.escape("a | b"),',
+        '            "a | b",',
+        "        )",
+    ]
+    assert _scan(_lane_diff(tests)) == ()
+
+
+def test_unittest_assert_equal_reversed_args_silences_missing_test():
+    """Reversed assertEqual(expected, call) argument order satisfies negative test."""
+    tests = [
+        "import unittest",
+        "from lane import report",
+        "",
+        "class TestLane(unittest.TestCase):",
+        "    def test_escape_leaves_plain_text_unchanged(self):",
+        '        self.assertEquals("plain", report.escape("plain"))',
+    ]
+    assert _scan(_lane_diff(tests)) == ()
+
+
+def test_unittest_assert_equal_positive_only_still_flagged():
+    """Positive-only assertEqual cases still produce sanitizer-missing-negative-test."""
+    tests = [
+        "import unittest",
+        "from lane import report",
+        "",
+        "class TestLane(unittest.TestCase):",
+        "    def test_escape_rewrites_special_chars(self):",
+        '        self.assertEqual(report.escape("a & b < c"), "a &amp; b &lt; c")',
+    ]
+    assert _names(_scan(_lane_diff(tests))) == {RULE_MISSING_TEST}
