@@ -313,19 +313,53 @@ def test_thread_resolved_by_pr_author_does_not_hide_finding():
     assert filtered == (finding,)
 
 
-def test_author_resolved_finding_is_not_reraised_when_its_file_is_unchanged():
-    """A finding the author answered and resolved is not posted again on a
-    later head whose changes leave the finding's file as the review saw it."""
+_RECORDED_PATH = "pulumi/seed-node/tests/test_seed_authkey_docs.py"
+
+
+def _recorded_case(monkeypatch, changed_since_review):
+    """The recorded re-post (#1897): `weakened-test` at line 1 of a test file,
+    posted on one head, answered by the author naming each replacement test,
+    and resolved by the author. Two later pushes changed `changed_since_review`;
+    a re-review then raised the same finding word for word."""
     thread = _thread_for_filter(
-        resolved=True, resolved_by={"login": "contributor"}, rule="weakened-test", line=20,
-        reply="The replacement tests cover this case.", reply_author="contributor",
+        resolved=True, resolved_by={"login": "contributor"},
+        rule="weakened-test", path=_RECORDED_PATH, line=1,
+        reply="Each removed case has a replacement: test_key_minted_on_apply, "
+              "test_key_is_ephemeral, test_runbook_names_the_key.",
+        reply_author="contributor",
     )
-    finding = _finding(rule="weakened-test", file="tests/test_foo.py", line=20)
+    compares: list[tuple[str, str]] = []
+
+    def fake_changed(installation_id, owner, repo, base, head):
+        compares.append((base, head))
+        return frozenset(changed_since_review)
+
+    monkeypatch.setattr(cf, "changed_paths_since", fake_changed)
+    finding = _finding(rule="weakened-test", file=_RECORDED_PATH, line=1)
     filtered = cf.filter_findings_against_resolved_threads(
         (finding,), 1, "o", "r", 2, threads=[thread], pr_author="contributor",
-        unchanged=lambda commit, path: (commit, path) == ("c0ffee", "tests/test_foo.py"),
+        unchanged=cf.unchanged_checker(1, "o", "r", "headsha"),
+    )
+    return finding, filtered, compares
+
+
+def test_recorded_case_is_not_reposted_when_pushes_leave_its_file_alone(monkeypatch):
+    """The pushes since the review touched other files only: the settled
+    finding is not posted again, and the compare runs from the thread's commit."""
+    _, filtered, compares = _recorded_case(
+        monkeypatch, {"pulumi/seed-node/__main__.py", "docs/runbook.md"},
     )
     assert filtered == ()
+    assert compares == [("c0ffee", "headsha")]
+
+
+def test_recorded_case_is_reposted_when_a_push_changes_its_file(monkeypatch):
+    """A push that edits the finding's file may bring the defect back, so the
+    finding is posted again."""
+    finding, filtered, _ = _recorded_case(
+        monkeypatch, {_RECORDED_PATH, "docs/runbook.md"},
+    )
+    assert filtered == (finding,)
 
 
 def test_unchanged_author_resolve_only_deduplicates_the_same_fingerprint():
@@ -391,38 +425,66 @@ def test_unchanged_checker_fails_open_to_reraise_when_compare_fails(monkeypatch)
     assert unchanged("c0ffee", "tests/test_foo.py") is False
 
 
-def test_changed_paths_since_lists_renamed_from_paths(monkeypatch):
-    """A rename counts as a change to both the old and the new path."""
-    files = [
-        {"filename": "tests/new.py", "previous_filename": "tests/old.py", "status": "renamed"},
-    ]
+def _serve_compare(monkeypatch, body):
+    """Answer the compare request with `body`; return the captured requests."""
+    seen: list[tuple[str, dict]] = []
 
     class _Resp:
         def raise_for_status(self):
             return None
 
         def json(self):
-            return {"files": files}
+            return body
+
+    def fake_get(url, **kw):
+        seen.append((url, kw))
+        return _Resp()
 
     monkeypatch.setattr(cf, "with_install_token_retry", lambda iid, fn: fn("tok"))
-    monkeypatch.setattr(httpx, "get", lambda *a, **k: _Resp())
+    monkeypatch.setattr(httpx, "get", fake_get)
+    return seen
+
+
+def test_changed_paths_since_lists_renamed_from_paths(monkeypatch):
+    """A rename counts as a change to both the old and the new path."""
+    seen = _serve_compare(monkeypatch, {"status": "ahead", "files": [
+        {"filename": "tests/new.py", "previous_filename": "tests/old.py", "status": "renamed"},
+    ]})
     assert cf.changed_paths_since(1, "o", "r", "c0ffee", "headsha") == {
         "tests/new.py", "tests/old.py"}
+    [(url, kw)] = seen
+    assert url.endswith("/repos/o/r/compare/c0ffee...headsha")
+    assert kw["params"] == {"per_page": 1}
+
+
+def test_changed_paths_since_is_empty_for_an_identical_head(monkeypatch):
+    """A head equal to the reviewed commit changed nothing."""
+    _serve_compare(monkeypatch, {"status": "identical", "files": []})
+    assert cf.changed_paths_since(1, "o", "r", "c0ffee", "c0ffee") == frozenset()
+
+
+@pytest.mark.parametrize("status", ["diverged", "behind", None])
+def test_changed_paths_since_is_none_when_the_review_commit_is_not_an_ancestor(
+    monkeypatch, status,
+):
+    """After a force push the three-dot compare starts at the merge base and
+    can miss a change made since the review, so it proves nothing."""
+    _serve_compare(monkeypatch, {"status": status, "files": []})
+    assert cf.changed_paths_since(1, "o", "r", "c0ffee", "headsha") is None
 
 
 def test_changed_paths_since_is_none_when_compare_is_truncated(monkeypatch):
     """GitHub caps a compare at 300 files; a capped list cannot prove a path unchanged."""
     files = [{"filename": f"f{i}.py", "status": "modified"} for i in range(300)]
+    _serve_compare(monkeypatch, {"status": "ahead", "files": files})
+    assert cf.changed_paths_since(1, "o", "r", "c0ffee", "headsha") is None
 
-    class _Resp:
-        def raise_for_status(self):
-            return None
 
-        def json(self):
-            return {"files": files}
-
-    monkeypatch.setattr(cf, "with_install_token_retry", lambda iid, fn: fn("tok"))
-    monkeypatch.setattr(httpx, "get", lambda *a, **k: _Resp())
+def test_changed_paths_since_logs_and_is_none_when_compare_fails(monkeypatch):
+    """A failed compare is unknown, so the caller posts the finding."""
+    def boom(*a, **kw):
+        raise httpx.ConnectError("x")
+    monkeypatch.setattr(cf, "with_install_token_retry", boom)
     assert cf.changed_paths_since(1, "o", "r", "c0ffee", "headsha") is None
 
 
@@ -747,6 +809,40 @@ def test_reraised_finding_counts_once(monkeypatch):
     check, _, _ = _run(monkeypatch, blocking=True, threads=[thread], llm=llm)
     assert check.conclusion == "failure"
     assert "earlier finding" not in check.title
+
+
+def _author_resolved_thread_at(path, line):
+    """An Elder thread the PR author (`alice` in `_payload`) answered and resolved."""
+    reply = {
+        "id": "C2", "databaseId": 2, "isMinimized": False, "url": "https://example.test/t1#c2",
+        "author": {"login": "alice"}, "path": path, "line": line,
+        "originalLine": line, "originalCommit": {"oid": "c0ffee"},
+        "body": "Answered: the replacement tests cover this.",
+    }
+    thread = _thread(resolved=True, comments=[_comment(path=path, line=line), reply])
+    thread["resolvedBy"] = {"login": "alice"}
+    return thread
+
+
+@pytest.mark.parametrize(("changed", "conclusion"), [
+    (frozenset({"docs/other.md"}), "success"),
+    (frozenset({"src/x.py"}), "failure"),
+])
+def test_rereview_posts_an_author_settled_finding_only_when_its_file_changed(
+    monkeypatch, changed, conclusion,
+):
+    """#1897 through dispatch: a re-review whose pushes left the finding's
+    file alone does not raise the author-settled finding again; one that
+    changed the file does."""
+    llm = LlmReviewResponse(
+        kind="reviewed", backend_used=Backend.POOLSIDE,
+        findings=(LlmFinding(path="src/x.py", line=2, rule="null-deref",
+                             severity="high", message="m"),))  # type: ignore[arg-type]
+    monkeypatch.setattr(cr_dispatch.carry_forward, "changed_paths_since",
+                        lambda *a: changed)
+    thread = _author_resolved_thread_at("src/x.py", 2)
+    check, _, _ = _run(monkeypatch, blocking=True, threads=[thread], llm=llm)
+    assert check.conclusion == conclusion
 
 
 def test_merge_lane_work_reads_review_time_title_and_criteria_making_removal_non_blocking():

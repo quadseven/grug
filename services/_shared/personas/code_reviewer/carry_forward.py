@@ -36,6 +36,7 @@ import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from urllib.parse import quote
 
 import httpx
 
@@ -58,6 +59,8 @@ MAX_LISTED = 10
 # GitHub's compare API lists at most this many files; a full list cannot
 # show that a path is absent from the change.
 _COMPARE_FILE_CAP = 300
+# Compare statuses where the base commit is an ancestor of the head.
+_ANCESTOR_STATUSES = ("ahead", "identical")
 _TIMEOUT = 10
 _BLOCKING = ("critical", "high")
 _RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
@@ -450,10 +453,16 @@ def _filter_one_finding(finding: Finding, buckets: _ThreadBuckets) -> Finding | 
 
 
 def _compare_paths(token: str, owner: str, repo: str, base: str, head: str) -> frozenset[str] | None:
-    """Paths the compare `base...head` touches, or None when the list is capped."""
+    """Paths the compare `base...head` touches, or None when it cannot tell.
+
+    A three-dot compare diffs from the merge base, so it shows every change
+    since `base` only while `base` is an ancestor of `head`; after a force
+    push it may miss one, and so may a list at the file cap."""
     resp = httpx.get(
-        f"https://api.github.com/repos/{owner}/{repo}/compare/{base}...{head}",
-        params={"per_page": _COMPARE_FILE_CAP},
+        f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+        f"/compare/{quote(base, safe='')}...{quote(head, safe='')}",
+        # per_page pages the commits; the files sit on the first page.
+        params={"per_page": 1},
         headers={
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
@@ -462,7 +471,10 @@ def _compare_paths(token: str, owner: str, repo: str, base: str, head: str) -> f
         timeout=_TIMEOUT,
     )
     resp.raise_for_status()
-    files = resp.json().get("files") or []
+    body = resp.json()
+    if body.get("status") not in _ANCESTOR_STATUSES:
+        return None
+    files = body.get("files") or []
     if len(files) >= _COMPARE_FILE_CAP:
         return None
     paths: set[str] = set()
