@@ -81,6 +81,7 @@ jobs:
         uses: ./.github/actions/write-kubeconfig
         with:
           kubeconfig-b64: ${{ secrets.KUBECONFIG_B64 }}
+          api-proxy: ${{ vars.K8S_API_PROXY }}
       - name: Registry login
         uses: ./.github/actions/registry-login
         with:
@@ -203,6 +204,7 @@ jobs:
         uses: ./.github/actions/write-kubeconfig
         with:
           kubeconfig-b64: ${{ secrets.KUBECONFIG_B64 }}
+          api-proxy: ${{ vars.K8S_API_PROXY }}
       - name: Reap preview namespace + schema
         env:
           PR: ${{ github.event.pull_request.number }}
