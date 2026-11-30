@@ -95,7 +95,8 @@ def _review(rid, *, state, commit="old0000", submitted_at=None):
 
 def _run(monkeypatch, llm, *, blocking, action="opened", threads=(),
          carried=(), reviews=(), author="alice", head_state="current",
-         rerun_pending=False, diff=_DIFF, checks=None, head=_HEAD, model_prompts=None):
+         rerun_pending=False, diff=_DIFF, checks=None, head=_HEAD, model_prompts=None,
+         respond=None):
     """Drive one Tier-1 review; return (posted reviews, dismissed ids).
     `checks`, when given, collects every posted check-run.
 
@@ -108,7 +109,7 @@ def _run(monkeypatch, llm, *, blocking, action="opened", threads=(),
     def _review(evidence, *a, **kw):
         if model_prompts is not None:
             model_prompts.append(_build_messages(evidence, "v2")[1]["content"])
-        return llm
+        return respond(evidence) if respond is not None else llm
 
     monkeypatch.setattr(cr_dispatch, "review_diff", _review)
     monkeypatch.setattr(
@@ -649,3 +650,89 @@ def test_a_40000_line_file_is_named_and_never_approved_live(monkeypatch):
     summary = checks[-1].summary
     assert "Compressed: the change to `src/huge.py`" not in summary
     assert "`src/huge.py`" in summary.split("Elder does not approve this head", 1)[1]
+
+
+# --- #1926: a pass after a fix round reads the fix fresh -----------------------
+
+_PRIOR_HEAD = "prior0001head"
+_PRIOR_VERDICT = "PRIOR-ROUND-VERDICT-TEXT sql-injection on line 9 was flagged"
+_FIX_DELTA = """diff --git a/src/x.py b/src/x.py
+--- a/src/x.py
++++ b/src/x.py
+@@ -1,2 +1,3 @@
+ context
+-old
++new1
++result = eval(request_body)
+"""
+_FIX_FULL = _DIFF + _FIX_DELTA.split("@@ -1,2 +1,3 @@\n", 1)[1]
+
+
+def _second_pass(monkeypatch, *, respond, prompts, reviews=(), carried=()):
+    """Drive a re-review after a fix round: a prior head is stored, so the
+    model is handed only the prior..head delta."""
+    import adapters.install_store as store
+
+    monkeypatch.setattr(store, "get_elder_last_reviewed", lambda **k: _PRIOR_HEAD)
+    monkeypatch.setattr(store, "put_elder_last_reviewed", lambda **k: None)
+    monkeypatch.setattr(
+        cr_dispatch, "fetch_pr_diff_with_scope", lambda *a, **k: (_FIX_DELTA, True, False),
+    )
+    return _run(
+        monkeypatch, _clean(), blocking=True, action="synchronize", diff=_FIX_FULL,
+        reviews=reviews, carried=carried, model_prompts=prompts, respond=respond,
+    )
+
+
+def test_second_pass_prompt_holds_no_prior_review_text(monkeypatch):
+    """#1926 AC1: the prompt of a pass after a fix round carries the fix
+    delta and the PR intent, and nothing the earlier round said: not its
+    review body, not the finding it carried forward."""
+    prior = _review(1, state="CHANGES_REQUESTED", commit="old0000", submitted_at=_BEFORE_RUN)
+    prior["body"] += "\n" + _PRIOR_VERDICT
+    carried = (CarriedFinding(
+        path="src/x.py", line=9, rule="sql-injection", severity="high",
+        url="https://github.com/myorg/myrepo/pull/7#discussion_r1",
+    ),)
+    prompts: list[str] = []
+    hunks: list[str] = []
+
+    def _record(evidence) -> LlmReviewResponse:
+        hunks.extend(h.body for h in evidence.hunks)
+        return _clean()
+
+    _second_pass(monkeypatch, respond=_record, prompts=prompts,
+                 reviews=[prior], carried=carried)
+
+    assert len(prompts) == 1
+    # The model's diff is the fix delta, not the first round's code.
+    assert hunks and all("new2" not in body for body in hunks)
+    assert "eval(request_body)" in prompts[0]
+    assert "Preserve PR intent" in prompts[0]
+    for leaked in (_PRIOR_VERDICT, "PRIOR-ROUND-VERDICT", "sql-injection", "discussion_r1"):
+        assert leaked not in prompts[0]
+
+
+def test_fix_commit_that_adds_a_new_defect_is_caught_on_the_second_pass(monkeypatch):
+    """#1926 AC3: the fix resolves nothing new but adds `eval(request_body)`.
+    The delta prompt shows that line, a model that reads it flags it, and
+    the head is blocked, with the earlier finding still carried (AC2 is
+    `test_carried_blocking_finding_requests_changes`)."""
+    def _reads_the_delta(evidence) -> LlmReviewResponse:
+        new_defect = any("eval(request_body)" in h.body for h in evidence.hunks)
+        if not new_defect:
+            return _clean()
+        return LlmReviewResponse(
+            kind="reviewed", backend_used=Backend.POOLSIDE,
+            findings=(LlmFinding(
+                path="src/x.py", line=3, rule="code-injection",
+                severity="high", message="eval of request data",  # type: ignore[arg-type]
+            ),),
+        )
+
+    prompts: list[str] = []
+    posted, _ = _second_pass(monkeypatch, respond=_reads_the_delta, prompts=prompts)
+
+    assert [r.event for r in posted] == ["REQUEST_CHANGES"]
+    assert len(posted[0].comments) == 1
+    assert "eval(request_body)" in prompts[0]
