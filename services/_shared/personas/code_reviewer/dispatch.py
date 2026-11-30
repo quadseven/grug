@@ -2706,6 +2706,20 @@ def _review_pass(
         carry_request, fetch_pr_diff=full_pr_diff, timing=run.timing,
     )
     if carried is not None:
+        check_id = carried.pop("check_id", None)
+        if carried.get("result") == "pass" and not is_grug(run.author_login):
+            # The re-review withdrew Elder's older approvals before the
+            # carry, so a carried pass approves the head itself; otherwise
+            # the merge gate never sees a grug APPROVE on it. Only a vouched
+            # pass stores a carryable patch-id (`passed_diff_id`), and the
+            # app never approves its own PR (`_own_pr_event`).
+            _post_deferred_approval(
+                installation_id=run.installation_id, owner=run.owner,
+                repo_name=run.repo_name, pull_number=run.pull_number,
+                head_sha=run.head_sha, run_started_at=run.run_started_at,
+                own_check_ids=frozenset({int(check_id)}) if check_id is not None else frozenset(),
+                vouched=True,
+            )
         run.publish_timing()
         return carried
 
@@ -3663,7 +3677,7 @@ def _plan_review_comments(
     dedup_degraded = False
     budget_on = budget_enabled() and bool(evaluation.findings)
     prior_keys_read = False
-    if budget_on and run.action in {"synchronize", "reopened", "review", "rerun"}:
+    if budget_on and run.action in _RE_REVIEW_ACTIONS:
         prior_keys, dedup_degraded = prior_finding_keys(
             run.installation_id, run.owner, run.repo_name, run.pull_number,
         )
@@ -3866,7 +3880,7 @@ def _post_tier1_check(run: _ReviewRun, plan: _Tier1Publication) -> _PostedCheck:
 
 
 def _read_prior_comments(run: _ReviewRun, comments: _ReviewComments) -> _ReviewComments:
-    if not comments.budget_on and run.action in {"synchronize", "reopened", "review"}:
+    if not comments.budget_on and run.action in _RE_REVIEW_ACTIONS:
         prior_keys, dedup_degraded = prior_finding_keys(
             run.installation_id, run.owner, run.repo_name, run.pull_number,
         )
@@ -4170,6 +4184,7 @@ def _remember_review_baseline(
                 carry_verdict.store_record(carry_request, diff_id=carry_verdict.passed_diff_id(
                     conclusion, full_diff=None if diff.living.prior_sha else diff.text,
                     fetch_pr_diff=full_pr_diff,
+                    vouched=not assessment.quarantine_gap,
                 ))
                 if diff.living.range:
                     log.info(

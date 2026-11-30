@@ -45,13 +45,13 @@ jobs:
       - name: 01. Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      # Node 20 and `npm ci` mirror web.deploy.yml exactly. A gate that
+      # Node 24 and `npm ci` mirror web.deploy.yml exactly. A gate that
       # builds under a different toolchain than the deploy can go green on
       # something the deploy then fails on, which is worse than no gate.
-      - name: 02. Setup Node 20
+      - name: 02. Setup Node 24
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          node-version: '20'
+          node-version: '24'
           cache: npm
           cache-dependency-path: web/package-lock.json
 

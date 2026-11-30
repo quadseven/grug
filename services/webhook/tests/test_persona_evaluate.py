@@ -254,7 +254,7 @@ def test_evaluate_pull_request_passes_on_good_body():
 
     assert evaluation.passed is True
     assert evaluation.conclusion == "success"
-    assert len(evaluation.results) == 9  # 9 dor checks
+    assert len(evaluation.results) == 10  # 10 dor checks
     assert all(r.passed for r in evaluation.results)
 
 
@@ -283,7 +283,7 @@ def test_evaluate_pull_request_without_fetcher_marks_linked_issue_skipped():
     assert "all 9 checks" not in title
     # All three IO checks name the ticket and have no fetcher here (grug#1034,
     # plus the new in-scope check).
-    assert "6/9 checks (ticket done, which epic, in scope skipped)" in title
+    assert "7/10 checks (ticket done, which epic, in scope skipped)" in title
 
 
 def test_evaluate_pull_request_fails_on_empty_body():
@@ -328,7 +328,7 @@ def test_evaluate_mixed_advisory_and_blocking_failure():
     assert scope.passed is False
     assert link.passed is False
     title, summary = persona._summary(list(evaluation.results))
-    assert title == "Hunt Plan hold - 1/9 plan checks fail (where stop; see Details)"
+    assert title == "Hunt Plan hold - 1/10 plan checks fail (where stop; see Details)"
 
 
 def test_evaluate_in_scope_fail_is_advisory_by_default():

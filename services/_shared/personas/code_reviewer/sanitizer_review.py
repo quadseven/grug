@@ -71,6 +71,7 @@ _REGEX_CALL_RE = re.compile(
     r"\bre\.(?:subn?|compile|search|match|fullmatch|findall|finditer)\s*\(",
 )
 _ASSERT_RE = re.compile(r"\b(?:assert|assertEqual|assertEquals)\b")
+_ASSERT_EQUAL_CALL_RE = re.compile(r"\bassertEquals?\s*\(")
 _COMPARE_RE = re.compile(r"==")
 
 # A sanitiser with more functions than this in one diff is not evaluated.
@@ -492,6 +493,86 @@ def _has_table_driven_passthrough(lines: list[tuple[int, str]]) -> bool:
     return False
 
 
+def _string_end(text: str, start: int) -> int | None:
+    """Index right after the closing quote of the literal at `start`, or None."""
+    quote = text[start]
+    triple = text.startswith(quote * 3, start)
+    width = 3 if triple else 1
+    end = start + width
+    while end < len(text):
+        if text[end] == "\\":
+            end += 2
+            continue
+        if triple and text.startswith(quote * 3, end):
+            return end + 3
+        if not triple and text[end] == quote:
+            return end + 1
+        end += 1
+    return None
+
+
+def _split_call_args(text: str, open_paren_end: int) -> list[str] | None:
+    """Top-level arguments of a call whose `(` ends at `open_paren_end`."""
+    args: list[str] = []
+    depth = 1
+    arg_start = open_paren_end
+    i = open_paren_end
+    while i < len(text):
+        ch = text[i]
+        if ch in "'\"":
+            end = _string_end(text, i)
+            i = end if end is not None else i + 1
+            continue
+        if ch == "#":
+            nl = text.find("\n", i)
+            i = len(text) if nl == -1 else nl + 1
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                tail = text[arg_start:i].strip()
+                if tail:
+                    args.append(tail)
+                return args
+        elif ch == "," and depth == 1:
+            args.append(text[arg_start:i].strip())
+            arg_start = i + 1
+        i += 1
+    return None
+
+
+def _call_string_args(call_re: re.Pattern[str], expr: str) -> set[str]:
+    """String literals passed to `call_re` inside `expr`."""
+    found: set[str] = set()
+    for match in call_re.finditer(expr):
+        inner = _split_call_args(expr, match.end())
+        if inner is None:
+            continue
+        for arg in inner:
+            found.update(value for _at, value in _string_literals(arg))
+    return found
+
+
+def _has_assert_equal_passthrough(
+    call_re: re.Pattern[str], lines: list[tuple[int, str]],
+) -> bool:
+    """True when an added `assertEqual`/`assertEquals` compares a call's string
+    argument against the same string literal in either argument position."""
+    full = "\n".join(text for _line, text in lines)
+    for match in _ASSERT_EQUAL_CALL_RE.finditer(full):
+        args = _split_call_args(full, match.end())
+        if args is None or len(args) < 2:
+            continue
+        first, second = args[0], args[1]
+        if _call_string_args(call_re, first) & {v for _, v in _string_literals(second)}:
+            return True
+        if _call_string_args(call_re, second) & {v for _, v in _string_literals(first)}:
+            return True
+    return False
+
+
 def _has_passthrough_test(
     function_name: str, tests: dict[str, list[tuple[int, str]]],
 ) -> bool:
@@ -502,6 +583,8 @@ def _has_passthrough_test(
     expected: set[str] = set()
     for lines in tests.values():
         if _has_table_driven_passthrough(lines):
+            return True
+        if _has_assert_equal_passthrough(call_re, lines):
             return True
         for _line, text in lines:
             compares = list(_COMPARE_RE.finditer(text))
