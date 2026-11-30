@@ -219,6 +219,18 @@ model leaving a weaker one in the chain: search `llm_model_benched`); failures
 across every model right after a deploy point at a prompt or parser
 regression.
 
+### Subscription lanes and their standby (grug#1811)
+
+Elder's subscription tier can name more than one lane, asked in order. The first is `GRUG_SUBSCRIPTION_URL`, named by `GRUG_SUBSCRIPTION_LANE_NAME` (default `primary`). `GRUG_SUBSCRIPTION_STANDBY_URLS` adds more as comma-separated `name=url` entries, for example `standby=http://your-standby.internal:8080/v1/chat/completions`. Every lane takes the same bearer token. Unset, there is one lane and nothing changes.
+
+A lane that could not answer (a transport failure or a 5xx) hands the same call to the next lane. A 429 or a spent allowance does not, because it opens the shared subscription breaker. Names are short role words (`[a-z][a-z0-9-]{0,31}`), never a hostname, because they go into logs. A URL is never logged. A bad, unnamed or repeated entry is skipped with `grug_subscription_standby_lane_skipped`, which names only its position and the problem. A standby outside the `subscription-lane` namespace also needs an egress rule in `k8s/networkpolicy.yaml`.
+
+What to read:
+
+- `elder_last_resort_tier_served` carries `lane`: the lane that answered.
+- `elder_subscription_lane_failover` (INFO) is one lane down and the next one asked. Nothing to do while the standby serves.
+- `elder_subscription_lanes_exhausted` (ERROR) is every lane asked and none answered, with `lanes` listing them in order. This is the line to page on.
+
 ### Elder: "Grug cannot read this pull request: 403 from GitHub"
 
 Elder logs `elder_pr_read_forbidden` when GitHub denies its initial
