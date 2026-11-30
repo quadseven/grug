@@ -429,7 +429,7 @@ def _pr_churn(pr: dict[str, Any]) -> int | None:
         return None
 
 
-def _enqueue_elder_durable(
+def enqueue_elder_durable(
     *, payload: dict[str, Any], delivery_id: str,
 ) -> bool:
     """Durable SQS path for Elder (draft skip, settle, enqueue, log)."""
@@ -494,7 +494,7 @@ def enqueue_elder_review(
     """
     if os.getenv("GRUG_ELDER_DURABLE_QUEUE", "").lower() in {"1", "true", "yes"}:
         try:
-            return _enqueue_elder_durable(payload=payload, delivery_id=delivery_id)
+            return enqueue_elder_durable(payload=payload, delivery_id=delivery_id)
         except Exception as e:  # noqa: BLE001 - normalize the retryable handoff error
             log.error(
                 "elder_enqueue_failed",

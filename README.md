@@ -112,7 +112,7 @@ flowchart TB
 | web | Landing page and dashboard (React + Vite) on Cloudflare Pages | [`web/`](web/) |
 | grug-webhook | Checks GitHub's signature, runs Chief, starts Guard and Teller, and queues Elder | [`services/webhook/`](services/webhook/) |
 | grug-consumer | Waits for a PR to settle, then runs Elder reviews, reruns and `/grug ask` | [`services/webhook/consumer.py`](services/webhook/consumer.py) |
-| grug-poller | Reads reactions on Grug's comments to learn which findings were right | [`services/webhook/poller_handler.py`](services/webhook/poller_handler.py) |
+| grug-poller | Recovers missing Chief and Elder checks and polls reactions on Grug's comments | [`services/webhook/poller_handler.py`](services/webhook/poller_handler.py) |
 | grug-api | GitHub sign-in, the dashboard's reads and writes, admin | [`services/api/`](services/api/) |
 | Personas | Chief, Elder, Guard and the rest, shared by both services | [`services/_shared/personas/`](services/_shared/personas/) |
 | Deploy | Kubernetes manifests, and Pulumi for the AWS side | [`k8s/`](k8s/), [`infra/pulumi/`](infra/pulumi/) |

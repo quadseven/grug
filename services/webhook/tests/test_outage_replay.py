@@ -8,9 +8,11 @@ the real dispatcher and Chief against a fake GitHub Checks API.
 
 from __future__ import annotations
 
-from unittest.mock import call, patch
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import check_run_reconciler as reconciler
+import chief_self_heal
 import dispatcher
 import github_app_auth
 import httpx
@@ -56,7 +58,8 @@ def _tick(runs_by_sha: dict[str, list[dict]]):
             side_effect=lambda _t, _o, _r, sha: runs_by_sha.get(sha, []),
         ),
         patch("dispatcher.dispatch") as mock_dispatch,
-        patch("rerun.enqueue_rerun") as enqueue_elder,
+        patch("check_run_reconciler.is_elder_paused", return_value=False),
+        patch("rerun.enqueue_review") as enqueue_elder,
     ):
         result = reconciler.reconcile_repo("tok", 1, "o", "r", 2)
     return result, mock_dispatch, enqueue_elder
@@ -77,9 +80,8 @@ def test_missed_opened_and_pushed_events_are_replayed_once_per_head():
     for sha, dispatch_call in by_sha.items():
         assert dispatch_call.kwargs["skip_personas"] == frozenset({"code_reviewer"})
         assert dispatch_call.kwargs["delivery_id"] == f"reconcile:o/r:{sha}"
-    assert enqueue_elder.call_args_list == [
-        call(install_id=1, repo="o/r", pr_number=1, persona="elder", dedup_key="reconcile:sha-opened"),
-        call(install_id=1, repo="o/r", pr_number=2, persona="elder", dedup_key="reconcile:sha-pushed-new"),
+    assert [c.kwargs["requested_head_sha"] for c in enqueue_elder.call_args_list] == [
+        "sha-opened", "sha-pushed-new",
     ]
 
     # Recovery: the replay posted its runs. The next ticks cause no second
@@ -107,9 +109,8 @@ def test_replay_runs_only_the_persona_the_outage_cost():
     mock_dispatch.assert_called_once()
     assert mock_dispatch.call_args.args[1]["pull_request"]["head"]["sha"] == "sha-pushed-new"
     assert mock_dispatch.call_args.kwargs["skip_personas"] == frozenset({"code_reviewer"})
-    assert enqueue_elder.call_args_list == [
-        call(install_id=1, repo="o/r", pr_number=1, persona="elder", dedup_key="reconcile:sha-opened"),
-        call(install_id=1, repo="o/r", pr_number=2, persona="elder", dedup_key="reconcile:sha-pushed-new"),
+    assert [c.kwargs["requested_head_sha"] for c in enqueue_elder.call_args_list] == [
+        "sha-opened", "sha-pushed-new",
     ]
 
 
@@ -245,11 +246,22 @@ def test_late_github_delivery_recovers_a_failed_poller_publish(chief_replay):
     assert len(runs) == 1
 
 
-def test_reconciliation_opt_out_skips_the_additional_check_lookup(chief_replay, monkeypatch):
+def test_late_delivery_reuses_chief_from_the_default_self_heal(chief_replay, monkeypatch):
     payload, runs = chief_replay
+    monkeypatch.setattr(chief_self_heal, "with_install_token_retry", lambda _iid, fn: fn("fake-token"))
+    monkeypatch.setattr(
+        "github_rulesets_client.list_installation_repos",
+        lambda _token: [{"id": 2, "full_name": "o/r"}],
+    )
+    monkeypatch.setattr(chief_self_heal, "is_persona_enabled", lambda _i, _r, key: key == "tpm")
+    updated_at = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+    monkeypatch.setattr(chief_self_heal, "_list_recent_open_prs", lambda *_: [
+        {**_OPENED_DURING_OUTAGE, "updated_at": updated_at},
+    ])
     monkeypatch.setattr("adapters.install_store.get_repo_config", lambda *_args: {})
-    with patch("github_checks_client.httpx.get") as lookup:
-        dispatcher.dispatch("pull_request", payload, delivery_id=_GITHUB_DELIVERY)
 
-    lookup.assert_not_called()
+    assert chief_self_heal.self_heal_installs([1]) == (1, 0)
+    outcome = dispatcher.dispatch("pull_request", payload, delivery_id=_GITHUB_DELIVERY)
+
+    assert outcome["personas"] == [{"persona": "tpm", "result": "already_checked"}]
     assert len(runs) == 1

@@ -583,6 +583,14 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, int | str]:
     installs = list_allowlisted_installs()
     if os.getenv("GRUG_POLLER_SMOKE", "").strip() not in ("", "0"):
         return _smoke_check(installs)
+
+    # Recover PR checks before spending the tick on nonurgent polling.
+    from check_run_reconciler import reconcile_installs
+    from chief_self_heal import self_heal_installs
+
+    check_run_reconciled, check_run_reconcile_failed = reconcile_installs(installs)
+    chief_healed, chief_heal_failed = self_heal_installs(installs)
+
     _report_second_lineage()
     polled_records, submitted, failed_installs = _reaction_poll_pass(installs)
     # Scheduled reports wait while the budget is low. The passes that repair
@@ -631,20 +639,6 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, int | str]:
     hygiene_reports, hygiene_watch_failed = _run_repo_scoped_pass(
         spare, list_hygiene_watch_repos, _hygiene_watch_runner, "hygiene_watch_install_failed",
     )
-
-    # Check-run sweep/reconcile (grug#947, epic #887): same store-driven,
-    # best-effort shape as the passes above. Own module rather than
-    # inlined - this file's `handler` is already well over the persona
-    # complexity caps (see _hygiene_watch_pass's docstring).
-    from check_run_reconciler import reconcile_installs
-
-    check_run_reconciled, check_run_reconcile_failed = reconcile_installs(installs)
-
-    # Chief self-heal: re-run Chief (as `/grug recheck` does) on open PRs whose
-    # head has no `Grug - Chief` check-run. Own module, never raises.
-    from chief_self_heal import self_heal_installs
-
-    chief_healed, chief_heal_failed = self_heal_installs(installs)
 
     # Deep-review publish retry (#738): finished deep reviews whose GitHub
     # write failed, stored durably by the deep append.

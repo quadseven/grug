@@ -259,6 +259,11 @@ with the installation owner. After the GET returns 200, comment
 The DoR/TPM check runs inline on the webhook. GitHub does not automatically
 redeliver a failed webhook, so recovery is owned here:
 
+- **Missing checks:** the poller scans recent open PR heads for enabled Chief
+  and Elder checks, including events absent from the delivery log. Chief
+  publishes inline and Elder goes to the same durable review queue as a webhook.
+  A late webhook reuses a completed Chief check and the same Elder review
+  snapshot. The broader stuck-check sweep is still a per-repo opt-in.
 - **Automatic:** the `grug-poller` CronJob (every 15m) calls
   `delivery_replay.replay_since()` each tick — it lists App webhook deliveries
   via `GET /app/hook/deliveries`, and `POST .../attempts` re-sends every event
