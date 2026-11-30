@@ -72,3 +72,15 @@ def test_body_without_holds_passes():
 def test_run_all_includes_the_hold_and_it_blocks():
     names = {r.name: r for r in run_all(LOOM_BODY)}
     assert not names["operator-hold"].passed
+
+
+def test_none_means_no_operator_steps():
+    # Loom writes "none" in the section when a PR needs nothing from a person.
+    for word in ("none", "None.", "- none", "N/A", "n/a", "none stated"):
+        body = f"## Operator steps before merge\n{word}\n\n---\nLoom ticket x\n"
+        assert check_operator_hold(body).passed, word
+
+
+def test_none_beside_a_real_step_still_holds():
+    body = "## Operator steps before merge\nnone\n- [ ] Add the home WAN\n"
+    assert not check_operator_hold(body).passed
