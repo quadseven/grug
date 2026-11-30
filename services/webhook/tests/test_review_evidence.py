@@ -14,7 +14,6 @@ import json
 from dataclasses import replace
 
 import httpx
-
 import llm_client as lc
 import review_evidence as ev
 from llm_client import Hunk
@@ -107,10 +106,12 @@ def test_review_and_judge_require_contradiction_for_pr_wide_claims_on_a_delta():
 
     discovery = lc._build_messages(delta, "v2")[0]["content"]
     adjudication = lc._build_judge_messages([finding], delta)[0]["content"]
+    refutation = lc._build_judge_messages([finding], delta, refute=True)[0]["content"]
     for system in (discovery, adjudication):
         assert guard in system
         assert "An implementation absent from this delta may appear in an earlier commit." in system
         assert "Claims added to changed code, docs, or tests still need supporting evidence." in system
+    assert guard in refutation
 
     assert guard not in lc._build_messages(full, "v2")[0]["content"]
     assert guard not in lc._build_judge_messages([finding], full)[0]["content"]

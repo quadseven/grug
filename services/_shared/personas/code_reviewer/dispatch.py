@@ -2959,6 +2959,7 @@ def _fetch_review_diff(
 def _prepare_review_diff(
     run: _ReviewRun, diff_text: str, living: _LivingRange, base_repo_config: RepoConfig,
 ) -> _PreparedDiff:
+    """Normalize the fetched review diff and retain its provenance metadata."""
     run.pr_context["base_sha"] = living.prior_sha or run.base_sha
     run.pr_context["incremental_diff"] = bool(living.prior_sha)
     hunks = parse_diff(diff_text)
