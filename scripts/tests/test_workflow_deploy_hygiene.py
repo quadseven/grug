@@ -253,3 +253,41 @@ def test_deploy_never_applies_a_generated_bare_namespace():
     text = (_WORKFLOWS / "deploy.k8s.yml").read_text()
     assert not re.search(r"kubectl create namespace [\w-]+ --dry-run", text)
     assert "kubectl apply -f k8s/smasher-trial-namespace.yaml -l grug-trial-namespace=true" in text
+
+
+# The weekly fleet drift report (infra-public#190) flagged the two settings
+# below as judgment calls. Both are now aligned to the fleet and held here.
+#
+# Node: check.web.yml gates the build that web.deploy.yml publishes, so they
+# must run one Node major, and Node 20 left support in April 2026. The floor
+# is the newest major the fleet runs.
+_NODE_MAJOR_FLOOR = 24
+_NODE_WORKFLOWS = ("check.web.yml", "web.deploy.yml")
+
+# The shared leak-scan reusable workflow: both guards (PR diff and full tree)
+# pin one SHA, the fleet majority the drift report names. Raise it with the
+# fleet; the drift report flags a pin that falls behind again.
+_LEAK_SCAN_REUSABLE = "quadseven/infra-public/.github/workflows/_reusable.leak-scan.yml"
+_LEAK_SCAN_PIN = "aff7db398cbfba6dd8c48916dc28679eb7d36492"
+_LEAK_SCAN_GUARDS = ("guard.private-leaks.yml", "guard.private-leaks-full-tree.yml")
+
+
+def test_the_web_gate_and_the_deploy_run_one_supported_node_major():
+    versions = {}
+    for name in _NODE_WORKFLOWS:
+        found = re.findall(r"node-version:\s*'?(\d+)'?", (_WORKFLOWS / name).read_text())
+        assert found, f"{name} sets no node-version"
+        versions[name] = {int(v) for v in found}
+    majors = set().union(*versions.values())
+    assert len(majors) == 1, versions
+    assert majors.pop() >= _NODE_MAJOR_FLOOR, versions
+
+
+def test_both_leak_scan_guards_pin_the_fleet_reusable_sha():
+    pins = {}
+    for name in _LEAK_SCAN_GUARDS:
+        pins[name] = re.findall(
+            re.escape(_LEAK_SCAN_REUSABLE) + r"@([0-9a-f]{40})", (_WORKFLOWS / name).read_text()
+        )
+    assert all(pins.values()), pins
+    assert {sha for shas in pins.values() for sha in shas} == {_LEAK_SCAN_PIN}, pins
