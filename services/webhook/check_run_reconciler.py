@@ -10,7 +10,7 @@ App webhook-deliveries log `delivery_replay.py` (#407) already replays
 from, because from GitHub's side the delivery to grug's inbound endpoint
 succeeded with a 2xx. This compares what check-runs exist against what
 SHOULD exist for currently-open PRs, and dispatches the missing ones.
-Missing Elder runs go directly to the durable rerun lane; other missing
+Missing Elder runs go directly to the durable review lane; other missing
 personas use the webhook dispatcher.
 
 **Sweep** (a check-run stuck `in_progress` forever): GitHub never expires
@@ -64,6 +64,7 @@ import httpx
 from adapters.install_store import (
     claim_stale_neutral_requeue,
     get_repo_config,
+    is_elder_paused,
     is_persona_enabled,
     list_check_run_reconcile_repos,
     release_stale_neutral_requeue,
@@ -259,11 +260,7 @@ def _synthetic_pull_request_payload(
     rather than claiming a fresh `opened` that never happened."""
     return {
         "action": "synchronize",
-        "pull_request": {
-            "number": pr.get("number"),
-            "body": pr.get("body") or "",
-            "head": {"sha": (pr.get("head") or {}).get("sha")},
-        },
+        "pull_request": pr,
         "repository": {
             "id": repo_id,
             "name": repo,
@@ -302,6 +299,35 @@ def _elder_blocking_reader(installation_id: int, repo_id: int) -> Callable[[], b
         return cached[0]
 
     return read
+
+
+def enqueue_missing_elder_review(
+    installation_id: int, owner: str, repo: str, repo_id: int, pr: dict[str, Any],
+) -> bool:
+    """Recover an automatic review while honoring drafts and Elder's pause."""
+    from async_dispatch import enqueue_elder_durable
+
+    if pr.get("draft"):
+        return False
+    pr_number = int(pr["number"])
+    head_sha = pr["head"]["sha"]
+    try:
+        if is_elder_paused(install_id=installation_id, repo=f"{owner}/{repo}", pr_number=pr_number):
+            return False
+        return enqueue_elder_durable(
+            payload=_synthetic_pull_request_payload(installation_id, owner, repo, repo_id, pr),
+            delivery_id=f"reconcile:{owner}/{repo}:{head_sha}",
+        )
+    except Exception as e:  # noqa: BLE001 - retry the missing review on the next tick
+        log.error(
+            "check_run_missing_elder_enqueue_failed",
+            extra={
+                "installation_id": installation_id, "owner": owner, "repo": repo,
+                "pr_number": pr_number, "head_sha": head_sha[:8],
+                "kind": type(e).__name__,
+            },
+        )
+        return False
 
 
 def reconcile_repo(
@@ -363,8 +389,8 @@ def _reconcile_pr(
         token, installation_id, owner, repo, pr_number, head_sha, stuck,
         {spec.check_run_name for spec in requeue},
     )
-    # Missing Elder runs need the same durable lane as stuck-run recovery:
-    # the poller process can exit before a local review thread finishes.
+    # Use the same snapshot claim as the webhook so a late delivery can
+    # share the review already queued by the poller.
     missing_elder = {s.key for s in missing if s.check_run_name == _ELDER_CHECK_RUN_NAME}
     inline_requeue = [s for s in requeue if s.check_run_name != _ELDER_CHECK_RUN_NAME]
     to_run = ({spec.key for spec in missing} - missing_elder) | {spec.key for spec in inline_requeue}
@@ -375,29 +401,9 @@ def _reconcile_pr(
             delivery_id=_recovery_delivery_id(owner, repo, head_sha, inline_requeue, stuck),
             skip_personas=frozenset((present_keys | missing_elder) - to_run),
         )
-    missing_elder_queued = False
-    if missing_elder:
-        from rerun import enqueue_rerun  # local import: rerun imports this module
-
-        try:
-            enqueue_rerun(
-                install_id=installation_id,
-                repo=f"{owner}/{repo}",
-                pr_number=pr_number,
-                persona="elder",
-                dedup_key=f"reconcile:{head_sha}",
-            )
-        except Exception as e:  # noqa: BLE001 - continue reconciliation after a failed send
-            log.error(
-                "check_run_missing_elder_enqueue_failed",
-                extra={
-                    "installation_id": installation_id, "owner": owner, "repo": repo,
-                    "pr_number": pr_number, "head_sha": head_sha[:8],
-                    "kind": type(e).__name__,
-                },
-            )
-        else:
-            missing_elder_queued = True
+    missing_elder_queued = bool(missing_elder) and enqueue_missing_elder_review(
+        installation_id, owner, repo, repo_id, pr,
+    )
     stale_requeued = _requeue_stale_neutral_elder(
         installation_id, owner, repo, pr_number, head_sha, runs, expected,
         elder_blocking, stale_budget,
