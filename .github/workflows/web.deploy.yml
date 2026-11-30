@@ -49,10 +49,10 @@ jobs:
       - name: 01. Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: 02. Setup Node 20
+      - name: 02. Setup Node 24
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          node-version: '20'
+          node-version: '24'
 
       - name: 02a. Resolve deployment config
         id: cfg
