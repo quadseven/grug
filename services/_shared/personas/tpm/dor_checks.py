@@ -807,6 +807,9 @@ def _hard_wrapped_body_finding(body: str) -> CheckResult | None:
 # is done, or delete the section.
 OPERATOR_STEPS_HEADING = "Operator steps before merge"
 _RULE_LINE_PAT = re.compile(r"^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$")
+_NO_STEPS_PAT = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?(?:none(?: stated| needed| required)?|n/?a|nothing|no operator steps?)[ \t.]*$", re.IGNORECASE,
+)
 _TICKED_STEP_PAT = re.compile(r"^[ \t]*[-*+][ \t]+\[[xX]\]")
 _UNTICKED_BOX_PAT = re.compile(r"^[ \t]*[-*+][ \t]+\[ \][ \t]*(\S.*)$", re.MULTILINE)
 _EXPLICIT_HOLD_PAT = re.compile(
@@ -826,6 +829,8 @@ def _pending_operator_steps(body: str) -> list[str]:
             break  # a horizontal rule ends the section (Loom's footer follows one)
         if _TICKED_STEP_PAT.match(line) or not _content_word_count(line):
             continue
+        if _NO_STEPS_PAT.match(line):
+            continue  # Loom writes "none" when a PR has no operator steps
         pending.append(line.strip().lstrip("-*+ ").removeprefix("[ ]").strip())
     return pending
 
