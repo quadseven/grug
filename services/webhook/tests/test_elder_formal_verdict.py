@@ -714,7 +714,7 @@ def test_second_pass_prompt_holds_no_prior_review_text(monkeypatch):
 
 
 def test_fix_commit_that_adds_a_new_defect_is_caught_on_the_second_pass(monkeypatch):
-    """#1926 AC3: the fix resolves nothing new but adds `eval(request_body)`.
+    """#1926 AC3: the fix commit adds `eval(request_body)`.
     The delta prompt shows that line, a model that reads it flags it, and
     the head is blocked, with the earlier finding still carried (AC2 is
     `test_carried_blocking_finding_requests_changes`)."""
