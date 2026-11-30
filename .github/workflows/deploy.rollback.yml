@@ -43,6 +43,7 @@ jobs:
         uses: ./.github/actions/write-kubeconfig
         with:
           kubeconfig-b64: ${{ secrets.KUBECONFIG_B64 }}
+          api-proxy: ${{ vars.K8S_API_PROXY }}
 
       - name: Re-apply last-good digests
         run: |

@@ -15,6 +15,17 @@ inputs:
       secrets.KUBECONFIG_B64 - a composite action has no secrets context
       of its own).
     required: true
+  api-proxy:
+    description: >-
+      Optional tailnet hostname of the cluster's API server proxy (callers
+      pass vars.K8S_API_PROXY; the hostname is private, so it lives in a
+      repository variable, never in this public repo). When set, and the
+      proxy answers, the kubeconfig points at it instead of the public
+      endpoint, so the public 6443 can close. The caller must have joined
+      the tailnet first. The client still authenticates with its own
+      cluster credential; the proxy only forwards.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -27,3 +38,27 @@ runs:
         install -m 700 -d "$HOME/.kube"
         echo "$KUBECONFIG_B64" | base64 -d > "$HOME/.kube/config"
         chmod 600 "$HOME/.kube/config"
+    - name: Route the kubeconfig through the tailnet API proxy
+      if: inputs.api-proxy != ''
+      shell: bash
+      env:
+        API_PROXY: ${{ inputs.api-proxy }}
+      run: |
+        # Until the public endpoint closes, a proxy that does not answer
+        # falls back to it with a warning, so no deploy breaks on this
+        # switch; the warning is the evidence to read before closing it.
+        cfg="$HOME/.kube/config"
+        via="$(mktemp)"; trap 'rm -f "$via"' EXIT
+        cp "$cfg" "$via"
+        ctx="$(kubectl --kubeconfig "$via" config current-context)"
+        cluster="$(kubectl --kubeconfig "$via" config view \
+          -o jsonpath="{.contexts[?(@.name==\"$ctx\")].context.cluster}")"
+        # The proxy serves a public tailnet certificate, not the cluster's CA.
+        kubectl --kubeconfig "$via" config unset "clusters.$cluster.certificate-authority-data" >/dev/null
+        kubectl --kubeconfig "$via" config set-cluster "$cluster" --server="https://$API_PROXY" >/dev/null
+        if kubectl --kubeconfig "$via" get --raw /version --request-timeout=20s >/dev/null 2>&1; then
+          install -m 600 "$via" "$cfg"
+          echo "kubeconfig: via the tailnet API proxy"
+        else
+          echo "::warning::the tailnet API proxy did not answer; using the public endpoint"
+        fi
