@@ -942,6 +942,69 @@ def _subscription_model() -> str:
     return os.getenv("GRUG_SUBSCRIPTION_MODEL", "").strip() or "claude-code"
 
 
+# grug#1811: the lanes Elder may ask, in order. The first is the lane above
+# (`GRUG_SUBSCRIPTION_URL`, or the gateway's), named by
+# `GRUG_SUBSCRIPTION_LANE_NAME`. `GRUG_SUBSCRIPTION_STANDBY_URLS` adds more as
+# comma-separated `name=url` entries, so a second path to the tier does not
+# share the first one's machine, relay or forwarder. Names are short role
+# words that go into logs; the URLs never do, since a URL can carry a host
+# or a credential.
+_LANE_NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+_DEFAULT_LANE_NAME = "primary"
+
+
+def _first_lane_name() -> str:
+    name = os.getenv("GRUG_SUBSCRIPTION_LANE_NAME", "").strip()
+    if name and _LANE_NAME_RE.fullmatch(name):
+        return name
+    if name:
+        log.warning("grug_subscription_lane_name_invalid", extra={"length": len(name)})
+    return _DEFAULT_LANE_NAME
+
+
+def _subscription_lanes() -> tuple[tuple[str, str], ...]:
+    """(name, url) for every lane, first wins. Empty when the tier is off.
+    A bad standby entry, or one that repeats a name or a URL, is skipped with
+    a warning that names only its position."""
+    first_url = _subscription_url()
+    if not first_url:
+        return ()
+    lanes: list[tuple[str, str]] = [(_first_lane_name(), first_url)]
+    raw = os.getenv("GRUG_SUBSCRIPTION_STANDBY_URLS", "")
+    for position, entry in enumerate(e.strip() for e in raw.split(",")):
+        if not entry:
+            continue
+        name, sep, url = (part.strip() for part in entry.partition("="))
+        problem = (
+            "missing_name" if not sep or not name
+            else "bad_name" if not _LANE_NAME_RE.fullmatch(name)
+            else "bad_url" if not url.startswith(("http://", "https://"))
+            else "duplicate" if any(name == n or url == u for n, u in lanes)
+            else ""
+        )
+        if problem:
+            log.warning(
+                "grug_subscription_standby_lane_skipped",
+                extra={"position": position, "problem": problem},
+            )
+            continue
+        lanes.append((name, url))
+    return tuple(lanes)
+
+
+def _lane_failover_reason(attempt: AttemptOutcome) -> str:
+    """Why the next lane should take this call, or "" when it should not.
+    Only a lane that could not answer hands on: a transport failure or a 5xx.
+    A 429 or a spent allowance opens the shared subscription breaker, and a
+    reply that did not parse says nothing about the lane."""
+    if attempt.error_kind == "transport":
+        return "transport"
+    resp = attempt.raw_response
+    if attempt.error_kind != "config" and resp is not None and resp.status_code >= 500:
+        return f"http_{resp.status_code}"
+    return ""
+
+
 def _subscription_fallback_enabled() -> bool:
     """Opt-in: True when GRUG_SUBSCRIPTION_FALLBACK is true or GRUG_SUBSCRIPTION_URL is set (grug#1276)."""
     if os.getenv("GRUG_SUBSCRIPTION_FALLBACK", "").strip().lower() in ("1", "true", "yes"):
@@ -6060,6 +6123,54 @@ def _run_free_provider_fallback(
     return None, first_parse_fail, last_error, low_confidence
 
 
+def _ask_subscription_lanes(
+    sub_config: BackendConfig,
+    messages: list[dict[str, str]],
+    variant: PromptVariant,
+    pr_tags: dict[str, str],
+    installation_id: int,
+    *, walk: ReviewWalk,
+) -> tuple[AttemptOutcome, str]:
+    """Ask each subscription lane in order until one answers (grug#1811).
+
+    Returns the last attempt and the name of the lane that gave it. A lane
+    that could not answer hands the same call to the next one, logged at INFO
+    because one lane down is what a standby is for. Only when every lane was
+    asked and none answered is there one ERROR line naming them all. A review
+    whose deadline has passed asks no further lane."""
+    lanes = _subscription_lanes() or ((_DEFAULT_LANE_NAME, sub_config.url),)
+
+    def ask(url: str) -> AttemptOutcome:
+        return _run_llm_attempt(
+            backend=Backend.SUBSCRIPTION,
+            config=sub_config if url == sub_config.url else replace(sub_config, url=url),
+            messages=messages,
+            variant=variant,
+            pr_tags=pr_tags,
+            walk=walk,
+            transport_log_event="llm_subscription_fallback_transport_failed",
+        )
+
+    for index, (lane, url) in enumerate(lanes[:-1]):
+        attempt = ask(url)
+        reason = _lane_failover_reason(attempt)
+        if not reason or _deadline_passed():
+            return attempt, lane
+        log.info("elder_subscription_lane_failover", extra={
+            "lane": lane, "next_lane": lanes[index + 1][0], "reason": reason,
+            "installation_id": installation_id,
+        })
+    lane, url = lanes[-1]
+    attempt = ask(url)
+    reason = _lane_failover_reason(attempt)
+    if reason and len(lanes) > 1:
+        log.error("elder_subscription_lanes_exhausted", extra={
+            "lanes": ",".join(name for name, _ in lanes), "reason": reason,
+            "installation_id": installation_id,
+        })
+    return attempt, lane
+
+
 def _run_subscription_fallback(
     messages: list[dict[str, str]],
     variant: PromptVariant,
@@ -6092,14 +6203,8 @@ def _run_subscription_fallback(
             tier_served="subscription",
         )
 
-    attempt = _run_llm_attempt(
-        backend=Backend.SUBSCRIPTION,
-        config=sub_config,
-        messages=messages,
-        variant=variant,
-        pr_tags=pr_tags,
-        walk=walk,
-        transport_log_event="llm_subscription_fallback_transport_failed",
+    attempt, lane = _ask_subscription_lanes(
+        sub_config, messages, variant, pr_tags, installation_id, walk=walk,
     )
     if attempt.error_kind in ("config", "transport"):
         return LlmReviewResponse(
@@ -6172,6 +6277,7 @@ def _run_subscription_fallback(
                 "tier": "subscription",
                 "backend": Backend.SUBSCRIPTION.value,
                 "model": resolved_model,
+                "lane": lane,
                 "installation_id": installation_id,
             },
         )
