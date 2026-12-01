@@ -10,7 +10,9 @@
 #   vars.DEPLOY_REGISTRY_HOST     - private registry hostname (since #498
 #                                   ALSO seeded at repo level for the PR
 #                                   gate's promotion push)
-#   secrets.TS_AUTHKEY            - tag-scoped ephemeral join key
+#   secrets.TS_AUTHKEY            - tag-scoped join key, the FALLBACK only:
+#                                   the join reads the key from the parameter
+#                                   store first (join-tailnet composite)
 #   secrets.REGISTRY_USERNAME     - registry push credential
 #   secrets.REGISTRY_PASSWORD
 #   secrets.KUBECONFIG_B64        - cluster credential (base64)
@@ -58,8 +60,11 @@ jobs:
       - name: Join tailnet (ephemeral)
         uses: ./.github/actions/join-tailnet
         with:
-          # Pre-minted tag:ci authkey (ephemeral+reusable, 90-day expiry
-          # tracked in the parameter store) - no OAuth client needed.
+          # tag:ci authkey read from the parameter store at run time (role
+          # grug-deploy-tailscale; renewed automatically). The environment
+          # secret is the fallback until deploys have run on that key.
+          aws-account-id: ${{ secrets.AWS_ACCOUNT_ID }}
+          aws-region: ${{ vars.GRUG_AWS_REGION }}
           authkey: ${{ secrets.TS_AUTHKEY }}
 
       - name: Resolve deployment config

@@ -8,19 +8,112 @@ description: >-
   tailscale/github-action's own documented default, so the one call site
   that omitted it (grugthink.deploy.yml) already got this value.
 
+  Key source: nothing can renew a GitHub secret, so a deploy job that passes
+  `aws-account-id` first reads the tag:ci key from the parameter store at
+  run time (role grug-deploy-tailscale over OIDC, trusted only from the
+  k8s-prod and k8s-preview environments; that key is renewed automatically).
+  If the read fails for any reason, the job falls back to the `authkey`
+  input, so a missing role or parameter never stops a deploy. The fallback
+  is removed in a later change, once deploys have run on the
+  parameter-store key. Callers that pass no `aws-account-id` (the benchmark
+  and image-build checks) use `authkey` only, as before.
+
 inputs:
   authkey:
     description: >-
       Tailscale tag:ci authkey (callers pass their own secrets.TS_AUTHKEY -
-      a composite action has no secrets context of its own).
+      a composite action has no secrets context of its own). For a caller
+      that passes aws-account-id this is the fallback only.
     required: true
+  aws-account-id:
+    description: >-
+      AWS account that holds the grug-deploy-tailscale role (callers pass
+      secrets.AWS_ACCOUNT_ID). Empty skips the parameter-store read.
+    required: false
+    default: ''
+  aws-region:
+    description: >-
+      Region of the parameter store (callers pass vars.GRUG_AWS_REGION).
+      Empty resolves it the way the deploy does, via scripts/deploy_config.sh.
+    required: false
+    default: ''
 
 runs:
   using: composite
   steps:
+    - name: Resolve the parameter-store region
+      id: region
+      if: inputs.aws-account-id != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        GRUG_AWS_REGION: ${{ inputs.aws-region }}
+      run: |
+        set -euo pipefail
+        region="$(bash "$GITHUB_WORKSPACE/scripts/deploy_config.sh" region)"
+        echo "region=$region" >> "$GITHUB_OUTPUT"
+
+    # Credentials go to step outputs, not the job environment, so nothing
+    # after this composite runs as this role and the deploy's own
+    # configure-aws-credentials step is unaffected. No retries: a missing
+    # role must fall back in seconds, not after twelve backoffs.
+    - name: Assume the tailnet-key reader role
+      id: aws
+      if: steps.region.outcome == 'success'
+      continue-on-error: true
+      uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      with:
+        role-to-assume: arn:aws:iam::${{ inputs.aws-account-id }}:role/grug-deploy-tailscale
+        aws-region: ${{ steps.region.outputs.region }}
+        output-credentials: true
+        output-env-credentials: false
+        disable-retry: true
+        action-timeout-s: 60
+
+    - name: Read the tailnet key from the parameter store
+      id: ssm
+      if: steps.aws.outcome == 'success'
+      continue-on-error: true
+      shell: bash
+      env:
+        AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+        AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+        AWS_REGION: ${{ steps.region.outputs.region }}
+      run: |
+        set -euo pipefail
+        key="$(aws ssm get-parameter --with-decryption \
+          --name /infra/tailscale/ci_grug_deploy_authkey \
+          --query Parameter.Value --output text)"
+        echo "::add-mask::$key"
+        # The whole value must be one auth key: anchored, letters, digits
+        # and dashes only, so no newline can forge another step output.
+        if ! [[ "$key" =~ ^tskey-auth-[A-Za-z0-9]+-[A-Za-z0-9-]+$ ]]; then
+          echo "the parameter-store value is not a Tailscale auth key"
+          exit 1
+        fi
+        echo "authkey=$key" >> "$GITHUB_OUTPUT"
+
+    # This line is the proof a deploy ran on the parameter-store key. A
+    # fallback by a caller that asked for the parameter store is a warning,
+    # so it shows on the run summary.
+    - name: Report the tailnet key source
+      shell: bash
+      env:
+        ASKED: ${{ inputs.aws-account-id != '' }}
+        READ: ${{ steps.ssm.outcome == 'success' }}
+      run: |
+        if [ "$READ" = "true" ]; then
+          echo "tailnet key source: parameter store"
+        elif [ "$ASKED" = "true" ]; then
+          echo "::warning::tailnet key source: environment secret (the parameter-store read failed; see the steps above)"
+        else
+          echo "tailnet key source: authkey input"
+        fi
+
     - name: Join tailnet (ephemeral)
       uses: tailscale/github-action@306e68a486fd2350f2bfc3b19fcd143891a4a2d8 # v4
       with:
-        authkey: ${{ inputs.authkey }}
+        authkey: ${{ steps.ssm.outputs.authkey || inputs.authkey }}
         tags: tag:ci
         use-cache: 'true'
