@@ -218,7 +218,10 @@ _INVENTORY = """{
     "demo/pem": {"private_key": "-----BEGIN PRIVATE KEY-----"},
     "demo/registry-pull": {".dockerconfigjson": {"dockerconfig": "registry.example.com", "username": "push-bot", "password": "/app/registry/push_pass"}},
     "demo/metadata-only": {"_restart": ["deployment/demo"]},
-    "demo/relative": {"token": "app/llm/token"}
+    "demo/relative": {"token": "app/llm/token"},
+    "demo/underscore-data": {"_token": "correct-horse-battery", "id": "/app/demo/id"},
+    "demo/underscore-token": {"_password": "ghp_000000000000000000000000000000000000", "id": "/app/demo/id"},
+    "demo/token-in-restart": {"_restart": ["sk-demo-not-a-real-token"], "id": "/app/demo/id"}
   }
 }
 """
@@ -256,6 +259,9 @@ def test_parameter_path_inventory_line_is_dropped(needle):
     "demo/registry-pull",
     "demo/metadata-only",
     "demo/relative",
+    "demo/underscore-data",
+    "demo/underscore-token",
+    "demo/token-in-restart",
     "_doc",
     '"secrets": {',
 ])
