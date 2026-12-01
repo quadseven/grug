@@ -291,3 +291,78 @@ def test_both_leak_scan_guards_pin_the_fleet_reusable_sha():
         )
     assert all(pins.values()), pins
     assert {sha for shas in pins.values() for sha in shas} == {_LEAK_SCAN_PIN}, pins
+
+
+# The deploy jobs read their tag:ci tailnet key from the parameter store at
+# run time, because nothing can renew a GitHub secret. Every job that joins
+# the tailnet from the k8s-prod or k8s-preview environment asks for it; the
+# environment secret stays as the fallback until deploys have run on the
+# parameter-store key.
+_DEPLOY_TAILNET_JOBS = {
+    ("deploy.k8s.yml", "deploy"),
+    ("grugthink.deploy.yml", "deploy"),
+    ("deploy.rollback.yml", "rollback"),
+    ("preview.yml", "deploy"),
+    ("preview.yml", "teardown"),
+}
+_COMPOSITE = _ROOT / ".github" / "actions" / "join-tailnet" / "action.yml"
+
+
+def _tailnet_joins() -> dict[tuple[str, str], dict]:
+    joins = {}
+    for path in _all_workflows():
+        doc = yaml.safe_load(path.read_text())
+        for job_name, job in (doc.get("jobs") or {}).items():
+            for step in job.get("steps", []):
+                if step.get("uses") == "./.github/actions/join-tailnet":
+                    joins[(path.name, job_name)] = {"job": job, "doc": doc, "step": step}
+    return joins
+
+
+def test_deploy_jobs_read_the_tailnet_key_from_the_parameter_store():
+    joins = _tailnet_joins()
+    assert _DEPLOY_TAILNET_JOBS <= set(joins), set(joins)
+    for key, found in joins.items():
+        env = found["job"].get("environment")
+        with_ = found["step"].get("with") or {}
+        if env not in ("k8s-prod", "k8s-preview"):
+            # Other keys (benchmark, image build): the role does not trust
+            # them, so they must not ask for the parameter store.
+            assert "aws-account-id" not in with_, key
+            continue
+        assert key in _DEPLOY_TAILNET_JOBS, f"{key}: new deploy join, add it here"
+        assert with_.get("aws-account-id") == "${{ secrets.AWS_ACCOUNT_ID }}", key
+        assert with_.get("aws-region") == "${{ vars.GRUG_AWS_REGION }}", key
+        # The fallback stays until a later change removes it on purpose.
+        assert with_.get("authkey") == "${{ secrets.TS_AUTHKEY }}", key
+        perms = found["job"].get("permissions", found["doc"].get("permissions")) or {}
+        assert perms.get("id-token") == "write", f"{key}: OIDC needs id-token: write"
+
+
+def test_join_tailnet_prefers_the_parameter_store_key():
+    steps = {s.get("id") or s["name"]: s for s in yaml.safe_load(_COMPOSITE.read_text())["runs"]["steps"]}
+    aws = steps["aws"]
+    assert aws["uses"].startswith("aws-actions/configure-aws-credentials@")
+    assert aws["with"]["role-to-assume"].endswith(":role/grug-deploy-tailscale")
+    # Credentials stay in step outputs: nothing later in the job runs as
+    # this role, and the deploy's own AWS step is unaffected.
+    assert str(aws["with"]["output-env-credentials"]).lower() == "false"
+    assert str(aws["with"]["output-credentials"]).lower() == "true"
+    read = steps["ssm"]
+    assert "--name /infra/tailscale/ci_grug_deploy_authkey" in read["run"]
+    script = read["run"]
+    # Masked before anything else can print it, and only then written out.
+    assert script.index("::add-mask::") < script.index('>> "$GITHUB_OUTPUT"')
+    for optional in ("region", "aws", "ssm"):
+        assert steps[optional].get("continue-on-error") is True, optional
+    join = next(s for s in steps.values() if str(s.get("uses", "")).startswith("tailscale/github-action@"))
+    assert join["with"]["authkey"] == "${{ steps.ssm.outputs.authkey || inputs.authkey }}"
+    assert join["with"]["tags"] == "tag:ci"
+
+
+def test_composite_actions_use_the_same_aws_credentials_sha():
+    pattern = r"aws-actions/configure-aws-credentials@([0-9a-f]{40})"
+    shas = set()
+    for path in [*_all_workflows(), *sorted((_ROOT / ".github" / "actions").glob("*/action.yml"))]:
+        shas.update(re.findall(pattern, path.read_text()))
+    assert len(shas) == 1, shas

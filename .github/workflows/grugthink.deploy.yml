@@ -44,6 +44,10 @@ jobs:
       - name: Join tailnet (ephemeral)
         uses: ./.github/actions/join-tailnet
         with:
+          # Parameter store first (renewed automatically); the environment
+          # secret is the fallback until deploys have run on that key.
+          aws-account-id: ${{ secrets.AWS_ACCOUNT_ID }}
+          aws-region: ${{ vars.GRUG_AWS_REGION }}
           authkey: ${{ secrets.TS_AUTHKEY }}
 
       - name: Resolve deployment config
