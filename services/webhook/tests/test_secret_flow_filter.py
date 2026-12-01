@@ -100,6 +100,12 @@ log = logging.getLogger("demo")
 log.info("key %s", holder.secret())
 '''
 
+_FOREIGN_OUTPUT_BASE = '''import logging
+
+log = logging.getLogger("demo")
+log.info("key %s", holder.Output.secret(api_token))
+'''
+
 _SECURE_CALL_OPENING = '''import pulumi_aws as aws
 
 param = aws.ssm.Parameter(
@@ -150,6 +156,7 @@ def test_no_leak_route_is_dropped(text, needle):
     (_INTERPOLATED_DESCRIPTION, "description="),
     (_WRAPPED_SECURE_STRING, "aws.ssm.Parameter("),
     (_FOREIGN_SECRET_METHOD, "log.info"),
+    (_FOREIGN_OUTPUT_BASE, "log.info"),
     (_SECURE_CALL_OPENING, "aws.ssm.Parameter("),
 ])
 def test_real_leak_shapes_are_kept(text, needle):

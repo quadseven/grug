@@ -67,7 +67,14 @@ def _is_secret_wrapper(node: ast.AST) -> bool:
     base = func.value
     if isinstance(base, ast.Name):
         return base.id in {"Output", "pulumi"}
-    return isinstance(base, ast.Attribute) and base.attr == "Output"
+    # `pulumi.Output.secret`: the base must itself be rooted at `pulumi`, so
+    # `holder.Output.secret(x)` on an unknown object is not trusted.
+    return (
+        isinstance(base, ast.Attribute)
+        and base.attr == "Output"
+        and isinstance(base.value, ast.Name)
+        and base.value.id == "pulumi"
+    )
 
 
 def _span(node: ast.AST) -> int:
