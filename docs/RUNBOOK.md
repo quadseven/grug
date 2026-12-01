@@ -595,6 +595,12 @@ reach the rerun DLQ.
   is not retried: it completes
   with a neutral `diff_too_large` check telling the author to split the PR
   (#1047). Other 4xx on the diff fetch still redrive.
+- `consumer_review_deadline_exceeded` means an Elder worker exceeded
+  `GRUG_REVIEW_JOB_TIMEOUT_S`. Before restarting, the watchdog spends up to
+  20 seconds closing pending Elder checks for the expired jobs with a
+  `review_timeout` summary. The SQS messages remain eligible for redelivery.
+  Look for `elder_review_timeout_publish_failed` or
+  `consumer_review_timeout_publish_budget_exceeded` if a check stays pending.
 - **`[grug-webhook] Elder fallback failed`** (P2): the cave fallback is LIVE
   (ADR-0005, #310/#316/#313). A one-cloud failure is visible as a provisional
   partial review and is retried rather than marked complete.

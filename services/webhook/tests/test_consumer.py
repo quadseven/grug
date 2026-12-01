@@ -599,20 +599,62 @@ def test_main_configures_json_logging_so_extra_fields_reach_datadog(monkeypatch)
         consumer._stop.clear()
 
 
-def test_watchdog_returns_work_and_hard_exits_for_an_expired_review(monkeypatch):
-    """A live-but-stuck worker must take down the process at its deadline."""
+@pytest.mark.parametrize(
+    ("status", "slug", "blocking", "conclusion"),
+    [
+        ("in_progress", "grug-tribe", True, "failure"),
+        ("in_progress", "grug-tribe", False, "neutral"),
+        ("in_progress", "grug-tribe", None, "failure"),
+        ("completed", "grug-tribe", True, None),
+        ("in_progress", "other-app", True, None),
+        ("stalled_lookup", "grug-tribe", True, None),
+    ],
+)
+def test_watchdog_concludes_only_a_pending_elder_check_and_restarts(
+    monkeypatch, status, slug, blocking, conclusion,
+):
+    import rerun
+
     consumer._stop.clear()
     monkeypatch.setattr(consumer, "_warm_trace_writer", lambda: None)
     monkeypatch.setattr(consumer, "_startup_check", lambda: None)
     monkeypatch.setattr(consumer, "_specs", lambda: [_spec(True, lambda e: None)])
     monkeypatch.setattr(consumer, "_consume", lambda _spec: consumer._stop.wait())
     monkeypatch.setattr(consumer, "_flush_traces", lambda: None)
-    expired = MagicMock(
-        message_id="stuck-1", worker="consume-rerun-jobs-1",
-        started_at=100.0, deadline_at=220.0,
+    monkeypatch.setattr(consumer, "_telemetry_loop", lambda: None)
+    monkeypatch.setattr(consumer, "_label_sweep_loop", lambda: None)
+    expired_jobs = consumer._expired_review_jobs
+    monkeypatch.setattr(consumer, "_expired_review_jobs", lambda: expired_jobs(now=float("inf")))
+    monkeypatch.setattr(
+        consumer._sqs, "receive_message", lambda **kw: {"Messages": [_REVIEW_MSG]},
     )
-    monkeypatch.setattr(consumer, "_expired_review_jobs", lambda: [expired])
+    monkeypatch.setattr(consumer._sqs_cleanup, "change_message_visibility", lambda **kw: None)
+    monkeypatch.setattr(rerun, "with_install_token_retry", lambda install_id, fn: fn("test"))
+    monkeypatch.setattr(rerun, "elder_blocking_for", lambda *args: blocking)
+    finish_lookup = threading.Event()
+    lookup_started = threading.Event()
+    lookup_completed = threading.Event()
+
+    def list_runs(*args):
+        if status == "stalled_lookup":
+            lookup_started.set()
+            finish_lookup.wait(2)
+            lookup_completed.set()
+            return []
+        return [{
+            "id": 17,
+            "name": "Grug - Elder",
+            "status": status,
+            "app": {"slug": slug},
+            "external_id": "grug-cr-pending:myorg/myrepo#7:head-1",
+        }]
+
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", list_runs)
+    if status == "stalled_lookup":
+        monkeypatch.setattr(consumer, "_REVIEW_TIMEOUT_PUBLISH_BUDGET_S", 0.01)
     calls: list[object] = []
+    patch_check = MagicMock(side_effect=lambda *args: calls.append("patch"))
+    monkeypatch.setattr(rerun, "patch_check_run", patch_check)
     monkeypatch.setattr(
         consumer, "_release_inflight_reviews_bounded",
         lambda: calls.append("release") or (1, 1),
@@ -620,16 +662,34 @@ def test_watchdog_returns_work_and_hard_exits_for_an_expired_review(monkeypatch)
 
     def hard_exit(code: int) -> None:
         calls.append(("exit", code))
+        if status == "stalled_lookup":
+            assert lookup_started.wait(0.5)
+            assert not lookup_completed.is_set()
         raise SystemExit(code)
 
     monkeypatch.setattr(consumer, "_hard_exit", hard_exit)
     try:
         with pytest.raises(SystemExit) as exc:
-            consumer.main()
+            consumer._poll_once(
+                _spec(False, lambda _event: consumer.main(), kind="rerun-jobs"),
+                "https://q", "arn",
+            )
         assert exc.value.code == 1
-        assert calls == ["release", ("exit", 1)]
     finally:
+        finish_lookup.set()
         consumer._stop.clear()
+    if conclusion is None:
+        patch_check.assert_not_called()
+        assert calls == ["release", ("exit", 1)]
+    else:
+        patch_check.assert_called_once()
+        _, owner, repo, run_id, result = patch_check.call_args.args
+        assert (owner, repo, run_id) == ("myorg", "myrepo", 17)
+        assert (result.head_sha, result.status, result.conclusion) == (
+            "head-1", "completed", conclusion,
+        )
+        assert "timed out" in result.title.lower()
+        assert calls == ["patch", "release", ("exit", 1)]
 
 
 def test_watchdog_hard_exits_when_cleanup_raises(monkeypatch):
@@ -641,7 +701,7 @@ def test_watchdog_hard_exits_when_cleanup_raises(monkeypatch):
     monkeypatch.setattr(consumer, "_flush_traces", lambda: None)
     expired = MagicMock(
         message_id="stuck-1", worker="consume-rerun-jobs-1",
-        started_at=100.0, deadline_at=220.0,
+        started_at=100.0, deadline_at=220.0, review=None,
     )
     monkeypatch.setattr(consumer, "_expired_review_jobs", lambda: [expired])
     monkeypatch.setattr(
@@ -1451,7 +1511,7 @@ def test_handler_raised_log_carries_the_message_not_just_the_class(monkeypatch, 
             return {}
 
     monkeypatch.setattr(consumer, "_sqs", FakeSqs())
-    monkeypatch.setattr(consumer, "_is_durable_review", lambda *a, **k: False)
+    monkeypatch.setattr(consumer, "_durable_review", lambda *a, **k: None)
 
     def boom(event):
         raise RuntimeError("403 Forbidden on /compare")
@@ -1516,13 +1576,13 @@ def test_poll_not_yet_due_visibility_is_capped_below_the_sqs_maximum():
 
 def test_durable_review_detection_uses_the_protocol_decoder():
     spec = _spec(False, MagicMock(), kind="rerun-jobs")
-    assert consumer._is_durable_review(spec, _REVIEW_MSG) is True
+    assert consumer._durable_review(spec, _REVIEW_MSG) is not None
     unversioned = {**_MSG, "Body": json.dumps({"kind": "review", "install_id": 11})}
-    assert consumer._is_durable_review(spec, unversioned) is False
+    assert consumer._durable_review(spec, unversioned) is None
     ask = {**_MSG, "Body": rerun_queue.encode_ask(
         install_id=11, repo="a/b", pr_number=7, comment_id=1, question="q",
     ).body}
-    assert consumer._is_durable_review(spec, ask) is False
+    assert consumer._durable_review(spec, ask) is None
 
 
 @pytest.mark.parametrize(
