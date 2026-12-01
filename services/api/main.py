@@ -25,6 +25,7 @@ from auth.github_oauth import (
     require_session_signing_secret_at_startup,
     router as github_oauth_router,
 )
+from body_limit import BodySizeLimitMiddleware
 from cf_auth import CfAuthMiddleware
 from installations import router as installations_router
 from learnings import router as learnings_router
@@ -57,6 +58,13 @@ app = FastAPI(
 # Added inside CfAuthMiddleware and CORSMiddleware so auth short-circuits stay
 # cheap and CORSMiddleware remains the outermost layer.
 app.add_middleware(GZipMiddleware, minimum_size=500)
+
+# Refuse a request body over a fixed cap (#1921). FastAPI parses a route's
+# JSON body before it runs the route's auth dependency, so without this a
+# caller with no session could make the pod buffer and parse a body of any
+# size the edge accepts. Inside CORSMiddleware so the 413 carries CORS
+# headers, and inside CfAuthMiddleware so a direct hit is still refused first.
+app.add_middleware(BodySizeLimitMiddleware)
 
 # CF→AWS auth boundary — reject direct Function URL hits that bypass
 # Cloudflare. Fail-open when the env var/SSM secret isn't configured
