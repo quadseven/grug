@@ -42,9 +42,10 @@ def _diff(path: str, *hunks: tuple[str, list[str]]) -> str:
     return out
 
 
-def _scan(diff: str, *, title: str = _TITLE, criteria=_CRITERIA):
+def _scan(diff: str, *, title: str = _TITLE, criteria=_CRITERIA, contents=None):
     return wv.scan_weakened_verification(
         file_changes(diff), parse_diff(diff), criteria=criteria, pr_title=title,
+        file_contents=contents,
     )
 
 
@@ -1269,6 +1270,89 @@ def test_a_script_step_entry_never_counts_as_moved():
     (f,) = _scan(ci + copy, criteria=())
     assert f.rule_name == "removed-verification-layer"
     assert "ci/trivy-scan.sh" in f.message
+
+
+# A workflow drops its `pull_request.paths` filter, a copy of its
+# `on.push.paths` list, and filters pull requests in a job instead. The
+# hunk shows only the removed copy; the push list sits above it, outside
+# the hunk, unchanged in the file after the change.
+_UNITS = ".github/workflows/check.units.yml"
+_DUP_FILTER = _diff(_UNITS, ("", [
+    "       - 'tools/units/**'",
+    "+      - 'scripts/path_scope.py'",
+    "   pull_request:",
+    "-    paths:",
+    "-      - 'tools/trivy-image-scan/**'",
+    "-      - 'manifests/ssm-secret-sync/secrets.json'",
+    "-      - 'manifests/ssm-secret-sync/**'",
+    "-      - 'tools/units/**'",
+    " ",
+    " jobs:",
+]))
+_PUSH_LIST = [
+    "      - 'tools/trivy-image-scan/**'",
+    "      - 'manifests/ssm-secret-sync/secrets.json'",
+    "      - 'manifests/ssm-secret-sync/**'",
+    "      - 'tools/units/**'",
+    "      - 'scripts/path_scope.py'",
+]
+
+
+def _units_file(push_list, tail=()):
+    return "\n".join([
+        "name: units", "on:", "  push:", "    branches: [main]", "    paths:",
+        *push_list, "  pull_request:", "", "jobs:", "  scope:",
+        "    runs-on: ubuntu-latest", "    steps:",
+        "      - run: python3 scripts/path_scope.py scope", *tail, "",
+    ])
+
+
+def test_a_duplicate_paths_filter_whose_entries_stay_in_the_file_is_not_a_removal():
+    # Seen in the private deployment repo: every removed entry is still in the file's other trigger.
+    assert _scan(_DUP_FILTER, criteria=(), contents={_UNITS: _units_file(_PUSH_LIST)}) == ()
+
+
+def test_a_paths_entry_gone_from_every_trigger_is_still_high():
+    kept = [ln for ln in _PUSH_LIST if "trivy" not in ln]
+    (f,) = _scan(_DUP_FILTER, criteria=(), contents={_UNITS: _units_file(kept)})
+    assert (f.rule_name, f.severity) == ("removed-verification-layer", "high")
+    assert "`- 'tools/trivy-image-scan/**'`" in f.message
+
+
+def test_a_removed_paths_filter_with_no_file_text_is_still_high():
+    # The head text could not be fetched: no excuse is guessed.
+    (f,) = _scan(_DUP_FILTER, criteria=())
+    assert "`- 'tools/trivy-image-scan/**'`" in f.message
+
+
+def test_an_entry_kept_only_outside_a_paths_list_does_not_excuse():
+    # The value survives as a matrix item and a comment, not as a trigger path.
+    text = _units_file([ln for ln in _PUSH_LIST if "trivy" not in ln], tail=[
+        "    strategy:", "      matrix:", "        dir:",
+        "          - 'tools/trivy-image-scan/**'",
+        "      # - 'tools/trivy-image-scan/**'",
+    ])
+    (f,) = _scan(_DUP_FILTER, criteria=(), contents={_UNITS: text})
+    assert "`- 'tools/trivy-image-scan/**'`" in f.message
+
+
+def test_a_matrix_entry_kept_in_a_paths_list_is_still_high():
+    # Only a removed `paths:` entry is excused: a matrix item that runs a
+    # suite is a layer even when a trigger still names the same value.
+    text = _units_file([
+        "      - tools/trivy-image-scan", "      - manifests/ssm-secret-sync", "      - tools/dns",
+    ])
+    (f,) = _scan(_MATRIX, criteria=(), contents={_UNITS: text})
+    assert "`- tools/trivy-image-scan`" in f.message
+
+
+def test_lane_work_findings_reads_the_head_text_for_the_paths_excuse():
+    found = lane_work_findings(
+        diff_text=_DUP_FILTER, hunks=parse_diff(_DUP_FILTER),
+        file_contents={_UNITS: _units_file(_PUSH_LIST)}, base_line_counts={}, boxes=(),
+        pr_title="Filter pull requests by path in a job", pr_body="",
+    )
+    assert [f for f in found if f.rule_name == "removed-verification-layer"] == []
 
 
 def test_lane_work_findings_runs_the_check():
