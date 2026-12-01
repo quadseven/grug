@@ -209,8 +209,11 @@ def test_deploy_sed_simulation_leaves_no_sentinel_matches():
         "RA_PROFILE_ARN_PLACEHOLDER": "arn:aws:rolesanywhere:x:1:profile/p",
         "RA_ROLE_ARN_PLACEHOLDER": "arn:aws:iam::1:role/r",
         "AWS_REGION_PLACEHOLDER": "xx-test-1",
+        "GRUG_DOMAIN_PLACEHOLDER": "grug.example.test",
     }
-    sentinel = re.compile(r"REGISTRY_PLACEHOLDER|TAG_PLACEHOLDER|RA_.*_ARN_PLACEHOLDER|AWS_REGION_PLACEHOLDER")
+    sentinel = re.compile(
+        r"REGISTRY_PLACEHOLDER|TAG_PLACEHOLDER|RA_.*_ARN_PLACEHOLDER|AWS_REGION_PLACEHOLDER|GRUG_DOMAIN_PLACEHOLDER"
+    )
     offenders = []
     for manifest in sorted(K8S.glob("*.yaml")):
         text = manifest.read_text()

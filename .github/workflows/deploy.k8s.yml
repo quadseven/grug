@@ -485,10 +485,11 @@ jobs:
             -e "s|RA_PROFILE_ARN_PLACEHOLDER|${RA_PROFILE}|g" \
             -e "s|RA_ROLE_ARN_PLACEHOLDER|${RA_ROLE}|g" \
             -e "s|AWS_REGION_PLACEHOLDER|${GRUG_AWS_REGION}|g" \
+            -e "s|GRUG_DOMAIN_PLACEHOLDER|${GRUG_DOMAIN}|g" \
             k8s/*.yaml
           # Post-sed sentinel: a future manifest that escapes substitution
           # must fail the deploy, not ship a literal placeholder (F7).
-          if grep -rn 'REGISTRY_PLACEHOLDER\|TAG_PLACEHOLDER\|RA_.*_ARN_PLACEHOLDER\|AWS_REGION_PLACEHOLDER' k8s/; then
+          if grep -rn 'REGISTRY_PLACEHOLDER\|TAG_PLACEHOLDER\|RA_.*_ARN_PLACEHOLDER\|AWS_REGION_PLACEHOLDER\|GRUG_DOMAIN_PLACEHOLDER' k8s/; then
             echo "::error::unsubstituted placeholder in k8s/"; exit 1
           fi
           # App bot logins allowed to run Elder re-run commands (grug#1445):
