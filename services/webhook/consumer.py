@@ -36,12 +36,16 @@ import os
 import signal
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import boto3
 from botocore.config import Config as _BotoConfig
 
+from personas.code_reviewer.elder_review import (
+    ReviewJobCancellation,
+    review_job_cancellation,
+)
 from rerun_queue import KIND_REVIEW, InvalidJob, JobNotDue, decode_job
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.consumer")
@@ -84,6 +88,7 @@ _REVIEW_VISIBILITY_HEARTBEAT_S = 120.0
 _DEFAULT_REVIEW_JOB_TIMEOUT_S = 720.0
 _MIN_REVIEW_JOB_TIMEOUT_S = 60.0
 _MAX_REVIEW_JOB_TIMEOUT_S = 840.0
+_REVIEW_CANCEL_GRACE_S = 20.0
 _REVIEW_CLEANUP_TIMEOUT_S = 5.0
 _REVIEW_VISIBILITY_LOCK_TIMEOUT_S = 1.0
 _DEFAULT_RERUN_WORKERS = 4
@@ -113,7 +118,7 @@ class _VisibilityHeartbeat:
     thread: threading.Thread
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _ActiveReviewJob:
     queue_url: str
     receipt: str
@@ -123,6 +128,8 @@ class _ActiveReviewJob:
     deadline_at: float
     lease_stop: threading.Event
     visibility_lock: threading.Lock
+    cancellation: ReviewJobCancellation = field(default_factory=ReviewJobCancellation)
+    cancel_by: float = math.inf
 
 
 _ACTIVE_REVIEW_JOBS: dict[str, _ActiveReviewJob] = {}
@@ -182,40 +189,70 @@ def _expired_review_jobs(*, now: float | None = None) -> list[_ActiveReviewJob]:
         ]
 
 
+def _cancel_overdue_reviews() -> bool:
+    """Request cancellation once per job. Return whether a worker stayed stuck."""
+    now = time.monotonic()
+    overdue = [
+        job for job in _expired_review_jobs(now=now)
+        if not job.cancellation.deadline.is_set()
+    ]
+    for job in overdue:
+        job.cancel_by = now + _REVIEW_CANCEL_GRACE_S
+        job.cancellation.request()
+    if overdue:
+        log.error(
+            "consumer_review_deadline_exceeded",
+            extra={
+                "jobs": [
+                    {
+                        "message_id": job.message_id,
+                        "worker": job.worker,
+                        "age_s": round(now - job.started_at, 1),
+                        "deadline_s": round(job.deadline_at - job.started_at, 1),
+                    }
+                    for job in overdue
+                ],
+            },
+        )
+    with _ACTIVE_REVIEW_JOBS_LOCK:
+        if any(now >= job.cancel_by for job in _ACTIVE_REVIEW_JOBS.values()):
+            _stop.set()
+            return True
+    return False
+
+
+def _release_review_lease(job: _ActiveReviewJob) -> bool:
+    """Make a receipt available once its visibility renewals have stopped."""
+    if not job.visibility_lock.acquire(timeout=_REVIEW_VISIBILITY_LOCK_TIMEOUT_S):
+        log.warning(
+            "consumer_review_visibility_lock_timed_out",
+            extra={"message_id": job.message_id},
+        )
+        return False
+    try:
+        _sqs_cleanup.change_message_visibility(
+            QueueUrl=job.queue_url,
+            ReceiptHandle=job.receipt,
+            VisibilityTimeout=0,
+        )
+        return True
+    except Exception as e:  # noqa: BLE001 - SQS can retry after visibility expires
+        log.warning(
+            "consumer_review_lease_release_failed",
+            extra={"message_id": job.message_id, "kind": type(e).__name__},
+        )
+        return False
+    finally:
+        job.visibility_lock.release()
+
+
 def _release_active_review_leases() -> int:
     """Stop renewals and make every in-flight review immediately visible."""
     with _ACTIVE_REVIEW_JOBS_LOCK:
         jobs = list(_ACTIVE_REVIEW_JOBS.values())
     for job in jobs:
         job.lease_stop.set()
-    released = 0
-    for job in jobs:
-        acquired = False
-        try:
-            acquired = job.visibility_lock.acquire(
-                timeout=_REVIEW_VISIBILITY_LOCK_TIMEOUT_S,
-            )
-            if not acquired:
-                log.warning(
-                    "consumer_review_visibility_lock_timed_out",
-                    extra={"message_id": job.message_id},
-                )
-                continue
-            _sqs_cleanup.change_message_visibility(
-                QueueUrl=job.queue_url,
-                ReceiptHandle=job.receipt,
-                VisibilityTimeout=0,
-            )
-            released += 1
-        except Exception as e:  # noqa: BLE001 - shutdown remains best-effort
-            log.warning(
-                "consumer_review_lease_release_failed",
-                extra={"message_id": job.message_id, "kind": type(e).__name__},
-            )
-        finally:
-            if acquired:
-                job.visibility_lock.release()
-    return released
+    return sum(_release_review_lease(job) for job in jobs)
 
 
 def _release_active_review_claims() -> int:
@@ -726,6 +763,10 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
             visibility_lock=active_review.visibility_lock,
         )
     delete = True
+    requeue = False
+    cancellation_token = review_job_cancellation.set(
+        active_review.cancellation if active_review is not None else None,
+    )
     try:
         spec.handler(_esm_event(arn, message))
     except JobNotDue as e:
@@ -735,7 +776,8 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
         delete = False
         _hide_until_due(spec, queue_url, receipt, message, e.delay_seconds)
     except Exception as e:  # noqa: BLE001 — the rerun contract REQUIRES surviving a raise
-        delete = spec.delete_on_error
+        requeue = active_review is not None and active_review.cancellation.deadline.is_set()
+        delete = spec.delete_on_error and not requeue
         receive_count = _receive_count(message)
         final_attempt = _is_final_attempt(queue_url, receive_count)
         log.warning(
@@ -759,8 +801,12 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
             # This is the only moment the job is still addressable.
             _announce_terminal_failure(spec, message, e)
     finally:
+        review_job_cancellation.reset(cancellation_token)
         _stop_review_visibility_heartbeat(heartbeat)
         if active_review is not None:
+            if requeue:
+                # The review has already unwound and released its claim.
+                _release_review_lease(active_review)
             _unregister_active_review_job(active_review.receipt)
     if delete and receipt:
         try:
@@ -1128,24 +1174,7 @@ def main() -> None:
     # restarts the pod (CrashLoopBackOff paces a persistent failure).
     died = False
     while not _stop.is_set():
-        expired = _expired_review_jobs()
-        if expired:
-            now = time.monotonic()
-            log.error(
-                "consumer_review_deadline_exceeded",
-                extra={
-                    "jobs": [
-                        {
-                            "message_id": job.message_id,
-                            "worker": job.worker,
-                            "age_s": round(now - job.started_at, 1),
-                            "deadline_s": round(job.deadline_at - job.started_at, 1),
-                        }
-                        for job in expired
-                    ],
-                },
-            )
-            _stop.set()
+        if _cancel_overdue_reviews():
             try:
                 leases, claims = _release_inflight_reviews_bounded()
                 log.error(

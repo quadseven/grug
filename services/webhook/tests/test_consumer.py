@@ -15,16 +15,21 @@ in test_rerun.py / test_cave_fallback.py):
 from __future__ import annotations
 
 import json
-import types
-
-import httpx
 import threading
+import types
+from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 import consumer
+import github_app_auth
+import rerun
 import rerun_queue
+from adapters import install_store
+from llm_client import LlmReviewResponse
+from personas.code_reviewer import dispatch
 
 
 def _spec(
@@ -599,69 +604,210 @@ def test_main_configures_json_logging_so_extra_fields_reach_datadog(monkeypatch)
         consumer._stop.clear()
 
 
-def test_watchdog_returns_work_and_hard_exits_for_an_expired_review(monkeypatch):
-    """A live-but-stuck worker must take down the process at its deadline."""
-    consumer._stop.clear()
+def test_watchdog_requeues_only_the_overdue_review(monkeypatch):
+    monkeypatch.setattr(consumer, "_stop", threading.Event())
+    clock = [100.0]
+    entered = {number: threading.Event() for number in (1, 2, 3)}
+    finish_peers = threading.Event()
+    requeued = threading.Event()
+    peers_deleted = threading.Event()
+    released = []
+    completed = []
+    deleted = []
+    visibility_resets = []
+    verdicts = []
+    checks = []
+    worker_messages = iter(range(1, 4))
+
+    def receive(**_):
+        number = next(worker_messages, None)
+        if number is None:
+            consumer._stop.wait(0.01)
+            return {}
+        if number != 1:
+            assert entered[1].wait(5)
+            clock[0] = 110.0
+        body = rerun_queue.encode_review(
+            install_id=11, repo="example-org/example-repo", pr_number=number,
+            requested_head_sha=f"head-{number}", requested_snapshot_id=f"snapshot-{number}",
+            settle_seconds=0,
+        ).body
+        return {"Messages": [{
+            **_MSG, "Body": body, "MessageId": str(number),
+            "ReceiptHandle": f"receipt-{number}",
+        }]}
+
+    def reset_visibility(*, ReceiptHandle, VisibilityTimeout, **_):
+        if VisibilityTimeout == 0:
+            visibility_resets.append((ReceiptHandle, list(released)))
+            requeued.set()
+
+    def delete(*, ReceiptHandle, **_):
+        deleted.append(ReceiptHandle)
+        if len(deleted) == 2:
+            peers_deleted.set()
+
+    def fetch_pr(_install, _owner, _repo, number):
+        return {
+            "number": number, "state": "open",
+            "head": {"sha": f"head-{number}"},
+            "base": {"sha": "base", "repo": {"id": 22}},
+        }
+
+    def not_found(url, **_):
+        return httpx.Response(404, request=httpx.Request("GET", url))
+
+    def review_diff(evidence, *, cancel_event, **_):
+        number = int(evidence.pr_context["pr_number"])
+        entered[number].set()
+        if number == 1:
+            if cancel_event.wait(5):
+                return LlmReviewResponse(kind="all_failed", error="cancelled")
+        else:
+            finish_peers.wait(5)
+        return LlmReviewResponse(kind="reviewed")
+
+    spec = replace(consumer._specs()[0], workers=3)
+    workers = consumer._consumer_threads([spec])
+    monkeypatch.setattr(consumer, "_specs", lambda: [spec])
+    monkeypatch.setattr(consumer, "_consumer_threads", lambda _: workers)
+    monkeypatch.setenv(spec.url_env, "https://queue.example.com/reviews")
+    monkeypatch.setenv("GRUG_REVIEW_JOB_TIMEOUT_S", "60")
+    monkeypatch.setattr(consumer, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(consumer, "_queue_arn", lambda _: "arn")
     monkeypatch.setattr(consumer, "_warm_trace_writer", lambda: None)
     monkeypatch.setattr(consumer, "_startup_check", lambda: None)
-    monkeypatch.setattr(consumer, "_specs", lambda: [_spec(True, lambda e: None)])
-    monkeypatch.setattr(consumer, "_consume", lambda _spec: consumer._stop.wait())
-    monkeypatch.setattr(consumer, "_flush_traces", lambda: None)
-    expired = MagicMock(
-        message_id="stuck-1", worker="consume-rerun-jobs-1",
-        started_at=100.0, deadline_at=220.0,
-    )
-    monkeypatch.setattr(consumer, "_expired_review_jobs", lambda: [expired])
-    calls: list[object] = []
+    monkeypatch.setattr(consumer, "_telemetry_loop", lambda: None)
+    monkeypatch.setattr(consumer, "_label_sweep_loop", lambda: None)
+    monkeypatch.setattr(consumer._sqs, "receive_message", receive)
+    monkeypatch.setattr(consumer._sqs, "delete_message", delete)
+    monkeypatch.setattr(consumer._sqs_cleanup, "change_message_visibility", reset_visibility)
+    monkeypatch.setattr(consumer, "_is_final_attempt", lambda *_: False)
+    monkeypatch.setattr(rerun, "_fetch_current_pr", fetch_pr)
+    monkeypatch.setattr(rerun, "get_repo_config", lambda *_: {})
+    monkeypatch.setattr(github_app_auth, "_app_id", lambda: "1")
+    monkeypatch.setattr(github_app_auth, "get_install_token", lambda *a, **kw: "test")
+    monkeypatch.setattr(install_store, "acquire_review_claim", lambda **_: "acquired")
     monkeypatch.setattr(
-        consumer, "_release_inflight_reviews_bounded",
-        lambda: calls.append("release") or (1, 1),
+        install_store, "release_review_claim",
+        lambda **kw: released.append(kw["pr_number"]) or True,
     )
+    monkeypatch.setattr(
+        install_store, "complete_review_claim",
+        lambda **kw: completed.append(kw["pr_number"]) or True,
+    )
+    monkeypatch.setattr(dispatch.carry_forward, "list_threads", lambda *a, **kw: [])
+    monkeypatch.setattr(dispatch, "_fetch_current_review_snapshot", lambda *args: (
+        "", f"head-{args[3]}", "open", False,
+    ))
+    monkeypatch.setattr(dispatch, "fetch_pr_diff", lambda *a, **kw: (
+        "diff --git a/src/code.py b/src/code.py\n--- a/src/code.py\n"
+        "+++ b/src/code.py\n@@ -1 +1 @@\n-old\n+new\n"
+    ))
+    monkeypatch.setattr(dispatch, "review_diff", review_diff)
+    monkeypatch.setattr(dispatch, "post_check_run", lambda *args, **_: checks.append(args[3]) or {})
+    monkeypatch.setattr(dispatch, "post_review", lambda *a, **kw: verdicts.append((
+        kw["pull_number"], kw["result"].event,
+    )) or {})
+    monkeypatch.setattr(httpx, "get", not_found)
+    monkeypatch.setattr(httpx, "post", not_found)
+    signal_handlers = {}
+    monkeypatch.setattr(consumer.signal, "signal", signal_handlers.__setitem__)
+    monkeypatch.setattr(consumer, "_hard_exit", lambda code: pytest.fail(f"consumer restarted ({code})"))
+    wait = consumer._stop.wait
+    monkeypatch.setattr(consumer._stop, "wait", lambda timeout: wait(0 if timeout == 5.0 else timeout))
+
+    def advance_watchdog():
+        if clock[0] < 160.0:
+            assert all(event.wait(5) for event in entered.values())
+            clock[0] = 160.0
+        else:
+            assert requeued.wait(5)
+            finish_peers.set()
+            assert peers_deleted.wait(5)
+            signal_handlers[consumer.signal.SIGTERM](consumer.signal.SIGTERM, None)
+
+    monkeypatch.setattr(consumer, "_flush_traces", advance_watchdog)
+    try:
+        consumer.main()
+    finally:
+        consumer._stop.set()
+        finish_peers.set()
+        for worker in workers:
+            worker.join(timeout=5)
+
+    assert visibility_resets == [("receipt-1", [1])]
+    assert released == [1]
+    assert sorted(completed) == [2, 3]
+    assert sorted(deleted) == ["receipt-2", "receipt-3"]
+    assert sorted((check.head_sha, check.status) for check in checks) == [
+        ("head-2", "completed"), ("head-3", "completed"),
+    ]
+    assert sorted(verdicts) == [(2, "APPROVE"), (3, "APPROVE")]
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_watchdog_hard_exits_for_an_uncancellable_review(monkeypatch, cleanup_fails):
+    monkeypatch.setattr(consumer, "_stop", threading.Event())
+    entered = threading.Event()
+    unblock = threading.Event()
+    clock = [100.0]
+    calls = []
+
+    def stuck_handler(_event):
+        entered.set()
+        unblock.wait(5)
+
+    spec = _spec(False, stuck_handler, kind="rerun-jobs")
+    workers = consumer._consumer_threads([spec])
+    monkeypatch.setattr(consumer, "_consumer_threads", lambda _: workers)
+    monkeypatch.setattr(consumer, "_specs", lambda: [spec])
+    monkeypatch.setenv(spec.url_env, "https://queue.example.com/reviews")
+    monkeypatch.setenv("GRUG_REVIEW_JOB_TIMEOUT_S", "60")
+    monkeypatch.setattr(consumer, "_queue_arn", lambda _: "arn")
+    monkeypatch.setattr(consumer._sqs, "receive_message", lambda **_: {"Messages": [_REVIEW_MSG]})
+    monkeypatch.setattr(consumer._sqs, "delete_message", MagicMock())
+    monkeypatch.setattr(consumer._sqs_cleanup, "change_message_visibility", MagicMock())
+    monkeypatch.setattr(consumer, "_warm_trace_writer", lambda: None)
+    monkeypatch.setattr(consumer, "_startup_check", lambda: None)
+    monkeypatch.setattr(consumer, "_telemetry_loop", lambda: None)
+    monkeypatch.setattr(consumer, "_label_sweep_loop", lambda: None)
+    monkeypatch.setattr(consumer.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(consumer, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    wait = consumer._stop.wait
+    monkeypatch.setattr(consumer._stop, "wait", lambda timeout: wait(0 if timeout == 5.0 else timeout))
+
+    def advance_watchdog():
+        if clock[0] < 160.0:
+            assert entered.wait(5)
+            clock[0] = 160.0
+        else:
+            calls.append("grace")
+            clock[0] = 200.0
+
+    def cleanup():
+        calls.append("release")
+        if cleanup_fails:
+            raise RuntimeError("cleanup failed")
+        return 1, 1
 
     def hard_exit(code: int) -> None:
         calls.append(("exit", code))
         raise SystemExit(code)
 
+    monkeypatch.setattr(consumer, "_flush_traces", advance_watchdog)
+    monkeypatch.setattr(consumer, "_release_inflight_reviews_bounded", cleanup)
     monkeypatch.setattr(consumer, "_hard_exit", hard_exit)
     try:
         with pytest.raises(SystemExit) as exc:
             consumer.main()
         assert exc.value.code == 1
-        assert calls == ["release", ("exit", 1)]
+        assert calls == ["grace", "release", ("exit", 1)]
     finally:
-        consumer._stop.clear()
-
-
-def test_watchdog_hard_exits_when_cleanup_raises(monkeypatch):
-    consumer._stop.clear()
-    monkeypatch.setattr(consumer, "_warm_trace_writer", lambda: None)
-    monkeypatch.setattr(consumer, "_startup_check", lambda: None)
-    monkeypatch.setattr(consumer, "_specs", lambda: [_spec(True, lambda e: None)])
-    monkeypatch.setattr(consumer, "_consume", lambda _spec: consumer._stop.wait())
-    monkeypatch.setattr(consumer, "_flush_traces", lambda: None)
-    expired = MagicMock(
-        message_id="stuck-1", worker="consume-rerun-jobs-1",
-        started_at=100.0, deadline_at=220.0,
-    )
-    monkeypatch.setattr(consumer, "_expired_review_jobs", lambda: [expired])
-    monkeypatch.setattr(
-        consumer,
-        "_release_inflight_reviews_bounded",
-        MagicMock(side_effect=RuntimeError("cleanup failed")),
-    )
-    exits: list[int] = []
-
-    def hard_exit(code: int) -> None:
-        exits.append(code)
-        raise SystemExit(code)
-
-    monkeypatch.setattr(consumer, "_hard_exit", hard_exit)
-    try:
-        with pytest.raises(SystemExit, match="1"):
-            consumer.main()
-    finally:
-        consumer._stop.clear()
-    assert exits == [1]
+        consumer._stop.set()
+        unblock.set()
+        for worker in workers:
+            worker.join(timeout=5)
 
 
 def test_shutdown_checks_stuck_workers_when_cleanup_raises(monkeypatch):
@@ -1382,7 +1528,6 @@ def test_no_redrive_policy_is_never_a_final_attempt(monkeypatch):
 def test_terminal_failure_completes_the_elder_check(monkeypatch):
     """grug#891 core: on the LAST attempt the PR must be marked. #2511 merged
     with no Elder verdict on the commit that landed because nothing was."""
-    import consumer, rerun
     seen = {}
 
     def fake_complete(**kwargs):
@@ -1410,7 +1555,6 @@ def test_terminal_failure_completes_the_elder_check(monkeypatch):
 def test_terminal_failure_ignores_non_elder_jobs(monkeypatch):
     """Only elder review jobs own an Elder check; announcing for an ask/learn
     job would post a verdict for work that has none."""
-    import consumer, rerun
     called = []
     monkeypatch.setattr(rerun, "_complete_elder_check_open",
                         lambda **k: called.append(k) or True)
@@ -1423,8 +1567,6 @@ def test_terminal_failure_ignores_non_elder_jobs(monkeypatch):
 def test_terminal_announce_never_masks_the_original_error(monkeypatch):
     """A failure to announce must not raise - the handler already failed and
     the message still needs to dead-letter normally."""
-    import consumer, rerun
-
     def boom(**kwargs):
         raise RuntimeError("check post exploded")
 
