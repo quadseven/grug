@@ -177,6 +177,7 @@ def lane_work_findings(
     ))
     run("weakened-verification", lambda: scan_weakened_verification(
         changes, hunks, criteria=criteria, pr_title=pr_title, diff_text=diff_text,
+        file_contents=file_contents,
     ))
     run("sanitizers", lambda: scan_sanitizers(changes, hunks))
     run("fabricated-results", lambda: scan_fabricated_results(changes, hunks))
