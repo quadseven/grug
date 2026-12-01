@@ -199,3 +199,98 @@ def test_funnel_drops_the_false_positives_and_keeps_the_leak():
     evaluation = CodeReviewEvaluation(findings=(fp, leak), conclusion="failure")
     result = filter_findings(evaluation, contents, {})
     assert result.evaluation.findings == (leak,)
+
+
+# A secret inventory that maps each Secret's data keys to the parameter-store
+# path a sync job reads (#1943). The two flagged lines are the real hunks'
+# shapes with neutral names: a model-key Secret and an App key Secret.
+_INVENTORY_PATH = "manifests/secret-sync/secrets.json"
+_INVENTORY = """{
+  "_doc": "One Secret per line: \\"<namespace>/<secret>\\": {\\"<data key>\\": \\"/ssm/path\\"}.",
+  "secrets": {
+    "demo/demo-llm-keys": {"claude_code_oauth_token": "/app/llm/oauth_token", "openrouter_api_key": "/app/llm/router_api_key"},
+    "demo/github-app-demo": {"app_id": "/fleet/github-apps/demo-app/app_id", "private_key": "/fleet/github-apps/demo-app/private_key", "_restart": ["deployment/demo"]},
+    "demo/optional-id": {"_optional": true, "id": "/app/demo/site_id"},
+    "demo/literal-token": {"api_key": "sk-demo-not-a-real-token-0000"},
+    "demo/literal-password": {"password": "correct-horse-battery"},
+    "demo/token-in-path": {"api_key": "/app/llm/ghp_000000000000000000000000000000000000"},
+    "demo/long-run-in-path": {"api_key": "/app/llm/AbCdEf0123456789AbCdEf0123456789AbCdEf0123"},
+    "demo/pem": {"private_key": "-----BEGIN PRIVATE KEY-----"},
+    "demo/registry-pull": {".dockerconfigjson": {"dockerconfig": "registry.example.com", "username": "push-bot", "password": "/app/registry/push_pass"}},
+    "demo/metadata-only": {"_restart": ["deployment/demo"]},
+    "demo/relative": {"token": "app/llm/token"}
+  }
+}
+"""
+
+
+def _inventory_dropped(needle: str, text: str = _INVENTORY) -> bool:
+    finding = Finding(
+        file=_INVENTORY_PATH, line=_line(text, needle), severity="critical",
+        rule_name="secret-in-log-or-trace",
+        message="The secret value is exposed in a committed inventory file.",
+        suggestion=None,
+    )
+    kept, dropped = filter_leak_route_findings(
+        (finding,), {_INVENTORY_PATH: text},
+    )
+    assert (kept, dropped) in (((), 1), ((finding,), 0))
+    return dropped == 1
+
+
+@pytest.mark.parametrize("needle", [
+    "demo/demo-llm-keys",
+    "demo/github-app-demo",
+    "demo/optional-id",
+])
+def test_parameter_path_inventory_line_is_dropped(needle):
+    assert _inventory_dropped(needle)
+
+
+@pytest.mark.parametrize("needle", [
+    "demo/literal-token",
+    "demo/literal-password",
+    "demo/token-in-path",
+    "demo/long-run-in-path",
+    "demo/pem",
+    "demo/registry-pull",
+    "demo/metadata-only",
+    "demo/relative",
+    "_doc",
+    '"secrets": {',
+])
+def test_inventory_line_with_a_literal_or_no_reference_is_kept(needle):
+    assert not _inventory_dropped(needle)
+
+
+def test_pretty_printed_inventory_member_is_judged_per_line():
+    text = '{\n  "demo/keys": {\n    "api_key": "/app/llm/api_key",\n    "token": "sk-demo-literal"\n  }\n}\n'
+    assert _inventory_dropped('"api_key"', text)
+    assert not _inventory_dropped('"token"', text)
+    assert not _inventory_dropped('"demo/keys"', text)
+
+
+def test_inventory_bad_line_fails_open():
+    finding = Finding(
+        file=_INVENTORY_PATH, line=999, severity="critical",
+        rule_name="secret-in-log-or-trace", message="m", suggestion=None,
+    )
+    assert filter_leak_route_findings(
+        (finding,), {_INVENTORY_PATH: _INVENTORY},
+    ) == ((finding,), 0)
+
+
+def test_funnel_drops_the_inventory_path_and_keeps_the_inventory_literal():
+    fp = Finding(
+        file=_INVENTORY_PATH, line=_line(_INVENTORY, "demo/github-app-demo"),
+        severity="critical", rule_name="secret-in-log-or-trace",
+        message="m", suggestion=None,
+    )
+    leak = Finding(
+        file=_INVENTORY_PATH, line=_line(_INVENTORY, "demo/literal-token"),
+        severity="critical", rule_name="secret-in-log-or-trace",
+        message="m", suggestion=None,
+    )
+    evaluation = CodeReviewEvaluation(findings=(fp, leak), conclusion="failure")
+    result = filter_findings(evaluation, {_INVENTORY_PATH: _INVENTORY}, {})
+    assert result.evaluation.findings == (leak,)
