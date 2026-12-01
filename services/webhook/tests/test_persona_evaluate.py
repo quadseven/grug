@@ -983,6 +983,26 @@ def test_agent_footer_from_an_untrusted_author_still_skips():
     assert evaluation.rule == persona.RULE_SKIP_NOT_OPERATOR
 
 
+@pytest.mark.parametrize(("body", "trusted"), [
+    (_AGENT_BODY_NO_PLAN + _LOOM_FOOTER, True),
+    ("No plan here.\n\n<!-- grug:agent-authored -->\n", True),
+    (_AGENT_BODY_NO_PLAN, False),
+])
+@pytest.mark.parametrize("hold", [
+    "## Operator steps before merge\n- [ ] Confirm the maintenance window\n",
+    "## Checklist\n- [ ] Do not merge until the maintenance window\n",
+])
+def test_operator_hold_blocks_prs_that_skip_the_hunt_plan(body, trusted, hold):
+    evaluation = persona.evaluate_pull_request(body + "\n" + hold, author_trusted=trusted)
+    assert evaluation.conclusion == "failure"
+    assert [r.name for r in evaluation.results if not r.passed] == ["operator-hold"]
+    assert "maintenance window" in evaluation.results[0].detail
+
+    ticked = hold.replace("- [ ]", "- [x]")
+    assert persona.evaluate_pull_request(body + "\n" + ticked, author_trusted=trusted).conclusion == "neutral"
+    assert persona.evaluate_pull_request(body, author_trusted=trusted).conclusion == "neutral"
+
+
 def test_loom_footer_without_agent_marker_is_still_checked():
     """A Loom footer alone was never a skip; only footer + agent marker is."""
     evaluation = persona.evaluate_pull_request(
