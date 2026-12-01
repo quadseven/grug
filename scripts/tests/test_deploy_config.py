@@ -10,6 +10,7 @@ literals, so a stranger's fork deploys with its own values.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -159,3 +160,90 @@ def test_webhook_bot_allowlist_is_wired_from_configuration():
     assert "vars.GRUG_ALLOWED_APP_BOT_LOGINS" in deploy
     assert "create configmap grug-webhook-config" in deploy
     assert "allowed_app_bot_logins=" in deploy
+
+
+# Files outside the deploy-surface list above that may still hold the AWS
+# region literal, each with the reason. These are offline CI lanes that pass a
+# dummy region plus dummy credentials so boto3 clients can be constructed at
+# import; nothing is deployed or reached with them, and a self-hoster's fork
+# runs them unchanged.
+_REGION_PLACEHOLDER_ALLOWLIST = {
+    ".github/workflows/check.python.yml": "dummy region for moto-backed suites",
+    ".github/workflows/check.image-build.yml": "dummy region for the offline import smoke",
+    ".github/workflows/benchmark.sast.yml": "dummy region so boto3 imports offline",
+    ".github/workflows/benchmark.elder-eval.yml": "dummy region so boto3 imports offline",
+}
+
+
+def _stack_value(key: str) -> str:
+    text = (_ROOT / "infra" / "pulumi" / "Pulumi.prod.yaml").read_text(encoding="utf-8")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(f"{key}:"):
+            return stripped[len(key) + 1 :].strip().strip("'\"")
+    raise AssertionError(f"{key} missing from the Pulumi prod stack file")
+
+
+def _deploy_path_files() -> list[Path]:
+    files = sorted(_WORKFLOWS.glob("*.yml"))
+    files += sorted((_ROOT / ".github" / "actions").rglob("*.yml"))
+    files += sorted((_ROOT / "k8s").rglob("*.yaml"))
+    files += [_ROOT / "Makefile"]
+    files += sorted((_ROOT / "infra" / "cloudflare").glob("*.sh"))
+    files += sorted((_ROOT / "scripts").glob("*.sh"))
+    return files
+
+
+def test_no_hosted_instance_literal_in_the_deploy_path():
+    """The hosted instance's domain, region and account ids live in the Pulumi
+    prod stack file and in repository variables only. A workflow, composite
+    action, manifest, deploy script or the Makefile that names them again would
+    ship the hosted deployment into every fork (#1635)."""
+    domain = _stack_value("grug:domain")
+    region = _stack_value("aws:region")
+    patterns = {
+        "hosted domain": re.compile(re.escape(domain)),
+        "tailnet name": re.compile(r"\.ts\.net\b"),
+        "AWS account id in an ARN": re.compile(r"arn:aws:[a-z0-9-]*:[a-z0-9-]*:\d{12}:"),
+    }
+    region_re = re.compile(re.escape(region))
+    offenders = []
+    for f in _deploy_path_files():
+        rel = f.relative_to(_ROOT).as_posix()
+        text = f.read_text(encoding="utf-8")
+        for label, rx in patterns.items():
+            if rx.search(text):
+                offenders.append(f"{rel}: {label}")
+        if region_re.search(text) and rel not in _REGION_PLACEHOLDER_ALLOWLIST:
+            offenders.append(f"{rel}: hosted region")
+    assert not offenders, "hosted-instance literal in the deploy path: " + "; ".join(offenders)
+
+
+def test_region_allowlist_entries_are_still_needed():
+    region = re.compile(re.escape(_stack_value("aws:region")))
+    for rel, why in _REGION_PLACEHOLDER_ALLOWLIST.items():
+        assert why
+        text = (_ROOT / rel).read_text(encoding="utf-8")
+        assert region.search(text), f"{rel} no longer carries the region; drop it from the allowlist"
+
+
+def test_api_domain_and_spa_api_base_follow_the_configured_domain():
+    docs = list(yaml.safe_load_all((_ROOT / "k8s" / "api-deployment.yaml").read_text(encoding="utf-8")))
+    dep = next(d for d in docs if d and d.get("kind") == "Deployment")
+    container = next(c for c in dep["spec"]["template"]["spec"]["containers"] if c["name"] == "webhook")
+    env = {e["name"]: e.get("value") for e in container["env"]}
+    assert env["GRUG_DOMAIN"] == "GRUG_DOMAIN_PLACEHOLDER"
+    deploy = (_WORKFLOWS / "deploy.k8s.yml").read_text(encoding="utf-8")
+    assert "s|GRUG_DOMAIN_PLACEHOLDER|${GRUG_DOMAIN}|g" in deploy
+    assert "GRUG_DOMAIN_PLACEHOLDER' k8s/" in deploy, "the post-sed sentinel must cover the domain placeholder"
+
+    web = yaml.safe_load((_WORKFLOWS / "web.deploy.yml").read_text(encoding="utf-8"))
+    builds = [
+        s
+        for job in web["jobs"].values()
+        for s in job.get("steps") or []
+        if s.get("run") == "npm run build"
+    ]
+    assert builds, "web build step not found; update this test"
+    for step in builds:
+        assert step["env"]["VITE_API_BASE"] == "https://api.${{ steps.cfg.outputs.domain }}"

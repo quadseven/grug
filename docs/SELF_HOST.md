@@ -78,21 +78,72 @@ pulumi config set domain <your-domain>   # e.g. grug.example.com
 
 ### Deployment values you set
 
-The deploy workflows, `infra/cloudflare/*.sh` and the Makefile smoke target
-read these from one place each. Set the repository variable, or edit your
-Pulumi stack file; the workflows fall back to `infra/pulumi/Pulumi.prod.yaml`.
-`scripts/deploy_config.sh` is the single resolver.
+Every value below is read by the workflow, script or manifest named beside
+it, so the list is complete for the deploy path. Names only; never commit a
+value. GitHub Actions has three places for them: repository variables
+(`Settings > Secrets and variables > Actions > Variables`), repository or
+environment secrets, and the two environments the deploy jobs run in
+(`k8s-prod` for `deploy.k8s.yml`, `grugthink.deploy.yml` and
+`deploy.rollback.yml`; `k8s-preview` for `preview.yml`). Create both
+environments before the first run.
 
-| Value | Repository variable | Pulumi stack key |
-| --- | --- | --- |
-| AWS region | `GRUG_AWS_REGION` | `aws:region` |
-| Public apex domain | `GRUG_DOMAIN` | `grug:domain` |
-| App bot logins allowed to run Elder re-run commands | `GRUG_ALLOWED_APP_BOT_LOGINS` (comma separated) | none |
+Repository variables:
 
-`GRUG_ALLOWED_APP_BOT_LOGINS` is written into the `grug-webhook-config`
-ConfigMap on each deploy. Left unset on a fresh cluster it is empty, which
-turns the feature off (the self-hosted default). Also set `DEPLOY_REGISTRY_HOST`
-and the secrets listed in the workflows.
+| Name | Required | Read by | What it is for |
+| --- | --- | --- | --- |
+| `GRUG_AWS_REGION` | no | all deploy workflows, `scripts/deploy_config.sh` | AWS region. Falls back to `aws:region` in `infra/pulumi/Pulumi.prod.yaml` (the hosted stack file; edit it or set the variable). |
+| `GRUG_DOMAIN` | no | all deploy workflows, `infra/cloudflare/*.sh`, Makefile `smoke`, api pods | Public apex domain. Falls back to `grug:domain` in the same stack file. It becomes the smoke URLs, the Worker routes, the SPA's `VITE_API_BASE`, and the api pods' `GRUG_DOMAIN` (OAuth return URL and CORS origin). |
+| `GRUG_ALLOWED_APP_BOT_LOGINS` | no | `deploy.k8s.yml` | Comma separated App bot logins allowed to run Elder re-run commands. Written to the `grug-webhook-config` ConfigMap each deploy. Unset on a fresh cluster means empty, which turns the feature off. |
+| `DEPLOY_REGISTRY_HOST` | yes | `deploy.k8s.yml`, `preview.yml`, `grugthink.deploy.yml`, `check.image-build.yml` | Hostname of the image registry the deploy pushes to and pulls from. |
+| `K8S_API_PROXY` | no | `deploy.k8s.yml`, `preview.yml`, `grugthink.deploy.yml`, `deploy.rollback.yml` | Tailnet hostname of a cluster API proxy. When set and reachable the kubeconfig points at it. Empty uses the endpoint in the kubeconfig. |
+| `GRUG_DATADOG_ENABLED` | no | `web.deploy.yml` | `true` turns the web app's RUM on. Off by default. |
+
+Secrets:
+
+| Name | Scope | Read by | What it is for |
+| --- | --- | --- | --- |
+| `AWS_ACCOUNT_ID` | repository | all deploy workflows | AWS account holding the `grug-gha-deploy` role (assumed over OIDC) and the `grug-deploy-tailscale` role. |
+| `KUBECONFIG_B64` | `k8s-prod`, `k8s-preview` | `deploy.k8s.yml`, `preview.yml`, `grugthink.deploy.yml`, `deploy.rollback.yml` | Base64 kubeconfig of the deploy identity. |
+| `REGISTRY_USERNAME`, `REGISTRY_PASSWORD` | `k8s-prod`, `k8s-preview` | `deploy.k8s.yml`, `preview.yml`, `grugthink.deploy.yml` | Registry credentials for push and for the in-cluster pull secret. |
+| `TS_AUTHKEY` | `k8s-prod`, `k8s-preview` | the `join-tailnet` action | Tailscale auth key (`tag:ci`), the fallback. The action first reads `/infra/tailscale/ci_grug_deploy_authkey` from the parameter store with the `grug-deploy-tailscale` role, so a self-hoster may skip the role and keep only this secret. |
+| `PULUMI_BACKEND_URL` | repository | `iac.deploy.yml` | Pulumi backend login URL. |
+
+Parameter store entries the deploy reads (account and region above):
+`/grug/cloudflare-api-token`, `/grug/cloudflare-account-id`,
+`/grug/cloudflare-zone-id`, `/grug/github-app-webhook-secret` (the deploy's
+signed ping), the GitHub App entries from step 2, `/grug/webhook-upstream-host`
+and `/grug/api-upstream-host` (read by `infra/cloudflare/deploy.sh`), and the
+Roles Anywhere trio `/infra/roles-anywhere/trust_anchor_arn`,
+`/infra/roles-anywhere/grug/profile_arn`, `/infra/roles-anywhere/grug/role_arn`
+that `deploy.k8s.yml` renders into the AWS config ConfigMap. The ARNs carry
+the account id, so the repository only holds placeholders for them.
+
+Order of first-time setup:
+
+1. Register the GitHub App (step 1) and load its SSM entries (step 2).
+2. Edit `infra/pulumi/Pulumi.prod.yaml` or set `GRUG_AWS_REGION` and
+   `GRUG_DOMAIN` (step 3), and set the Pulumi backend secret.
+3. Run `iac.deploy.yml` to create the AWS side (step 5). It creates the
+   `grug-gha-deploy` role, so the first run needs bootstrap credentials as
+   described in step 5, and `AWS_ACCOUNT_ID` must be set before any later run.
+4. Create the `k8s-prod` and `k8s-preview` environments with their secrets,
+   and set `DEPLOY_REGISTRY_HOST` (and optionally `K8S_API_PROXY`).
+5. Deploy the Cloudflare Workers with `infra/cloudflare/deploy.sh`, then run
+   `deploy.k8s.yml` (step 6) and `web.deploy.yml`.
+6. Point the App's webhook at your domain (step 7) and seed the admin (step 8).
+7. Optionally set `GRUG_ALLOWED_APP_BOT_LOGINS` and run `deploy.k8s.yml` again.
+
+Where the hosted deployment is still named, on purpose: the hosted stack file
+`infra/pulumi/Pulumi.prod.yaml` (it is the hosted instance's configuration and
+the fallback above); the product's public pages and legal text under
+`web/public/` and the README (the hosted service is the product's address);
+the documentation under `docs/` that describes the hosted topology; image URLs
+for the persona portraits and the default `GRUG_DOMAIN` in the api code (both
+only matter when the environment does not set them; the deploy sets
+`GRUG_DOMAIN`); and the dummy `us-east-1` that four offline CI lanes pass to
+boto3 so it can import. `scripts/tests/test_deploy_config.py` fails if the
+hosted domain, region, tailnet name or an account id appears anywhere else in
+the workflows, composite actions, manifests, deploy scripts or the Makefile.
 
 ### 4. Provision the Postgres store
 
