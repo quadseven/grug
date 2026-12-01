@@ -46,7 +46,13 @@ from personas.code_reviewer.elder_review import (
     ReviewJobCancellation,
     review_job_cancellation,
 )
-from rerun_queue import KIND_REVIEW, InvalidJob, JobNotDue, decode_job
+from rerun_queue import (
+    KIND_REVIEW,
+    InvalidJob,
+    JobNotDue,
+    QueueJob,
+    decode_job,
+)
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.consumer")
 
@@ -89,6 +95,7 @@ _DEFAULT_REVIEW_JOB_TIMEOUT_S = 720.0
 _MIN_REVIEW_JOB_TIMEOUT_S = 60.0
 _MAX_REVIEW_JOB_TIMEOUT_S = 840.0
 _REVIEW_CANCEL_GRACE_S = 20.0
+_REVIEW_TIMEOUT_PUBLISH_BUDGET_S = 20.0
 _REVIEW_CLEANUP_TIMEOUT_S = 5.0
 _REVIEW_VISIBILITY_LOCK_TIMEOUT_S = 1.0
 _DEFAULT_RERUN_WORKERS = 4
@@ -130,6 +137,7 @@ class _ActiveReviewJob:
     visibility_lock: threading.Lock
     cancellation: ReviewJobCancellation = field(default_factory=ReviewJobCancellation)
     cancel_by: float = math.inf
+    review: QueueJob | None = None
 
 
 _ACTIVE_REVIEW_JOBS: dict[str, _ActiveReviewJob] = {}
@@ -158,6 +166,7 @@ def _register_active_review_job(
     message_id: str,
     *,
     now: float | None = None,
+    review: QueueJob | None = None,
 ) -> _ActiveReviewJob:
     started_at = time.monotonic() if now is None else now
     job = _ActiveReviewJob(
@@ -169,6 +178,7 @@ def _register_active_review_job(
         deadline_at=started_at + _review_job_timeout_s(),
         lease_stop=threading.Event(),
         visibility_lock=threading.Lock(),
+        review=review,
     )
     with _ACTIVE_REVIEW_JOBS_LOCK:
         _ACTIVE_REVIEW_JOBS[receipt] = job
@@ -244,6 +254,29 @@ def _release_review_lease(job: _ActiveReviewJob) -> bool:
         return False
     finally:
         job.visibility_lock.release()
+
+
+def _close_expired_reviews_bounded(jobs: list[_ActiveReviewJob]) -> None:
+    """Give expired reviews one shared publication window before redelivery."""
+    from rerun import close_timed_out_elder_check
+
+    deadline = time.monotonic() + _REVIEW_TIMEOUT_PUBLISH_BUDGET_S
+    threads = [
+        threading.Thread(
+            target=close_timed_out_elder_check, args=(job.review,),
+            name="review-timeout-publish", daemon=True,
+        )
+        for job in jobs if job.review is not None
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    if any(thread.is_alive() for thread in threads):
+        log.error(
+            "consumer_review_timeout_publish_budget_exceeded",
+            extra={"timeout_s": _REVIEW_TIMEOUT_PUBLISH_BUDGET_S},
+        )
 
 
 def _release_active_review_leases() -> int:
@@ -407,16 +440,16 @@ def _esm_event(arn: str, message: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _is_durable_review(spec: QueueSpec, message: dict[str, Any]) -> bool:
-    """Return whether this message owns a potentially long Elder pass."""
+def _durable_review(spec: QueueSpec, message: dict[str, Any]) -> QueueJob | None:
+    """Identify messages that can own an automatic Elder check."""
     if spec.kind != "rerun-jobs":
-        return False
+        return None
     try:
         job = decode_job(str(message.get("Body", "")))
     except InvalidJob:
         # The handler rejects and acks it at once: no long pass to lease.
-        return False
-    return job.kind == KIND_REVIEW
+        return None
+    return job if job.kind == KIND_REVIEW else None
 
 
 def _extend_review_visibility(
@@ -753,9 +786,10 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
     receipt = message.get("ReceiptHandle", "")
     heartbeat = None
     active_review = None
-    if receipt and _is_durable_review(spec, message):
+    review = _durable_review(spec, message) if receipt else None
+    if review is not None:
         active_review = _register_active_review_job(
-            queue_url, receipt, str(message.get("MessageId", "")),
+            queue_url, receipt, str(message.get("MessageId", "")), review=review,
         )
         heartbeat = _start_review_visibility_heartbeat(
             queue_url, receipt, str(message.get("MessageId", "")),
@@ -1176,11 +1210,14 @@ def main() -> None:
     while not _stop.is_set():
         if _cancel_overdue_reviews():
             try:
-                leases, claims = _release_inflight_reviews_bounded()
-                log.error(
-                    "consumer_stuck_worker_restarting",
-                    extra={"leases_released": leases, "claims_released": claims},
-                )
+                try:
+                    _close_expired_reviews_bounded(_expired_review_jobs())
+                finally:
+                    leases, claims = _release_inflight_reviews_bounded()
+                    log.error(
+                        "consumer_stuck_worker_restarting",
+                        extra={"leases_released": leases, "claims_released": claims},
+                    )
             finally:
                 _hard_exit(1)
             return

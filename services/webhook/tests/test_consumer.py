@@ -801,6 +801,9 @@ def test_watchdog_hard_exits_for_an_uncancellable_review(monkeypatch, cleanup_fa
 
     def hard_exit(code: int) -> None:
         calls.append(("exit", code))
+        if status == "stalled_lookup":
+            assert lookup_started.wait(0.5)
+            assert not lookup_completed.is_set()
         raise SystemExit(code)
 
     monkeypatch.setattr(consumer, "_flush_traces", advance_watchdog)
@@ -808,7 +811,10 @@ def test_watchdog_hard_exits_for_an_uncancellable_review(monkeypatch, cleanup_fa
     monkeypatch.setattr(consumer, "_hard_exit", hard_exit)
     try:
         with pytest.raises(SystemExit) as exc:
-            consumer.main()
+            consumer._poll_once(
+                _spec(False, lambda _event: consumer.main(), kind="rerun-jobs"),
+                "https://q", "arn",
+            )
         assert exc.value.code == 1
         assert calls == ["grace", "release", ("exit", 1)]
     finally:
@@ -1601,7 +1607,7 @@ def test_handler_raised_log_carries_the_message_not_just_the_class(monkeypatch, 
             return {}
 
     monkeypatch.setattr(consumer, "_sqs", FakeSqs())
-    monkeypatch.setattr(consumer, "_is_durable_review", lambda *a, **k: False)
+    monkeypatch.setattr(consumer, "_durable_review", lambda *a, **k: None)
 
     def boom(event):
         raise RuntimeError("403 Forbidden on /compare")
@@ -1666,13 +1672,13 @@ def test_poll_not_yet_due_visibility_is_capped_below_the_sqs_maximum():
 
 def test_durable_review_detection_uses_the_protocol_decoder():
     spec = _spec(False, MagicMock(), kind="rerun-jobs")
-    assert consumer._is_durable_review(spec, _REVIEW_MSG) is True
+    assert consumer._durable_review(spec, _REVIEW_MSG) is not None
     unversioned = {**_MSG, "Body": json.dumps({"kind": "review", "install_id": 11})}
-    assert consumer._is_durable_review(spec, unversioned) is False
+    assert consumer._durable_review(spec, unversioned) is None
     ask = {**_MSG, "Body": rerun_queue.encode_ask(
         install_id=11, repo="a/b", pr_number=7, comment_id=1, question="q",
     ).body}
-    assert consumer._is_durable_review(spec, ask) is False
+    assert consumer._durable_review(spec, ask) is None
 
 
 @pytest.mark.parametrize(

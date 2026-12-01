@@ -863,6 +863,29 @@ def test_hot_review_gives_up_mid_flight_once_the_redrive_cap_is_exhausted(monkey
     release.assert_called_once()
 
 
+def test_review_redelivery_ignores_a_timed_out_retry_check(monkeypatch):
+    monkeypatch.setattr(rerun, "with_install_token_retry", lambda install_id, fn: fn("test"))
+    monkeypatch.setattr(
+        rerun, "list_check_runs_for_ref",
+        lambda *args: [{
+            "id": 17,
+            "name": "Grug - Elder",
+            "status": "completed",
+            "conclusion": "failure",
+            "app": {"slug": "grug-tribe"},
+            "external_id": "grug-cr:myorg/myrepo#7:head-1",  # leak-guard-allow: test fixture
+            "completed_at": "2026-01-01T00:00:00Z",
+            "output": {"summary": rerun.degraded_lead_line("review_timeout")},
+        }],
+    )
+    monkeypatch.setattr(rerun, "list_reviews", lambda *args, **kwargs: [])
+
+    assert rerun._replayed_review_status(
+        install_id=11, owner="myorg", repo_name="myrepo", pr_number=7,
+        head_sha="head-1", receive_count=2, first_received_at=1_767_225_599,
+    ) is None
+
+
 def test_hot_review_retires_at_entry_when_already_superseded(monkeypatch):
     """grug#892: a job whose requested_head_sha no longer matches the live
     current head retires BEFORE any claim/settle/dispatch work - the exact
