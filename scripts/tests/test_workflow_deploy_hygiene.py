@@ -353,6 +353,11 @@ def test_join_tailnet_prefers_the_parameter_store_key():
     script = read["run"]
     # Masked before anything else can print it, and only then written out.
     assert script.index("::add-mask::") < script.index('>> "$GITHUB_OUTPUT"')
+    # Only a single-line auth key reaches GITHUB_OUTPUT: a value carrying a
+    # newline could otherwise forge another step output.
+    check = '[[ "$key" =~ ^tskey-auth-[A-Za-z0-9]+-[A-Za-z0-9-]+$ ]]'
+    assert check in script
+    assert script.index(check) < script.index('>> "$GITHUB_OUTPUT"')
     for optional in ("region", "aws", "ssm"):
         assert steps[optional].get("continue-on-error") is True, optional
     join = next(s for s in steps.values() if str(s.get("uses", "")).startswith("tailscale/github-action@"))

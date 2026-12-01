@@ -86,10 +86,12 @@ runs:
           --name /infra/tailscale/ci_grug_deploy_authkey \
           --query Parameter.Value --output text)"
         echo "::add-mask::$key"
-        case "$key" in
-          tskey-auth-?*) ;;
-          *) echo "the parameter-store value is not a Tailscale auth key"; exit 1 ;;
-        esac
+        # The whole value must be one auth key: anchored, letters, digits
+        # and dashes only, so no newline can forge another step output.
+        if ! [[ "$key" =~ ^tskey-auth-[A-Za-z0-9]+-[A-Za-z0-9-]+$ ]]; then
+          echo "the parameter-store value is not a Tailscale auth key"
+          exit 1
+        fi
         echo "authkey=$key" >> "$GITHUB_OUTPUT"
 
     # This line is the proof a deploy ran on the parameter-store key. A
