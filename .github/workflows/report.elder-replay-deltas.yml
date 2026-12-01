@@ -1,0 +1,56 @@
+name: Report - Elder replay deltas
+
+# grug#1568: a change to Elder's prompt, model or replay harness reports how
+# the recorded replay's precision, recall and false-positive rate moved,
+# before it merges. The numbers come from the committed
+# services/webhook/elder_eval/baseline.json at the PR's base and head, so the
+# job calls no model and needs no secrets. It is REPORT ONLY: the report goes
+# to this run's job summary, the job exits 0 whatever the deltas are, and it
+# is not a required check. It fails only when a baseline cannot be read,
+# which the per-PR suite would also fail on.
+#
+# Paths: the prompt, the review pipeline and model client, Elder's persona,
+# the replay harness, and the manifests that set the review model.
+
+on:
+  pull_request:
+    paths:
+      - 'services/_shared/code_review_prompt.py'
+      - 'services/_shared/review_pipeline.py'
+      - 'services/_shared/llm_client.py'
+      - 'services/_shared/personas/code_reviewer/**'
+      - 'services/webhook/elder_eval/**'
+      - 'k8s/webhook-deployment.yaml'
+      - 'k8s/consumer-deployment.yaml'
+      - '.github/workflows/report.elder-replay-deltas.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  deltas:
+    name: Elder replay deltas (report only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Replay deltas, base vs head
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASELINE: services/webhook/elder_eval/baseline.json
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth 1 origin "$BASE_SHA"
+          base="$RUNNER_TEMP/base-baseline.json"
+          # An absent base file is the first record, not an error; the
+          # module reports every entry as new.
+          if git cat-file -e "$BASE_SHA:$BASELINE"; then
+            git show "$BASE_SHA:$BASELINE" > "$base"
+          fi
+          report=$(cd services/webhook && PYTHONPATH=../_shared \
+            python3 -m elder_eval.change_gate --base "$base" --head "../../$BASELINE")
+          echo "$report"
+          echo "$report" >> "$GITHUB_STEP_SUMMARY"
