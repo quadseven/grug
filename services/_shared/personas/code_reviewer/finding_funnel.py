@@ -43,7 +43,7 @@ from personas.code_reviewer.persona import (
     with_findings,
 )
 from personas.code_reviewer.repo_config import _SEVERITY_RANK
-from personas.code_reviewer.secret_flow_filter import filter_secret_flow_findings
+from personas.code_reviewer.secret_flow_filter import filter_leak_route_findings
 from personas.code_reviewer.shell_flow_filter import filter_checked_shell_findings
 from personas.code_reviewer.verify_only import is_summary_only
 from personas.tpm.ticket_compliance import closes_refs
@@ -146,19 +146,19 @@ def filter_checked_shell_commands(
     return with_findings(evaluation, kept)
 
 
-def filter_secret_flow(
+def filter_leak_route(
     evaluation: CodeReviewEvaluation, file_contents: Mapping[str, str], *,
     installation_id: int = 0, pr: str = "",
 ) -> CodeReviewEvaluation:
     """Drop `secret-in-log-or-trace` findings whose statement shows no route
     for a secret value to a log, output or plain field (#1928)."""
-    kept, dropped = filter_secret_flow_findings(
+    kept, dropped = filter_leak_route_findings(
         evaluation.findings, file_contents,
     )
     if not dropped:
         return evaluation
     log.info(
-        "code_review_secret_flow_filter",
+        "code_review_leak_route_filter",
         extra={"installation_id": installation_id, "pr": pr, "dropped": dropped},
     )
     return with_findings(evaluation, kept)
@@ -216,7 +216,7 @@ def filter_findings(
     evaluation = filter_checked_shell_commands(
         evaluation, file_contents, installation_id=installation_id, pr=pr,
     )
-    evaluation = filter_secret_flow(
+    evaluation = filter_leak_route(
         evaluation, file_contents, installation_id=installation_id, pr=pr,
     )
     evaluation = filter_intent_mismatches(

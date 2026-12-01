@@ -15,8 +15,8 @@ log, a trace, an output or a plain field:
   with `Output.secret(...)` / `pulumi.secret(...)`;
 - the flagged statement is a sink call (`pulumi.export`, `print`, a log
   method) whose every argument is wrapped as a secret;
-- the flagged line is the `value` of a resource declared
-  `type="SecureString"`.
+- the flagged line is the `value` keyword of a resource declared
+  `type="SecureString"` (a line on the call opening or another keyword is kept).
 
 Anything with a sink that takes an unwrapped argument is KEPT, as is a
 description built by interpolation, a secret written to any other field
@@ -44,7 +44,6 @@ _SINK_NAMES = frozenset({
     "export", "print", "debug", "info", "warning", "warn", "error",
     "exception", "critical", "fatal", "log", "echo", "secho",
 })
-_WRAPPERS = frozenset({"secret"})
 _SECURE_TYPE_ATTRS = frozenset({"SECURE_STRING", "SecureString"})
 
 
@@ -55,6 +54,20 @@ def _call_name(node: ast.Call) -> str:
     if isinstance(func, ast.Name):
         return func.id
     return ""
+
+
+def _is_secret_wrapper(node: ast.AST) -> bool:
+    """True for `Output.secret(...)`, `pulumi.Output.secret(...)` and
+    `pulumi.secret(...)`. A bare method named `secret` proves nothing."""
+    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+        return False
+    func = node.func
+    if func.attr != "secret":
+        return False
+    base = func.value
+    if isinstance(base, ast.Name):
+        return base.id in {"Output", "pulumi"}
+    return isinstance(base, ast.Attribute) and base.attr == "Output"
 
 
 def _span(node: ast.AST) -> int:
@@ -72,10 +85,7 @@ def _is_plain_string(node: ast.AST) -> bool:
 
 
 def _contains_wrapper(node: ast.AST) -> bool:
-    return any(
-        isinstance(sub, ast.Call) and _call_name(sub) in _WRAPPERS
-        for sub in ast.walk(node)
-    )
+    return any(_is_secret_wrapper(sub) for sub in ast.walk(node))
 
 
 def _sink_is_wrapped(call: ast.Call) -> bool:
@@ -97,6 +107,43 @@ def _is_secure_string_call(call: ast.Call) -> bool:
     return False
 
 
+def _innermost(nodes: list[ast.AST], line: int) -> ast.AST | None:
+    covering = [n for n in nodes if _covers(n, line)]
+    return min(covering, key=_span) if covering else None
+
+
+def _sinks(stmt: ast.AST) -> list[ast.Call]:
+    return [
+        n for n in ast.walk(stmt)
+        if isinstance(n, ast.Call) and _call_name(n) in _SINK_NAMES
+    ]
+
+
+def _statement_is_safe(stmt: ast.stmt, keyword: ast.keyword | None) -> bool:
+    """The statement has no sink and binds a literal, a wrapped secret or a
+    SecureString `value`; or every sink it has takes only wrapped data."""
+    sinks = _sinks(stmt)
+    if any(not _sink_is_wrapped(sink) for sink in sinks):
+        return False
+    if sinks:
+        return True
+    value = stmt.value
+    if value is not None and (
+        _is_plain_string(value) or _is_secret_wrapper(value)
+    ):
+        return True
+    # Only the `value` keyword of a SecureString resource qualifies: a line
+    # on the call opening or on another keyword is kept.
+    return (
+        keyword is not None
+        and keyword.arg in _VALUE_KEYWORDS
+        and any(
+            isinstance(n, ast.Call) and _is_secure_string_call(n)
+            for n in ast.walk(stmt)
+        )
+    )
+
+
 def _no_leak_route(text: str, line: int) -> bool:
     """True when the statement at 1-based `line` of `text` shows no route
     for a secret value to a log, trace, output or plain field."""
@@ -105,47 +152,20 @@ def _no_leak_route(text: str, line: int) -> bool:
     except (SyntaxError, ValueError, RecursionError):
         return False
     nodes = list(ast.walk(tree))
-    keywords = [n for n in nodes if isinstance(n, ast.keyword) and _covers(n, line)]
-    keyword = min(keywords, key=_span) if keywords else None
+    keyword = _innermost([n for n in nodes if isinstance(n, ast.keyword)], line)
     if (
         keyword is not None
         and keyword.arg in _DESCRIPTION_KEYWORDS
         and _is_plain_string(keyword.value)
     ):
         return True
-    stmts = [n for n in nodes if isinstance(n, ast.stmt) and _covers(n, line)]
-    if not stmts:
+    stmt = _innermost([n for n in nodes if isinstance(n, ast.stmt)], line)
+    if not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.Expr)):
         return False
-    stmt = min(stmts, key=_span)
-    if hasattr(stmt, "body") or not isinstance(
-        stmt, (ast.Assign, ast.AnnAssign, ast.Expr),
-    ):
-        return False
-    sinks = [
-        n for n in ast.walk(stmt)
-        if isinstance(n, ast.Call) and _call_name(n) in _SINK_NAMES
-    ]
-    if any(not _sink_is_wrapped(sink) for sink in sinks):
-        return False
-    if sinks:
-        return True
-    value = stmt.value if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.Expr)) else None
-    if value is None:
-        return False
-    if _is_plain_string(value):
-        return True
-    if isinstance(value, ast.Call) and _call_name(value) in _WRAPPERS:
-        return True
-    secure_calls = [
-        n for n in ast.walk(stmt)
-        if isinstance(n, ast.Call) and _is_secure_string_call(n)
-    ]
-    return bool(secure_calls) and (
-        keyword is None or keyword.arg in _VALUE_KEYWORDS
-    )
+    return _statement_is_safe(stmt, keyword)
 
 
-def filter_secret_flow_findings(
+def filter_leak_route_findings(
     findings: Iterable[Finding], file_contents: Mapping[str, str],
 ) -> tuple[tuple[Finding, ...], int]:
     """Drop `secret-in-log-or-trace` findings whose statement shows no leak
