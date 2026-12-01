@@ -79,7 +79,7 @@ pulumi config set domain <your-domain>   # e.g. grug.example.com
 ### Deployment values you set
 
 Every value below is read by the workflow, script or manifest named beside
-it, so the list is complete for the deploy path. Names only; never commit a
+it; a deploy path that reads a name not listed here is a bug in this document. Names only; never commit a
 value. GitHub Actions has three places for them: repository variables
 (`Settings > Secrets and variables > Actions > Variables`), repository or
 environment secrets, and the two environments the deploy jobs run in
@@ -109,14 +109,26 @@ Secrets:
 | `PULUMI_BACKEND_URL` | repository | `iac.deploy.yml` | Pulumi backend login URL. |
 
 Parameter store entries the deploy reads (account and region above):
-`/grug/cloudflare-api-token`, `/grug/cloudflare-account-id`,
-`/grug/cloudflare-zone-id`, `/grug/github-app-webhook-secret` (the deploy's
-signed ping), the GitHub App entries from step 2, `/grug/webhook-upstream-host`
-and `/grug/api-upstream-host` (read by `infra/cloudflare/deploy.sh`), and the
-Roles Anywhere trio `/infra/roles-anywhere/trust_anchor_arn`,
-`/infra/roles-anywhere/grug/profile_arn`, `/infra/roles-anywhere/grug/role_arn`
-that `deploy.k8s.yml` renders into the AWS config ConfigMap. The ARNs carry
-the account id, so the repository only holds placeholders for them.
+
+- `deploy.k8s.yml` seeds the cluster Secrets from `/grug/database-url` (step 4)
+  and `/grug/kms-cmk-arn` (the stack output `kms_cmk_arn` of the Pulumi
+  program; store it in this parameter after step 5), reads
+  `/grug/github-app-webhook-secret` for its signed ping, and renders the Roles
+  Anywhere trio `/infra/roles-anywhere/trust_anchor_arn`,
+  `/infra/roles-anywhere/grug/profile_arn` and
+  `/infra/roles-anywhere/grug/role_arn` into the AWS config ConfigMap. Those
+  ARNs carry the account id, so the repository only holds placeholders.
+- `infra/cloudflare/deploy.sh` reads `/grug/cloudflare-api-token`,
+  `/grug/cloudflare-account-id`, `/grug/cloudflare-zone-id`, and the upstream
+  hosts `/grug/webhook-upstream-host` and `/grug/api-upstream-host`.
+- `web.deploy.yml` reads `/grug/cloudflare-api-token` and
+  `/grug/cloudflare-account-id`, and `/grug/dd-rum-application-id` and
+  `/grug/dd-rum-client-token` only when `GRUG_DATADOG_ENABLED` is `true`.
+- `preview.yml` reads `/grug/database-url`.
+- `grugthink.deploy.yml` reads `/infra/llm/poolside_api_key` and
+  `/infra/llm/openrouter_api_key`.
+- The GitHub App entries from step 2 are read by the running pods, not by the
+  workflows.
 
 Order of first-time setup:
 
