@@ -127,8 +127,8 @@ Parameter store entries the deploy reads (account and region above):
 - `preview.yml` reads `/grug/database-url`.
 - `grugthink.deploy.yml` reads `/infra/llm/poolside_api_key` and
   `/infra/llm/openrouter_api_key`.
-- The GitHub App entries from step 2 are read by the running pods, not by the
-  workflows.
+- The other GitHub App entries from step 2 (app id, client id, client secret,
+  private key) are read by the running pods, not by the workflows.
 
 Order of first-time setup:
 
