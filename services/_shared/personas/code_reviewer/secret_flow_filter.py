@@ -5,8 +5,8 @@ The model raised this rule on code that leaks nothing: a parameter whose
 a SecureString parameter (the framework redacts it in preview and apply).
 
 This module is the backstop: it runs on the model's findings in the
-funnel and drops a `secret-in-log-or-trace` finding on a Python file only
-when the flagged statement shows no route for a secret VALUE to reach a
+funnel and drops a `secret-in-log-or-trace` finding on a Python file (a
+JSON file is below) only when the flagged statement shows no route for a secret VALUE to reach a
 log, a trace, an output or a plain field:
 
 - the flagged line sits in a `description`-like keyword whose value is a
@@ -18,6 +18,14 @@ log, a trace, an output or a plain field:
 - the flagged line is the `value` keyword of a resource declared
   `type="SecureString"` (a line on the call opening or another keyword is kept).
 
+On a JSON file (#1943) it drops the finding only when the flagged line is
+one whole member of an inventory that maps names to parameter-store paths:
+every string value outside a named metadata key is a path reference
+such as `/app/llm/example_api_key`, and no key or path segment is shaped
+like a credential. The model read a key named `private_key` as the key
+itself. A literal value, a credential-shaped segment and a line that is not
+one whole member are kept.
+
 Anything with a sink that takes an unwrapped argument is KEPT, as is a
 description built by interpolation, a secret written to any other field
 (including a non-secure parameter type), a file that does not parse and a
@@ -27,6 +35,8 @@ line that is out of range. Pure: findings in, findings out. No IO.
 from __future__ import annotations
 
 import ast
+import json
+import re
 from collections.abc import Iterable, Mapping
 
 from personas.code_reviewer.persona import Finding
@@ -45,6 +55,19 @@ _SINK_NAMES = frozenset({
     "exception", "critical", "fatal", "log", "echo", "secho",
 })
 _SECURE_TYPE_ATTRS = frozenset({"SECURE_STRING", "SecureString"})
+# A parameter-store path a sync job reads at runtime: a leading slash and
+# plain segments. The path names where the value lives; it is not the value.
+_REFERENCE_PATH = re.compile(r"(?:/[A-Za-z0-9_.-]+)+")
+# A key or segment shaped like a credential rather than a name: a known
+# provider prefix, a PEM header or a long unbroken token run.
+_CREDENTIAL_SHAPE = re.compile(
+    r"^(?:gh[opsur]_|github_pat_|glpat-|sk-|xox[abeprs]-|AKIA|ASIA|AIza)"
+    r"|-----BEGIN"
+    r"|^[A-Za-z0-9_+=-]{40,}$",
+)
+# The inventory's own control keys. Their values name consumers or flags,
+# not parameter paths. Any other `_` key is treated as data.
+_METADATA_KEYS = frozenset({"_doc", "_restart", "_check_only", "_optional"})
 
 
 def _call_name(node: ast.Call) -> str:
@@ -172,6 +195,79 @@ def _no_leak_route(text: str, line: int) -> bool:
     return _statement_is_safe(stmt, keyword)
 
 
+def _credential_shaped(text: str) -> bool:
+    return bool(_CREDENTIAL_SHAPE.search(text))
+
+
+def _is_reference(value: str) -> bool:
+    return bool(_REFERENCE_PATH.fullmatch(value)) and not any(
+        _credential_shaped(segment) for segment in value.split("/")
+    )
+
+
+def _plain_metadata(node: object) -> bool:
+    """A metadata value holds no credential-shaped string at any depth."""
+    if isinstance(node, dict):
+        return all(
+            not _credential_shaped(k) and _plain_metadata(v)
+            for k, v in node.items()
+        )
+    if isinstance(node, list):
+        return all(_plain_metadata(item) for item in node)
+    if isinstance(node, str):
+        return not _credential_shaped(node)
+    return True
+
+
+def _references_only(node: object, found: list[str]) -> bool:
+    """Walk one parsed JSON member. A value under a named metadata key
+    (`_restart`, `_doc`) need not be a path but may hold no credential
+    shape; every other string, including one under any other `_` key, must
+    be a path reference, and no key may be credential-shaped."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if _credential_shaped(key):
+                return False
+            if key in _METADATA_KEYS:
+                if not _plain_metadata(value):
+                    return False
+                continue
+            if not _references_only(value, found):
+                return False
+        return True
+    if isinstance(node, list):
+        return all(_references_only(item, found) for item in node)
+    if isinstance(node, str):
+        found.append(node)
+        return _is_reference(node)
+    return True
+
+
+def _json_line_is_reference_only(text: str, line: int) -> bool:
+    """True when 1-based `line` of `text` is one whole JSON member whose
+    string values are all parameter-store path references."""
+    lines = text.split("\n")
+    if not 1 <= line <= len(lines):
+        return False
+    body = lines[line - 1].strip().rstrip(",").strip()
+    for candidate in ("{" + body + "}", body):
+        try:
+            parsed = json.loads(candidate)
+        except (ValueError, RecursionError):
+            continue
+        found: list[str] = []
+        return _references_only(parsed, found) and bool(found)
+    return False
+
+
+def _no_leak_route_in(path: str, text: str, line: int) -> bool:
+    if path.endswith(".py"):
+        return _no_leak_route(text, line)
+    if path.endswith(".json"):
+        return _json_line_is_reference_only(text, line)
+    return False
+
+
 def filter_leak_route_findings(
     findings: Iterable[Finding], file_contents: Mapping[str, str],
 ) -> tuple[tuple[Finding, ...], int]:
@@ -184,8 +280,7 @@ def filter_leak_route_findings(
         if (
             finding.rule_name == _RULE
             and isinstance(text, str)
-            and finding.file.endswith(".py")
-            and _no_leak_route(text, finding.line)
+            and _no_leak_route_in(finding.file, text, finding.line)
         ):
             dropped += 1
             continue
