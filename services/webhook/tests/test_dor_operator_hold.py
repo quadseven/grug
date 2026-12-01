@@ -8,6 +8,7 @@ server-side read the hold, and the apply locked the cluster's own nodes out.
 
 from __future__ import annotations
 
+import pytest
 from personas.tpm.dor_checks import check_operator_hold, run_all
 
 LOOM_BODY = """## Why
@@ -57,6 +58,17 @@ def test_ticked_do_not_merge_box_does_not_hold():
 
 def test_hold_wording_quoted_in_code_is_an_example():
     body = "## Why\nChief now fails on `- [ ] do not merge` boxes and on a `## Operator steps before merge` section.\n"
+    assert check_operator_hold(body).passed
+
+
+@pytest.mark.parametrize("example", [
+    "`do not merge`",
+    "``do not merge``",
+    "`do not merge\nuntil checks pass`",
+    "<!-- do not merge -->",
+])
+def test_quoted_hold_wording_does_not_turn_a_box_into_a_hold(example):
+    body = f"## Acceptance criteria\n- [ ] Document {example}\n"
     assert check_operator_hold(body).passed
 
 

@@ -15,7 +15,7 @@ Each part of the review is a persona with its own check run, named
 
 | Check | What it looks at | When it fails |
 |---|---|---|
-| `Grug - Chief` | The PR body, read as a Hunt Plan (see Contributing). Runs at once, no LLM. | A required section is missing or empty, the PR is `Size: XL`, or a linked ticket has no epic. |
+| `Grug - Chief` | The PR body, read as a Hunt Plan (see Contributing). Runs at once, no LLM. | An operator hold is pending, a required section is missing or empty, the PR is `Size: XL`, or a linked ticket has no epic. |
 | `Grug - Elder` | The code. An LLM review with whole-file and cross-file context, posted as inline findings plus a findings table in the check summary. | It finds a real problem. A degraded review (model outage, unreadable answer) ends `neutral`, never a block, on a repo where Elder only warns. Where Elder blocks, it fails closed, except that a sustained backend outage (20 minutes by default) publishes a neutral `Elder advisory: review backends down` until the backends return (ADR-0027). |
 | `Grug - Guard` | Security: SAST, secrets on added lines, dependency CVEs, and Terraform, Kubernetes and Dockerfile misconfigs. An LLM judge drops the noise first. | Advisory by default: findings post as `neutral` until the repo turns on Guard blocking. |
 
@@ -218,14 +218,15 @@ Grug reviews its own repo, so fill in the Hunt Plan from the
 | `scope-fence` | `## Out of scope` is not empty | yes |
 | `linked-issue-completeness` | Every ticket closed by a closing keyword has its boxes ticked | yes |
 | `linked-issue-epic` | Every ticket the body names is an epic or belongs to one | yes |
+| `operator-hold` | Every step under `## Operator steps before merge` is checked and no unchecked box says to hold the merge | yes |
 | `issue-link` | The body links a ticket, e.g. `Refs #N` or `Part of #N` | advisory |
 | `loom-footer` | A PR naming a Loom ticket carries the Loom audit footer | advisory |
 | `in-scope` | Every changed file traces to the linked ticket's scope | advisory |
 
 Text inside HTML comments does not count, so an unfilled template fails.
 Write `Refs #N` rather than a closing keyword: a ticket closes once its
-boxes are ticked, not when the PR merges. A PR body with an agent's marker
-gets a `neutral` Chief unless a trusted maintainer opened it.
+boxes are ticked, not when the PR merges. Chief enforces operator holds
+even when an agent marker would otherwise let the PR skip the Hunt Plan.
 
 Run the same checks before you open the PR. It exits 0 when Chief would
 pass and 1 when it would hold the PR:

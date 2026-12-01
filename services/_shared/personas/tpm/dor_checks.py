@@ -665,12 +665,15 @@ _BODY_LIST_PREFIX = r"[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+"
 _BODY_LIST_ITEM_PAT = re.compile(_BODY_LIST_PREFIX)
 # Match fences before comments so comment delimiters in examples stay literal.
 # A closing fence must use the same marker and be at least as long as its opener.
+# Inline code can wrap within a paragraph. Stop at common block boundaries.
 _BODY_MARKUP_PAT = re.compile(
     rf"^(?:{_BODY_LIST_PREFIX}|[ \t]*)"
     r"(?!`{3,}[^`\n]+`)"
     r"(?P<fence>(?P<marker>[`~])(?P=marker){2,})[^\n]*\n"
     r".*?(?:^[ \t]*(?P=fence)(?P=marker)*[ \t]*$|\Z)"
-    r"|(?P<inline_code>(?<!`)(?P<ticks>`+)(?!`)[^\n]*?(?<!`)(?P=ticks)(?!`))"
+    r"|(?P<inline_code>(?<!`)(?P<ticks>`+)(?!`)"
+    rf"(?:[^\n]|\n(?!{_BODY_LIST_PREFIX}|[ \t]*(?:\n|#{{1,6}}[ \t]|>|`{{3,}}|~{{3,}})))*?"
+    r"(?<!`)(?P=ticks)(?!`))"
     r"|<!--.*?(?:-->|\Z)",
     re.MULTILINE | re.DOTALL,
 )
@@ -837,7 +840,10 @@ def _pending_operator_steps(body: str) -> list[str]:
 
 def check_operator_hold(body: str) -> CheckResult:
     """Fail while the PR asks a person to act before merge (see above)."""
-    text = strip_code_spans(strip_html_comments(body))
+    text = _BODY_MARKUP_PAT.sub(
+        lambda match: "\n" * match[0].count("\n") or " ",
+        "\n".join(body.splitlines()),
+    )
     pending = _pending_operator_steps(text)
     if pending:
         return CheckResult(
