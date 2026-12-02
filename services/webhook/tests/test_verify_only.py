@@ -9,7 +9,9 @@ from llm_client import FindingJudgement
 from personas.code_reviewer.finding_funnel import publish_funnel
 from personas.code_reviewer.markings import build_review_result
 from personas.code_reviewer.persona import CodeReviewEvaluation, Finding
-from personas.code_reviewer.verify_only import is_summary_only, is_verify_only
+from personas.code_reviewer.verify_only import (
+    is_summary_only, is_verify_only, should_demote_inline,
+)
 
 # Fixed fixtures: the verify-only shape, with and without flavor.
 VERIFY_ONLY = (
@@ -72,8 +74,9 @@ def _finding(message, severity="medium", line=3):
 
 
 @pytest.mark.parametrize("severity", ["low", "medium"])
-def test_low_and_medium_verify_only_findings_are_summary_only(severity):
+def test_live_feedback_no_improvement_disables_verify_only_demotion(severity):
     assert is_summary_only(VERIFY_ONLY[0], severity)
+    assert not should_demote_inline(VERIFY_ONLY[0], severity)
 
 
 @pytest.mark.parametrize("severity", ["high", "critical"])
@@ -81,16 +84,13 @@ def test_high_and_critical_are_never_demoted(severity):
     assert not is_summary_only(VERIFY_ONLY[0], severity)
 
 
-def test_the_judge_rubric_grades_a_verify_only_ask_as_not_a_real_bug():
+def test_the_judge_rubric_no_longer_special_cases_verify_only_asks():
     from llm_client import _JUDGE_SYSTEM_PROMPT
 
-    assert "only asks the author to verify, ensure or confirm" in _JUDGE_SYSTEM_PROMPT
-    assert "is not a real bug (false)" in _JUDGE_SYSTEM_PROMPT
+    assert "only asks the author to verify, ensure or confirm" not in _JUDGE_SYSTEM_PROMPT
 
 
-def test_the_review_posts_no_inline_comment_for_a_verify_only_finding():
-    """The check summary is built from the full evaluation; only the inline
-    review drops the verify-only finding."""
+def test_the_review_posts_inline_comment_for_a_verify_only_finding_after_rollback():
     ask = _finding(VERIFY_ONLY[0], "medium", line=3)
     real = _finding(LOOK_ALIKES[0], "medium", line=4)
     blocking = _finding(VERIFY_ONLY[1], "high", line=5)
@@ -98,11 +98,11 @@ def test_the_review_posts_no_inline_comment_for_a_verify_only_finding():
 
     _, posted = build_review_result(evaluation, head_sha="abc123", event="COMMENT")
 
-    assert [f.line for f in posted] == [4, 5]
+    assert [f.line for f in posted] == [3, 4, 5]
 
 
 @pytest.mark.parametrize("rule_name", ["missing-validation", "correctness"])
-def test_the_funnel_keeps_a_judge_rejected_verify_request_for_the_summary(rule_name):
+def test_the_funnel_applies_the_judge_to_a_verify_request_after_rollback(rule_name):
     ask = replace(_finding(VERIFY_ONLY[0]), rule_name=rule_name)
     evaluation = CodeReviewEvaluation(findings=(ask,), conclusion="success")
 
@@ -116,7 +116,12 @@ def test_the_funnel_keeps_a_judge_rejected_verify_request_for_the_summary(rule_n
         falsify=lambda findings, _graded, _verdicts: findings,
     )
 
-    assert result.graded == (ask,)
-    assert result.evaluation.findings == (ask,)
+    if rule_name == "missing-validation":
+        assert result.graded == ()
+        assert result.defensive_dropped == 1
+    else:
+        assert result.graded == (ask,)
+        assert result.evaluation.findings == ()
+        assert result.suppressed == (ask,)
     _, posted = build_review_result(result.evaluation, head_sha="abc123", event="COMMENT")
     assert posted == ()
