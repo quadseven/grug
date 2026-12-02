@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
 from unittest.mock import patch
 
+# services/_shared is not on the default path; add it like the webhook
+# conftest adds services/webhook.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "_shared"))
+
 from similar_issues import (
-    SimilarHit,
     find_similar_issues,
     lexical_similarity,
     normalize_text,
