@@ -17,7 +17,6 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 
@@ -72,7 +71,7 @@ class SimilarHit:
     tier: str  # "exact" | "lexical" | "gray"
 
 
-def signature_key(issue: dict[str, Any]) -> str:
+def signature_key(issue: dict) -> str:
     """A stable key for exact-duplicate detection: normalized title hash."""
     title = issue.get("title") or ""
     body = issue.get("body") or ""
@@ -138,7 +137,7 @@ def find_similar_issues(
 
         # Tier 2: lexical similarity on title + body.
         lex = lexical_similarity(candidate_text, existing_title + " " + existing_body)
-        if lex > 0:
+        if lex >= 0.1:
             hits.append(
                 SimilarHit(
                     number=int(issue["number"]),
@@ -153,12 +152,16 @@ def find_similar_issues(
         # Tier 3: gray band (embedding tiebreak), only when enabled.
         if enable_gray_band and embedder is not None:
             try:
-                emb_cand = embedder.encode([candidate_text])[0]
-                emb_exist = embedder.encode([existing_title + " " + existing_body])[0]
+                cand_vecs = embedder.encode([candidate_text])
+                exist_vecs = embedder.encode([existing_title + " " + existing_body])
+                if not cand_vecs or not exist_vecs:
+                    continue
+                emb_cand = cand_vecs[0]
+                emb_exist = exist_vecs[0]
                 sim = float(np.dot(emb_cand, emb_exist) / (
                     np.linalg.norm(emb_cand) * np.linalg.norm(emb_exist) + 1e-9
                 ))
-                if sim > 0:
+                if sim > 0.0:
                     hits.append(
                         SimilarHit(
                             number=int(issue["number"]),
