@@ -9,7 +9,7 @@ Three-tier scoring (ticket grug#1746):
 
 Bounded scan: at most `max_issues` open issues, fetched in pages.
 Texts too long for the embedding model are skipped, never truncated.
-A failed batch retries in smaller batches.
+A failed batch is skipped, never retried.
 """
 
 from __future__ import annotations
@@ -19,10 +19,13 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
+
 from .github_rest import paginate_all
 
 _MAX_ISSUES_DEFAULT = 500
-_EMBED_MAX_CHARS = 4000  # texts longer than this skip the gray band
+_MAX_PAGES_DEFAULT = 10  # 10 pages x 100 = 1000 issues; cap before the in-memory cap
+_MAX_HITS_DEFAULT = 50  # never return more than this many similar hits
 
 _NUM_RE = re.compile(r"\b\d+\b")
 _HEX_RE = re.compile(r"\b[0-9a-fA-F]{8,}\b")
@@ -86,6 +89,8 @@ def find_similar_issues(
     candidate_comments: list[str] | None = None,
     *,
     max_issues: int = _MAX_ISSUES_DEFAULT,
+    max_pages: int = _MAX_PAGES_DEFAULT,
+    max_hits: int = _MAX_HITS_DEFAULT,
     enable_gray_band: bool = False,
     embedder=None,
 ) -> list[SimilarHit]:
@@ -100,15 +105,18 @@ def find_similar_issues(
 
     url = f"https://api.github.com/repos/{owner}/{repo}/issues"
     params = {"state": "open", "per_page": 100}
-    issues = paginate_all(token, url, item_key=None, params=params, max_pages=None)
+    issues = paginate_all(token, url, item_key=None, params=params, max_pages=max_pages)
 
-    # Cap the scan: newest 500 issues (GitHub returns newest first).
+    # Cap the scan: newest max_issues issues (GitHub returns newest first).
     issues = issues[:max_issues]
 
     cand_sig = signature_key({"title": candidate_title, "body": candidate_body})
     hits: list[SimilarHit] = []
 
     for issue in issues:
+        if len(hits) >= max_hits:
+            break
+
         # Skip pull requests.
         if "pull_request" in issue:
             continue
@@ -147,8 +155,6 @@ def find_similar_issues(
             try:
                 emb_cand = embedder.encode([candidate_text])[0]
                 emb_exist = embedder.encode([existing_title + " " + existing_body])[0]
-                import numpy as np
-
                 sim = float(np.dot(emb_cand, emb_exist) / (
                     np.linalg.norm(emb_cand) * np.linalg.norm(emb_exist) + 1e-9
                 ))
@@ -162,7 +168,7 @@ def find_similar_issues(
                             tier="gray",
                         )
                     )
-            except Exception:
+            except (ValueError, TypeError, AttributeError):
                 # Fail closed: skip gray band for this issue.
                 pass
 
