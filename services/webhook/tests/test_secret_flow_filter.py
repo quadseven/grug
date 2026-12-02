@@ -340,6 +340,16 @@ def test_a_sensitive_or_unmeasured_comment_is_kept(comment):
     assert dropped == 0 and len(kept) == 1
 
 
+@pytest.mark.parametrize("comment", [
+    "# 2026-11-14 the key",
+    "# 2026-11-14 key location: den",
+    "# 2026-11-14 the key stayed on the walkway",
+])
+def test_a_bare_word_key_without_an_assignment_does_not_keep_the_finding(comment):
+    kept, dropped = filter_leak_route_findings([_finding(1)], {_PATH: comment + "\nX = 1\n"})
+    assert (kept, dropped) == ((), 1)
+
+
 def test_a_sensitive_line_elsewhere_in_the_block_keeps_the_finding():
     address = _DOT.join(("192", "168", "0", "2"))
     text = f"# Measured 2026-11-14.\n# host {address}\nX = 1\n"
