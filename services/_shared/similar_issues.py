@@ -82,6 +82,72 @@ def signature_key(issue: dict) -> str:
     return hashlib.sha256(combined.encode()).hexdigest()[:16]
 
 
+def _score_issue(
+    issue: dict,
+    cand_sig: str,
+    candidate_text: str,
+    enable_gray_band: bool,
+    embedder,
+    cand_vecs,
+) -> SimilarHit | None:
+    """Score one open issue against the candidate. Return a SimilarHit or None."""
+    # Skip pull requests.
+    if "pull_request" in issue:
+        return None
+
+    existing_title = issue.get("title") or ""
+    existing_body = issue.get("body") or ""
+
+    # Tier 1: exact signature match.
+    if signature_key(issue) == cand_sig:
+        return SimilarHit(
+            number=int(issue["number"]),
+            title=existing_title,
+            url=issue.get("html_url", ""),
+            score=1.0,
+            tier="exact",
+        )
+
+    # Tier 2: lexical similarity on title + body.
+    lex = lexical_similarity(candidate_text, existing_title + " " + existing_body)
+    if lex >= _LEXICAL_MIN_SCORE:
+        return SimilarHit(
+            number=int(issue["number"]),
+            title=existing_title,
+            url=issue.get("html_url", ""),
+            score=lex,
+            tier="lexical",
+        )
+
+    # Tier 3: gray band (embedding tiebreak), only when enabled.
+    if enable_gray_band and embedder is not None and cand_vecs is not None:
+        try:
+            existing_text = existing_title + " " + existing_body
+            if len(existing_text) > _EMBED_MAX_CHARS:
+                return None
+            exist_vecs = embedder.encode([existing_text])
+            if not exist_vecs:
+                return None
+            emb_cand = cand_vecs[0]
+            emb_exist = exist_vecs[0]
+            sim = float(np.dot(emb_cand, emb_exist) / (
+                np.linalg.norm(emb_cand) * np.linalg.norm(emb_exist) + 1e-9
+            ))
+            if sim >= _SIMILARITY_MIN_SCORE:
+                return SimilarHit(
+                    number=int(issue["number"]),
+                    title=existing_title,
+                    url=issue.get("html_url", ""),
+                    score=sim,
+                    tier="gray",
+                )
+        except (ValueError, TypeError, AttributeError):
+            # Fail closed: skip gray band for this issue.
+            return None
+
+    return None
+
+
 def find_similar_issues(
     token: str,
     owner: str,
@@ -129,67 +195,12 @@ def find_similar_issues(
     for issue in issues:
         if len(hits) >= max_hits:
             break
-
-        # Skip pull requests.
-        if "pull_request" in issue:
-            continue
-        existing_title = issue.get("title") or ""
-        existing_body = issue.get("body") or ""
-
-        # Tier 1: exact signature match.
-        if signature_key(issue) == cand_sig:
-            hits.append(
-                SimilarHit(
-                    number=int(issue["number"]),
-                    title=existing_title,
-                    url=issue.get("html_url", ""),
-                    score=1.0,
-                    tier="exact",
-                )
-            )
-            continue
-
-        # Tier 2: lexical similarity on title + body.
-        lex = lexical_similarity(candidate_text, existing_title + " " + existing_body)
-        if lex >= _LEXICAL_MIN_SCORE:
-            hits.append(
-                SimilarHit(
-                    number=int(issue["number"]),
-                    title=existing_title,
-                    url=issue.get("html_url", ""),
-                    score=lex,
-                    tier="lexical",
-                )
-            )
-            continue
-
-        # Tier 3: gray band (embedding tiebreak), only when enabled.
-        if enable_gray_band and embedder is not None and cand_vecs is not None:
-            try:
-                existing_text = existing_title + " " + existing_body
-                if len(existing_text) > _EMBED_MAX_CHARS:
-                    continue
-                exist_vecs = embedder.encode([existing_text])
-                if not exist_vecs:
-                    continue
-                emb_cand = cand_vecs[0]
-                emb_exist = exist_vecs[0]
-                sim = float(np.dot(emb_cand, emb_exist) / (
-                    np.linalg.norm(emb_cand) * np.linalg.norm(emb_exist) + 1e-9
-                ))
-                if sim >= _SIMILARITY_MIN_SCORE:
-                    hits.append(
-                        SimilarHit(
-                            number=int(issue["number"]),
-                            title=existing_title,
-                            url=issue.get("html_url", ""),
-                            score=sim,
-                            tier="gray",
-                        )
-                    )
-            except (ValueError, TypeError, AttributeError):
-                # Fail closed: skip gray band for this issue.
-                pass
+        hit = _score_issue(
+            issue, cand_sig, candidate_text,
+            enable_gray_band, embedder, cand_vecs,
+        )
+        if hit is not None:
+            hits.append(hit)
 
     # Rank: exact first (all score 1.0), then lexical/gray by score desc.
     hits.sort(key=lambda h: (-h.score, h.number))
