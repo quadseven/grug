@@ -1288,6 +1288,17 @@ halves of the valve were down at once and nothing said so, because the only
 log token was `llm_backend_http_failed`, which also fires for ordinary 429s
 and is therefore not alertable.
 
+### How an operator hears about it
+
+Grug opens one issue per backend per UTC day on the repo named by
+`GRUG_OPERATOR_ALERT_REPO` (set in `k8s/`), titled
+`[grug] LLM backend unusable: <backend> (<day>)` and labelled
+`loom:factory` (grug#818). Later events that day refresh the same issue
+with the status and the last-seen time, at most once an hour per pod. The
+issue holds the backend name and status code only; the provider's error
+text stays in the log. A failed write logs `operator_alert_failed`. Unset
+the variable to turn the alert off.
+
 ### Triage
 
 ```bash

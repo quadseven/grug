@@ -55,6 +55,7 @@ import httpx
 
 from code_review_prompt import _RULE_NAME_RE, PromptVariant, build_system_prompt
 from openrouter_free_limiter import is_free_tier_model
+from operator_alert import alert_backend_unusable
 from llm_backend import Backend as Backend, BackendConfig as BackendConfig
 from llm_backend import _TIMEOUT_SECONDS
 from model_availability import (
@@ -1828,6 +1829,9 @@ def _log_backend_failure(
                 "failure_class": "config_or_billing",
             },
         )
+        # The log line alone reaches no operator (grug#818): open or refresh
+        # the day's alert issue. Off thread, never raises.
+        alert_backend_unusable(backend_value, status)
     elif failure_class == "rate_limited":
         log.warning(
             "llm_backend_rate_limited",
