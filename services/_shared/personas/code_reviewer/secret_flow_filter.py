@@ -86,7 +86,7 @@ _SENSITIVE_IN_COMMENT = re.compile(
     r"|\b(?:[0-9a-f]{2}-){5}[0-9a-f]{2}\b"                 # MAC, dashed
     r"|[\w.+-]+@[\w-]+\.\w+"                                # e-mail
     r"|\b[\w-]+(?:\.[\w-]+)*\.(?:ts\.net|local|lan|internal|home)\b"
-    r"|(?:password|passwd|secret|token|api[_-]?key|serial)\w*\s*(?:[:=]|is\b)"
+    r"|(?:password|passwd|pwd|secret|token|key|credential|serial)\w*\s*(?:[:=]|is\b)"
     r"|(?:gh[opsur]_|github_pat_|glpat-|sk-|xox[abeprs]-|AKIA|ASIA|AIza)[\w-]{8,}"
     r"|-----BEGIN"
     r"|\b(?=[A-Za-z0-9+=_-]*\d)(?=[A-Za-z0-9+=_-]*[A-Za-z])[A-Za-z0-9+=_-]{20,}\b",

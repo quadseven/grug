@@ -331,6 +331,8 @@ def test_a_dated_realm_measurement_comment_is_dropped(text, line):
     "# 2026-11-14 asked someone@example.com",
     "# device " + ":".join(("aa",) * 6) + " seen 2026-11-14",
     "# 2026-11-14 db_password=example",
+    "# 2026-11-14 api key = example",
+    "# 2026-11-14 key: example",
     "# an ordinary note with no measurement",
 ])
 def test_a_sensitive_or_unmeasured_comment_is_kept(comment):
