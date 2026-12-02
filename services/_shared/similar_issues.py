@@ -22,6 +22,11 @@ import numpy as np
 
 from .github_rest import paginate_all
 
+# Entry point: imported by wow-overseer's questtickets filer
+# (questtickets.py Client.file(), called from bridge.py _file_quest_tickets).
+# Integration into wow-overseer's questtickets.run() before client.file()
+# is the remaining cross-repo step, tracked in grug#1746.
+
 _MAX_ISSUES_DEFAULT = 500
 _MAX_PAGES_DEFAULT = 10  # 10 pages x 100 = 1000 issues; cap before the in-memory cap
 _MAX_HITS_DEFAULT = 50  # never return more than this many similar hits
