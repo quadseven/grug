@@ -59,6 +59,7 @@ export interface RepoConfig {
   pulse_enabled: boolean;
   smasher_enabled: boolean;
   walkthrough_enabled: boolean;
+  autofix_enabled: boolean;
   dep_watch_enabled: boolean;
   reopen_watch_enabled: boolean;
   guard_hygiene_watch_enabled: boolean;
@@ -172,6 +173,7 @@ export type RepoConfigPatch = Partial<Pick<RepoConfig,
   | "code_reviewer_enabled" | "code_reviewer_blocking"
   | "warder_enabled" | "warder_gate_blocking"
   | "smasher_enabled"
+  | "autofix_enabled"
   | "dep_watch_enabled" | "reopen_watch_enabled" | "guard_hygiene_watch_enabled"
   | "pulse_comment_nudge_enabled"
 >>;

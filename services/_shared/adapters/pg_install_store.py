@@ -210,6 +210,8 @@ _EXTRA_REPO_FLAGS = frozenset(
         # same store-driven targeting as dep_watch/pulse, not a blanket
         # every-repo scan. Default OFF.
         "check_run_reconcile_enabled",
+        # `/grug autofix` creates reviewed stacked PRs; opt in per repo.
+        "autofix_enabled",
     }
 )
 
