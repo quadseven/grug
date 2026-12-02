@@ -2368,6 +2368,44 @@ def claim_budget_alert(install_id: int, reset_epoch: int) -> bool:
     return row is not None
 
 
+def claim_operator_alert(key: str, ttl_seconds: int) -> bool:
+    """Win-once claim for one operator alert issue (grug#818). `key` names
+    the alert and its window (for example a backend and a UTC day), so a
+    later window claims afresh. Not per install: the alert is about Grug
+    itself, not about a customer."""
+    pg_base.maybe_purge_expired()
+    ttl = int(datetime.now(timezone.utc).timestamp()) + int(ttl_seconds)
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            """
+            INSERT INTO grug_kv (pk, sk, data, ttl)
+            VALUES (%(pk)s, %(sk)s, %(data)s, %(ttl)s)
+            ON CONFLICT (pk, sk) DO UPDATE
+                SET data = %(data)s, ttl = %(ttl)s
+                WHERE grug_kv.ttl IS NOT NULL
+                  AND grug_kv.ttl <= EXTRACT(EPOCH FROM now())
+            RETURNING pk
+            """,
+            {
+                "pk": "OPALERT",
+                "sk": f"OPALERT#{key}",
+                "data": Jsonb({"ttl": ttl}),
+                "ttl": ttl,
+            },
+        ).fetchone()
+    return row is not None
+
+
+def release_operator_alert(key: str) -> None:
+    """Drop an operator-alert claim whose issue write definitely failed, so
+    the next occurrence retries. Best-effort."""
+    with get_pool().connection() as conn:
+        conn.execute(
+            "DELETE FROM grug_kv WHERE pk = %s AND sk = %s",
+            ("OPALERT", f"OPALERT#{key}"),
+        )
+
+
 def get_enforcement_checks(install_id: int) -> dict[str, float]:
     """Repo id to the epoch second of its last good enforcement check."""
     item = _get_item(_inst_pk(install_id), "ENFORCEMENTCHECKS") or {}

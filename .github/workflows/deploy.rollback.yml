@@ -25,6 +25,9 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     environment: k8s-prod
+    permissions:
+      contents: read
+      id-token: write  # AWS OIDC: the join reads the tailnet key from the parameter store
     steps:
       # grug#735: this job previously did no checkout at all - it needs
       # none of its OWN logic (pure digest re-apply + kubectl), but a
@@ -37,12 +40,17 @@ jobs:
       - name: Join tailnet (ephemeral)
         uses: ./.github/actions/join-tailnet
         with:
+          # Parameter store first (renewed automatically); the environment
+          # secret is the fallback until deploys have run on that key.
+          aws-account-id: ${{ secrets.AWS_ACCOUNT_ID }}
+          aws-region: ${{ vars.GRUG_AWS_REGION }}
           authkey: ${{ secrets.TS_AUTHKEY }}
 
       - name: Write kubeconfig
         uses: ./.github/actions/write-kubeconfig
         with:
           kubeconfig-b64: ${{ secrets.KUBECONFIG_B64 }}
+          api-proxy: ${{ vars.K8S_API_PROXY }}
 
       - name: Re-apply last-good digests
         run: |

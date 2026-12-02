@@ -1,12 +1,7 @@
-"""Findings that only ask the author to verify, ensure or confirm (grug#1749).
+"""Detect findings that only ask the author to verify, ensure or confirm.
 
-"Ensure that X is set", "verify that Y is handled", "make sure this path is
-covered": such a finding names no failing input and no line that is wrong,
-so it carries no evidence of a defect. It costs the author a round and
-teaches people to skim the review. A low or medium one stays in the check
-summary and gets no inline comment; a high or critical one is never
-demoted by this rule.
-
+The detector remains available for tests, but its publication policy is
+disabled because the live feedback measure showed no reduction (grug#1749).
 Pure: message text in, bool out.
 """
 from __future__ import annotations
@@ -46,6 +41,9 @@ _SENTENCE_RE = re.compile(
     r"(?<=[.!?;])\s+|\n+|,?\s+(?:otherwise|or\s+else)\b", re.IGNORECASE,
 )
 _DEMOTABLE = frozenset({"low", "medium"})
+# The one-week feedback measure did not improve (grug#1749), so this rule is
+# disabled until a later measurement gives evidence to turn it back on.
+VERIFY_ONLY_DEMOTION_ENABLED = False
 
 
 # Grug's own bracketed notes on a finding ("[Downgraded to advisory: ...
@@ -71,5 +69,10 @@ def is_verify_only(message: str) -> bool:
 
 
 def is_summary_only(message: str, severity: str) -> bool:
-    """A low or medium verify-only finding: summary, no inline comment."""
+    """Whether a finding matches the verify-only rule's demotion criteria."""
     return severity in _DEMOTABLE and is_verify_only(message)
+
+
+def should_demote_inline(message: str, severity: str) -> bool:
+    """Apply the rule only when the measured production policy is enabled."""
+    return VERIFY_ONLY_DEMOTION_ENABLED and is_summary_only(message, severity)

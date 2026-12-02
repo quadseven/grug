@@ -12,6 +12,9 @@ Metrics:
 - NOISE: findings on clean fixtures or (case, class) cells labeled as
   false positives / all replay findings. 0.0 when nothing was
   emitted (vacuously noise-free, mirroring the SAST precision convention).
+- CLEAN CASES (grug#1568): scored cases with nothing to catch (clean
+  fixtures and clean controls), and how many of them drew >= 1 finding.
+  Their ratio is the replay's false-positive rate.
 - HONEST-ZERO RULE: an errored case is EXCLUDED from every denominator
   and listed in `errored_cases` - a non-run is not a miss, and an
   all-errored sweep must never record as a valid (zero) baseline.
@@ -120,6 +123,10 @@ class EvalReport:
     # key means the run was answered by several models, so its rates are
     # not any one model's score.
     served_models: dict[str, int] = field(default_factory=dict)
+    # grug#1568: scored clean cases (nothing to catch) and the ones that drew
+    # at least one finding - the false-positive rate's two counts.
+    clean_cases_scored: int = 0
+    clean_cases_flagged: int = 0
 
     @property
     def all_errored(self) -> bool:
@@ -202,6 +209,8 @@ def score(
     unknown_verdicts: Counter[str] = Counter()
     unresolvable: dict[str, str] = {}
     scored = 0
+    clean_scored = 0
+    clean_flagged = 0
 
     # An orphan replay (no matching case) would silently vanish from every
     # metric - surface it loudly, it means the join key drifted.
@@ -224,6 +233,9 @@ def score(
         served.update(replay.served_models)
         scored += 1
         emitted_classes = {c for c, n in replay.emitted.items() if n > 0}
+        if case.clean:
+            clean_scored += 1
+            clean_flagged += int(bool(emitted_classes))
         for ledger_cls, elder_set in case.expected_classes.items():
             expected_cells[ledger_cls] += 1
             if emitted_classes & elder_set:
@@ -267,6 +279,8 @@ def score(
         backend_attribution=dict(attribution),
         served_models=dict(served),
         unresolvable_cases=unresolvable,
+        clean_cases_scored=clean_scored,
+        clean_cases_flagged=clean_flagged,
     )
 
 
@@ -370,6 +384,10 @@ def to_baseline_dict(
                 "per_class_catch": dict(sorted(report.per_class_catch.items())),
                 "noise_rate": report.noise_rate,
                 "cases_scored": report.cases_scored,
+                # grug#1568: the false-positive rate's counts, which the
+                # replay change gate (change_gate.py) reports deltas of.
+                "clean_cases_scored": report.clean_cases_scored,
+                "clean_cases_flagged": report.clean_cases_flagged,
                 "errored_cases": sorted(report.errored_cases),
                 # Cases whose diff was hunk-bounded: their misses may be
                 # amputation, not Elder - the baseline must say so.

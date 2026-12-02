@@ -104,6 +104,8 @@ spec:
             - {name: AWS_CONFIG_FILE, value: /etc/grug-aws/config}
             - {name: GRUG_RA_ROLE_ARN, value: RA_ROLE_ARN_PLACEHOLDER}
             - {name: DD_SERVICE, value: grug-api}
+            # grug#818: open one alert issue per dead LLM backend per day here.
+            - {name: GRUG_OPERATOR_ALERT_REPO, value: quadseven/grug}
             - {name: DD_ENV, value: prod}
             - name: DD_VERSION
               value: TAG_PLACEHOLDER
@@ -111,6 +113,9 @@ spec:
               valueFrom: {fieldRef: {fieldPath: status.hostIP}}
             - {name: DD_LOGS_INJECTION, value: "true"}
             - {name: GRUG_ENV, value: prod}
+            # Public apex domain: OAuth return URL and SPA CORS origin. Rendered
+            # by deploy.k8s.yml from scripts/deploy_config.sh (GRUG_DOMAIN).
+            - {name: GRUG_DOMAIN, value: GRUG_DOMAIN_PLACEHOLDER}
             - {name: GITHUB_APP_ID_SSM, value: /grug/github-app-id}
             - {name: GITHUB_APP_PRIVATE_KEY_SSM, value: /grug/github-app-private-key}
             - {name: GITHUB_APP_WEBHOOK_SECRET_SSM, value: /grug/github-app-webhook-secret}
