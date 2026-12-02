@@ -26,6 +26,12 @@ like a credential. The model read a key named `private_key` as the key
 itself. A literal value, a credential-shaped segment and a line that is not
 one whole member are kept.
 
+On a Python comment (#1956) it drops the finding only when the flagged line
+is a full-line comment whose comment block reads as a measurement (an ISO
+date or a coordinate triple) and holds nothing shaped like an address, a
+private hostname, an e-mail, a device address, a credential or a long
+token: a dated test-realm reading or a game-world position is not a secret.
+
 Anything with a sink that takes an unwrapped argument is KEPT, as is a
 description built by interpolation, a secret written to any other field
 (including a non-secure parameter type), a file that does not parse and a
@@ -68,6 +74,47 @@ _CREDENTIAL_SHAPE = re.compile(
 # The inventory's own control keys. Their values name consumers or flags,
 # not parameter paths. Any other `_` key is treated as data.
 _METADATA_KEYS = frozenset({"_doc", "_restart", "_check_only", "_optional"})
+
+
+# What makes a comment a measurement: an ISO date, or an (x, y, z) position.
+_ISO_DATE = re.compile(r"\b20\d\d-\d\d-\d\d\b")
+_COORDINATE = re.compile(r"\(\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*\)")
+# Anything here keeps the finding, measurement or not.
+_SENSITIVE_IN_COMMENT = re.compile(
+    r"\b(?:\d{1,3}\.){3}\d{1,3}\b"                      # IPv4
+    r"|\b(?:[0-9a-f]{1,4}:){3,}[0-9a-f]{1,4}\b"           # IPv6 / MAC
+    r"|\b(?:[0-9a-f]{2}-){5}[0-9a-f]{2}\b"                 # MAC, dashed
+    r"|[\w.+-]+@[\w-]+\.\w+"                                # e-mail
+    r"|\b[\w-]+(?:\.[\w-]+)*\.(?:ts\.net|local|lan|internal|home)\b"
+    r"|password|passwd|passphrase|passcode|pwd|secret|token|credential"  # the word alone
+    r"|(?:key|serial)\w*\s*(?:[:=]|is\b)"
+    r"|(?:gh[opsur]_|github_pat_|glpat-|sk-|xox[abeprs]-|AKIA|ASIA|AIza)[\w-]{8,}"
+    r"|-----BEGIN"
+    r"|\b(?=[A-Za-z0-9+=_-]*\d)(?=[A-Za-z0-9+=_-]*[A-Za-z])[A-Za-z0-9+=_-]{20,}\b",
+    re.IGNORECASE,
+)
+
+
+def _comment_block(lines: list[str], index: int) -> str:
+    """The run of full-line comments around `lines[index]`."""
+    start = end = index
+    while start > 0 and lines[start - 1].lstrip().startswith("#"):
+        start -= 1
+    while end + 1 < len(lines) and lines[end + 1].lstrip().startswith("#"):
+        end += 1
+    return "\n".join(lines[start:end + 1])
+
+
+def _is_measurement_comment(text: str, line: int) -> bool:
+    """True when 1-based `line` of `text` is a comment whose block reads as a
+    measurement and holds nothing sensitive (#1956)."""
+    lines = text.split("\n")
+    if not 1 <= line <= len(lines) or not lines[line - 1].lstrip().startswith("#"):
+        return False
+    block = _comment_block(lines, line - 1)
+    if _SENSITIVE_IN_COMMENT.search(block):
+        return False
+    return bool(_ISO_DATE.search(block) or _COORDINATE.search(block))
 
 
 def _call_name(node: ast.Call) -> str:
@@ -262,7 +309,7 @@ def _json_line_is_reference_only(text: str, line: int) -> bool:
 
 def _no_leak_route_in(path: str, text: str, line: int) -> bool:
     if path.endswith(".py"):
-        return _no_leak_route(text, line)
+        return _is_measurement_comment(text, line) or _no_leak_route(text, line)
     if path.endswith(".json"):
         return _json_line_is_reference_only(text, line)
     return False
