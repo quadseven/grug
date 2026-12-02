@@ -116,8 +116,12 @@ def test_no_region_or_domain_literal_in_deploy_surfaces():
         assert domain not in text, f"{f.relative_to(_ROOT)} carries the domain literal"
 
 
+# grugthink.deploy.yml assumes no AWS role: ssm-secret-sync seeds its Secrets.
+_AWS_DEPLOY_WORKFLOWS = tuple(n for n in _DEPLOY_WORKFLOWS if n != "grugthink.deploy.yml")
+
+
 def test_every_deploy_workflow_resolves_config_before_aws_credentials():
-    for name in _DEPLOY_WORKFLOWS:
+    for name in _AWS_DEPLOY_WORKFLOWS:
         doc = yaml.safe_load((_WORKFLOWS / name).read_text(encoding="utf-8"))
         found = False
         for job in doc["jobs"].values():
