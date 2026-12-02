@@ -125,3 +125,27 @@ def test_only_an_unusable_failure_triggers_the_alert() -> None:
         lc._log_backend_failure(backend_value="poolside", status=429, error="e")
         lc._log_backend_failure(backend_value="poolside", status=503, error="e")
     alert.assert_called_once_with("poolside", 402)
+
+
+def test_the_issue_is_found_on_a_later_page(gh) -> None:
+    marker = oa._marker("openrouter", "2026-12-02")
+    full = [{"number": n, "body": "x"} for n in range(1, 101)]
+    pages = {1: full, 2: [{"number": 101, "body": marker}]}
+
+    def paged(url, **kw):
+        if url.endswith("/installation"):
+            return httpx.Response(200, json={"id": 7}, request=httpx.Request("GET", url))
+        return httpx.Response(
+            200, json=pages.get(kw["params"]["page"], []),
+            request=httpx.Request("GET", url),
+        )
+
+    with patch.object(oa.httpx, "get", side_effect=paged):
+        assert oa.raise_backend_unusable("openrouter", 402, now=DAY) == "refreshed"
+    assert gh.posts == []
+
+
+def test_old_days_are_pruned_from_the_throttle_map(gh) -> None:
+    oa._seen[("openrouter", "2026-11-30")] = 1.0
+    oa.raise_backend_unusable("openrouter", 402, now=DAY)
+    assert set(oa._seen) == {("openrouter", "2026-12-02")}

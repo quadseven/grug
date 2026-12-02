@@ -84,17 +84,26 @@ def _repo_installation(owner: str, repo: str) -> int:
     return int(resp.json()["id"])
 
 
+_MAX_PAGES = 10
+
+
 def _find_issue(token: str, owner: str, repo: str, marker: str) -> dict | None:
-    resp = httpx.get(
-        f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/issues",
-        params={"state": "open", "labels": ALERT_LABEL, "per_page": 100},
-        headers=_headers(token),
-        timeout=_TIMEOUT,
-    )
-    resp.raise_for_status()
-    for issue in resp.json() or []:
-        if not issue.get("pull_request") and marker in (issue.get("body") or ""):
-            return issue
+    """The open alert issue carrying `marker`, walking every page of the
+    label's open issues (bounded by `_MAX_PAGES`)."""
+    for page in range(1, _MAX_PAGES + 1):
+        resp = httpx.get(
+            f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/issues",
+            params={"state": "open", "labels": ALERT_LABEL, "per_page": 100, "page": page},
+            headers=_headers(token),
+            timeout=_TIMEOUT,
+        )
+        resp.raise_for_status()
+        issues = resp.json() or []
+        for issue in issues:
+            if not issue.get("pull_request") and marker in (issue.get("body") or ""):
+                return issue
+        if len(issues) < 100:
+            return None
     return None
 
 
@@ -110,9 +119,15 @@ def raise_backend_unusable(backend: str, status: int, *, now: datetime | None = 
     day = now.strftime("%Y-%m-%d")
     key = (backend, day)
     with _lock:
+        # Keep only today's keys: the map never outgrows one entry per backend.
+        for stale in [k for k in _seen if k[1] != day]:
+            del _seen[stale]
         last = _seen.get(key)
         if last is not None and time.monotonic() - last < _REFRESH_SECONDS:
             return "throttled"
+        # Marked before the write on purpose: it stops a second event from
+        # starting a parallel write while this one is in flight. A failed
+        # write clears it below, so the next event retries at once.
         _seen[key] = time.monotonic()
     claim_key = f"llm_backend_unusable:{backend}:{day}"
     claimed = False
