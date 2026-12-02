@@ -25,6 +25,9 @@ from .github_rest import paginate_all
 _MAX_ISSUES_DEFAULT = 500
 _MAX_PAGES_DEFAULT = 10  # 10 pages x 100 = 1000 issues; cap before the in-memory cap
 _MAX_HITS_DEFAULT = 50  # never return more than this many similar hits
+_EMBED_MAX_CHARS = 4000  # texts longer than this skip the gray band
+_LEXICAL_MIN_SCORE = 0.1  # floor for lexical tier hits
+_SIMILARITY_MIN_SCORE = 0.0  # floor for gray-band tier hits
 
 _NUM_RE = re.compile(r"\b\d+\b")
 _HEX_RE = re.compile(r"\b[0-9a-fA-F]{8,}\b")
@@ -112,6 +115,17 @@ def find_similar_issues(
     cand_sig = signature_key({"title": candidate_title, "body": candidate_body})
     hits: list[SimilarHit] = []
 
+    # Pre-compute the candidate embedding for the gray band so the encode call
+    # is not repeated inside the per-issue loop (query-in-loop). Skip if the
+    # candidate text is too long for the embedding model.
+    cand_vecs = None
+    if enable_gray_band and embedder is not None:
+        if len(candidate_text) <= _EMBED_MAX_CHARS:
+            try:
+                cand_vecs = embedder.encode([candidate_text])
+            except (ValueError, TypeError, AttributeError):
+                cand_vecs = None
+
     for issue in issues:
         if len(hits) >= max_hits:
             break
@@ -137,7 +151,7 @@ def find_similar_issues(
 
         # Tier 2: lexical similarity on title + body.
         lex = lexical_similarity(candidate_text, existing_title + " " + existing_body)
-        if lex >= 0.1:
+        if lex >= _LEXICAL_MIN_SCORE:
             hits.append(
                 SimilarHit(
                     number=int(issue["number"]),
@@ -150,18 +164,20 @@ def find_similar_issues(
             continue
 
         # Tier 3: gray band (embedding tiebreak), only when enabled.
-        if enable_gray_band and embedder is not None:
+        if enable_gray_band and embedder is not None and cand_vecs is not None:
             try:
-                cand_vecs = embedder.encode([candidate_text])
-                exist_vecs = embedder.encode([existing_title + " " + existing_body])
-                if not cand_vecs or not exist_vecs:
+                existing_text = existing_title + " " + existing_body
+                if len(existing_text) > _EMBED_MAX_CHARS:
+                    continue
+                exist_vecs = embedder.encode([existing_text])
+                if not exist_vecs:
                     continue
                 emb_cand = cand_vecs[0]
                 emb_exist = exist_vecs[0]
                 sim = float(np.dot(emb_cand, emb_exist) / (
                     np.linalg.norm(emb_cand) * np.linalg.norm(emb_exist) + 1e-9
                 ))
-                if sim > 0.0:
+                if sim >= _SIMILARITY_MIN_SCORE:
                     hits.append(
                         SimilarHit(
                             number=int(issue["number"]),
