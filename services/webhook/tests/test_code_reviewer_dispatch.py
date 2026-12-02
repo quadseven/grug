@@ -83,6 +83,53 @@ def _diff_response(diff: str = _DIFF):
     return r
 
 
+@pytest.mark.parametrize(("value", "kept"), [
+    ("/example/service/api_key", False),
+    ("dummy-literal-secret", True),
+])
+def test_dispatch_checks_secret_findings_after_context_file_limit(monkeypatch, value, kept):
+    inventory = "config/secrets.json"
+    member = f'  "demo/keys": {{"api_key": "{value}"}}'
+    sources = {f"src/file_{i:02}.py": f"value = {i}\n" for i in range(20)}
+    diff = "".join(
+        f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+        f"@@ -1 +1 @@\n-value = None\n+{source}"
+        for path, source in sources.items()
+    ) + (
+        f"diff --git a/{inventory} b/{inventory}\n--- a/{inventory}\n+++ b/{inventory}\n"
+        f'@@ -84,3 +84,3 @@\n {{\n-  "demo/keys": {{}}\n+{member}\n }}\n'
+    )
+
+    def get(url, **kwargs):
+        if kwargs.get("headers", {}).get("Accept") == "application/vnd.github.raw":
+            path = url.split("/contents/", 1)[1]
+            if path == inventory:
+                assert kwargs["params"]["ref"] == _payload()["pull_request"]["head"]["sha"]
+                return _diff_response("\n" * 83 + "{\n" + member + "\n}\n")
+            return _diff_response(sources.get(path, ""))
+        return _diff_response(diff)
+
+    def review(evidence, **kwargs):
+        assert set(evidence.file_contents) == set(sources)
+        return LlmReviewResponse(kind="reviewed", findings=(LlmFinding(
+            path=inventory, line=85, rule="secret-in-log-or-trace",
+            severity="critical", message="The inventory exposes a secret value.",
+        ),))
+
+    posted = MagicMock(return_value={})
+    monkeypatch.setattr(cr_dispatch, "review_diff", review)
+    monkeypatch.setattr(cr_dispatch, "grade_findings", lambda *a, **kw: ())
+    monkeypatch.setattr(cr_dispatch, "refute_with_outcome", lambda *a: RefuteOutcome((), frozenset()))
+    monkeypatch.setattr(cr_dispatch, "post_review", posted)
+    monkeypatch.setattr(cr_dispatch, "post_check_run", MagicMock(return_value={}))
+
+    with patch("httpx.get", side_effect=get):
+        cr_dispatch.dispatch_code_review(_payload(), blocking=False)
+
+    comments = posted.call_args.kwargs["result"].comments
+    assert [(c.path, c.line) for c in comments] == ([(inventory, 85)] if kept else [])
+
+
 def test_dispatch_advisory_mode_posts_neutral_check_and_approve_review(monkeypatch):
     """Default mode (`code_reviewer_blocking=False`): check-run
     conclusion=neutral. The review state is the verdict in either mode
