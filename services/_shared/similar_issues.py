@@ -7,9 +7,9 @@ Three-tier scoring (ticket grug#1746):
    Needs no service; reproducible in tests.
 3. Gray band: embedding-based tiebreak, behind a flag, off by default.
 
-Bounded scan: at most `max_issues` open issues, fetched in pages.
-Texts too long for the embedding model are skipped, never truncated.
-A failed batch is skipped, never retried.
+Bounded scan: at most `max_issues` open issues are scored (fetched in up to
+`max_pages` pages, then sliced). Texts longer than `_EMBED_MAX_CHARS` chars
+are skipped for the gray band. A failed batch is skipped, never retried.
 """
 
 from __future__ import annotations
