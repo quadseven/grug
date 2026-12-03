@@ -197,7 +197,7 @@ Layout:
 - `services/api/`: `grug-api`: GitHub sign-in and the dashboard's reads and writes.
 - `services/_shared/`: code both services import. Personas are in `personas/`; `tpm/` is Chief, `code_reviewer/` is Elder, `sentinel/` is Haunt.
 - `web/`: React and Vite dashboard on Cloudflare Pages.
-- `k8s/`: manifests. `infra/pulumi/`: the AWS side. `infra/cloudflare/`: Workers. `infra/scripts/`: `attest_*.py` static checks.
+- `k8s/`: manifests. `infra/pulumi/`: the AWS side. `infra/cloudflare/`: only the Pages bootstrap script. `infra/scripts/`: `attest_*.py` static checks.
 - `scripts/`: Chief preview, promotion, rollout and leak guard, with tests in `scripts/tests/`.
 - `grugthink/`: a separate Discord bot with its own image, tests and deploy.
 - `CONTEXT.md`: the glossary. `specs/DESIGN.md`: domain notes. `docs/adr/`: decisions. `docs/RUNBOOK.md`: operations. `docs/agents/issue-tracker.md`: how to file issues.

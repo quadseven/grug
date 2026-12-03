@@ -560,7 +560,7 @@ jobs:
           # public-edge check.
           # Public-edge endpoint validation (Qodo review on #525): the
           # required post-deploy endpoint check, done through the REAL
-          # ingress (DNS + CF worker + tunnel + TLS + the app) rather than
+          # ingress (DNS + CF Transform Rule + tunnel + TLS + the app) rather than
           # a BYON-incompatible in-cluster probe - a strictly stronger
           # signal than port-forwarding to a ClusterIP. HARD gate: a
           # sustained-unreachable public health endpoint rolls back. Short
@@ -568,8 +568,8 @@ jobs:
           # exhausts them.
           edge() {  # edge <url> - require an explicit 200 (Qodo review on
             # #526: -fsS treats a 3xx as success, and /livez can 307 on
-            # FastAPI trailing-slash with the CF worker's redirect:manual,
-            # so a redirect would silently pass the gate).
+            # FastAPI trailing-slash, so a redirect would silently pass
+            # the gate).
             for _ in 1 2 3 4 5; do
               code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 -m 12 "$1" 2>/dev/null) || true
               code=${code:0:3}; [ -n "$code" ] || code=000
@@ -587,7 +587,7 @@ jobs:
           # Signed PING through the FULL real path (Qodo requirement gap on
           # #526; the issue's #368 proof mechanics, automated): POST a
           # valid-HMAC ping to the PUBLIC webhook URL - it traverses DNS +
-          # the CF worker (which injects X-Grug-CF-Secret) + the tunnel +
+          # the CF Transform Rule (which sets X-Grug-CF-Secret) + the tunnel +
           # HMAC verify + the app, and a ping event dispatches NOTHING
           # (side-effect-free). A signed 200 proves the entire auth stack
           # end-to-end - a strictly better proof than the removed
