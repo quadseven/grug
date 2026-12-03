@@ -16,7 +16,13 @@ description: >-
   input, so a missing role or parameter never stops a deploy. The fallback
   is removed in a later change, once deploys have run on the
   parameter-store key. Callers that pass no `aws-account-id` (the benchmark
-  and image-build checks) use `authkey` only, as before.
+  checks) use `authkey` only, as before.
+
+  The image-build check passes its own `role-name` and
+  `parameter`: role grug-image-build-tailscale, trusted only from
+  pull_request runs of check.image-build.yml, reads a separate renewed key,
+  so a pull request never holds the deploy key. It passes no `authkey`, so a
+  failed read stops the join with a clear error instead of a fallback.
 
 inputs:
   authkey:
@@ -24,13 +30,25 @@ inputs:
       Tailscale tag:ci authkey (callers pass their own secrets.TS_AUTHKEY -
       a composite action has no secrets context of its own). For a caller
       that passes aws-account-id this is the fallback only.
-    required: true
+    required: false
+    default: ''
   aws-account-id:
     description: >-
       AWS account that holds the grug-deploy-tailscale role (callers pass
       secrets.AWS_ACCOUNT_ID). Empty skips the parameter-store read.
     required: false
     default: ''
+  role-name:
+    description: >-
+      IAM role assumed over OIDC to read the key. The default is the deploy
+      role, trusted only from the k8s-prod and k8s-preview environments.
+    required: false
+    default: grug-deploy-tailscale
+  parameter:
+    description: >-
+      Parameter-store name of the tag:ci key that role may read.
+    required: false
+    default: /infra/tailscale/ci_grug_deploy_authkey
   aws-region:
     description: >-
       Region of the parameter store (callers pass vars.GRUG_AWS_REGION).
@@ -63,7 +81,7 @@ runs:
       continue-on-error: true
       uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
       with:
-        role-to-assume: arn:aws:iam::${{ inputs.aws-account-id }}:role/grug-deploy-tailscale
+        role-to-assume: arn:aws:iam::${{ inputs.aws-account-id }}:role/${{ inputs.role-name }}
         aws-region: ${{ steps.region.outputs.region }}
         output-credentials: true
         output-env-credentials: false
@@ -80,10 +98,11 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
         AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
         AWS_REGION: ${{ steps.region.outputs.region }}
+        PARAMETER: ${{ inputs.parameter }}
       run: |
         set -euo pipefail
         key="$(aws ssm get-parameter --with-decryption \
-          --name /infra/tailscale/ci_grug_deploy_authkey \
+          --name "$PARAMETER" \
           --query Parameter.Value --output text)"
         echo "::add-mask::$key"
         # The whole value must be one auth key: anchored, letters, digits
@@ -102,9 +121,13 @@ runs:
       env:
         ASKED: ${{ inputs.aws-account-id != '' }}
         READ: ${{ steps.ssm.outcome == 'success' }}
+        HAS_FALLBACK: ${{ inputs.authkey != '' }}
       run: |
         if [ "$READ" = "true" ]; then
           echo "tailnet key source: parameter store"
+        elif [ "$ASKED" = "true" ] && [ "$HAS_FALLBACK" != "true" ]; then
+          echo "::error::tailnet key: the parameter-store read failed and this caller has no fallback; see the steps above"
+          exit 1
         elif [ "$ASKED" = "true" ]; then
           echo "::warning::tailnet key source: environment secret (the parameter-store read failed; see the steps above)"
         else
