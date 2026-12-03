@@ -42,7 +42,7 @@ jobs:
           repository: quadseven/infra-public
           # The fleet pins one linter SHA (infra-public#204): every repo that
           # runs this gate uses this rule set. Bump them together.
-          ref: 9fe6fb504d5dec4baa5accd5f0ac1fed852c1e69
+          ref: c66ee2836be7ac51ae8dbdc420a317a4d0a3f79e
           path: .hygiene/infra-public
           persist-credentials: false
 
