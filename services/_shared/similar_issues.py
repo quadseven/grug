@@ -15,12 +15,11 @@ are skipped for the gray band. A failed batch is skipped, never retried.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from dataclasses import dataclass
 
-import numpy as np
-
-from .github_rest import paginate_all
+from github_rest import paginate_all
 
 # Entry point: imported by wow-overseer's questtickets filer
 # (questtickets.py Client.file(), called from bridge.py _file_quest_tickets).
@@ -87,6 +86,25 @@ def signature_key(issue: dict) -> str:
     return hashlib.sha256(combined.encode()).hexdigest()[:16]
 
 
+def _cosine(a, b) -> float:
+    """Cosine similarity of two equal-length vectors, in plain Python.
+
+    grug's test and service environments do not install numpy, so the
+    gray band must not need it.
+    Unequal lengths are a bad embedding and raise ValueError, which the
+    caller treats as no match.
+    """
+    a = [float(x) for x in a]
+    b = [float(x) for x in b]
+    if len(a) != len(b):
+        raise ValueError("embedding lengths differ")
+    dot = math.fsum(x * y for x, y in zip(a, b))
+    norm = math.sqrt(math.fsum(x * x for x in a)) * math.sqrt(
+        math.fsum(y * y for y in b)
+    )
+    return dot / (norm + 1e-9)
+
+
 def _score_issue(
     issue: dict,
     cand_sig: str,
@@ -135,9 +153,7 @@ def _score_issue(
                 return None
             emb_cand = cand_vecs[0]
             emb_exist = exist_vecs[0]
-            sim = float(np.dot(emb_cand, emb_exist) / (
-                np.linalg.norm(emb_cand) * np.linalg.norm(emb_exist) + 1e-9
-            ))
+            sim = _cosine(emb_cand, emb_exist)
             if sim >= _SIMILARITY_MIN_SCORE:
                 return SimilarHit(
                     number=int(issue["number"]),
@@ -174,7 +190,9 @@ def find_similar_issues(
     Gray-band embedding matches are last, only when `enable_gray_band` is true.
     """
     candidate_comments = candidate_comments or []
-    candidate_text = candidate_title + " " + candidate_body + " " + " ".join(candidate_comments)
+    candidate_text = (
+        candidate_title + " " + candidate_body + " " + " ".join(candidate_comments)
+    )
 
     url = f"https://api.github.com/repos/{owner}/{repo}/issues"
     params = {"state": "open", "per_page": 100}
@@ -190,19 +208,26 @@ def find_similar_issues(
     # is not repeated inside the per-issue loop (query-in-loop). Skip if the
     # candidate text is too long for the embedding model.
     cand_vecs = None
-    if enable_gray_band and embedder is not None:
-        if len(candidate_text) <= _EMBED_MAX_CHARS:
-            try:
-                cand_vecs = embedder.encode([candidate_text])
-            except (ValueError, TypeError, AttributeError):
-                cand_vecs = None
+    if (
+        enable_gray_band
+        and embedder is not None
+        and len(candidate_text) <= _EMBED_MAX_CHARS
+    ):
+        try:
+            cand_vecs = embedder.encode([candidate_text])
+        except (ValueError, TypeError, AttributeError):
+            cand_vecs = None
 
     for issue in issues:
         if len(hits) >= max_hits:
             break
         hit = _score_issue(
-            issue, cand_sig, candidate_text,
-            enable_gray_band, embedder, cand_vecs,
+            issue,
+            cand_sig,
+            candidate_text,
+            enable_gray_band,
+            embedder,
+            cand_vecs,
         )
         if hit is not None:
             hits.append(hit)
@@ -213,9 +238,9 @@ def find_similar_issues(
 
 
 __all__ = [
-    "normalize_text",
-    "lexical_similarity",
-    "signature_key",
-    "find_similar_issues",
     "SimilarHit",
+    "find_similar_issues",
+    "lexical_similarity",
+    "normalize_text",
+    "signature_key",
 ]
