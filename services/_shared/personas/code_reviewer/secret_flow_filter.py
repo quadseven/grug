@@ -28,7 +28,7 @@ one whole member are kept.
 
 On a Python comment (#1956) it drops the finding only when the flagged line
 is a full-line comment whose comment block reads as a measurement (an ISO
-date or a coordinate triple) and holds nothing shaped like an address, a
+date, a coordinate triple, or a duration beside an issue reference) and holds nothing shaped like an address, a
 private hostname, an e-mail, a device address, a credential or a long
 token: a dated test-realm reading or a game-world position is not a secret.
 
@@ -76,9 +76,12 @@ _CREDENTIAL_SHAPE = re.compile(
 _METADATA_KEYS = frozenset({"_doc", "_restart", "_check_only", "_optional"})
 
 
-# What makes a comment a measurement: an ISO date, or an (x, y, z) position.
+# What makes a comment a measurement: an ISO date, an (x, y, z) position, or
+# a duration in a block that names the issue it was read for.
 _ISO_DATE = re.compile(r"\b20\d\d-\d\d-\d\d\b")
 _COORDINATE = re.compile(r"\(\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*\)")
+_ISSUE_REF = re.compile(r"(?<![\w&])#\d{2,}\b")
+_DURATION = re.compile(r"\b\d+(?:\.\d+)?\s+(?:#\s*)?(?:seconds?|minutes?|hours?|days?)\b")
 # Anything here keeps the finding, measurement or not.
 _SENSITIVE_IN_COMMENT = re.compile(
     r"\b(?:\d{1,3}\.){3}\d{1,3}\b"                      # IPv4
@@ -114,7 +117,9 @@ def _is_measurement_comment(text: str, line: int) -> bool:
     block = _comment_block(lines, line - 1)
     if _SENSITIVE_IN_COMMENT.search(block):
         return False
-    return bool(_ISO_DATE.search(block) or _COORDINATE.search(block))
+    if _ISO_DATE.search(block) or _COORDINATE.search(block):
+        return True
+    return bool(_ISSUE_REF.search(block) and _DURATION.search(block))
 
 
 def _call_name(node: ast.Call) -> str:
