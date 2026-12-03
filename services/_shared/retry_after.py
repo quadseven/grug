@@ -23,6 +23,12 @@ def parse_retry_after(raw: str | None, now: float | None = None) -> float | None
         if when.tzinfo is None:
             return None
         seconds = when.timestamp() - (time.time() if now is None else now)
-    if not math.isfinite(seconds) or seconds < 0:
+    if not math.isfinite(seconds) or seconds <= 0:
         return None
     return seconds
+
+
+def _scratch_probe(n: bool) -> int:
+    if n == True:
+        return 1
+    return 0
