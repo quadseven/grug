@@ -357,3 +357,29 @@ def test_a_sensitive_line_elsewhere_in_the_block_keeps_the_finding():
     text = f"# Measured 2026-11-14.\n# host {address}\nX = 1\n"
     kept, dropped = filter_leak_route_findings([_finding(1)], {_PATH: text})
     assert dropped == 0 and len(kept) == 1
+
+
+# A synthetic stand-in for the second #1956 comment: no date and no position,
+# only the issue it was read for and how long it lasted, wrapped across lines.
+_DURATION_COMMENT = (
+    "# #1234: the pier point read as an unknown holder for 18\n"
+    "# hours of a campaign, and the live check counted it apart.\n"
+    "X = 1\n"
+)
+
+
+@pytest.mark.parametrize("line", [1, 2])
+def test_a_duration_read_for_an_issue_is_a_measurement(line):
+    kept, dropped = filter_leak_route_findings([_finding(line)], {_PATH: _DURATION_COMMENT})
+    assert (kept, dropped) == ((), 1)
+
+
+@pytest.mark.parametrize("comment", [
+    "# the pier point read as an unknown holder for 18 hours",
+    "# #1234: the pier point read as an unknown holder",
+    "# #1234: down 18 hours, host " + _DOT.join(("10", "0", "0", "7")),
+    "# #1234: the token example lasted 18 hours",
+])
+def test_a_duration_alone_or_beside_a_sensitive_value_is_kept(comment):
+    kept, dropped = filter_leak_route_findings([_finding(1)], {_PATH: comment + "\nX = 1\n"})
+    assert dropped == 0 and len(kept) == 1
