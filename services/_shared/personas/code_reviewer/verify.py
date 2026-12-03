@@ -709,6 +709,80 @@ def _kills_as_redaction_artifact(finding: "Finding", source: str) -> bool:
     return True
 
 
+# Quoted-code-absent kill (#1957). Elder posted a critical secret-in-log
+# marking whose message quoted `subprocess.run` and `f'key={key}'` while the
+# anchored file held neither. A backticked span counts as quoted CODE only
+# when it has code shape: a call, a string or f-string, an assignment, braces
+# or brackets, or a dotted name. A bare word, a path or a file name is not
+# evidence either way, so a finding quoting only those is kept.
+_CODE_SPAN_RE = re.compile(r"`([^`\n]{4,200})`")
+_CODE_SHAPE_RE = re.compile(r"""[()=\[\]{}'"]|[A-Za-z_]\w*\.[A-Za-z_]\w*""")
+# Removal or absence language: the quote may be code the diff took out, code
+# the finding says is missing, or a suggested fix, all of which the head file
+# rightly lacks, so such a finding is inconclusive and kept.
+_REMOVAL_RE = re.compile(
+    r"\b(?:remov|delet|drop|no longer|used to|previous|former|was |missing|never|"
+    r"without|lacks?|should|instead|add )",
+    re.IGNORECASE,
+)
+# The kill is scoped to claims that some dangerous code IS at the anchor (the
+# #1957 class: a secret echoed, an injection, TLS turned off). Measured on 366
+# Elder comments across seven repos, an unscoped kill dropped real findings
+# that quote code in another file or a ruff message's own prose.
+_PRESENCE_CLAIM_RE = re.compile(
+    r"secret|credential|token|password|injection|tls|certificate|deseriali[sz]|"
+    r"\beval\b|\bexec\b|ssrf|traversal",
+    re.IGNORECASE,
+)
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_PATHISH_RE = re.compile(r"^[\w./-]+\.(?:py|pyi|js|ts|tsx|go|rs|ya?ml|json|toml|md|sh|txt|cfg|ini)(?::\d+)?$")
+
+
+def _quoted_code_spans(message: str) -> tuple[str, ...]:
+    """The code-shaped backticked spans of a finding's message."""
+    spans = []
+    for span in _CODE_SPAN_RE.findall(message):
+        span = span.strip()
+        # Elder reads the redacted diff, so a placeholder span is not in the
+        # raw head by construction: no evidence either way.
+        if "/" in span or "[REDACTED" in span or _PATHISH_RE.match(span):
+            continue
+        if _CODE_SHAPE_RE.search(span):
+            spans.append(span)
+    return tuple(spans)
+
+
+def _kills_as_quoted_code_absent(finding: "Finding", source: str) -> bool:
+    """A claim about code the anchored file does not contain (#1957).
+
+    Kills only when the message quotes at least one code-shaped span and EVERY
+    such span names an identifier the anchored head file never uses. One span
+    whose identifiers all appear keeps the finding, so a paraphrase beside a
+    real quote never drops a real finding. Scoped to presence-claim security
+    rules (_PRESENCE_CLAIM_RE), where the claim is that the quoted code is at
+    the anchor. Prose files are out of
+    scope (their quotes describe code elsewhere), and so is a message about
+    removed code, whose quote the head file rightly lacks.
+    """
+    if _is_prose_file(finding.file) or _REMOVAL_RE.search(finding.message):
+        return False
+    if not _PRESENCE_CLAIM_RE.search(finding.rule_name):
+        return False
+    spans = _quoted_code_spans(finding.message)
+    if not spans:
+        return False
+    # Elder abbreviates and paraphrases (`zip()` for `zip(a, b)`,
+    # `peerTXT(...)` for the full call), so a span counts as present when
+    # every identifier in it appears as a word of the file; only a span naming
+    # something the file never mentions is evidence of a fabricated quote.
+    words = set(_IDENT_RE.findall(source))
+    for span in spans:
+        idents = _IDENT_RE.findall(span)
+        if not idents or all(name in words for name in idents):
+            return False
+    return True
+
+
 def _is_prose_file(path: str) -> bool:
     return path.lower().endswith(_PROSE_SUFFIXES)
 
@@ -950,6 +1024,12 @@ def _verify_one(finding: "Finding", contents: dict[str, str]) -> str | None:
     # be checked for a real signature/raise/return change.
     if _kills_as_collection_lockstep(finding, source):
         return "collection_lockstep"
+
+    # Quoted-code-absent kill (#1957): every code span the message quotes is
+    # missing from the anchored file, so the claim is about code that is not
+    # there. Last, so a more specific kill reason wins when both apply.
+    if _kills_as_quoted_code_absent(finding, source):
+        return "quoted_code_absent"
 
     return None
 
