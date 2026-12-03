@@ -125,9 +125,36 @@ def checked_suggestion(
             and _still_parses(lines, anchored_line, candidate)
         ):
             return None
-    elif _reads_as_prose(candidate, finding.file):
+    elif _reads_as_prose(candidate, finding.file) or _not_a_rewrite_of(
+        original, candidate, finding.file
+    ):
         return None
     return candidate
+
+
+# Live 2026-11-28 to 12-03 (#709), after #1880: on non-Python files 55 of
+# 116 posted blocks replaced a line with something that was not a rewrite of
+# it. A blank line became a statement, `#!/bin/bash` became
+# `curl --max-time 600 ...`, a YAML mount became `t=`, and a namespace label
+# became "remove the comment lines entirely". One click commits any of them.
+_PLACEHOLDER = re.compile(r"\.\.\.|\u2026")
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+
+
+def _not_a_rewrite_of(original: str, candidate: str, path: str) -> bool:
+    """True when a candidate for a file the gate cannot parse cannot be a
+    one-line rewrite of `original`: the anchored line is blank (the block
+    would insert, not replace), the candidate elides code with `...` outside
+    a string (code files only; an ellipsis is prose in a document), or the
+    line has identifiers and the candidate shares none of them."""
+    if not original.strip():
+        return True
+    if not path.lower().endswith(_DOC_SUFFIXES) and _PLACEHOLDER.search(
+        _STRING_LITERAL.sub('""', candidate)
+    ):
+        return True
+    before = set(_IDENTIFIER.findall(original))
+    return bool(before) and not before & set(_IDENTIFIER.findall(candidate))
 
 
 def _reads_as_prose(candidate: str, path: str) -> bool:
