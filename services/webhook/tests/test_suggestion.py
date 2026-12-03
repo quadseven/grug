@@ -345,7 +345,7 @@ def test_prose_shapes_on_a_non_python_file_offer_no_block(prose):
 @pytest.mark.parametrize("code", [
     "if (!ok) resolved.unresolved = true;",
     # Stopwords inside a string literal or a trailing comment are not prose.
-    'Log("set the flag when it fails and then call it");',
+    'GearReadOneEquipSpell(spell.effects, resolved); Log("set the flag when it fails and then call it");',
     "if (!GearReadOneEquipSpell(spell.effects, resolved)) return; // the and when",
 ])
 def test_real_code_line_on_a_non_python_file_is_still_offered(code):
@@ -362,3 +362,48 @@ def test_prose_fix_on_a_markdown_file_is_still_offered():
     signed = _finding(suggestion=fix + " So speaks Grug.", file="docs/SETUP.md",
                       line=3, rule="typo")
     assert checked_suggestion(signed, 3, text) is None
+
+
+# #709, live after #1880: blocks on non-Python lines that were not rewrites of
+# the anchored line. Each one would commit garbage in one click.
+_YAML_FILE = (
+    "volumeMounts:\n"
+    "  - {name: fleet-agents, mountPath: /opt/rex-fleet/agents, readOnly: true}\n"
+    "\n"
+    "  privileged: true\n"
+)
+
+
+def _yaml_finding(suggestion: str, line: int) -> Finding:
+    return _finding(suggestion=suggestion, file="deploy/deployments.yaml", line=line, rule="x")
+
+
+@pytest.mark.parametrize("candidate, line", [
+    ("t=", 2),                                   # infra#8320: a mount became t=
+    ("remove the comment lines entirely", 4),    # infra#8172: an instruction
+    ("path: /run", 4),                           # infra#7722: an unrelated key
+    ("if addr not in current: pending.pop(addr, None)", 3),  # blank line
+])
+def test_a_non_python_block_that_is_not_a_rewrite_of_its_line_is_refused(candidate, line):
+    assert checked_suggestion(_yaml_finding(candidate, line), line, _YAML_FILE) is None
+
+
+def test_a_placeholder_ellipsis_in_a_code_file_is_refused():
+    text = "#!/bin/bash\ncurl --max-time 60 https://example.test/x\n"
+    finding = _finding(suggestion="curl --max-time 600 ...", file="bin/fetch", line=2, rule="x")
+    assert checked_suggestion(finding, 2, text) is None
+    quoted = _finding(suggestion='curl --max-time 600 "https://example.test/..."', file="bin/fetch",
+                      line=2, rule="x")
+    assert checked_suggestion(quoted, 2, text) == 'curl --max-time 600 "https://example.test/..."'
+
+
+def test_a_real_rewrite_on_a_non_python_line_is_still_offered():
+    fixed = "  - {name: fleet-agents, mountPath: /opt/rex-fleet/agents, readOnly: false}"
+    assert checked_suggestion(_yaml_finding(fixed, 2), 2, _YAML_FILE) == fixed
+
+
+def test_an_ellipsis_in_a_document_is_not_a_placeholder():
+    text = "# Notes\n\nWait for the build to finish.\n"
+    fix = "Wait for the build to finish... then deploy."
+    finding = _finding(suggestion=fix, file="docs/NOTES.md", line=3, rule="typo")
+    assert checked_suggestion(finding, 3, text) == fix
