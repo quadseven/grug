@@ -4,7 +4,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import httpx
-from dispatcher import dispatch
+import pytest
+from dispatcher import _ensure_command_labels_for_pr, dispatch
 
 
 def _payload(label: str = "grug:improve") -> dict:
@@ -148,6 +149,34 @@ def test_each_readded_label_delivery_queues_again_then_removes_label(monkeypatch
 def test_labeled_event_with_other_label_is_ignored():
     result = dispatch("pull_request", _payload("bug"), delivery_id="delivery-other")
     assert result["status"] == "no_op"
+
+
+def test_invalid_repo_coordinates_are_not_used_for_a_command_or_api_call(monkeypatch):
+    payload = _payload()
+    payload["repository"]["owner"]["login"] = "sample-owner/../../other"
+    is_allowlisted = MagicMock(return_value=True)
+    delete = MagicMock()
+    command = MagicMock()
+    monkeypatch.setattr("dispatcher.is_install_allowlisted", is_allowlisted)
+    monkeypatch.setattr("httpx.delete", delete)
+    monkeypatch.setattr("interactive.run_command", command)
+
+    result = dispatch("pull_request", payload, delivery_id="delivery-invalid-repo")
+
+    assert result == {"status": "skip", "reason": "invalid repository coordinates"}
+    is_allowlisted.assert_not_called()
+    delete.assert_not_called()
+    command.assert_not_called()
+
+
+def test_label_setup_does_not_hide_programming_errors(monkeypatch):
+    def fail_with_bug(*_args, **_kwargs):
+        raise TypeError("bad programmer argument")
+
+    monkeypatch.setattr("github_app_auth.with_install_token_retry", fail_with_bug)
+
+    with pytest.raises(TypeError, match="bad programmer argument"):
+        _ensure_command_labels_for_pr(999, "sample-owner", "sample-repo")
 
 
 def test_trigger_labels_are_created_for_a_repo_on_first_use(monkeypatch):

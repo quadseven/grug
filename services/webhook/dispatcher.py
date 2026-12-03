@@ -25,6 +25,7 @@ import hashlib
 import importlib
 import logging
 import os
+import re
 from typing import Any
 
 from adapters.install_store import (
@@ -38,6 +39,15 @@ from adapters.install_store import (
 from personas import registry as persona_registry
 
 log = logging.getLogger("grug.webhook.dispatcher")
+_GITHUB_PATH_COMPONENT_RE = re.compile(r"[A-Za-z0-9_.-]+\Z")
+
+
+def _safe_github_path_component(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value not in {".", ".."}
+        and _GITHUB_PATH_COMPONENT_RE.fullmatch(value) is not None
+    )
 
 
 def dispatch(
@@ -330,12 +340,14 @@ def _enforce_on_repos(install_id: int, repositories: list[dict]) -> None:
             )
         try:
             from grug_command_labels import ensure_command_labels  # type: ignore
+            import httpx  # type: ignore
+            from botocore.exceptions import BotoCoreError, ClientError  # type: ignore
 
             with_install_token_retry(
                 install_id,
                 lambda token, o=owner, r=repo_name: ensure_command_labels(token, o, r),
             )
-        except Exception as e:  # noqa: BLE001 - label setup must not block install
+        except (httpx.HTTPError, BotoCoreError, ClientError, RuntimeError) as e:
             log.warning(
                 "grug_command_labels_ensure_failed",
                 extra={"install_id": install_id, "repo": full_name,
@@ -553,15 +565,20 @@ def _handle_pull_request(
 
 def _ensure_command_labels_for_pr(installation_id: int, owner: str, repo_name: str) -> None:
     """Make the command labels available in existing installs as PRs arrive."""
+    import httpx  # type: ignore
+    from botocore.exceptions import BotoCoreError, ClientError  # type: ignore
     from github_app_auth import with_install_token_retry  # type: ignore
     from grug_command_labels import ensure_command_labels  # type: ignore
 
+    if not _safe_github_path_component(owner) or not _safe_github_path_component(repo_name):
+        log.warning("grug_command_labels_invalid_repo_coordinate")
+        return
     try:
         with_install_token_retry(
             installation_id,
             lambda token: ensure_command_labels(token, owner, repo_name),
         )
-    except Exception as e:  # noqa: BLE001 - missing trigger labels must not block reviews
+    except (httpx.HTTPError, BotoCoreError, ClientError, RuntimeError) as e:
         log.warning(
             "grug_command_labels_ensure_failed",
             extra={"installation_id": installation_id, "repo": f"{owner}/{repo_name}",
@@ -579,8 +596,11 @@ def _remove_command_label(
     installation_id: int, owner: str, repo_name: str, pr_number: int, label_name: str,
 ) -> bool:
     """Remove one trigger label so a later add can enqueue another command."""
+    if not _safe_github_path_component(owner) or not _safe_github_path_component(repo_name):
+        return False
     import httpx  # type: ignore
     from urllib.parse import quote as _q
+    from botocore.exceptions import BotoCoreError, ClientError  # type: ignore
 
     from github_app_auth import with_install_token_retry  # type: ignore
 
@@ -598,7 +618,7 @@ def _remove_command_label(
 
     try:
         return bool(with_install_token_retry(installation_id, _delete))
-    except Exception as e:  # noqa: BLE001 - label removal failure is visible and bounded
+    except (httpx.HTTPError, BotoCoreError, ClientError, RuntimeError) as e:
         log.warning(
             "grug_command_label_remove_failed",
             extra={"installation_id": installation_id, "repo": f"{owner}/{repo_name}",
@@ -628,6 +648,8 @@ def _handle_grug_command_label(
     pr_number = pr.get("number")
     if not all([installation_id, owner, repo_name, pr_number]):
         return {"status": "skip", "reason": "incomplete pull_request label payload"}
+    if not _safe_github_path_component(owner) or not _safe_github_path_component(repo_name):
+        return {"status": "skip", "reason": "invalid repository coordinates"}
     if not is_install_allowlisted(int(installation_id)):
         return {"status": "no_op", "reason": "installer not allowlisted"}
 
