@@ -3171,6 +3171,27 @@ def test_a_held_command_runs_once_the_review_ends(monkeypatch):
     }]
 
 
+def test_a_command_run_cut_short_does_not_coalesce_its_own_redelivery(monkeypatch):
+    """grug#1983: a restart killed the review, SQS redelivered the command,
+    and the record its own run had written dropped it with a +1."""
+    dispatch, _, recorded = _command_fixture(monkeypatch, running=False)
+    monkeypatch.setattr(
+        "adapters.install_store.get_elder_command_run",
+        lambda **_k: recorded[-1] if recorded else None,
+    )
+    dispatch.side_effect = RuntimeError("consumer shut down mid-review")
+    with pytest.raises(RuntimeError):
+        rerun._run_one(_command_job(), message_id="m-9")
+    assert recorded == []
+
+    dispatch.side_effect = None
+    status = rerun._run_one(_command_job(), message_id="m-9", receive_count=2)
+
+    assert status == "dispatched"
+    assert dispatch.call_count == 2
+    assert [r["started_at"] for r in recorded] == [1_100.0]
+
+
 def test_a_held_command_is_answered_not_dropped_when_the_hold_cap_passes(monkeypatch):
     """grug#1447: past the hold cap the command is not run, and Grug says
     so on the PR with the next step - never a silent end."""
