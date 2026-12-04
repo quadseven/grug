@@ -300,3 +300,86 @@ def test_funnel_drops_the_inventory_path_and_keeps_the_inventory_literal():
     evaluation = CodeReviewEvaluation(findings=(fp, leak), conclusion="failure")
     result = filter_findings(evaluation, {_INVENTORY_PATH: _INVENTORY}, {})
     assert result.evaluation.findings == (leak,)
+
+
+# Addresses are assembled so the repo's leak scanner sees no literal one.
+_DOT = "."
+
+_MEASURED_COMMENT = '''# Measured on the dev realm 2026-11-14: 412 log lines in 37 seconds,
+# the party standing at (-7600.5, -800.1, 180.9) on the walkway.
+WALK_SECONDS = 37
+'''
+
+_TEST_COMMENT = '''def test_walk():
+    # Seen 2026-11-14, the head at (-7600.5, -800.1, 180.9).
+    assert True
+'''
+
+
+@pytest.mark.parametrize(("text", "line"), [(_MEASURED_COMMENT, 1), (_MEASURED_COMMENT, 2), (_TEST_COMMENT, 2)])
+def test_a_dated_realm_measurement_comment_is_dropped(text, line):
+    kept, dropped = filter_leak_route_findings([_finding(line)], {_PATH: text})
+    assert (kept, dropped) == ((), 1)
+
+
+@pytest.mark.parametrize("comment", [
+    "# Measured 2026-11-14 against " + _DOT.join(("10", "0", "0", "7")) + " on the walkway",
+    "# 2026-11-14: reached nas.home at (1.0, 2.0, 3.0)",
+    "# 2026-11-14 token=abc123",
+    "# 2026-11-14 key ghp_abcdefgh12345678 used",
+    "# 2026-11-14 value Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MA",
+    "# 2026-11-14 asked someone@example.com",
+    "# device " + ":".join(("aa",) * 6) + " seen 2026-11-14",
+    "# 2026-11-14 db_password=example",
+    "# 2026-11-14 api key = example",
+    "# 2026-11-14 key: example",
+    "# 2026-11-14 dev password example",
+    "# 2026-11-14 the token example",
+    "# an ordinary note with no measurement",
+])
+def test_a_sensitive_or_unmeasured_comment_is_kept(comment):
+    kept, dropped = filter_leak_route_findings([_finding(1)], {_PATH: comment + "\nX = 1\n"})
+    assert dropped == 0 and len(kept) == 1
+
+
+@pytest.mark.parametrize("comment", [
+    "# 2026-11-14 the key",
+    "# 2026-11-14 key location: den",
+    "# 2026-11-14 the key stayed on the walkway",
+])
+def test_a_bare_word_key_without_an_assignment_does_not_keep_the_finding(comment):
+    kept, dropped = filter_leak_route_findings([_finding(1)], {_PATH: comment + "\nX = 1\n"})
+    assert (kept, dropped) == ((), 1)
+
+
+def test_a_sensitive_line_elsewhere_in_the_block_keeps_the_finding():
+    address = _DOT.join(("192", "168", "0", "2"))
+    text = f"# Measured 2026-11-14.\n# host {address}\nX = 1\n"
+    kept, dropped = filter_leak_route_findings([_finding(1)], {_PATH: text})
+    assert dropped == 0 and len(kept) == 1
+
+
+# A synthetic stand-in for the second #1956 comment: no date and no position,
+# only the issue it was read for and how long it lasted, wrapped across lines.
+_DURATION_COMMENT = (
+    "# #1234: the pier point read as an unknown holder for 18\n"
+    "# hours of a campaign, and the live check counted it apart.\n"
+    "X = 1\n"
+)
+
+
+@pytest.mark.parametrize("line", [1, 2])
+def test_a_duration_read_for_an_issue_is_a_measurement(line):
+    kept, dropped = filter_leak_route_findings([_finding(line)], {_PATH: _DURATION_COMMENT})
+    assert (kept, dropped) == ((), 1)
+
+
+@pytest.mark.parametrize("comment", [
+    "# the pier point read as an unknown holder for 18 hours",
+    "# #1234: the pier point read as an unknown holder",
+    "# #1234: down 18 hours, host " + _DOT.join(("10", "0", "0", "7")),
+    "# #1234: the token example lasted 18 hours",
+])
+def test_a_duration_alone_or_beside_a_sensitive_value_is_kept(comment):
+    kept, dropped = filter_leak_route_findings([_finding(1)], {_PATH: comment + "\nX = 1\n"})
+    assert dropped == 0 and len(kept) == 1

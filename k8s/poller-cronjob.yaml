@@ -64,6 +64,8 @@ spec:
                 # not merely that SOME credential worked (peer review 3x).
                 - {name: GRUG_RA_ROLE_ARN, value: RA_ROLE_ARN_PLACEHOLDER}
                 - {name: DD_SERVICE, value: grug-poller}
+                # grug#818: open one alert issue per dead LLM backend per day here.
+                - {name: GRUG_OPERATOR_ALERT_REPO, value: quadseven/grug}
                 - {name: DD_ENV, value: prod}
                 - name: DD_VERSION
                   value: TAG_PLACEHOLDER

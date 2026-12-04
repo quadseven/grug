@@ -3356,11 +3356,34 @@ def _review_docs_and_intent(
     return repo_docs_context
 
 
+def _finding_file_contents(
+    findings: tuple[Finding, ...], file_contents: dict[str, str], *,
+    installation_id: int, owner: str, repo_name: str, head_sha: str,
+) -> dict[str, str]:
+    """Read missing finding files at the reviewed head for post-filters."""
+    missing = tuple(dict.fromkeys(f.file for f in findings if f.file not in file_contents))
+    if not missing or not head_sha:
+        return file_contents
+    try:
+        extra = with_install_token_retry(
+            installation_id,
+            lambda token: fetch_file_contents(
+                token, owner, repo_name, missing, head_sha, limit_to_context=False,
+            ),
+        )
+    except (httpx.HTTPStatusError, httpx.RequestError) as e:
+        log.info(
+            "code_review_finding_file_contents_unavailable",
+            extra={"repo": f"{owner}/{repo_name}", "kind": type(e).__name__},
+        )
+        return file_contents
+    return {**file_contents, **extra}
+
+
 def _review_and_adjudicate_tier1(
     run: _ReviewRun, diff: _PreparedDiff, inputs: _ReviewEvidence, voice: VoiceSelection,
 ) -> tuple[LlmReviewResponse, FunnelResult]:
     evidence = inputs.evidence
-    file_contents = inputs.file_contents
     llm_response: LlmReviewResponse = review_diff(
         evidence,
         installation_id=run.installation_id,
@@ -3388,6 +3411,10 @@ def _review_and_adjudicate_tier1(
     )
     _log_omit_markings(
         evaluation, pr=run.pr_name, head_sha=run.head_sha,
+    )
+    file_contents = _finding_file_contents(
+        evaluation.findings, inputs.file_contents, installation_id=run.installation_id,
+        owner=run.owner, repo_name=run.repo_name, head_sha=run.head_sha,
     )
     # NOTE (#466, ADR-0012): the deterministic security suite (SAST + SCA +
     # secret + IaC scans -> exploitability judge) that used to merge into
@@ -4989,12 +5016,16 @@ def _grade_deep_response(
     _log_omit_markings(
         deep_eval, pr=f"{owner}/{repo_name}#{pull_number}", head_sha=head_sha,
     )
+    file_contents = _finding_file_contents(
+        deep_eval.findings, evidence.file_contents, installation_id=installation_id,
+        owner=owner, repo_name=repo_name, head_sha=head_sha,
+    )
     # The deep, quarantined and second-lineage passes publish through the
     # same funnel as tier-1 (#1586), so every filter runs on them too.
     def _verify_deep(current: CodeReviewEvaluation) -> CodeReviewEvaluation:
         verified, killed = verify_findings(
             current.findings,
-            evidence.file_contents,
+            file_contents,
             checks=_fetch_check_evidence(
                 current.findings, installation_id=installation_id, owner=owner,
                 repo_name=repo_name, pull_number=pull_number, head_sha=head_sha,
@@ -5012,12 +5043,12 @@ def _grade_deep_response(
             arm=arm,
         )
         return _apply_bound_name_downgrade(
-            current, evidence.file_contents, installation_id=installation_id,
+            current, file_contents, installation_id=installation_id,
             owner=owner, repo_name=repo_name, pull_number=pull_number, arm=arm,
         )
 
     funnel = publish_funnel(
-        deep_eval, evidence.file_contents, pr_context,
+        deep_eval, file_contents, pr_context,
         grade=lambda current: grade_findings(current, evidence, installation_id),
         verify=_verify_deep,
         falsify=lambda findings, plain, verdicts: _apply_refute_gate(

@@ -1155,3 +1155,107 @@ def test_placeholder_over_a_literal_or_unmatched_line_survives(line):
     kept, killed = verify_findings((f,), {_TEST_PATH: "".join(source)})
     assert kept == (f,)
     assert killed == ()
+
+
+# --- quoted_code_absent (#1957): Elder posted a critical secret-in-log marking
+# saying `subprocess.run` echoes `f'key={key}'`, on a file with no
+# subprocess.run call, no such f-string and no key at all. -----------------
+
+_ABSENT_PATH = "services/webhook/report.py"
+_ABSENT_SOURCE = (
+    "import json\n"
+    "\n"
+    "\n"
+    "def render(rows):\n"
+    "    body = json.dumps(rows, sort_keys=True)\n"
+    "    return body.encode()\n"
+)
+
+
+def _absent_finding(**kw) -> Finding:
+    base = {
+        "file": _ABSENT_PATH, "line": 5, "severity": "critical",
+        "rule_name": "secret-in-log-or-trace",
+        "message": (
+            "`subprocess.run` echoes `f'key={key}'` into its captured output, "
+            "so the key lands in the job log"
+        ),
+    }
+    base.update(kw)
+    return _finding(**base)
+
+
+def test_a_claim_quoting_only_code_the_file_lacks_is_killed():
+    f = _absent_finding()
+    kept, killed = verify_findings((f,), {_ABSENT_PATH: _ABSENT_SOURCE})
+    assert kept == ()
+    assert [k.reason for k in killed] == ["quoted_code_absent"]
+
+
+def test_one_exact_quote_present_keeps_the_finding():
+    # A paraphrase next to one real quote is a real finding.
+    f = _absent_finding(message="`json.dumps(rows, sort_keys=True)` echoes `f'key={key}'` into the log")
+    kept, killed = verify_findings((f,), {_ABSENT_PATH: _ABSENT_SOURCE})
+    assert kept == (f,)
+    assert killed == ()
+
+
+def test_an_abbreviated_quote_of_real_code_keeps_the_finding():
+    # Elder shortens calls: `json.dumps(...)` and `body.encode()` name code
+    # that is there, with its arguments left out.
+    for message in ("`json.dumps(...)` sorts keys the caller did not ask for",
+                    "`body.encode()` uses the default codec"):
+        f = _absent_finding(message=message)
+        kept, _killed = verify_findings((f,), {_ABSENT_PATH: _ABSENT_SOURCE})
+        assert kept == (f,), message
+
+
+def test_bare_words_and_paths_are_no_evidence_either_way():
+    for message in ("`render` hides a `KeyError` from callers",
+                    "see `services/webhook/other.py` and `helpers.py`"):
+        f = _absent_finding(message=message)
+        kept, killed = verify_findings((f,), {_ABSENT_PATH: _ABSENT_SOURCE})
+        assert kept == (f,), message
+        assert killed == ()
+
+
+def test_a_message_with_no_backticks_is_kept():
+    f = _absent_finding(message="the key is echoed into the log by a subprocess call")
+    kept, _killed = verify_findings((f,), {_ABSENT_PATH: _ABSENT_SOURCE})
+    assert kept == (f,)
+
+
+def test_a_prose_file_is_out_of_scope():
+    f = _absent_finding(file="docs/RUNBOOK.md", rule_name="claim-drift")
+    kept, _killed = verify_findings((f,), {"docs/RUNBOOK.md": "# Runbook\n\nNothing here.\n"})
+    assert kept == (f,)
+
+
+def test_a_redaction_placeholder_span_is_no_evidence():
+    f = _absent_finding(message="`[REDACTED:env-secret].get(key)` leaks into the log")
+    kept, _killed = verify_findings((f,), {_ABSENT_PATH: _ABSENT_SOURCE})
+    assert kept == (f,)
+
+
+def test_a_rule_outside_the_presence_claims_is_out_of_scope():
+    # A missing-pagination or cross-file claim legitimately quotes code the
+    # anchored file lacks.
+    f = _absent_finding(rule_name="missing-pagination",
+                        message="the loop reads one page and ignores `rel=\"next\"`")
+    kept, _killed = verify_findings((f,), {_ABSENT_PATH: _ABSENT_SOURCE})
+    assert kept == (f,)
+
+
+def test_a_claim_about_removed_code_is_kept():
+    # The head file rightly lacks what the diff took out.
+    f = _absent_finding(rule_name="weakened-test",
+                        message="this diff removes the `if not token: raise ValueError()` guard")
+    kept, _killed = verify_findings((f,), {_ABSENT_PATH: _ABSENT_SOURCE})
+    assert kept == (f,)
+
+
+def test_no_fetched_source_keeps_the_finding():
+    f = _absent_finding()
+    kept, killed = verify_findings((f,), {})
+    assert kept == (f,)
+    assert killed == ()

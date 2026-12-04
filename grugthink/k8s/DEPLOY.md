@@ -2,10 +2,11 @@
 
 > **Automated:** `.github/workflows/grugthink.deploy.yml` runs on every push to
 > `main` under `grugthink/**` (and via manual dispatch): it builds the arm64
-> image, pushes it, seeds the namespace + `grugthink-secrets` +
-> `grugthink-llm-fallback` (the chat fallback keys, below) + the registry pull
-> secret, and applies the manifests. The steps below are the manual equivalent
-> / reference. The tailnet host `<tailnet-host>` is served by the Caddy
+> image, pushes it, checks the namespace exists, creates `grugthink-secrets`
+> once, and applies the manifests. The private `infra` repo's ssm-secret-sync
+> keeps `grugthink-llm-fallback` (the chat fallback keys, below) and the
+> registry pull secret in sync from SSM. The steps below are the manual
+> equivalent / reference. The tailnet host `<tailnet-host>` is served by the Caddy
 > front in the private `infra` repo (reverse-proxy to
 > `grugthink.grugthink.svc:8080`), never committed here.
 
@@ -38,6 +39,13 @@ credential + tailnet, same as grug's image build; in CI it belongs on the same
 `check.image-build` path.)
 
 ## 2. Seed the Secrets from SSM
+
+The deploy workflow runs none of this block. It only checks that the
+namespace exists and creates `grugthink-secrets` once. On the hosted
+cluster the namespace is provisioned with cluster admin rights, and
+ssm-secret-sync owns `grugthink-llm-fallback` and `registry-pull`. The
+commands below are the one-time manual reference for a cluster without
+that sync, run as a cluster admin.
 
 ```bash
 kubectl create namespace grugthink --dry-run=client -o yaml | kubectl apply -f -
