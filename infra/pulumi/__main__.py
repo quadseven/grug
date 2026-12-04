@@ -29,11 +29,10 @@ from components import (
     oidc_role,
     ssm_secrets,
 )
-# NOTE: CF Worker (grug-webhook-host-rewrite) is managed OUT OF BAND
-# via infra/cloudflare/deploy.sh because pulumi-cloudflare's
-# WorkerScript resource fails idempotency and main_module handling
-# (mirrors the same out-of-band host-rewrite Worker decision the operator
-# made for other services).
+# NOTE: the CF edge (proxied CNAMEs to the shared cloudflared tunnel and the
+# request-header Transform Rule that sets X-Grug-CF-Secret and
+# X-Grug-Client-IP) is declared in the infra Cloudflare stack, not here.
+# The host-rewrite Workers are retired.
 
 config = pulumi.Config()
 env = config.require("env")
@@ -53,10 +52,8 @@ secrets = ssm_secrets.reference_existing(
 )
 
 # Cloudflare: this stack manages NOTHING in CF anymore. Both grug.lol
-# DNS records are hand-owned pending the infra zone migration
-# (infra#239) - the stack token kept Workers perms (deploy.sh) but
-# lost zone DNS. The Worker scripts themselves deploy via
-# infra/cloudflare/deploy.sh (CF API), not Pulumi.
+# DNS records are owned by the infra Cloudflare stack (this stack's
+# token lost zone DNS), and so is the edge Transform Rule.
 
 # OpenRouter API key — shared cross-project SecureString at the canonical
 # `/infra/llm/<provider>_api_key` path (not a grug-specific copy), so the
@@ -408,13 +405,13 @@ _rerun_jobs_queue = aws.sqs.Queue(
 
 # Cloudflare DNS — webhook.grug.lol is NO LONGER managed by this stack.
 # The stack's CF token verifies active but 10000s on every grug.lol
-# DNS-records call (kept Workers perms, lost zone DNS), which wedged the
+# DNS-records call (lost zone DNS), which wedged the
 # retirement up twice (a failed update replays forever). The record
 # lives on in the zone - content
 # hand-PATCHed to the tunnel origin with the infra-zone token - and was
 # `pulumi state delete`d from this stack 2026-06-12. The infra stack
-# adopts BOTH grug.lol records (webhook + api) at the zone migration
-# (infra#239). The api record was likewise hand-PATCHed to its tunnel
+# adopts BOTH grug.lol records (webhook + api) at the zone migration.
+# The api record was likewise hand-PATCHed to its tunnel
 # origin + state-deleted at the api cutover (#1172).
 
 # Datadog: this stack manages NOTHING in Datadog anymore (#1223, epic #1129).
@@ -434,6 +431,6 @@ pulumi.export("kms_cmk_arn", grug_tokens_cmk.arn)
 pulumi.export("kms_cmk_alias", grug_tokens_cmk.alias.name)
 
 # CF→AWS auth boundary (issue #231 / parent #173). Sibling slice #232
-# (infra/cloudflare/deploy.sh) reads this SSM param name and PUTs the
-# value as the GRUG_CF_SECRET binding on both host-rewrite Workers.
+# (the infra Cloudflare stack) reads this SSM param name and sets
+# the value in the edge Transform Rule for X-Grug-CF-Secret.
 pulumi.export("cf_shared_secret_ssm_name", cf_secret.ssm_parameter.name)

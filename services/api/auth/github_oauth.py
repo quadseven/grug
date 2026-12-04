@@ -17,11 +17,10 @@ per minute through the Postgres rate-limit store. Settings:
 Past the cap the route answers 429 with Retry-After set to the seconds
 left in the minute window. The callback check runs before the CSRF state
 check, so junk codes count too. The client IP is X-Grug-Client-IP, which
-the grug-api-host-rewrite Worker sets from the edge's CF-Connecting-IP
-and overwrites on every request; CfAuthMiddleware rejects any request
-that did not pass through that Worker. CF-Connecting-IP itself is not
-read: on the Worker's cross-zone subrequest it holds the Worker's own
-address. Without the header (local runs) the socket peer is used. IPv6
+the Cloudflare Transform Rule sets to the edge client IP (ip.src) and
+overwrites on every request; CfAuthMiddleware rejects any request
+that did not pass through Cloudflare. CF-Connecting-IP itself is not
+read. Without the header (local runs) the socket peer is used. IPv6
 addresses share one bucket per /64. A store fault fails open with a
 warning rather than locking every user out.
 
@@ -355,7 +354,7 @@ _CLIENT_IP_HEADER = "x-grug-client-ip"
 
 
 def _client_ip(request: Request) -> str:
-    """Rate-limit key for the caller: the Worker-set client IP header when
+    """Rate-limit key for the caller: the edge-set client IP header when
     it parses as an address, else the socket peer. See the module docstring."""
     forwarded = _ip_bucket(request.headers.get(_CLIENT_IP_HEADER, ""))
     if forwarded is not None:

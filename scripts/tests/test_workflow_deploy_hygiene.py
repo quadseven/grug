@@ -239,7 +239,6 @@ def test_coverage_check_rejects_the_pre_1626_filter():
         "services/api/installations.py",
         "services/_shared/personas/review_publish.py",
         "web/src/routes/Dashboard.tsx",
-        "infra/cloudflare/deploy.sh",
     ):
         assert path in missed, path
 

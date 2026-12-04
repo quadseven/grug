@@ -12,7 +12,7 @@
 # Slice 10 (#31) — disaster-recovery proof:
 #   make tear-down          — destroy dev stack (DESTRUCTIVE; ~5min)
 #   make rebuild            — destroy + pulumi up (AWS infra) + deploy.k8s.yml
-#                             (build+apply pods) + workers + reseed + smoke
+#                             (build+apply pods) + reseed + smoke
 #   make smoke              — quick prod-shape smoke test (read-only)
 
 .PHONY: test webhook-test api-test pg-test pulumi-preview pulumi-up \
@@ -107,7 +107,7 @@ tear-down:
 #      in-cluster Secrets, and `kubectl apply -k k8s/`.
 #      NOTE: deploy.k8s.yml only runs on `main` (or workflow_dispatch from
 #      main) — run `make rebuild` from main for the app redeploy to fire.
-#   4. CF Workers re-deploy + admin USER# + INST# re-seed (Slice 5 #26
+#   4. admin USER# + INST# re-seed (Slice 5 #26
 #      allowlist gate requires at least one allowlisted user before any
 #      PR check).
 #   5. smoke test all three public URLs.
@@ -121,8 +121,7 @@ rebuild: tear-down
 	@RUN_ID=$$(gh run list --workflow=deploy.k8s.yml --branch=$$(git branch --show-current) --limit=1 --json databaseId --jq '.[0].databaseId'); \
 	  echo ">>   following run $$RUN_ID"; \
 	  gh run watch $$RUN_ID --exit-status
-	@echo ">> step 4/5: CF Workers re-deploy + admin re-seed"
-	bash infra/cloudflare/deploy.sh
+	@echo ">> step 4/5: admin re-seed"
 	@test -n "$(GRUG_ADMIN_USER_ID)" || { echo "FATAL: set GRUG_ADMIN_USER_ID (and GRUG_ADMIN_LOGIN/GRUG_ADMIN_INSTALL_ID) to YOUR own GitHub identity before seeding admin"; exit 1; }
 	uv run --python 3.13 --with 'psycopg[binary]' python infra/scripts/seed-admin.py \
 	  --github-user-id $(GRUG_ADMIN_USER_ID) \

@@ -1,7 +1,7 @@
 """CF→AWS auth-boundary middleware.
 
-CF Workers inject `X-Grug-CF-Secret` from a Worker secret binding on
-every upstream request. This middleware validates the header against
+A CF request-header Transform Rule sets `X-Grug-CF-Secret` (operation
+`set`, value from SSM) on every request at the edge. This middleware validates the header against
 the same value sourced from SSM `/grug/cf-shared-secret`. Direct hits
 that bypass CF (e.g. straight to the in-cluster Service) arrive without the header
 and get 401.
@@ -9,9 +9,8 @@ and get 401.
 Fail-CLOSED by default (audit #4): if the env var is unset OR the SSM
 lookup fails (ParameterNotFound, empty value), the middleware logs the
 misconfiguration and returns 503 rather than silently disabling the
-origin-auth boundary. During the very first Pulumi->Worker->service
-rollout the Worker's `GRUG_CF_SECRET` binding may not exist yet (no
-header injected), which a fail-closed boundary would 503; set
+origin-auth boundary. During a secret rotation or the very first rollout the edge rule's
+value may not match yet (no valid header), which a fail-closed boundary would 503; set
 `GRUG_CF_AUTH_FAIL_OPEN=1` for that bring-up window ONLY, then remove it
 once the secret is live so prod runs fail-closed.
 
@@ -95,8 +94,8 @@ def _fail_open_enabled() -> bool:
     Default is fail-CLOSED (audit #4): a misconfigured / empty / unreachable
     CF secret denies (503) rather than silently disabling the origin-auth
     boundary. Set `GRUG_CF_AUTH_FAIL_OPEN=1` ONLY during the first
-    Pulumi->Worker->service rollout, when the Worker secret binding may not
-    exist yet; remove it once the secret is live.
+    Pulumi->edge rule->service rollout, when the edge rule's secret may not
+    match yet; remove it once the secret is live.
     """
     return os.getenv("GRUG_CF_AUTH_FAIL_OPEN", "").strip().lower() in (
         "1", "true", "yes",
