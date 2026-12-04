@@ -669,9 +669,30 @@ store failure retries the idempotent learning update on the next poll.
 
 ### Escape ledger sweep
 
-Run from the checkout with a timestamped snapshot of merged pull requests and
-their recorded review evidence. The command reads local files and writes new
-ledger rows to stdout. Keep the snapshot and preview with the source evidence.
+Capture the last 90 days of merged correction candidates before the offline
+sweep. The capture fetches merged fix, revert, hotfix and regression PRs plus
+explicitly linked originating PRs, including origins older than 90 days. It
+reports candidates with no explicit origin link and origins whose review scope
+has not been supplied. Do not turn unknown review coverage into empty arrays:
+that would classify an unverified PR as `not-reviewed`.
+
+```bash
+cd services/webhook
+PYTHONPATH=../_shared python3 -m escape_capture --repo quadseven/grug \
+  --output snapshot.json
+```
+
+The capture does not infer which files Elder read from the PR's file list.
+After reviewing the actual review evidence, provide a JSON object keyed by
+originating PR number. Each value has `reviews` and `findings` arrays as
+described below; use two empty arrays only when no review is confirmed. Re-run
+the capture with `--review-evidence evidence.json` to include those records.
+Some reverts are planned rollbacks rather than escaped defects. Record those
+as a JSON object mapping correcting PR numbers to concrete reasons and pass
+`--excluded-corrections exclusions.json`; they remain visible in the snapshot
+but the sweep does not create escape rows for them.
+Keep the snapshot and preview with the source evidence. The sweep reads local
+files and writes new ledger rows to stdout.
 
 ```bash
 cd services/webhook
@@ -693,6 +714,25 @@ and `reviewer`. Use two empty arrays only when the evidence confirms no
 review took place. Omit the entry when evidence is incomplete. The sweep
 reports those correcting PRs on stderr. Review the rows before adding them
 to the ledger. Repeat with the updated ledger to skip recorded corrections.
+
+For a retrospective cohort report, run this from `services/webhook`:
+
+```bash
+PYTHONPATH=../_shared python3 -m escape_weekly snapshot.json \
+  ../../logs/review-ledger.jsonl escape-rows.jsonl
+```
+It groups origin PRs by their UTC merge week and reports accepted escaped PRs
+per 100 merged PRs, separately for agent and human authors. A PR with multiple
+fixes counts once. Unknown authors appear separately. This is a preliminary
+observed rate until the unlinked correction candidates and missing review
+evidence in the capture report have been adjudicated. Recent cohorts have less
+time to exhibit a fix, so compare only cohorts with equal follow-up windows.
+
+When a correction changes several files, adjudicate the actual defect path
+before classifying review coverage. An optional `defect_paths` snapshot object
+maps the correcting PR number to a nonempty array of changed paths that carried
+the defect. The sweep rejects paths the origin and correction did not both
+change. Review of another shared file does not count as seeing the defect.
 
 ### Elder replay eval, run locally (grug#916)
 

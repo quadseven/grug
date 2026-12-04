@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from escape_classifier import EscapeClass, ReviewRecord, classify_review_outcome
@@ -87,6 +87,7 @@ def sweep_escape_rows(
     existing_rows: Iterable[dict],
     *,
     now: datetime,
+    defect_paths: Mapping[int, Sequence[str]] | None = None,
 ) -> tuple[list[dict], list[int]]:
     """Return new rows and correcting PR numbers awaiting review evidence."""
     done = recorded_correcting_prs(row for row in existing_rows if row.get("repo") == repo)
@@ -97,6 +98,21 @@ def sweep_escape_rows(
         if pull is None:
             continue
         trace = trace_escape(pull, repo, sources)
+        if defect_paths and correction.number in defect_paths:
+            paths = set(defect_paths[correction.number])
+            if not paths or not paths <= set(trace.shared_files):
+                raise ValueError(
+                    f"defect paths for correction {correction.number} must be "
+                    "nonempty shared paths"
+                )
+            trace = replace(
+                trace,
+                shared_files=tuple(sorted(paths)),
+                touching_findings=tuple(
+                    finding for finding in trace.touching_findings
+                    if finding.path in paths
+                ),
+            )
         earlier = merged_at.get(trace.escaped_pr)
         if earlier is None or earlier >= correction.merged_at:
             continue
