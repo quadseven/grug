@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import pytest
 
+from personas.code_reviewer.diff_parser import DiffHunk
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.verify import CheckEvidence, verify_findings
 
@@ -1259,3 +1260,114 @@ def test_no_fetched_source_keeps_the_finding():
     kept, killed = verify_findings((f,), {})
     assert kept == (f,)
     assert killed == ()
+
+
+# --- asserted text the diff adds (#1975) -------------------------------------
+
+_BRIEF_TEST = '''import unittest
+
+
+class FamilyDirectors(unittest.TestCase):
+    FAMILIES = ("grug", "jug")
+
+    def test_every_director_owns_the_fix(self):
+        shipped = read("kustomization.yaml")
+        for family in self.FAMILIES:
+            brief = read(f"agents/family-{family}.md")
+            self.assertIn(f"- fleet/agents/family-{family}.md", shipped)
+            self.assertIn("Fix it yourself.", brief)
+            self.assertIn(f"SWEEP family-{family} ", brief)
+            self.assertIn(f"family='{family.capitalize()}'", brief)
+'''
+
+_BRIEF_ADDED = (
+    "- fleet/agents/family-grug.md",
+    "Fix it yourself.",
+    "1. Plan: select from intent WHERE family='Grug'.",
+    "SWEEP family-grug <UTC time>: members N, stuck N.",
+)
+
+_BRIEF_TEST_PATH = "fleet/tests/test_fleet.py"
+
+# The two live messages, both anchored above the assertion they quote.
+_SWEEP_CLAIM = (
+    "Line 9 asserts a SWEEP line of the form 'SWEEP family-grug ' with "
+    "trailing space. Nothing in the diff produces or supports this expected "
+    "value."
+)
+_FAMILY_CLAIM = (
+    "Grug see the test speak in Grug's own name but the brief never claims "
+    "it. Line 8 asserts 'family=Grug' capitalized. Nothing in the diff "
+    "produces it."
+)
+
+
+def _added_hunk(path: str, *lines: str) -> DiffHunk:
+    body = f"@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"+{x}\n" for x in lines)
+    return DiffHunk(
+        file_path=path, new_start=1,
+        new_lines=frozenset(range(1, len(lines) + 1)), body=body,
+    )
+
+
+def _brief_claim(line: int = 9, message: str = _SWEEP_CLAIM, **kw) -> Finding:
+    base = dict(
+        file=_BRIEF_TEST_PATH, line=line, severity="medium",
+        rule_name="unsupported-claim", message=message,
+    )
+    base.update(kw)
+    return _finding(**base)
+
+
+def _verify_brief(finding, source=_BRIEF_TEST, path="fleet/agents/family-grug.md",
+                  lines=_BRIEF_ADDED):
+    hunks = (_added_hunk(path, *lines),) if lines else ()
+    return verify_findings((finding,), {finding.file: source}, hunks=hunks)
+
+
+@pytest.mark.parametrize("line,message", [(9, _SWEEP_CLAIM), (8, _FAMILY_CLAIM)])
+def test_asserted_text_the_diff_adds_kills_the_unsupported_claim(line, message):
+    kept, killed = _verify_brief(_brief_claim(line, message))
+    assert kept == ()
+    assert [k.reason for k in killed] == ["asserted_text_added"]
+
+
+def test_a_plain_containment_assert_is_read_too():
+    source = 'def test_brief():\n    assert "Fix it yourself." in brief()\n'
+    _, killed = _verify_brief(_brief_claim(2), source=source)
+    assert [k.reason for k in killed] == ["asserted_text_added"]
+
+
+@pytest.mark.parametrize("lines", [_BRIEF_ADDED[:-1], ()])
+def test_an_expected_string_the_diff_never_adds_keeps_the_claim(lines):
+    kept, killed = _verify_brief(_brief_claim(), lines=lines)
+    assert len(kept) == 1 and killed == ()
+
+
+def test_text_added_only_to_a_test_file_is_no_support():
+    kept, _ = _verify_brief(_brief_claim(), path="fleet/tests/test_other.py")
+    assert len(kept) == 1
+
+
+@pytest.mark.parametrize("extra", [
+    "self.assertEqual(brief.count('x'), 2)",
+    "self.assertNotIn('retired director', brief)",
+    "self.assertIn(EXPECTED, brief)",
+    'self.assertIn(f"SWEEP {family!r} trailing", brief)',
+    "self.assertIn('ok', brief)",
+    "assert count == 2",
+])
+def test_any_other_assertion_in_the_test_keeps_the_claim(extra):
+    kept, _ = _verify_brief(_brief_claim(), source=f"{_BRIEF_TEST}            {extra}\n")
+    assert len(kept) == 1
+
+
+@pytest.mark.parametrize("finding", [
+    _brief_claim(message="The docstring promises a retry this test never runs."),
+    _brief_claim(rule_name="insufficient-assertion"),
+    _brief_claim(file="fleet/director.py"),
+    _brief_claim(line=5),  # outside any test function
+])
+def test_other_markings_are_left_alone(finding):
+    kept, _ = _verify_brief(finding)
+    assert len(kept) == 1
