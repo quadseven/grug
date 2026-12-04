@@ -736,16 +736,17 @@ change. Review of another shared file does not count as seeing the defect.
 
 #### Escaped-origin replay set
 
-`elder_eval/escape_replay.jsonl` holds the traced originating PRs, each pinned
-to its reviewed head, and `elder_eval/escape_controls.jsonl` holds one clean
+`elder_eval/escape_replay.ndjson` holds the traced originating PRs, each pinned
+to its reviewed head, and `elder_eval/escape_controls.ndjson` holds one clean
 control per origin: merged within ten days of it, passed by Elder with no
 marking, and with no later captured correction on its source files. That is
-evidence of no known escape, not proof. Scoring matches the finding class, not
+evidence of no known escape, not proof. Both files are `.ndjson` so Elder
+reads them in review; it skips `.jsonl` as bulk data. Scoring matches the finding class, not
 the exact defect. Run it with the thermal pacing described below:
 
 ```bash
-python -m elder_eval --jsonl elder_eval/escape_replay.jsonl \
-  --clean-controls-jsonl elder_eval/escape_controls.jsonl --backend cave
+python -m elder_eval --jsonl elder_eval/escape_replay.ndjson \
+  --clean-controls-jsonl elder_eval/escape_controls.ndjson --backend cave
 ```
 
 ### Elder replay eval, run locally (grug#916)

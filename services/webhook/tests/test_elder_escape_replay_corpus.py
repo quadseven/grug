@@ -9,8 +9,8 @@ _EVAL = Path(__file__).resolve().parents[1] / "elder_eval"
 
 
 def _cases():
-    rows = parse_jsonl((_EVAL / "escape_replay.jsonl").read_text())
-    controls = parse_control_refs((_EVAL / "escape_controls.jsonl").read_text())
+    rows = parse_jsonl((_EVAL / "escape_replay.ndjson").read_text())
+    controls = parse_control_refs((_EVAL / "escape_controls.ndjson").read_text())
     return rows, controls, build_cases(rows, clean_controls=controls)
 
 
