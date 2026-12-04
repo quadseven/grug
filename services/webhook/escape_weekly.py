@@ -50,12 +50,14 @@ def report(snapshot: dict, ledger_rows: list[dict]) -> list[dict]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", type=Path)
-    parser.add_argument("ledger", type=Path)
+    parser.add_argument("ledger", type=Path, nargs="+", help="existing and new ledger JSONL files")
     args = parser.parse_args(argv)
     try:
         snapshot = json.loads(args.snapshot.read_text(encoding="utf-8"))
         ledger_rows = [
-            json.loads(line) for line in args.ledger.read_text(encoding="utf-8").splitlines()
+            json.loads(line)
+            for path in args.ledger
+            for line in path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
         rows = report(snapshot, ledger_rows)

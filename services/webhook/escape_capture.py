@@ -103,24 +103,8 @@ def _pull(repo: str, row: dict, api: Api) -> dict:
     }
 
 
-def capture(
-    repo: str, as_of: datetime, api: Api = _gh,
-    *, review_evidence: dict[str, dict] | None = None,
-    excluded_corrections: dict[str, str] | None = None,
-    defect_paths: dict[str, list[str]] | None = None,
-) -> tuple[dict, dict]:
-    """Return a sweep snapshot and counts of evidence not yet supplied."""
-    if not _REPO.fullmatch(repo):
-        raise ValueError("repo must be OWNER/NAME")
-    as_of = as_of.astimezone(UTC)
-    merged = _merged_window(repo, as_of, api)
-    candidates = [
-        row for row in merged
-        if _CORRECTION.search(row.get("title") or "")
-        or "regression from" in (row.get("body") or "").lower()
-        or "reverts #" in (row.get("body") or "").lower()
-    ]
-    pulls = {row["number"]: _pull(repo, row, api) for row in candidates}
+def _origin_links(repo: str, pulls: dict[int, dict], api: Api) -> tuple[set[int], dict[str, int]]:
+    """Resolve explicit PR and commit references from correction candidates."""
     origins: set[int] = set()
     commit_pulls: dict[str, int] = {}
     for row in pulls.values():
@@ -132,22 +116,27 @@ def capture(
         for _, target in _candidates(ref, repo):
             if isinstance(target, int):
                 origins.add(target)
-            else:
-                matches = api(f"repos/{repo}/commits/{target}/pulls?per_page=100")
-                if not isinstance(matches, list):
-                    raise TypeError("GitHub did not return commit PR matches")
-                same_repo = [item for item in matches if item.get("base", {}).get("repo", {}).get("full_name", "").lower() == repo.lower()]
-                if same_repo:
-                    number = same_repo[0]["number"]
-                    commit_pulls[target] = number
-                    origins.add(number)
-    missing_origins = []
-    for number in sorted(origins - pulls.keys()):
-        row = api(f"repos/{repo}/pulls/{number}")
-        if row.get("merged_at"):
-            pulls[number] = _pull(repo, row, api)
-        else:
-            missing_origins.append(number)
+                continue
+            matches = api(f"repos/{repo}/commits/{target}/pulls?per_page=100")
+            if not isinstance(matches, list):
+                raise TypeError("GitHub did not return commit PR matches")
+            same_repo = [
+                item for item in matches
+                if item.get("base", {}).get("repo", {}).get("full_name", "").lower()
+                == repo.lower()
+            ]
+            if same_repo:
+                number = same_repo[0]["number"]
+                commit_pulls[target] = number
+                origins.add(number)
+    return origins, commit_pulls
+
+
+def _trace_candidates(
+    repo: str, pulls: dict[int, dict], candidates: list[dict],
+    commit_pulls: dict[str, int],
+) -> dict:
+    """Trace candidates from the captured pull details without more I/O."""
     refs = {
         number: PullRef(
             number=number, title=row["title"], body=row["body"], merged=True,
@@ -157,10 +146,19 @@ def capture(
         for number, row in pulls.items()
     }
     sources = TraceSources(refs.get, commit_pulls.get, lambda _number: ())
-    traced = {
+    return {
         number: trace_escape(refs[number], repo, sources)
         for number in (row["number"] for row in candidates)
     }
+
+
+def _annotations(
+    pulls: dict[int, dict], traced: dict,
+    review_evidence: dict[str, dict] | None,
+    excluded_corrections: dict[str, str] | None,
+    defect_paths: dict[str, list[str]] | None,
+) -> tuple[dict, dict, dict]:
+    """Validate adjudicated inputs before placing them in the snapshot."""
     evidence = review_evidence or {}
     if any(not str(key).isdecimal() or int(key) not in pulls for key in evidence):
         raise ValueError("review evidence must name a captured pull request")
@@ -180,6 +178,39 @@ def capture(
         for key, paths in defects.items()
     ):
         raise ValueError("defect paths need captured correction PRs and paths")
+    return evidence, excluded, defects
+
+
+def capture(
+    repo: str, as_of: datetime, api: Api = _gh,
+    *, review_evidence: dict[str, dict] | None = None,
+    excluded_corrections: dict[str, str] | None = None,
+    defect_paths: dict[str, list[str]] | None = None,
+) -> tuple[dict, dict]:
+    """Return a sweep snapshot and counts of evidence not yet supplied."""
+    if not _REPO.fullmatch(repo):
+        raise ValueError("repo must be OWNER/NAME")
+    as_of = as_of.astimezone(UTC)
+    merged = _merged_window(repo, as_of, api)
+    candidates = [
+        row for row in merged
+        if _CORRECTION.search(row.get("title") or "")
+        or "regression from" in (row.get("body") or "").lower()
+        or "reverts #" in (row.get("body") or "").lower()
+    ]
+    pulls = {row["number"]: _pull(repo, row, api) for row in candidates}
+    origins, commit_pulls = _origin_links(repo, pulls, api)
+    missing_origins = []
+    for number in sorted(origins - pulls.keys()):
+        row = api(f"repos/{repo}/pulls/{number}")
+        if row.get("merged_at"):
+            pulls[number] = _pull(repo, row, api)
+        else:
+            missing_origins.append(number)
+    traced = _trace_candidates(repo, pulls, candidates, commit_pulls)
+    evidence, excluded, defects = _annotations(
+        pulls, traced, review_evidence, excluded_corrections, defect_paths,
+    )
     unknown = sorted({
         trace.escaped_pr for number, trace in traced.items()
         if trace.traced and str(number) not in excluded

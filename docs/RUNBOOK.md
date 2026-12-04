@@ -718,7 +718,8 @@ to the ledger. Repeat with the updated ledger to skip recorded corrections.
 For a retrospective cohort report, run this from `services/webhook`:
 
 ```bash
-PYTHONPATH=../_shared python3 -m escape_weekly snapshot.json escape-rows.jsonl
+PYTHONPATH=../_shared python3 -m escape_weekly snapshot.json \
+  ../../logs/review-ledger.jsonl escape-rows.jsonl
 ```
 It groups origin PRs by their UTC merge week and reports accepted escaped PRs
 per 100 merged PRs, separately for agent and human authors. A PR with multiple
