@@ -133,6 +133,21 @@ _REVIEW_EXCLUDED_PATH_RE = re.compile(
     r"|(?:_gen|[._]generated)\.go$"
 )
 
+# A `.tsv` this small is usually a hand-written table that code or a workflow
+# reads (a deploy target list), not a data dump. Excluding it leaves the head
+# unapprovable (#1781) and makes the model claim the change is not in the diff.
+_SMALL_TABLE_MAX_BYTES = 4 * 1024
+
+
+def _small_table_paths(hunks: tuple[DiffHunk, ...]) -> frozenset[str]:
+    """The `.tsv` paths whose hunks together are small enough to review."""
+    sizes: dict[str, int] = {}
+    for h in hunks:
+        if h.file_path.endswith(".tsv"):
+            sizes[h.file_path] = sizes.get(h.file_path, 0) + len(h.body.encode("utf-8"))
+    return frozenset(p for p, size in sizes.items() if size <= _SMALL_TABLE_MAX_BYTES)
+
+
 REVIEW_LEDGER_PATH = "logs/review-ledger.jsonl"
 _REVIEW_LEDGER_MAX_BYTES = 12 * 1024
 
@@ -203,7 +218,8 @@ def split_reviewable_hunks(
     """Partition hunks into (reviewable, excluded_paths).
 
     Excluded paths are deduped, order-preserving, so the check summary can
-    name exactly what the LLM did not see. Review preparation can admit a
+    name exactly what the LLM did not see. A small `.tsv` stays reviewable.
+    Review preparation can admit a
     bounded append from the canonical ledger's matching file change. The
     metadata-only delta check omits that exception. Pure."""
     kept: list[DiffHunk] = []
@@ -215,8 +231,9 @@ def split_reviewable_hunks(
         and len(ledger_hunks) == 1
         and _bounded_ledger_append(ledger_hunks[0], ledger_change)
     )
+    small_tables = _small_table_paths(hunks)
     for h in hunks:
-        if h.file_path == REVIEW_LEDGER_PATH and ledger_readable:
+        if (h.file_path == REVIEW_LEDGER_PATH and ledger_readable) or h.file_path in small_tables:
             kept.append(h)
         elif is_review_excluded_path(h.file_path):
             excluded[h.file_path] = None
