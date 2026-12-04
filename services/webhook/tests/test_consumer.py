@@ -604,29 +604,32 @@ def test_main_configures_json_logging_so_extra_fields_reach_datadog(monkeypatch)
         consumer._stop.clear()
 
 
-def test_watchdog_requeues_only_the_overdue_review(monkeypatch):
-    monkeypatch.setattr(consumer, "_stop", threading.Event())
-    clock = [100.0]
-    entered = {number: threading.Event() for number in (1, 2, 3)}
-    finish_peers = threading.Event()
-    requeued = threading.Event()
-    peers_deleted = threading.Event()
-    released = []
-    completed = []
-    deleted = []
-    visibility_resets = []
-    verdicts = []
-    checks = []
-    worker_messages = iter(range(1, 4))
+class _ConcurrentReviewWatchdog:
+    """Three review deliveries with one late result and two healthy peers."""
 
-    def receive(**_):
-        number = next(worker_messages, None)
+    def __init__(self):
+        self.clock = [100.0]
+        self.entered = {number: threading.Event() for number in (1, 2, 3)}
+        self.finish_peers = threading.Event()
+        self.requeued = threading.Event()
+        self.peers_deleted = threading.Event()
+        self.released = []
+        self.completed = []
+        self.deleted = []
+        self.visibility_resets = []
+        self.verdicts = []
+        self.checks = []
+        self.signal_handlers = {}
+        self.worker_messages = iter(range(1, 4))
+
+    def receive(self, **_):
+        number = next(self.worker_messages, None)
         if number is None:
             consumer._stop.wait(0.01)
             return {}
         if number != 1:
-            assert entered[1].wait(5)
-            clock[0] = 110.0
+            assert self.entered[1].wait(5)
+            self.clock[0] = 110.0
         body = rerun_queue.encode_review(
             install_id=11, repo="example-org/example-repo", pr_number=number,
             requested_head_sha=f"head-{number}", requested_snapshot_id=f"snapshot-{number}",
@@ -637,15 +640,41 @@ def test_watchdog_requeues_only_the_overdue_review(monkeypatch):
             "ReceiptHandle": f"receipt-{number}",
         }]}
 
-    def reset_visibility(*, ReceiptHandle, VisibilityTimeout, **_):
+    def reset_visibility(self, *, ReceiptHandle, VisibilityTimeout, **_):
         if VisibilityTimeout == 0:
-            visibility_resets.append((ReceiptHandle, list(released)))
-            requeued.set()
+            self.visibility_resets.append((ReceiptHandle, list(self.released)))
+            self.requeued.set()
 
-    def delete(*, ReceiptHandle, **_):
-        deleted.append(ReceiptHandle)
-        if len(deleted) == 2:
-            peers_deleted.set()
+    def delete(self, *, ReceiptHandle, **_):
+        self.deleted.append(ReceiptHandle)
+        if len(self.deleted) == 2:
+            self.peers_deleted.set()
+
+    def review_diff(self, evidence, *, cancel_event, **_):
+        number = int(evidence.pr_context["pr_number"])
+        self.entered[number].set()
+        if number == 1:
+            # A model may return a normal result after cancellation; it must
+            # still be discarded before a stale verdict is published.
+            assert cancel_event.wait(5)
+        else:
+            self.finish_peers.wait(5)
+        return LlmReviewResponse(kind="reviewed")
+
+    def advance_watchdog(self):
+        if self.clock[0] < 160.0:
+            assert all(event.wait(5) for event in self.entered.values())
+            self.clock[0] = 160.0
+            return
+        assert self.requeued.wait(5)
+        self.finish_peers.set()
+        assert self.peers_deleted.wait(5)
+        self.signal_handlers[consumer.signal.SIGTERM](consumer.signal.SIGTERM, None)
+
+
+def test_watchdog_requeues_only_the_overdue_review(monkeypatch):
+    monkeypatch.setattr(consumer, "_stop", threading.Event())
+    scenario = _ConcurrentReviewWatchdog()
 
     def fetch_pr(_install, _owner, _repo, number):
         return {
@@ -657,31 +686,21 @@ def test_watchdog_requeues_only_the_overdue_review(monkeypatch):
     def not_found(url, **_):
         return httpx.Response(404, request=httpx.Request("GET", url))
 
-    def review_diff(evidence, *, cancel_event, **_):
-        number = int(evidence.pr_context["pr_number"])
-        entered[number].set()
-        if number == 1:
-            if cancel_event.wait(5):
-                return LlmReviewResponse(kind="all_failed", error="cancelled")
-        else:
-            finish_peers.wait(5)
-        return LlmReviewResponse(kind="reviewed")
-
     spec = replace(consumer._specs()[0], workers=3)
     workers = consumer._consumer_threads([spec])
     monkeypatch.setattr(consumer, "_specs", lambda: [spec])
     monkeypatch.setattr(consumer, "_consumer_threads", lambda _: workers)
     monkeypatch.setenv(spec.url_env, "https://queue.example.com/reviews")
     monkeypatch.setenv("GRUG_REVIEW_JOB_TIMEOUT_S", "60")
-    monkeypatch.setattr(consumer, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(consumer, "time", types.SimpleNamespace(monotonic=lambda: scenario.clock[0]))
     monkeypatch.setattr(consumer, "_queue_arn", lambda _: "arn")
     monkeypatch.setattr(consumer, "_warm_trace_writer", lambda: None)
     monkeypatch.setattr(consumer, "_startup_check", lambda: None)
     monkeypatch.setattr(consumer, "_telemetry_loop", lambda: None)
     monkeypatch.setattr(consumer, "_label_sweep_loop", lambda: None)
-    monkeypatch.setattr(consumer._sqs, "receive_message", receive)
-    monkeypatch.setattr(consumer._sqs, "delete_message", delete)
-    monkeypatch.setattr(consumer._sqs_cleanup, "change_message_visibility", reset_visibility)
+    monkeypatch.setattr(consumer._sqs, "receive_message", scenario.receive)
+    monkeypatch.setattr(consumer._sqs, "delete_message", scenario.delete)
+    monkeypatch.setattr(consumer._sqs_cleanup, "change_message_visibility", scenario.reset_visibility)
     monkeypatch.setattr(consumer, "_is_final_attempt", lambda *_: False)
     monkeypatch.setattr(rerun, "_fetch_current_pr", fetch_pr)
     monkeypatch.setattr(rerun, "get_repo_config", lambda *_: {})
@@ -690,11 +709,11 @@ def test_watchdog_requeues_only_the_overdue_review(monkeypatch):
     monkeypatch.setattr(install_store, "acquire_review_claim", lambda **_: "acquired")
     monkeypatch.setattr(
         install_store, "release_review_claim",
-        lambda **kw: released.append(kw["pr_number"]) or True,
+        lambda **kw: scenario.released.append(kw["pr_number"]) or True,
     )
     monkeypatch.setattr(
         install_store, "complete_review_claim",
-        lambda **kw: completed.append(kw["pr_number"]) or True,
+        lambda **kw: scenario.completed.append(kw["pr_number"]) or True,
     )
     monkeypatch.setattr(dispatch.carry_forward, "list_threads", lambda *a, **kw: [])
     monkeypatch.setattr(dispatch, "_fetch_current_review_snapshot", lambda *args: (
@@ -704,46 +723,35 @@ def test_watchdog_requeues_only_the_overdue_review(monkeypatch):
         "diff --git a/src/code.py b/src/code.py\n--- a/src/code.py\n"
         "+++ b/src/code.py\n@@ -1 +1 @@\n-old\n+new\n"
     ))
-    monkeypatch.setattr(dispatch, "review_diff", review_diff)
-    monkeypatch.setattr(dispatch, "post_check_run", lambda *args, **_: checks.append(args[3]) or {})
-    monkeypatch.setattr(dispatch, "post_review", lambda *a, **kw: verdicts.append((
+    monkeypatch.setattr(dispatch, "review_diff", scenario.review_diff)
+    monkeypatch.setattr(dispatch, "post_check_run", lambda *args, **_: scenario.checks.append(args[3]) or {})
+    monkeypatch.setattr(dispatch, "post_review", lambda *a, **kw: scenario.verdicts.append((
         kw["pull_number"], kw["result"].event,
     )) or {})
     monkeypatch.setattr(httpx, "get", not_found)
     monkeypatch.setattr(httpx, "post", not_found)
-    signal_handlers = {}
-    monkeypatch.setattr(consumer.signal, "signal", signal_handlers.__setitem__)
+    monkeypatch.setattr(consumer.signal, "signal", scenario.signal_handlers.__setitem__)
     monkeypatch.setattr(consumer, "_hard_exit", lambda code: pytest.fail(f"consumer restarted ({code})"))
     wait = consumer._stop.wait
     monkeypatch.setattr(consumer._stop, "wait", lambda timeout: wait(0 if timeout == 5.0 else timeout))
 
-    def advance_watchdog():
-        if clock[0] < 160.0:
-            assert all(event.wait(5) for event in entered.values())
-            clock[0] = 160.0
-        else:
-            assert requeued.wait(5)
-            finish_peers.set()
-            assert peers_deleted.wait(5)
-            signal_handlers[consumer.signal.SIGTERM](consumer.signal.SIGTERM, None)
-
-    monkeypatch.setattr(consumer, "_flush_traces", advance_watchdog)
+    monkeypatch.setattr(consumer, "_flush_traces", scenario.advance_watchdog)
     try:
         consumer.main()
     finally:
         consumer._stop.set()
-        finish_peers.set()
+        scenario.finish_peers.set()
         for worker in workers:
             worker.join(timeout=5)
 
-    assert visibility_resets == [("receipt-1", [1])]
-    assert released == [1]
-    assert sorted(completed) == [2, 3]
-    assert sorted(deleted) == ["receipt-2", "receipt-3"]
-    assert sorted((check.head_sha, check.status) for check in checks) == [
+    assert scenario.visibility_resets == [("receipt-1", [1])]
+    assert scenario.released == [1]
+    assert sorted(scenario.completed) == [2, 3]
+    assert sorted(scenario.deleted) == ["receipt-2", "receipt-3"]
+    assert sorted((check.head_sha, check.status) for check in scenario.checks) == [
         ("head-2", "completed"), ("head-3", "completed"),
     ]
-    assert sorted(verdicts) == [(2, "APPROVE"), (3, "APPROVE")]
+    assert sorted(scenario.verdicts) == [(2, "APPROVE"), (3, "APPROVE")]
 
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])
