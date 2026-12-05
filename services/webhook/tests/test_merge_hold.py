@@ -77,6 +77,10 @@ def test_an_issue_after_the_hold_phrase_still_holds():
     assert [h.refs for h in _holds(body)] == [(3745,)]
 
 
+def test_an_issue_that_holds_the_merge_is_the_wait():
+    assert [h.refs for h in _holds("Issue #22 holds the merge.\n")] == [(22,)]
+
+
 def test_a_blocked_by_heading_holds_each_line_under_it():
     body = f"## Blocked by\n- #31\n- {_SAME}32\n## Summary\n- see #33\n"
     assert [h.refs for h in _holds(body)] == [(31,), (32,)]

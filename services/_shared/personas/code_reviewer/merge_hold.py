@@ -120,8 +120,10 @@ def find_holds(markdown: str, *, source: str, owner: str, repo: str) -> tuple[Ho
                 continue
             # The wait follows the hold phrase: "Stone 1 (#3733) is blocked by
             # full bags" names #3733 as its subject and waits on no issue
-            # (#1989). A heading hold reads the whole line.
-            cited = sentence if heading_holds or not phrase else sentence[phrase.end() :]
+            # (#1989). A heading hold reads the whole line, and so does "#22
+            # holds the merge", whose subject is the wait.
+            whole = heading_holds or not phrase or phrase.group().lower().startswith("hold")
+            cited = sentence if whole else sentence[phrase.end() :]
             refs = _refs(cited, owner, repo)
             if refs:
                 holds.append(Hold(source, _quote(sentence), refs))
