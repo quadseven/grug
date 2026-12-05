@@ -482,3 +482,18 @@ def test_bot_author_family_flows_from_the_env_table(monkeypatch) -> None:
     assert cr_dispatch._author_family(pr) == "gpt"
     human = _pr("Some PR body", user_type="User", login="lane-app[bot]", association="NONE")
     assert cr_dispatch._author_family(human) is None
+
+
+def test_every_grug_manifest_gives_the_glm_crushers_the_glm_family(monkeypatch) -> None:
+    """agent-zai-glm[bot] is the fleet's GLM Coding Plan App (infra#9008).
+    Its PRs are GLM-written, so Elder must skip the glm family first."""
+    import pathlib
+    import re
+
+    root = pathlib.Path(__file__).resolve().parents[3]
+    for name in ("consumer-deployment.yaml", "poller-cronjob.yaml", "webhook-deployment.yaml"):
+        text = (root / "k8s" / name).read_text()
+        value = re.search(r'GRUG_APP_AUTHOR_FAMILIES, value: "([^"]*)"', text).group(1)
+        monkeypatch.setenv("GRUG_APP_AUTHOR_FAMILIES", value)
+        assert app_author_family("agent-zai-glm[bot]") == "glm", name
+        assert app_author_family("agent-anthropic-claude-code[bot]") == "claude", name
