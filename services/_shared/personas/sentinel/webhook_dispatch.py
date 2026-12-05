@@ -90,8 +90,6 @@ FLEET_AGENT_APP_LOGINS = frozenset((
     "agent-anthropic-claude-code[bot]",
     "agent-meta-muse[bot]",
     "agent-openai-dot[bot]",
-    "agent-openai-codex-luna[bot]",
-    # The Codex App after its rename.
     "agent-openai-codex[bot]",
     "agent-google-gemini[bot]",
     "agent-xai-grok[bot]",
