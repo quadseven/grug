@@ -64,7 +64,9 @@ from personas.code_reviewer.elder_review import (
     ReviewClaimLease,
     Transition,
     _MAX_ELDER_SETTLE_SECONDS,
+    check_review_job_cancelled,
     decide_redrive,
+    review_job_cancellation,
     review_snapshot_id,
     review_snapshot_id_from_pr,
     start_staleness_watch,
@@ -2024,10 +2026,13 @@ def _run_hot_review(
     if not sep or not owner or not repo_name:
         raise ValueError(f"invalid repo coordinate: {repo_full!r}")
     where = {"repo_full": repo_full, "pr_number": pr_number}
+    cancellation = review_job_cancellation.get()
 
+    check_review_job_cancelled()
     try:
         before = _fetch_current_pr(install_id, owner, repo_name, pr_number)
     except httpx.HTTPStatusError as error:
+        check_review_job_cancelled()
         if not _complete_forbidden_pr_read(
             error, install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, head_sha=str(job.get("requested_head_sha") or ""),
@@ -2035,6 +2040,7 @@ def _run_hot_review(
             raise
         forbidden = decide_review(job, None)
         return _review_step(forbidden.step, forbidden.status, **where)
+    check_review_job_cancelled()
     head_sha = str((before.get("head") or {}).get("sha") or "")
     if not head_sha:
         raise ValueError("current PR has no head SHA")
@@ -2120,6 +2126,7 @@ def _run_hot_review(
     # the finally runs on every in-process exit (normal, abort, raise), so the
     # shutdown sweep only ever sees claims whose handler was killed mid-flight.
     try:
+        check_review_job_cancelled()
         settle_seconds = min(
             _MAX_ELDER_SETTLE_SECONDS,
             max(0, int(job.get("settle_seconds", 0))),
@@ -2135,9 +2142,14 @@ def _run_hot_review(
                     "settle_seconds": settle_seconds,
                 },
             )
-            time.sleep(settle_seconds)
+            if cancellation is None:
+                time.sleep(settle_seconds)
+            else:
+                cancellation.deadline.wait(settle_seconds)
+            check_review_job_cancelled()
 
         after = _fetch_current_pr(install_id, owner, repo_name, pr_number)
+        check_review_job_cancelled()
         current_head = str((after.get("head") or {}).get("sha") or "")
         current_snapshot_id = review_snapshot_id_from_pr(after)
         settled = decide_review(
@@ -2198,6 +2210,7 @@ def _run_hot_review(
             lease.settle(Transition.COMPLETE, "after replayed review")
             return _review_step(NextStep.COMPLETE, replayed, **where)
 
+        check_review_job_cancelled()
         cfg = get_repo_config(install_id, repo_id)
         # The Elder mode is read ONCE and frozen for this pass: the review
         # and every degraded terminal check below conclude under the same
@@ -2230,6 +2243,7 @@ def _run_hot_review(
                 install_id, owner, repo_name, pr_number,
                 str((after.get("head") or {}).get("sha") or ""),
                 fetch_pr_if_changed=_fetch_pr_if_changed,
+                cancel=cancellation.inference if cancellation is not None else None,
             )
             try:
                 with count_review_calls(repo_full, pr_number):
