@@ -82,6 +82,27 @@ def test_seen_paths_use_captured_review_scope(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["finding"] == "seen-not-flagged"
 
 
+def test_defect_path_keeps_unrelated_review_from_counting_as_seen(tmp_path, capsys):
+    data = _snapshot()
+    for pull in data["pulls"]:
+        pull["files"].append("src/unrelated.py")
+    data["review_evidence"]["10"]["reviews"] = [
+        {"source": "elder", "seen_paths": ["src/unrelated.py"]},
+    ]
+    data["defect_paths"] = {"20": ["src/task.py"]}
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text(json.dumps(data), encoding="utf-8")
+
+    assert main([str(snapshot)]) == 0
+    assert json.loads(capsys.readouterr().out)["finding"] == "not-seen"
+
+    data["defect_paths"] = {"20": ["src/never-changed.py"]}
+    snapshot.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        main([str(snapshot)])
+    assert exc.value.code == 2
+
+
 def test_invalid_path_list_fails_before_emitting_rows(tmp_path, capsys):
     data = _snapshot()
     data["pulls"][0]["files"] = "src/task.py"
