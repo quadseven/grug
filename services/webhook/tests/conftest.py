@@ -26,6 +26,18 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 
+@pytest.fixture(autouse=True)
+def _mock_command_label_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep ordinary pull-request dispatch tests from making label API calls.
+
+    The label-creation helper has focused tests of its own; unrelated persona
+    dispatch tests should stay offline and independent of App credentials.
+    """
+    import dispatcher
+
+    monkeypatch.setattr(dispatcher, "_ensure_command_labels_for_pr", lambda *_: None)
+
+
 def _build_handler(
     *,
     status_codes: list[int] | None = None,
