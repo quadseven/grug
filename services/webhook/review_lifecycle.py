@@ -62,7 +62,7 @@ RETRYABLE_SKIP_REASONS = RETRIED_DEGRADATIONS
 # first delivery. A GitHub brownout while re-checking freshness clears on its
 # own, so while the queue still has a re-run scheduled it redrives like the
 # reasons above; only the last scheduled delivery fails open.
-RETRIED_FAIL_OPEN_REASONS = frozenset({"freshness_check_failed"})
+RETRIED_FAIL_OPEN_REASONS = frozenset({"freshness_check_failed", "partial_review"})
 
 # Skips that ALREADY published their own terminal check, so the fail-open net
 # must leave them alone. Re-posting the generic fail-open "could not review"

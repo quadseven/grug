@@ -4387,6 +4387,35 @@ def _file_split_targets(
     ]
 
 
+_LARGE_COHORT_CHAR_THRESHOLD = 40_000
+
+
+def _split_large_cohorts(plan: ReviewPlan, hunks: Sequence[Hunk]) -> ReviewPlan:
+    """Split cohorts whose diff exceeds the large-cohort threshold and that
+    span multiple files, into one file-level chunk each.
+
+    A cohort exceeding this threshold may not complete within the per-call
+    LLM timeout; breaking it into file-level chunks ensures each invocation
+    finishes within budget. This is a proactive alternative to splitting
+    only after a cohort fails (grug#1974)."""
+    new_cohorts: list[ReviewCohort] = []
+    for cohort in plan.cohorts:
+        if cohort.diff_chars > _LARGE_COHORT_CHAR_THRESHOLD and len(cohort.paths) > 1:
+            new_cohorts.extend(
+                _file_chunks(cohort, hunks)
+            )
+        else:
+            new_cohorts.append(cohort)
+    if len(new_cohorts) == len(plan.cohorts):
+        return plan
+    return ReviewPlan(
+        cohorts=tuple(new_cohorts),
+        total_diff_chars=plan.total_diff_chars,
+        concerns=plan.concerns,
+        total_cohorts_planned=max(len(new_cohorts), plan.total_cohorts_planned),
+    )
+
+
 def _file_chunks(cohort: ReviewCohort, hunks: Sequence[Hunk]) -> tuple[ReviewCohort, ...]:
     """Re-pack one failed cohort with one file per chunk, indexes into `hunks`."""
     sub_plan = plan_review(
@@ -4782,6 +4811,11 @@ def review_diff(
         ordered = [by_label[label] for label in wanted if label in by_label]
         if len(ordered) == len(plan.cohorts):
             plan = replace(plan, cohorts=tuple(ordered))
+
+    # Proactively split large multi-file cohorts so each chunk completes
+    # within the per-call timeout (grug#1974).
+    plan = _split_large_cohorts(plan, evidence.hunks)
+
     review = _Tier1Review(
         evidence=evidence,
         installation_id=installation_id,
