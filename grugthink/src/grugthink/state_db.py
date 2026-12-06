@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import os
 import threading
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from .grug_structured_logger import get_logger
 
@@ -95,7 +95,9 @@ class StateDB:
                 from psycopg_pool import ConnectionPool
 
                 with psycopg.connect(self._dsn, connect_timeout=10) as conn:
-                    for statement in _SCHEMA:
+                    from .leadership import LEADER_SCHEMA
+
+                    for statement in (*_SCHEMA, LEADER_SCHEMA):
                         conn.execute(statement)
                     conn.commit()
                 self._pool = ConnectionPool(
@@ -160,19 +162,49 @@ class StateDB:
             ).fetchall()
         return {server_id: data for server_id, data in rows}
 
-    def write_personality(self, bot_id: str, server_id: str, data: Dict[str, Any]) -> None:
+    def write_personality(
+        self, bot_id: str, server_id: str, data: Dict[str, Any], fence: Optional[Tuple[str, int]] = None
+    ) -> None:
+        """Upsert one personality row.
+
+        With `fence` = (holder, generation), the write lands only while that
+        holder still holds the Discord lease at that generation; otherwise it
+        raises FencedWrite. The lease row is share-locked for the statement, so
+        a takeover cannot slip in between the check and the write.
+        """
         from psycopg.types.json import Jsonb
 
+        from .leadership import DISCORD_LEASE, FencedWrite
+
         with self.connection() as conn:
-            conn.execute(
+            if fence is None:
+                conn.execute(
+                    """
+                    INSERT INTO grugthink_state_personalities (bot_id, server_id, data)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (bot_id, server_id) DO UPDATE
+                    SET data = EXCLUDED.data, updated_at = now()
+                    """,
+                    (bot_id, server_id, Jsonb(data)),
+                )
+                return
+            holder, generation = fence
+            cursor = conn.execute(
                 """
                 INSERT INTO grugthink_state_personalities (bot_id, server_id, data)
-                VALUES (%s, %s, %s)
+                SELECT %s, %s, %s
+                WHERE EXISTS (
+                    SELECT 1 FROM grugthink_state_leader
+                    WHERE name = %s AND holder = %s AND generation = %s AND expires_at > now()
+                    FOR SHARE
+                )
                 ON CONFLICT (bot_id, server_id) DO UPDATE
                 SET data = EXCLUDED.data, updated_at = now()
                 """,
-                (bot_id, server_id, Jsonb(data)),
+                (bot_id, server_id, Jsonb(data), DISCORD_LEASE, holder, generation),
             )
+            if cursor.rowcount == 0:
+                raise FencedWrite(f"lease generation {generation} no longer holds the Discord lease")
 
     # ---------------------------------------------------------- chat frequency
 

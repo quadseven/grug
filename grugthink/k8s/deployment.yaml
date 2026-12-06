@@ -51,6 +51,9 @@ spec:
         tags.datadoghq.com/env: prod
     spec:
       automountServiceAccountToken: false
+      # Room to close the Discord sessions and release the lease on SIGTERM,
+      # so a standby takes over within one renew interval.
+      terminationGracePeriodSeconds: 45
       nodeSelector:
         kubernetes.io/arch: arm64
       imagePullSecrets:
@@ -89,6 +92,10 @@ spec:
             - {name: GRUGTHINK_LLM_API, value: "openai"}
             - {name: USE_OLLAMA_EMBEDDINGS, value: "true"}
             - {name: GRUGBOT_DATA_DIR, value: /data}
+            # Where standby replicas forward API calls when this pod holds the
+            # Discord lease (leadership.py, api/forwarding.py).
+            - name: GRUGTHINK_POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
             - {name: LOG_LEVEL, value: INFO}
             - {name: MULTIBOT_API_PORT, value: "8080"}
             # Dashboard is reached only in-cluster / over the tailnet, so OAuth
