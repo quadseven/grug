@@ -9,12 +9,12 @@ and configurations within a single container.
 import asyncio
 import threading
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..grug_structured_logger import get_logger
-from .config_loader import load_configs, reset_runtime_status, save_configs
+from .config_loader import load_configs, reset_runtime_status, save_configs, sync_configs
 from .health import monitor_bots
-from .lifecycle import restart_bot, start_bot, stop_bot
+from .lifecycle import has_live_session, restart_bot, start_bot, stop_bot
 from .models import BotConfig, BotInstance
 
 log = get_logger(__name__)
@@ -30,6 +30,11 @@ class BotManager:
         self.running = False
         self._lock = threading.Lock()
         self._migrated = False
+        # Set by the container when replicas elect a Discord leader: whether
+        # this replica may open gateway sessions now, and the fence its
+        # personality writes carry. A lone process always may, unfenced.
+        self.may_run_bots: Callable[[], bool] = lambda: True
+        self.fence: Optional[Callable[[], Optional[Tuple[str, int]]]] = None
 
         # Load existing configurations
         load_configs(self, config_file)
@@ -38,6 +43,10 @@ class BotManager:
         reset_runtime_status(self)
 
         log.info("BotManager initialized", extra={"config_file": config_file, "loaded_bots": len(self.bots)})
+
+    def sync_from_config(self) -> None:
+        """Pick up bots another replica created, changed or deleted in the shared config."""
+        sync_configs(self)
 
     def create_bot(self, name: str, discord_token_id: str, **kwargs) -> str:
         """Create a new bot configuration."""
@@ -190,7 +199,11 @@ class BotManager:
 
         with self._lock:
             snapshot = [(bot_id, inst) for bot_id, inst in self.bots.items()]
-        tasks = [self.stop_bot(bot_id) for bot_id, inst in snapshot if inst.runtime_status == "running"]
+        tasks = [
+            self.stop_bot(bot_id)
+            for bot_id, inst in snapshot
+            if inst.runtime_status == "running" or has_live_session(inst)
+        ]
 
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
