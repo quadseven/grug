@@ -101,14 +101,18 @@ class LeaseStore:
             ).fetchone()
         return None if row is None else int(row[0])
 
-    def release(self, holder: str) -> None:
-        """Expire the lease now if `holder` holds it, so a standby may take it at once."""
+    def release(self, holder: str) -> bool:
+        """Expire the lease now if `holder` holds it, so a standby may take it at once.
+
+        Returns True when a lease held by `holder` was expired.
+        """
         with self._db.connection() as conn:
-            conn.execute(
+            cursor = conn.execute(
                 "UPDATE grugthink_state_leader SET expires_at = now(), updated_at = now()"
-                " WHERE name = %s AND holder = %s",
+                " WHERE name = %s AND holder = %s AND expires_at > now()",
                 (self.name, holder),
             )
+            return cursor.rowcount > 0
 
     def current(self) -> Optional[Lease]:
         with self._db.connection() as conn:
@@ -158,6 +162,8 @@ class LeaderElector:
         self.generation: Optional[int] = None
         self._elected_task: Optional[asyncio.Task] = None
         self._stopping = asyncio.Event()
+        # One hand-off at a time: a lost lease and a shutdown may both demote.
+        self._demote_lock = asyncio.Lock()
 
     @property
     def is_leader(self) -> bool:
@@ -196,6 +202,8 @@ class LeaderElector:
             # Another holder came between: this replica's sessions are stale.
             await self._demote("lease generation moved")
             was_leader = False
+            if self._stopping.is_set():
+                return
         if generation is not None:
             self._deadline = started + self.ttl_seconds - self.margin_seconds
             if not was_leader:
@@ -204,25 +212,34 @@ class LeaderElector:
                 # Starting bots takes seconds; run it beside the renew loop so
                 # renewals keep their cadence.
                 self._elected_task = asyncio.create_task(self.on_elected())
+                self._elected_task.add_done_callback(self._report_elected)
             return
 
         if was_leader:
             await self._demote("lease lost")
 
+    def _report_elected(self, task: asyncio.Task) -> None:
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            log.error("Bot start failed", extra={"error": str(error), "holder": self.holder})
+
     async def _demote(self, reason: str) -> None:
-        log.warning("Giving up the Discord lease", extra={"holder": self.holder, "reason": reason})
-        task, self._elected_task = self._elected_task, None
-        if task is not None and not task.done():
-            task.cancel()
+        async with self._demote_lock:
+            if self._deadline is None:
+                return  # another caller already handed off
+            log.warning("Giving up the Discord lease", extra={"holder": self.holder, "reason": reason})
+            task, self._elected_task = self._elected_task, None
+            if task is not None and not task.done():
+                task.cancel()
+                # wait() never raises, so a cancel aimed at this caller still propagates.
+                await asyncio.wait({task})
             try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
-        try:
-            await self.on_demoted()
-        finally:
-            self._deadline = None
-            self.generation = None
+                await self.on_demoted()
+            finally:
+                self._deadline = None
+                self.generation = None
 
     async def run(self) -> None:
         """Attempt every renew_seconds until stop() is called."""
@@ -236,11 +253,10 @@ class LeaderElector:
     async def stop(self) -> None:
         """Stop the bots if leading, then release the lease for a standby."""
         self._stopping.set()
-        if self._deadline is None:
-            return
         await self._demote("shutdown")
         try:
-            await asyncio.to_thread(self.store.release, self.holder)
-            log.info("Released the Discord lease", extra={"holder": self.holder})
+            # Conditional on the holder and a live lease, so it is safe when this replica does not lead.
+            if await asyncio.to_thread(self.store.release, self.holder):
+                log.info("Released the Discord lease", extra={"holder": self.holder})
         except Exception as e:
             log.warning("Lease release failed; a standby takes over at expiry", extra={"error": str(e)})

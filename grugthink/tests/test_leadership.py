@@ -6,13 +6,14 @@ conditional upsert and the share lock are what a fake would get wrong.
 """
 
 import asyncio
+import logging
 import os
 import time
 from types import SimpleNamespace
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from src.grugthink.api.forwarding import FORWARDED_HEADER, LeaderForwarder, install
@@ -64,9 +65,10 @@ def test_an_expired_lease_moves_with_a_higher_generation(db):
 def test_a_released_lease_is_taken_at_once(db):
     store = LeaseStore(db)
     store.acquire("a", None, 30)
-    store.release("b")  # not the holder: no effect
+    assert store.release("b") is False  # not the holder: no effect
     assert store.acquire("b", None, 30) is None
-    store.release("a")
+    assert store.release("a") is True
+    assert store.release("a") is False  # already expired
     assert store.acquire("b", None, 30) == 2
 
 
@@ -123,6 +125,8 @@ class FakeLeaseStore:
         self.released.append(holder)
         if self.holder == holder:
             self.holder = None
+            return True
+        return False
 
 
 class Clock:
@@ -354,3 +358,69 @@ def test_giving_up_the_lease_closes_a_bot_cut_off_mid_start():
         assert instance.runtime_status == "stopped"
 
     asyncio.run(scenario())
+
+
+def test_a_failed_bot_start_is_logged_and_the_demote_still_runs(caplog):
+    async def scenario():
+        store, clock, events = FakeLeaseStore(), Clock(), []
+
+        async def elected():
+            raise RuntimeError("token rejected")
+
+        async def demoted():
+            events.append("demoted")
+
+        elector = LeaderElector(store, "me", "http://me:8080", elected, demoted, clock=clock)
+        with caplog.at_level(logging.ERROR):
+            await elector.step()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        assert any("Bot start failed" in r.getMessage() for r in caplog.records)
+        store.holder = "other"
+        await elector.step()
+        assert events == ["demoted"]
+
+    asyncio.run(scenario())
+
+
+def test_stop_during_a_lost_lease_demote_stops_the_bots_once():
+    async def scenario():
+        store, clock, events = FakeLeaseStore(), Clock(), []
+        gate = asyncio.Event()
+
+        async def elected():
+            pass
+
+        async def demoted():
+            events.append("demoted")
+            await gate.wait()
+
+        elector = LeaderElector(store, "me", "http://me:8080", elected, demoted, clock=clock)
+        await elector.step()
+        await asyncio.sleep(0)
+        store.holder = "other"
+        losing = asyncio.create_task(elector.step())
+        await asyncio.sleep(0.01)
+        stopping = asyncio.create_task(elector.stop())
+        await asyncio.sleep(0.01)
+        gate.set()
+        await asyncio.gather(losing, stopping)
+        assert events == ["demoted"]
+        assert not elector.is_leader
+
+    asyncio.run(scenario())
+
+
+def test_a_post_that_falls_back_locally_keeps_its_body():
+    def handler(request):
+        raise httpx.ConnectError("refused", request=request)
+
+    app = FastAPI()
+
+    @app.post("/api/echo")
+    async def echo(request: Request):
+        return {"body": (await request.body()).decode()}
+
+    install(app, _forwarder(handler))
+    response = TestClient(app).post("/api/echo", content=b'{"name": "Grug"}')
+    assert response.json() == {"body": '{"name": "Grug"}'}
