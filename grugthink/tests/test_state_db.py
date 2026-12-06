@@ -34,7 +34,7 @@ def no_watch(monkeypatch):
 def db():
     state = StateDB(TEST_DSN)
     with state.connection() as conn:
-        conn.execute("TRUNCATE grugthink_config, grugthink_personalities, grugthink_chat_frequencies")
+        conn.execute("TRUNCATE grugthink_state_config, grugthink_state_personalities, grugthink_state_chat_frequencies")
     yield state
     state.close()
 
@@ -300,3 +300,22 @@ def test_concurrent_writers_never_persist_an_older_snapshot_last(tmp_path, no_wa
     manager.set_config("b", 2)
     first.join()
     assert store.saved[-1].get("a") == 1 and store.saved[-1].get("b") == 2
+
+
+@_needs_db
+def test_a_foreign_table_with_an_old_name_does_not_break_startup(tmp_path, no_watch):
+    import psycopg
+
+    with psycopg.connect(TEST_DSN) as conn:
+        conn.execute("DROP TABLE IF EXISTS grugthink_config")
+        conn.execute("CREATE TABLE grugthink_config (id integer PRIMARY KEY, settings text)")
+    state = StateDB(TEST_DSN)
+    try:
+        with state.connection() as conn:
+            conn.execute("TRUNCATE grugthink_state_config")
+        manager = ConfigManager(str(tmp_path / "unused.yaml"), store=PostgresConfigStore(state))
+        assert manager.get_config("version") == "2.0"
+    finally:
+        state.close()
+        with psycopg.connect(TEST_DSN) as conn:
+            conn.execute("DROP TABLE IF EXISTS grugthink_config")
