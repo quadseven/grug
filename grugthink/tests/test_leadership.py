@@ -319,13 +319,15 @@ def test_sync_configs_follows_another_replicas_writes():
     old = SimpleNamespace(config=SimpleNamespace(name="Grug"), runtime_status="stopped")
     gone = SimpleNamespace(runtime_status="stopped")
     running_gone = SimpleNamespace(runtime_status="running")
+    # Removed from the config while starting: its gateway task is already live.
+    starting_gone = SimpleNamespace(runtime_status="starting", task=SimpleNamespace(done=lambda: False))
     manager = SimpleNamespace(
         config_manager=SimpleNamespace(list_bot_configs=lambda: configs),
-        bots={"bot-1": old, "bot-2": gone, "bot-4": running_gone},
+        bots={"bot-1": old, "bot-2": gone, "bot-4": running_gone, "bot-5": starting_gone},
         _lock=threading.Lock(),
     )
     sync_configs(manager)
-    assert set(manager.bots) == {"bot-1", "bot-3", "bot-4"}
+    assert set(manager.bots) == {"bot-1", "bot-3", "bot-4", "bot-5"}
     assert manager.bots["bot-1"].config.name == "Grug v2"
 
 

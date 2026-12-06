@@ -77,8 +77,10 @@ def sync_configs(bot_manager) -> None:
 
     New bots are added, changed configs replace the stored ones (taking effect
     at the next start), and bots removed from the config are dropped unless
-    they are running here.
+    they run here or still hold a live gateway session.
     """
+    from .lifecycle import has_live_session
+
     if not bot_manager.config_manager:
         return
     bot_configs = bot_manager.config_manager.list_bot_configs()
@@ -96,7 +98,10 @@ def sync_configs(bot_manager) -> None:
             else:
                 instance.config = config
         for bot_id in [b for b in bot_manager.bots if b not in bot_configs]:
-            if bot_manager.bots[bot_id].runtime_status != "running":
+            instance = bot_manager.bots[bot_id]
+            # A bot still starting may already hold a gateway session; keep it so
+            # stop_all_bots can close it.
+            if instance.runtime_status != "running" and not has_live_session(instance):
                 del bot_manager.bots[bot_id]
 
 
