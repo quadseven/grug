@@ -116,12 +116,12 @@ With `GRUGTHINK_DATABASE_URL` set (the `grugthink-db` Secret), every piece of
 mutable state lives in the grugthink Postgres database, so a pod on any host
 reads the same state:
 
-- `grugthink_config`: the config document the dashboard writes (bot configs,
+- `grugthink_state_config`: the config document the dashboard writes (bot configs,
   Discord tokens, API keys, inline personalities), one row with a revision.
   Each replica polls the revision every `GRUGTHINK_CONFIG_POLL_SECONDS`
   (default 3) and reloads when another replica wrote.
-- `grugthink_personalities`: per bot, per server personality state.
-- `grugthink_chat_frequencies`: per bot, per server chat frequency.
+- `grugthink_state_personalities`: per bot, per server personality state.
+- `grugthink_state_chat_frequencies`: per bot, per server chat frequency.
 - `grugthink_facts`: long-term memory (pgvector, `docs/pgvector-memory.md`).
 
 On start, `state_import.py` copies the files an older release left under
