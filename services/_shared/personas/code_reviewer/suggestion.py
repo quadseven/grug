@@ -22,17 +22,22 @@ the exact one-line fix out in prose (a null-deref finding gave
       is marked safe and confined to the anchored line (`ruff_fix_line`,
       used by lint.py), then pass the same check as (a).
 
-Only Python is parse-checked. Every other file gets the prose test (the
-review's "So speaks Grug." sign-off, or three or more distinct common English
-words outside string literals and the comment tail) plus the two rewrite
-tests: the line must have identifiers the candidate shares (`_not_a_rewrite_of`)
-and start with the line's own first token (`_replaces_the_line`), so a comment
-cannot take a code line's place, code cannot take a comment's, and a statement
-cannot begin somewhere the line it replaces does not. Live instance: mod-overseer
-PR 1083 offered a one-click block that would have replaced a C++ line with the
-sentence describing the fix. Document formats (markdown, rst, plain text) are
-exempt from the word count, since a fix there is prose by nature; the sign-off
-and the first-token test apply everywhere.
+Every block passes the prose test first, in any file (the review's "So speaks
+Grug." sign-off, or three or more distinct common English words outside string
+literals and the comment tail): a shebang file is Python for the parse check
+and still has prose in its comments. Live instance: mod-overseer PR 1083
+offered a one-click block that would have replaced a C++ line with the sentence
+describing the fix. Document formats (markdown, rst, plain text) are exempt
+from the word count, since a fix there is prose by nature; the sign-off is
+refused anywhere.
+
+A file that is Python by suffix or shebang is then parse-checked: it keeps its
+recognizable anchor and parses with the line replaced. Every other file gets
+the two rewrite tests instead: the line must have identifiers the candidate
+shares (`_not_a_rewrite_of`) and start with the line's own first token
+(`_replaces_the_line`), so a comment cannot take a code line's place, code
+cannot take a comment's, and a statement cannot begin where the line it
+replaces does not.
 
 Multi-line spans (#1759). `checked_span_suggestion` extends the gate to a
 bounded local rewrite: the finding's suggestion holds two to six lines and
@@ -134,6 +139,11 @@ def checked_suggestion(
     candidate = _with_indent_of(candidate, original)
     if candidate.rstrip() == original.rstrip():
         return None
+    if _reads_as_prose(candidate, finding.file):
+        # The sign-off and English sentences belong in the prose Fix, never in
+        # a block, in any file: a shebang file is Python for the parse check
+        # and still has prose in its comments.
+        return None
     if _is_python(finding.file, lines[0]):
         if not (
             _same_python_anchor(original, candidate)
@@ -141,8 +151,7 @@ def checked_suggestion(
         ):
             return None
     elif (
-        _reads_as_prose(candidate, finding.file)
-        or _not_a_rewrite_of(original, candidate, finding.file)
+        _not_a_rewrite_of(original, candidate, finding.file)
         or not _replaces_the_line(original, candidate)
     ):
         return None

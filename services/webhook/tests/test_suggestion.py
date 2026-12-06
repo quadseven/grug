@@ -467,6 +467,14 @@ def test_prose_on_a_shebang_python_file_is_refused():
     assert checked_suggestion(_bin_finding(prose, 4), 4, _SHEBANG_FILE) is None
 
 
+def test_the_sign_off_is_refused_on_a_shebang_python_file():
+    """A comment line parses in a Python file, so only the prose test keeps
+    the review's own sign-off out of a one-click commit there."""
+    text = "#!/usr/bin/env python3\n# note\ndef f():\n    return 1\n"
+    finding = _finding(suggestion="# So speaks Grug.", file="bin/fleet-tool", line=2, rule="x")
+    assert checked_suggestion(finding, 2, text) is None
+
+
 def test_a_real_rewrite_on_a_shebang_python_file_is_still_offered():
     fix = "        data = json.loads(raw) if raw else {}"
     assert checked_suggestion(_bin_finding(fix, 4), 4, _SHEBANG_FILE) == fix
