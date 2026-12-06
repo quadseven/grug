@@ -83,21 +83,13 @@ class PersonalityState:
 class PersonalityEngine:
     """Manages bot personalities across Discord servers."""
 
-    def __init__(
-        self,
-        db_path: str = "personalities.db",
-        forced_personality: Optional[str] = None,
-        store: Optional["PostgresPersonalityStore"] = None,
-    ):
-        """Personalities persist to `store` when given, else to SQLite at `db_path`."""
+    def __init__(self, db_path: str = "personalities.db", forced_personality: Optional[str] = None):
         self.db_path = db_path
-        self.store = store
         self.forced_personality = forced_personality  # Bot-specific forced personality
         self.personalities: Dict[str, PersonalityState] = {}
         self.templates = self._load_personality_templates()
         self.lock = threading.Lock()
-        if self.store is None:
-            self._init_db()
+        self._init_db()
         self._load_all_personalities()
 
         log.info(
@@ -623,12 +615,6 @@ based on your experiences in this specific Discord server.""",
 
     def _save_personality(self, personality: PersonalityState):
         """Save personality to database."""
-        if self.store is not None:
-            try:
-                self.store.save(personality.server_id, asdict(personality))
-            except Exception as e:
-                log.error("Error saving personality", extra={"server_id": personality.server_id, "error": str(e)})
-            return
         try:
             with contextlib.closing(sqlite3.connect(self.db_path, check_same_thread=False)) as conn:
                 cursor = conn.cursor()
@@ -652,22 +638,20 @@ based on your experiences in this specific Discord server.""",
     def _load_all_personalities(self):
         """Load all personalities from database."""
         try:
-            if self.store is not None:
-                rows = list(self.store.load_all().items())
-            else:
-                with contextlib.closing(sqlite3.connect(self.db_path, check_same_thread=False)) as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT server_id, personality_data FROM personalities")
-                    rows = cursor.fetchall()
+            with contextlib.closing(sqlite3.connect(self.db_path, check_same_thread=False)) as conn:
+                cursor = conn.cursor()
 
-            for server_id, personality_data in rows:
-                try:
-                    # SQLite holds JSON text; the Postgres store returns decoded jsonb.
-                    if isinstance(personality_data, str):
-                        personality_data = json.loads(personality_data)
-                    self.personalities[server_id] = PersonalityState(**personality_data)
-                except Exception as e:
-                    log.error("Error loading personality", extra={"server_id": server_id, "error": str(e)})
+                cursor.execute("SELECT server_id, personality_data FROM personalities")
+                rows = cursor.fetchall()
+
+                for server_id, personality_json in rows:
+                    try:
+                        personality_dict = json.loads(personality_json)
+                        personality = PersonalityState(**personality_dict)
+                        self.personalities[server_id] = personality
+
+                    except Exception as e:
+                        log.error("Error loading personality", extra={"server_id": server_id, "error": str(e)})
 
             log.info("Loaded personalities", extra={"count": len(self.personalities)})
 
@@ -685,25 +669,3 @@ based on your experiences in this specific Discord server.""",
             "quirks": personality.quirks_developed,
             "style": personality.response_style,
         }
-
-
-class PostgresPersonalityStore:
-    """One bot's per-server personality state in grugthink's Postgres database."""
-
-    def __init__(self, state_db, bot_id: str):
-        self._db = state_db
-        self.bot_id = bot_id
-
-    def load_all(self) -> Dict[str, Dict]:
-        return self._db.read_personalities(self.bot_id)
-
-    def save(self, server_id: str, data: Dict) -> None:
-        self._db.write_personality(self.bot_id, server_id, data)
-
-
-def make_personality_store(bot_id: str) -> Optional[PostgresPersonalityStore]:
-    """The Postgres store for `bot_id` when a DSN is configured, else None (SQLite)."""
-    from .state_db import default_state_db
-
-    state_db = default_state_db()
-    return PostgresPersonalityStore(state_db, bot_id) if state_db is not None else None

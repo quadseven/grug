@@ -15,7 +15,7 @@ from discord.ext import commands
 from .. import bot_settings
 from ..grug_db import make_server_manager
 from ..grug_structured_logger import get_logger
-from ..personality_engine import PersonalityEngine, make_personality_store
+from ..personality_engine import PersonalityEngine
 
 log = get_logger(__name__)
 
@@ -129,9 +129,7 @@ async def _start_with_settings(instance, bot_id: str, config, bot_env: dict) -> 
     # Initialize personality engine with configured personality (prefer new 'personality' field)
     bot_personality = getattr(config, "personality", None) or config.force_personality
     personality_engine = PersonalityEngine(
-        db_path=os.path.join(data_dir, "personalities.db"),
-        forced_personality=bot_personality,
-        store=make_personality_store(bot_id),
+        db_path=os.path.join(data_dir, "personalities.db"), forced_personality=bot_personality
     )
     instance.personality_engine = personality_engine
 

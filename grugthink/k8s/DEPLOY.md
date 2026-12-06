@@ -107,30 +107,8 @@ kubectl port-forward -n grugthink svc/grugthink 8080:8080
 
 In the dashboard: add each Discord bot token (they're in SSM at
 `/quadseven/grugthink/discord_token_*`), pick a personality template
-(Grug, Big Rob, ...), and Start. The gateway serves the LLM; Postgres keeps
-config, personality state and memory across restarts (see State below).
-
-## State
-
-With `GRUGTHINK_DATABASE_URL` set (the `grugthink-db` Secret), every piece of
-mutable state lives in the grugthink Postgres database, so a pod on any host
-reads the same state:
-
-- `grugthink_config`: the config document the dashboard writes (bot configs,
-  Discord tokens, API keys, inline personalities), one row with a revision.
-  Each replica polls the revision every `GRUGTHINK_CONFIG_POLL_SECONDS`
-  (default 3) and reloads when another replica wrote.
-- `grugthink_personalities`: per bot, per server personality state.
-- `grugthink_chat_frequencies`: per bot, per server chat frequency.
-- `grugthink_facts`: long-term memory (pgvector, `docs/pgvector-memory.md`).
-
-On start, `state_import.py` copies the files an older release left under
-`GRUGBOT_DATA_DIR` (`grugthink_config.yaml`, `<bot_id>/personalities.db`,
-`<bot_id>/chat_frequencies.json`) into the database once: the config only while
-the database holds none, a bot's rows only while it has none. Each copy is read
-back and compared, and a mismatch stops the process. The log line
-`Legacy state import finished` carries the counts, never the values. The files
-stay where they are. Without a DSN, the file and SQLite backends work as before.
+(Grug, Big Rob, ...), and Start. The gateway serves the LLM; the PVC persists
+config + memory across restarts.
 
 ## Dashboard access and `DISABLE_OAUTH`
 
@@ -185,7 +163,7 @@ the Service any wider than above.
   the "GitHub" category - the same one-time step already done for
   Hermes. See the module docstrings for the full security model.
 - `readOnlyRootFilesystem: true` is set, so the container writes only to
-  `/data` and `/tmp`. With a database, personalities created through the API
-  live inline in the config document only. Without one they are also written
-  to `$GRUGBOT_DATA_DIR/personalities`, or to `GRUGTHINK_PERSONALITIES_DIR` when
-  set; the image's own `/app/personalities` is read-only and loads first.
+  `/data` (the PVC) and `/tmp` (an emptyDir). Personalities created through
+  the API are written to `$GRUGBOT_DATA_DIR/personalities` (`/data/personalities`
+  here), or to `GRUGTHINK_PERSONALITIES_DIR` when set; the image's own
+  `/app/personalities` is read-only and loads first.

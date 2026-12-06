@@ -43,7 +43,6 @@ from .bot.utils import LRUCache, clean_statement, generate_shit_talk  # noqa: E4
 from .grug_db import make_server_manager  # noqa: E402
 from .logging_config import get_logger  # noqa: E402
 from .personality_engine import accepts_bot_conversation  # noqa: E402
-from .state_db import default_state_db  # noqa: E402
 
 log = get_logger(__name__)
 
@@ -177,18 +176,14 @@ class GrugThinkBot(commands.Cog):
             return "unknown-bot"
 
     def _load_chat_frequencies(self):
-        """Load chat frequencies from the state database, or from disk without one."""
+        """Load chat frequencies from disk."""
         try:
             import json
 
-            state_db = default_state_db()
-            if state_db is not None:
-                self.chat_frequencies = state_db.read_chat_frequencies(self.get_bot_id())
-            else:
-                with open(self.chat_freq_file, "r") as f:
-                    self.chat_frequencies = json.load(f)
+            with open(self.chat_freq_file, "r") as f:
+                self.chat_frequencies = json.load(f)
             self.log.info(
-                "Chat frequencies loaded",
+                "Chat frequencies loaded from disk",
                 extra={"bot_id": self.get_bot_id(), "frequency_count": len(self.chat_frequencies)},
             )
         except FileNotFoundError:
@@ -199,7 +194,7 @@ class GrugThinkBot(commands.Cog):
             self.log.error("Failed to load chat frequencies", extra={"bot_id": self.get_bot_id(), "error": str(e)})
 
     def _save_chat_frequencies(self):
-        """Save chat frequencies to the state database, or to disk without one."""
+        """Save chat frequencies to disk."""
         try:
             import json
 
@@ -211,14 +206,10 @@ class GrugThinkBot(commands.Cog):
                     "frequencies": self.chat_frequencies,
                 },
             )
-            state_db = default_state_db()
-            if state_db is not None:
-                state_db.write_chat_frequencies(self.get_bot_id(), self.chat_frequencies)
-            else:
-                with open(self.chat_freq_file, "w") as f:
-                    json.dump(self.chat_frequencies, f)
+            with open(self.chat_freq_file, "w") as f:
+                json.dump(self.chat_frequencies, f)
             self.log.info(
-                "Chat frequencies saved",
+                "Chat frequencies saved to disk",
                 extra={"bot_id": self.get_bot_id(), "frequency_count": len(self.chat_frequencies)},
             )
         except Exception as e:
