@@ -17,7 +17,11 @@ from personas.code_reviewer import dispatch as cr_dispatch
 from personas.code_reviewer.diff_parser import DiffHunk
 from personas.code_reviewer.lint import _map_results
 from personas.code_reviewer.persona import CodeReviewEvaluation, Finding
-from personas.code_reviewer.suggestion import checked_suggestion, ruff_fix_line
+from personas.code_reviewer.suggestion import (
+    _replaces_the_line,
+    checked_suggestion,
+    ruff_fix_line,
+)
 
 _NULL_DEREF_FILE = (
     "def pick(options, wanted):\n"
@@ -358,6 +362,16 @@ def test_a_block_that_starts_somewhere_the_line_does_not_is_refused():
     one click would delete the call. The fix renders as prose instead."""
     code = "if (!ok) resolved.unresolved = true;"
     assert checked_suggestion(_cpp_finding(code), 3, _CPP_FILE) is None
+
+
+def test_the_wrap_check_matches_the_call_whole():
+    """The escape hatch for a wrapped call names that call: `log(msg);` read
+    as `catalog(msg)` is a different call that one click would commit."""
+    line = "    GearReadOneEquipSpell(spell.effects, resolved);"
+    wrap = "if (!GearReadOneEquipSpell(spell.effects, resolved)) return;"
+    assert _replaces_the_line(line, wrap)
+    assert not _replaces_the_line("    log(msg);", "if (!catalog(msg)) return;")
+    assert not _replaces_the_line("    log(msg);", "catalog(msg);")
 
 
 def test_prose_fix_on_a_markdown_file_is_still_offered():

@@ -82,6 +82,7 @@ _CALL_HEAD = re.compile(r"^([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\(")
 # The first whitespace-delimited token of a line: `-`, `#`, `MAX_PER_DAY=24`,
 # `await`, `data`.
 _FIRST_TOKEN = re.compile(r"^\s*(\S+)")
+_NO_SPACE = re.compile(r"\s+")
 
 # Prose detection for files the gate cannot parse-check (mod-overseer PR
 # 1083). The sign-off closes every review message, so it never belongs in
@@ -171,8 +172,15 @@ def _replaces_the_line(original: str, candidate: str) -> bool:
     left, right = _FIRST_TOKEN.match(before), _FIRST_TOKEN.match(after)
     if left is not None and right is not None and left.group(1) == right.group(1):
         return True
-    call = _CALL_HEAD.match(before)
-    return bool(call) and call[1].replace(" ", "") in after.replace(" ", "")
+    # The wrap case: the line's own call, called whole, inside a new
+    # statement. A substring test would let `log(msg)` be replaced by
+    # `catalog(msg)`, a different call that one click would commit.
+    call = _CALL_HEAD.match(_NO_SPACE.sub("", before))
+    if call is None:
+        return False
+    return re.search(
+        rf"(?<![\w.]){re.escape(call[1])}\(", _NO_SPACE.sub("", after)
+    ) is not None
 
 
 # Live 2026-11-28 to 12-03 (#709), after #1880: on non-Python files 55 of
