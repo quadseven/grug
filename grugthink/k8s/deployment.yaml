@@ -9,23 +9,19 @@ metadata:
   name: grugthink
   labels: {app.kubernetes.io/part-of: grug}
 ---
-# Config + bot data (faiss index, grugthink_config.yaml the dashboard writes)
-# must survive restarts - the #1 grugthink prod bug was losing config on
-# restart because it lived on ephemeral container storage.
-apiVersion: v1
-kind: PersistentVolumeClaim
+# State (bot config, personality state, chat frequencies, long-term memory)
+# lives in the grugthink Postgres database (k8s/DEPLOY.md, State), so no pod
+# needs a volume and any replica on any host serves. The old grugthink-data
+# PVC is no longer declared or mounted; deleting it is an operator decision.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
 metadata:
-  name: grugthink-data
+  name: grugthink
   namespace: grugthink
 spec:
-  accessModes: [ReadWriteOnce]
-  # local-path (node-local disk): the pod is pinned to a BYON LAN node (mac-air)
-  # via nodeSelector, and OCI block volumes (oci-bv, the cluster default) can't
-  # attach to non-OCI nodes. The Postgres/pgvector rearchitecture will retire
-  # this PVC entirely.
-  storageClassName: local-path
-  resources:
-    requests: {storage: 5Gi}
+  minAvailable: 1
+  selector:
+    matchLabels: {app: grugthink}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -37,10 +33,12 @@ metadata:
     tags.datadoghq.com/service: grugthink
     tags.datadoghq.com/env: prod
 spec:
-  replicas: 1
-  # RWO PVC - one writer at a time; recreate so the old pod releases the
-  # volume before the new one mounts it.
-  strategy: {type: Recreate}
+  # Two replicas on two hosts: one holds the Discord lease and runs the bots,
+  # the other serves the dashboard and takes the lease when the first goes.
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
   selector:
     matchLabels: {app: grugthink}
   template:
@@ -56,6 +54,14 @@ spec:
       terminationGracePeriodSeconds: 45
       nodeSelector:
         kubernetes.io/arch: arm64
+      # Never two replicas on one node (distinct kubernetes.io/hostname). Which
+      # nodes share hardware is recorded in the cluster inventory, not here.
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {app: grugthink}
+              topologyKey: kubernetes.io/hostname
       imagePullSecrets:
         - name: registry-pull
       securityContext:
@@ -192,8 +198,10 @@ spec:
             - {name: data, mountPath: /data}
             - {name: tmp, mountPath: /tmp}
       volumes:
+        # Scratch only: init-config.sh and the no-database fallbacks write
+        # here. Every piece of state that must survive is in Postgres.
         - name: data
-          persistentVolumeClaim: {claimName: grugthink-data}
+          emptyDir: {sizeLimit: 256Mi}
         - name: tmp
           emptyDir: {sizeLimit: 128Mi}
 ---
