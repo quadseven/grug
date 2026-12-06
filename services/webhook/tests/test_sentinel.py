@@ -742,6 +742,7 @@ def test_fleet_agent_apps_count_as_replies_by_default():
         "loom-brain[bot]", "loom-station[bot]", "loom-lanes[bot]",
         "agent-anthropic-claude-code[bot]", "agent-meta-muse[bot]",
         "agent-openai-dot[bot]", "agent-xai-grok[bot]", "agent-zai-glm[bot]",
+        "agent-nvidia-spark[bot]",
         "agent-openai-codex[bot]",
     ):
         assert login in default
