@@ -17,6 +17,7 @@ example bullets live in comments the rendered PR never shows.
   linked-issue-epic - every ticket the PR names is an epic or belongs to one (grug#1034)
   in-scope     - all changed files trace to the linked issue's scope (advisory)
   operator-hold - no unticked `## Operator steps before merge` step or do-not-merge box
+  plan          - optional `## Plan` section accepted (skipped pass when absent)
 """
 
 from __future__ import annotations
@@ -288,6 +289,25 @@ def check_scope_fence(body: str) -> CheckResult:
             "## Out of scope is empty - name what this does NOT touch",
         )
     return CheckResult("scope-fence", True, f"## Out of scope has {words} words")
+
+
+def check_plan(body: str) -> CheckResult:
+    """An optional `## Plan` section, accepted, never required.
+
+    The Rex briefs now teach crushers to write the plan into the PR body
+    before the first code commit. Chief accepting it means: absent is a
+    skipped pass (exactly like a fetcher that could not run, so the rollup
+    never claims a check that did not happen), present with content is a
+    pass, and an empty heading is a skipped pass too. No PR gains a failure
+    from this check; requiring a plan stays the briefs' job, and the backlog
+    scoreboard counts how often merged PRs carry one.
+    """
+    text = section_text(body, "Plan")
+    if text is None or not _content_word_count(text):
+        return CheckResult(
+            "plan", True, "no ## Plan section; optional", skipped=True,
+        )
+    return CheckResult("plan", True, "## Plan present")
 
 
 def check_issue_link(body: str) -> CheckResult:
@@ -868,6 +888,7 @@ _PURE_CHECKS = (
     check_issue_link,
     check_loom_footer,
     check_operator_hold,
+    check_plan,
 )
 
 ALL_CHECKS = (
