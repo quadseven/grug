@@ -32,6 +32,7 @@ function baseConfig(over: Cfg = {}): Cfg {
     reopen_watch_enabled: false,
     guard_hygiene_watch_enabled: false,
     pulse_comment_nudge_enabled: false,
+    autofix_enabled: false,
     issue_dor_enabled: false,
     check_run_reconcile_enabled: false,
     ...over,
@@ -229,6 +230,24 @@ describe("Repositories panel pulse nudge switch (grug#1482)", () => {
     first.unmount();
     mount();
     expect((await nudgeSwitch()).getAttribute("aria-checked")).toBe("true");
+  });
+});
+
+describe("Repositories panel autofix switch", () => {
+  async function autofixSwitch(): Promise<HTMLElement> {
+    return screen.findByTitle("Toggle /grug autofix for acme/app");
+  }
+
+  it("keeps autofix off by default and writes the selected repo setting", async () => {
+    mount();
+    const sw = await autofixSwitch();
+    expect(sw.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => { fireEvent.click(sw); });
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0].body).toMatchObject({ tpm_enabled: true, autofix_enabled: true });
+    expect(configs[REPO_ID].autofix_enabled).toBe(true);
+    expect(configs[OTHER_REPO_ID].autofix_enabled).toBe(false);
   });
 });
 
