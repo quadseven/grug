@@ -138,6 +138,7 @@ def _reset_llm_provider_switches(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(availability, "_provider_blocked_until", {}, raising=False)
         monkeypatch.setattr(availability, "_limit_hold_level", {}, raising=False)
         monkeypatch.setattr(availability, "_subscription_daily_calls", {})
+        monkeypatch.setattr(availability, "_left_out_logged", {}, raising=False)
         # Free Go model pacing and the price list are module state too.
         monkeypatch.setattr(availability, "_opencode_go_free_catalog", None, raising=False)
         monkeypatch.setattr(availability, "_opencode_go_free_gate", None, raising=False)
