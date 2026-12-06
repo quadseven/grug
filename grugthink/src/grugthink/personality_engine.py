@@ -16,7 +16,7 @@ import sqlite3
 import threading
 import time
 from dataclasses import asdict, dataclass
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from .bot_settings import getenv as _bot_getenv
 from .grug_structured_logger import get_logger
@@ -688,22 +688,38 @@ based on your experiences in this specific Discord server.""",
 
 
 class PostgresPersonalityStore:
-    """One bot's per-server personality state in grugthink's Postgres database."""
+    """One bot's per-server personality state in grugthink's Postgres database.
 
-    def __init__(self, state_db, bot_id: str):
+    With `fence`, a callable returning the Discord lease (holder, generation)
+    or None, every write is fenced: it lands only while this replica holds the
+    lease, so a replica that lost it cannot overwrite the new holder's state.
+    """
+
+    def __init__(self, state_db, bot_id: str, fence: Optional[Callable[[], Optional[Tuple[str, int]]]] = None):
         self._db = state_db
         self.bot_id = bot_id
+        self._fence = fence
 
     def load_all(self) -> Dict[str, Dict]:
         return self._db.read_personalities(self.bot_id)
 
     def save(self, server_id: str, data: Dict) -> None:
-        self._db.write_personality(self.bot_id, server_id, data)
+        if self._fence is None:
+            self._db.write_personality(self.bot_id, server_id, data)
+            return
+        from .leadership import FencedWrite
+
+        fence = self._fence()
+        if fence is None:
+            raise FencedWrite("this replica does not hold the Discord lease")
+        self._db.write_personality(self.bot_id, server_id, data, fence=fence)
 
 
-def make_personality_store(bot_id: str) -> Optional[PostgresPersonalityStore]:
+def make_personality_store(
+    bot_id: str, fence: Optional[Callable[[], Optional[Tuple[str, int]]]] = None
+) -> Optional[PostgresPersonalityStore]:
     """The Postgres store for `bot_id` when a DSN is configured, else None (SQLite)."""
     from .state_db import default_state_db
 
     state_db = default_state_db()
-    return PostgresPersonalityStore(state_db, bot_id) if state_db is not None else None
+    return PostgresPersonalityStore(state_db, bot_id, fence=fence) if state_db is not None else None
