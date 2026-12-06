@@ -1,7 +1,7 @@
 name: IaC · Pulumi deploy (grug)
 
 # Deploys grug SaaS infra to AWS via OIDC (no long-lived creds).
-#   - push main / tag v*  → pulumi up + CF Workers + smoke (PRs: meta only)
+#   - push main / tag v*  → pulumi up + smoke (PRs: meta only)
 # The Lambda image build lanes retired with the #354 k8s cutover - app
 # images now build+deploy via deploy.k8s.yml (in-cluster registry).
 
@@ -141,10 +141,6 @@ jobs:
           stack-name: ${{ steps.stack.outputs.stack }}
           cloud-url: ${{ secrets.PULUMI_BACKEND_URL }}
           work-dir: infra/pulumi
-      - name: 11. Deploy CF Workers
-        run: bash infra/cloudflare/deploy.sh
-        env:
-          PULUMI_CWD: infra/pulumi
 
   # Public-endpoint smoke test, migrated to the shared reusable so the
   # curl-retry + status-assert pattern lives in one place (quadseven/infra-public

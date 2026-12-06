@@ -40,7 +40,7 @@ and the escape hatch should be seconds, not minutes.
    post-soak Available recheck on all workloads, plus a HARD
    public-edge validation - /livez + /readyz (explicit 200) on BOTH
    services AND a SIGNED ping POSTed to the public webhook URL through
-   the real ingress (DNS + CF worker injecting the shared secret + tunnel
+   the real ingress (DNS + CF Transform Rule injecting the shared secret + tunnel
    + HMAC verify + the app; a ping dispatches nothing = side-effect-free,
    the #368 proof mechanics automated over the exact GitHub path). This
    is BYON-safe (runs from the runner, no kubelet) and a strictly

@@ -142,8 +142,8 @@ If missing (a prior deploy in the account may have created it), Pulumi will crea
 
 ## 5. Cloudflare API token for Pulumi
 
-Pulumi's `cloudflare` provider, the worker-deploy script, AND the
-Pages-bootstrap script all read the same token from
+Pulumi's `cloudflare` provider AND the
+Pages-bootstrap script both read the same token from
 SSM `/grug/cloudflare-api-token`. Create one at <https://dash.cloudflare.com/profile/api-tokens>
 with these permissions (combine into a single token — adding a
 permission to an existing token is faster than rotating):
@@ -151,8 +151,6 @@ permission to an existing token is faster than rotating):
 | Scope | Permission | Why |
 |---|---|---|
 | Zone | DNS:Edit (grug.lol) | Pulumi creates `webhook.grug.lol` + `api.grug.lol` CNAMEs |
-| Account | Workers Scripts:Edit | `infra/cloudflare/deploy.sh` PUTs the host-rewrite Workers |
-| Account | Workers Routes:Edit | same script binds `webhook.grug.lol/*` + `api.grug.lol/*` to the workers |
 | Account | Cloudflare Pages:Edit | `infra/cloudflare/pages-bootstrap.sh` creates the `grug-web` project + binds apex `grug.lol`; `web.deploy.yml` calls `wrangler pages deploy` |
 
 Save under SSM SecureString:

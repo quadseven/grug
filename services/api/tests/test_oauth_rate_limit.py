@@ -165,9 +165,8 @@ def test_ip_comes_from_the_worker_set_header(oauth):
 
 
 def test_cf_connecting_ip_does_not_choose_the_bucket(oauth):
-    """On the Worker's cross-zone subrequest CF-Connecting-IP is the
-    Worker's own address, and a client can send any value; neither may
-    move the request to another bucket."""
+    """CF-Connecting-IP is not read, and a client can send any value;
+    neither may move the request to another bucket."""
     _mod, client, slots, _clock = oauth
     client.get(_LOGIN, headers={"CF-Connecting-IP": "198.51.100.66"}, follow_redirects=False)
     client.get(
