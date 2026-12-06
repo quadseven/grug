@@ -213,9 +213,13 @@ def _remove_personality_file(personality_id: str) -> None:
     if not _SAFE_PERSONALITY_ID.fullmatch(personality_id or ""):
         log.warning("Skipping file removal for unsafe personality id", extra={"personality_id": personality_id})
         return
-    # basename strips any directory component so the tainted id cannot
-    # traverse out of personalities/ (CodeQL py/path-injection sanitizer).
-    file_path = os.path.join(writable_personalities_dir(), os.path.basename(f"{personality_id}.yaml"))
+    # Resolve the path and require it to stay inside the writable directory
+    # (CodeQL py/path-injection sanitizer: realpath plus a prefix check).
+    base_dir = os.path.realpath(writable_personalities_dir())
+    file_path = os.path.realpath(os.path.join(base_dir, f"{personality_id}.yaml"))
+    if not file_path.startswith(base_dir + os.sep):
+        log.warning("Skipping file removal outside personalities/", extra={"personality_id": personality_id})
+        return
     try:
         if os.path.exists(file_path):
             os.remove(file_path)
