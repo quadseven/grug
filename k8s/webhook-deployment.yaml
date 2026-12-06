@@ -171,7 +171,7 @@ spec:
             - {name: GRUG_REVIEW_DEPTH, value: tiered}
             # grug#1553: GitHub App logins whose PRs carry an author family, as
             # `login:family` pairs for single-engine Apps, split by `;`.
-            - {name: GRUG_APP_AUTHOR_FAMILIES, value: "agent-anthropic-claude-code[bot]:claude;agent-openai-codex[bot]:gpt;agent-zai-glm[bot]:glm"}
+            - {name: GRUG_APP_AUTHOR_FAMILIES, value: "agent-anthropic-claude-code[bot]:claude;agent-openai-codex[bot]:gpt;agent-zai-glm[bot]:glm;agent-nvidia-spark[bot]:nemotron"}
             - {name: GRUG_APP_FOOTER_AUTHORS, value: "loom-lanes[bot],loom-brain[bot]"}
             # Deep escalation (#645). WAS 500 lines / 0.05 sample, tuned for
             # speed. Measured 2026-08-12: grug's own PRs run 18-260 added

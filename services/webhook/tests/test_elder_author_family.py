@@ -497,3 +497,19 @@ def test_every_grug_manifest_gives_the_glm_crushers_the_glm_family(monkeypatch) 
         monkeypatch.setenv("GRUG_APP_AUTHOR_FAMILIES", value)
         assert app_author_family("agent-zai-glm[bot]") == "glm", name
         assert app_author_family("agent-anthropic-claude-code[bot]") == "claude", name
+
+
+def test_every_grug_manifest_gives_the_spark_crushers_the_nemotron_family(monkeypatch) -> None:
+    """agent-nvidia-spark[bot] is the fleet's App for the Rex crushers on the
+    Sparks, which run Nemotron. Its PRs are Nemotron-written,
+    so Elder must skip the nemotron family first."""
+    import pathlib
+    import re
+
+    root = pathlib.Path(__file__).resolve().parents[3]
+    for name in ("consumer-deployment.yaml", "poller-cronjob.yaml", "webhook-deployment.yaml"):
+        text = (root / "k8s" / name).read_text()
+        value = re.search(r'GRUG_APP_AUTHOR_FAMILIES, value: "([^"]*)"', text).group(1)
+        monkeypatch.setenv("GRUG_APP_AUTHOR_FAMILIES", value)
+        assert app_author_family("agent-nvidia-spark[bot]") == "nemotron", name
+        assert app_author_family("agent-zai-glm[bot]") == "glm", name

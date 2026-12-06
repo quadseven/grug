@@ -94,6 +94,7 @@ FLEET_AGENT_APP_LOGINS = frozenset((
     "agent-google-gemini[bot]",
     "agent-xai-grok[bot]",
     "agent-zai-glm[bot]",
+    "agent-nvidia-spark[bot]",
 ))
 
 
