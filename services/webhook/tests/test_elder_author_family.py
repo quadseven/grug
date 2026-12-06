@@ -485,7 +485,7 @@ def test_bot_author_family_flows_from_the_env_table(monkeypatch) -> None:
 
 
 def test_every_grug_manifest_gives_the_glm_crushers_the_glm_family(monkeypatch) -> None:
-    """agent-zai-glm[bot] is the fleet's GLM Coding Plan App (infra#9008).
+    """agent-zai-glm[bot] is the fleet's GLM Coding Plan App.
     Its PRs are GLM-written, so Elder must skip the glm family first."""
     import pathlib
     import re
