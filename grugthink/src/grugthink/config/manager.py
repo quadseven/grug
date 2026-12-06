@@ -12,8 +12,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from ..grug_structured_logger import get_logger
+from ..state_db import default_state_db
 from . import loader, migration, personalities, templates, tokens, watcher
 from .models import ConfigTemplate
+from .store import FileConfigStore, PostgresConfigStore
 
 log = get_logger(__name__)
 
@@ -21,7 +23,13 @@ log = get_logger(__name__)
 class ConfigManager:
     """Manages dynamic configuration with hot-reloading."""
 
-    def __init__(self, config_file: str = "grugthink_config.yaml"):
+    def __init__(self, config_file: str = "grugthink_config.yaml", store=None):
+        """Load the config document from `store`.
+
+        Without an explicit store, a configured Postgres DSN selects the
+        database (shared by every replica) and its absence the file at
+        `config_file`, resolved as before.
+        """
         # Resolve config file path with environment overrides and sensible defaults
         env_path = (
             os.getenv("GRUGTHINK_CONFIG_PATH") or os.getenv("GRUGTHINK_CONFIG_FILE") or os.getenv("GRUGTHINK_CONFIG")
@@ -48,12 +56,16 @@ class ConfigManager:
                 resolved = config_file
 
         self.config_file = resolved
+        if store is None:
+            state_db = default_state_db()
+            store = PostgresConfigStore(state_db) if state_db is not None else FileConfigStore(resolved)
+        self.store = store
         self.config_data: Dict[str, Any] = {}
         self.env_vars: Dict[str, str] = {}
         self.change_callbacks: List[Callable] = []
         self._lock = threading.Lock()
 
-        # File watcher for hot-reloading (if watchdog available)
+        # File watcher (or, for a database store, revision poller) for hot-reloading
         self.observer, self.handler = watcher.create_observer_and_handler(self)
 
         # Built-in templates
@@ -63,15 +75,25 @@ class ConfigManager:
         self._load_config()
         watcher.start_watching(self)
 
-        log.info("ConfigManager initialized", extra={"config_file": config_file, "templates": len(self.templates)})
+        log.info(
+            "ConfigManager initialized",
+            extra={"config_store": self.store.describe(), "templates": len(self.templates)},
+        )
+
+    @property
+    def persists_personality_files(self) -> bool:
+        """Whether API-created personalities are also written as YAML files."""
+        return getattr(self.store, "persists_personality_files", True)
 
     def _load_config(self):
-        """Load configuration from file."""
-        config_data = loader.load_config(self.config_file)
+        """Load configuration from the store."""
+        config_data = self.store.load()
 
         if config_data:
             # Load external personalities
-            external_personalities = personalities.load_external_personalities()
+            external_personalities = personalities.load_external_personalities(
+                include_writable=self.persists_personality_files
+            )
             if external_personalities:
                 inline_personalities = config_data.get("personalities", {})
                 config_data["personalities"] = {**inline_personalities, **external_personalities}
@@ -91,7 +113,12 @@ class ConfigManager:
                 )
         else:
             # Create default configuration
-            default_config = loader.create_default_config(self.config_file, self.templates)
+            if isinstance(self.store, FileConfigStore):
+                default_config = loader.create_default_config(self.config_file, self.templates)
+            else:
+                default_config = loader.default_config_document(self.templates)
+                self.store.save(default_config)
+                log.info("Created default configuration", extra={"config_store": self.store.describe()})
             with self._lock:
                 self.config_data = default_config
                 self.env_vars = default_config.get("environment", {})
@@ -109,8 +136,8 @@ class ConfigManager:
         loader.reload_config(self, old_config, old_env)
 
     def _save_config(self):
-        """Save current configuration to file."""
-        loader.save_config(self.config_file, self.config_data)
+        """Save current configuration to the store."""
+        self.store.save(self.config_data)
 
     def add_change_callback(self, callback: Callable):
         """Add callback for configuration changes."""
@@ -152,8 +179,8 @@ class ConfigManager:
             # Snapshot the completed mutation for the write below
             snapshot = copy.deepcopy(self.config_data)
 
-        # Save to file outside the lock so disk I/O doesn't block other config access
-        loader.save_config(self.config_file, snapshot)
+        # Save outside the lock so store I/O doesn't block other config access
+        self.store.save(snapshot)
 
     def get_env_var(self, key: str, default: str = None) -> str:
         """Get environment variable with fallback to config."""

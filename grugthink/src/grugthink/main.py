@@ -17,6 +17,8 @@ from .api.server import create_app
 from .bot_manager import BotManager
 from .config.manager import ConfigManager
 from .grug_structured_logger import get_logger
+from .state_db import default_state_db
+from .state_import import import_legacy_state
 
 # Initialize Sentry monitoring if configured (after imports to avoid E402)
 SENTRY_DSN = os.getenv("SENTRY_DSN")
@@ -90,6 +92,11 @@ class GrugThinkContainer:
         global _global_bot_manager
         # Allow config path override for local development
         config_path = os.getenv("GRUGTHINK_CONFIG_PATH", "/data/grugthink_config.yaml")
+        state_db = default_state_db()
+        if state_db is not None:
+            # State lives in Postgres; copy any file state left by an older
+            # release in once, before the config is read.
+            import_legacy_state(state_db, data_dir=os.getenv("GRUGBOT_DATA_DIR", "/data"), config_path=config_path)
         self.config_manager = ConfigManager(config_path)
         self.bot_manager = BotManager(config_manager=self.config_manager)
         # Create the FastAPI app using the function-based approach
