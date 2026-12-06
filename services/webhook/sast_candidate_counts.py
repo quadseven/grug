@@ -61,14 +61,11 @@ def _added_file_diff(path: str, content: str) -> str:
     )
 
 
-def candidate_counts(
+def build_corpus(
     fixtures: Mapping[str, tuple[str, str]] | None = None,
-    *,
-    scanner: Scanner | None = None,
-) -> dict[str, tuple[int, int]]:
-    """Return (fixtures with a candidate, fixture total) for each language."""
+) -> tuple[dict[str, str], dict[str, str], tuple[DiffHunk, ...]]:
+    """The exact planted files and added-line hunks used by both measurements."""
     planted = load_planted() if fixtures is None else fixtures
-    scan = scan_candidates if scanner is None else scanner
     contents: dict[str, str] = {}
     languages: dict[str, str] = {}
     hunks: list[DiffHunk] = []
@@ -83,8 +80,19 @@ def candidate_counts(
         contents[path] = body
         languages[path] = language
         hunks.extend(parse_diff(_added_file_diff(path, body)))
+    return contents, languages, tuple(hunks)
 
-    candidates = scan(tuple(hunks), file_contents=contents, engine="opengrep")
+
+def candidate_counts(
+    fixtures: Mapping[str, tuple[str, str]] | None = None,
+    *,
+    scanner: Scanner | None = None,
+) -> dict[str, tuple[int, int]]:
+    """Return (fixtures with a candidate, fixture total) for each language."""
+    scan = scan_candidates if scanner is None else scanner
+    contents, languages, hunks = build_corpus(fixtures)
+
+    candidates = scan(hunks, file_contents=contents, engine="opengrep")
     matched_files = {candidate.file for candidate in candidates}
     counts = {language: [0, 0] for language in LANGUAGES}
     for path, language in languages.items():
