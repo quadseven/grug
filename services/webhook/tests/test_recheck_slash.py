@@ -506,7 +506,7 @@ def test_recheck_fetch_failure_still_fails_open_but_visibly_skipped(_tpm_only):
 
     title, summary = tpm_persona._summary(list(recheck_eval.results))
     assert "all 9 checks" not in title
-    assert "7/10 checks" in title and "ticket done, which epic, in scope skipped" in title
+    assert "7/11 checks" in title and "plan first, ticket done, which epic, in scope skipped" in title
     assert "| ticket done | skipped |" in summary
     assert "| in scope | skipped |" in summary
 
