@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import pytest
-
+from guard_sast_counts import measure
 from personas.code_reviewer import sast
 from personas.code_reviewer.persona import Finding
-from guard_sast_counts import measure
 from sast_candidate_counts import load_planted
 
 DIGEST = "sha256:" + "a" * 64

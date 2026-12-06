@@ -20,22 +20,8 @@ from personas.code_reviewer.sast import judge_candidates, scan_candidates
 from sast_candidate_counts import LANGUAGES, build_corpus
 
 
-def measure(
-    image_digest: str,
-    fixtures: Mapping[str, tuple[str, str]] | None = None,
-    *,
-    installation_id: int = 0,
-    scanner=None,
-    judge=None,
-) -> dict:
-    """Return per-language fixture counts, refusing incomplete scan/judge work."""
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
-        raise ValueError("image digest must be a full sha256 digest")
-    contents, languages, hunks = build_corpus(fixtures)
-    if not contents:
-        raise ValueError("the planted corpus is empty")
-    scan = scan_candidates if scanner is None else scanner
-    judge_fn = judge_candidates if judge is None else judge
+def _scan_corpus(contents: dict[str, str], hunks: tuple, scan):
+    """Return candidates and full engine coverage, refusing a partial scan."""
     coverage: list[set[str]] = []
 
     def scan_report(data: dict, prefix: str, staged: set[str]) -> None:
@@ -50,18 +36,22 @@ def measure(
             raise RuntimeError(f"opengrep did not scan every planted file: {missing}")
         coverage.append(scanned)
 
-    candidates = scan(
-        hunks, file_contents=contents, engine="opengrep", scan_report=scan_report
-    )
+    candidates = scan(hunks, file_contents=contents, engine="opengrep", scan_report=scan_report)
     if len(coverage) != 1:
         raise RuntimeError("opengrep produced no scan coverage report")
     if not candidates:
         raise RuntimeError("opengrep produced no planted candidates")
     if any(candidate.file not in contents for candidate in candidates):
         raise RuntimeError("scanner returned a candidate outside the planted corpus")
+    return candidates, coverage[0]
 
+
+def _judge_corpus(
+    candidates: tuple, hunks: tuple, contents: dict[str, str], installation_id: int, judge
+):
+    """Return retained findings, refusing a failed judge batch."""
     judge_status: list[bool] = []
-    findings = judge_fn(
+    findings = judge(
         candidates,
         hunks,
         installation_id,
@@ -73,10 +63,16 @@ def measure(
         raise RuntimeError("exploitability judge did not complete every batch")
     if any(finding.file not in contents for finding in findings):
         raise RuntimeError("judge returned a finding outside the planted corpus")
+    return findings
 
+
+def _count_by_language(
+    languages: dict[str, str], candidates: tuple, findings: tuple
+) -> dict:
+    """Count distinct planted paths at each Guard boundary."""
     candidate_paths = {candidate.file for candidate in candidates}
     finding_paths = {finding.file for finding in findings}
-    counts = {
+    return {
         language: {
             "planted": sum(value == language for value in languages.values()),
             "candidates": sum(
@@ -88,11 +84,34 @@ def measure(
         }
         for language in LANGUAGES
     }
+
+
+def measure(
+    image_digest: str,
+    fixtures: Mapping[str, tuple[str, str]] | None = None,
+    *,
+    installation_id: int = 0,
+    scanner=None,
+    judge=None,
+) -> dict:
+    """Return per-language fixture counts, refusing incomplete scan/judge work."""
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
+        raise ValueError("image digest must be a full sha256 digest")
+    contents, languages, hunks = build_corpus(fixtures)
+    if not contents:
+        raise ValueError("the planted corpus is empty")
+    candidates, scanned = _scan_corpus(
+        contents, hunks, scan_candidates if scanner is None else scanner
+    )
+    findings = _judge_corpus(
+        candidates, hunks, contents, installation_id,
+        judge_candidates if judge is None else judge,
+    )
     return {
         "image_digest": image_digest,
-        "counts": counts,
+        "counts": _count_by_language(languages, candidates, findings),
         "swift_paths_scanned": sorted(
-            path for path in contents if languages[path] == "swift" and path in coverage[0]
+            path for path in contents if languages[path] == "swift" and path in scanned
         ),
         "unscanned_files": [],
     }
