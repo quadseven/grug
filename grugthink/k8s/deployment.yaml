@@ -54,8 +54,8 @@ spec:
       terminationGracePeriodSeconds: 45
       nodeSelector:
         kubernetes.io/arch: arm64
-      # Never two replicas on one worker. Each arm64 worker is its own
-      # physical host, so this spreads the pair across hosts.
+      # Never two replicas on one node (distinct kubernetes.io/hostname). Which
+      # nodes share hardware is recorded in the cluster inventory, not here.
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
