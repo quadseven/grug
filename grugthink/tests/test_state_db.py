@@ -264,3 +264,39 @@ def test_import_reads_sqlite_without_writing_it(db, tmp_path):
     assert path.read_bytes() == before
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT count(*) FROM personalities").fetchone()[0] == 2
+
+
+def test_concurrent_writers_never_persist_an_older_snapshot_last(tmp_path, no_watch):
+    import threading
+    import time
+
+    class _SlowFirstSave:
+        last_revision = None
+
+        def __init__(self):
+            self.saved = []
+            self.calls = 0
+
+        def describe(self):
+            return "slow"
+
+        def load(self):
+            return {"version": "2.0"}
+
+        def revision(self):
+            return None
+
+        def save(self, data):
+            self.calls += 1
+            if self.calls == 1:
+                time.sleep(0.3)
+            self.saved.append(data)
+
+    store = _SlowFirstSave()
+    manager = ConfigManager(str(tmp_path / "unused.yaml"), store=store)
+    first = threading.Thread(target=manager.set_config, args=("a", 1))
+    first.start()
+    time.sleep(0.05)
+    manager.set_config("b", 2)
+    first.join()
+    assert store.saved[-1].get("a") == 1 and store.saved[-1].get("b") == 2

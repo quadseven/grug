@@ -64,6 +64,8 @@ class ConfigManager:
         self.env_vars: Dict[str, str] = {}
         self.change_callbacks: List[Callable] = []
         self._lock = threading.Lock()
+        # Serializes writers from snapshot through save (see set_config).
+        self._write_lock = threading.Lock()
 
         # File watcher (or, for a database store, revision poller) for hot-reloading
         self.observer, self.handler = watcher.create_observer_and_handler(self)
@@ -163,24 +165,27 @@ class ConfigManager:
 
     def set_config(self, key: str, value: Any):
         """Set configuration value."""
-        with self._lock:
-            keys = key.split(".")
-            data = self.config_data
+        # The write lock spans snapshot and save, so two writers persist in the
+        # order they mutated and an older snapshot never lands last.
+        with self._write_lock:
+            with self._lock:
+                keys = key.split(".")
+                data = self.config_data
 
-            # Navigate to parent
-            for k in keys[:-1]:
-                if k not in data:
-                    data[k] = {}
-                data = data[k]
+                # Navigate to parent
+                for k in keys[:-1]:
+                    if k not in data:
+                        data[k] = {}
+                    data = data[k]
 
-            # Set value
-            data[keys[-1]] = value
+                # Set value
+                data[keys[-1]] = value
 
-            # Snapshot the completed mutation for the write below
-            snapshot = copy.deepcopy(self.config_data)
+                # Snapshot the completed mutation for the write below
+                snapshot = copy.deepcopy(self.config_data)
 
-        # Save outside the lock so store I/O doesn't block other config access
-        self.store.save(snapshot)
+            # Save outside the read lock so store I/O doesn't block readers
+            self.store.save(snapshot)
 
     def get_env_var(self, key: str, default: str = None) -> str:
         """Get environment variable with fallback to config."""
@@ -212,7 +217,7 @@ class ConfigManager:
 
     def set_env_var(self, key: str, value: str):
         """Set environment variable in config (not actual env)."""
-        with self._lock:
+        with self._write_lock, self._lock:
             self.env_vars[key] = value
             self.config_data["environment"] = self.env_vars
             self._save_config()

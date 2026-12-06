@@ -45,8 +45,8 @@ def state_db_enabled() -> bool:
 
 
 _SCHEMA = (
-    f"""
-    CREATE TABLE IF NOT EXISTS {CONFIG_TABLE} (
+    """
+    CREATE TABLE IF NOT EXISTS grugthink_config (
         id         smallint PRIMARY KEY CHECK (id = 1),
         data       jsonb NOT NULL,
         revision   bigint NOT NULL,
@@ -54,8 +54,8 @@ _SCHEMA = (
         updated_at timestamptz NOT NULL DEFAULT now()
     )
     """,
-    f"""
-    CREATE TABLE IF NOT EXISTS {PERSONALITY_TABLE} (
+    """
+    CREATE TABLE IF NOT EXISTS grugthink_personalities (
         bot_id     text NOT NULL,
         server_id  text NOT NULL,
         data       jsonb NOT NULL,
@@ -63,8 +63,8 @@ _SCHEMA = (
         PRIMARY KEY (bot_id, server_id)
     )
     """,
-    f"""
-    CREATE TABLE IF NOT EXISTS {CHAT_FREQUENCY_TABLE} (
+    """
+    CREATE TABLE IF NOT EXISTS grugthink_chat_frequencies (
         bot_id     text NOT NULL,
         server_id  text NOT NULL,
         frequency  jsonb NOT NULL,
@@ -123,14 +123,14 @@ class StateDB:
     def read_config(self) -> Optional[tuple[Dict[str, Any], int]]:
         """Return (document, revision), or None when no config row exists."""
         with self.connection() as conn:
-            row = conn.execute(f"SELECT data, revision FROM {CONFIG_TABLE} WHERE id = 1").fetchone()
+            row = conn.execute("SELECT data, revision FROM grugthink_config WHERE id = 1").fetchone()
         if row is None:
             return None
         return row[0], int(row[1])
 
     def config_revision(self) -> Optional[int]:
         with self.connection() as conn:
-            row = conn.execute(f"SELECT revision FROM {CONFIG_TABLE} WHERE id = 1").fetchone()
+            row = conn.execute("SELECT revision FROM grugthink_config WHERE id = 1").fetchone()
         return None if row is None else int(row[0])
 
     def write_config(self, data: Dict[str, Any], source: str = "app") -> int:
@@ -139,11 +139,11 @@ class StateDB:
 
         with self.connection() as conn:
             row = conn.execute(
-                f"""
-                INSERT INTO {CONFIG_TABLE} (id, data, revision, source)
+                """
+                INSERT INTO grugthink_config (id, data, revision, source)
                 VALUES (1, %s, 1, %s)
                 ON CONFLICT (id) DO UPDATE
-                SET data = EXCLUDED.data, revision = {CONFIG_TABLE}.revision + 1,
+                SET data = EXCLUDED.data, revision = grugthink_config.revision + 1,
                     source = EXCLUDED.source, updated_at = now()
                 RETURNING revision
                 """,
@@ -156,7 +156,7 @@ class StateDB:
     def read_personalities(self, bot_id: str) -> Dict[str, Dict[str, Any]]:
         with self.connection() as conn:
             rows = conn.execute(
-                f"SELECT server_id, data FROM {PERSONALITY_TABLE} WHERE bot_id = %s", (bot_id,)
+                "SELECT server_id, data FROM grugthink_personalities WHERE bot_id = %s", (bot_id,)
             ).fetchall()
         return {server_id: data for server_id, data in rows}
 
@@ -165,8 +165,8 @@ class StateDB:
 
         with self.connection() as conn:
             conn.execute(
-                f"""
-                INSERT INTO {PERSONALITY_TABLE} (bot_id, server_id, data)
+                """
+                INSERT INTO grugthink_personalities (bot_id, server_id, data)
                 VALUES (%s, %s, %s)
                 ON CONFLICT (bot_id, server_id) DO UPDATE
                 SET data = EXCLUDED.data, updated_at = now()
@@ -179,7 +179,7 @@ class StateDB:
     def read_chat_frequencies(self, bot_id: str) -> Dict[str, Any]:
         with self.connection() as conn:
             rows = conn.execute(
-                f"SELECT server_id, frequency FROM {CHAT_FREQUENCY_TABLE} WHERE bot_id = %s", (bot_id,)
+                "SELECT server_id, frequency FROM grugthink_chat_frequencies WHERE bot_id = %s", (bot_id,)
             ).fetchall()
         return {server_id: frequency for server_id, frequency in rows}
 
@@ -189,10 +189,10 @@ class StateDB:
 
         with self.connection() as conn:
             with conn.transaction():
-                conn.execute(f"DELETE FROM {CHAT_FREQUENCY_TABLE} WHERE bot_id = %s", (bot_id,))
+                conn.execute("DELETE FROM grugthink_chat_frequencies WHERE bot_id = %s", (bot_id,))
                 for server_id, frequency in frequencies.items():
                     conn.execute(
-                        f"INSERT INTO {CHAT_FREQUENCY_TABLE} (bot_id, server_id, frequency) VALUES (%s, %s, %s)",
+                        "INSERT INTO grugthink_chat_frequencies (bot_id, server_id, frequency) VALUES (%s, %s, %s)",
                         (bot_id, str(server_id), Jsonb(frequency)),
                     )
 
