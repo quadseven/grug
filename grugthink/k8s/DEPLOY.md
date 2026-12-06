@@ -132,6 +132,28 @@ back and compared, and a mismatch stops the process. The log line
 `Legacy state import finished` carries the counts, never the values. The files
 stay where they are. Without a DSN, the file and SQLite backends work as before.
 
+## Replicas and the Discord lease
+
+The Deployment runs two replicas that never share a host (required hostname
+anti-affinity), rolls with `maxUnavailable: 0`, and a PodDisruptionBudget keeps
+one up through a drain. Only one replica may open the Discord gateway sessions,
+or every message gets two replies, so `leadership.py` keeps a lease row
+(`grugthink_state_leader`) in Postgres:
+
+- The holder renews every `GRUGTHINK_LEASE_RENEW_SECONDS` (2). A lease lasts
+  `GRUGTHINK_LEASE_TTL_SECONDS` (15) in database time.
+- A holder that cannot renew stops its bots `GRUGTHINK_LEASE_MARGIN_SECONDS` (5)
+  before any standby may take the lease, so two holders never overlap.
+- On SIGTERM the holder stops its bots and releases the lease; a standby takes
+  it on its next attempt. A lost host hands over within the TTL.
+- Personality writes carry the lease generation and are refused once it moves.
+- A standby serves the dashboard and forwards `/api/` calls (health and version
+  excepted) to the holder's pod IP (`GRUGTHINK_POD_IP`); when the holder does not
+  answer, it handles them from the shared database.
+
+The pod log lines `Took the Discord lease`, `Giving up the Discord lease` and
+`Released the Discord lease` trace every handover.
+
 ## Dashboard access and `DISABLE_OAUTH`
 
 `deployment.yaml` sets `DISABLE_OAUTH=true`, so every caller of the API is
