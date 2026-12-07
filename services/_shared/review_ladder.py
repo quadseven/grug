@@ -262,14 +262,84 @@ _DEGENERATE_MIN_INPUT_TOKENS = 2_000
 _DEGENERATE_MIN_DIFF_CHARS = _DEGENERATE_MIN_INPUT_TOKENS * 4
 
 
+# grug#2041: the diff-size rule above misses a diff that is large in lines but
+# mechanical in content - one image tag or version string moved in 43 places.
+# Reading one hunk of it tells the reviewer what the rest do, so a short empty
+# answer is the right answer there, not a skim. A diff counts as mechanical
+# only when it repeats itself enough that this holds, so a logic-bearing diff
+# keeps the strict rule.
+_MECHANICAL_MIN_CHANGED_LINES = 10
+_MECHANICAL_MAX_DISTINCT_LINES = 4
+
+
+def _changed_lines(body: str) -> tuple[list[str], list[str]]:
+    """The removed and added content lines of one hunk body, in order."""
+    removed: list[str] = []
+    added: list[str] = []
+    for raw in body.splitlines():
+        if raw.startswith("-"):
+            removed.append(raw[1:])
+        elif raw.startswith("+"):
+            added.append(raw[1:])
+    return removed, added
+
+
+def _one_token_substitution(removed: str, added: str) -> bool:
+    """True when the two lines differ in exactly one whitespace token."""
+    old, new = removed.split(), added.split()
+    return (
+        len(old) == len(new)
+        and old != new
+        and sum(1 for a, b in zip(old, new) if a != b) == 1
+    )
+
+
+def is_mechanical_diff(bodies: Sequence[str]) -> bool:
+    """True when a diff only repeats a mechanical substitution (grug#2041).
+
+    Every hunk must carry both removed and added lines, so a block of pure
+    additions or deletions (new code, a dropped file) is never mechanical.
+    Then either every removed/added pair is a one-token substitution (many
+    hunks, one changed token each), or the whole diff has many changed lines
+    but only a few distinct ones (the same edit repeated). Both need at least
+    `_MECHANICAL_MIN_CHANGED_LINES` changed lines, so a small edit keeps the
+    strict rule.
+    """
+    substitutions = 0
+    removed_all: list[str] = []
+    added_all: list[str] = []
+    for body in bodies:
+        removed, added = _changed_lines(body)
+        if not removed or not added:
+            return False
+        if len(removed) == len(added) and all(
+            _one_token_substitution(old, new) for old, new in zip(removed, added)
+        ):
+            substitutions += len(removed)
+        removed_all.extend(removed)
+        added_all.extend(added)
+    if len(removed_all) + len(added_all) < _MECHANICAL_MIN_CHANGED_LINES:
+        return False
+    if substitutions == len(removed_all) == len(added_all):
+        return True
+    return (
+        len(set(removed_all)) <= _MECHANICAL_MAX_DISTINCT_LINES
+        and len(set(added_all)) <= _MECHANICAL_MAX_DISTINCT_LINES
+    )
+
+
 def _is_degenerate_empty_review(
     findings: Sequence[Finding], usage: dict[str, int | float], diff_chars: int | None = None,
+    mechanical: bool = False,
 ) -> bool:
     """No findings, under 50 output tokens, over 2k input tokens, on a diff
     of at least `_DEGENERATE_MIN_DIFF_CHARS` (grug#1642). Missing usage
     counts is not evidence either way, so it never flags. An unknown diff
-    size keeps the token rule alone."""
+    size keeps the token rule alone. A mechanical diff (grug#2041) repeats
+    one substitution, so a short empty answer on it is trusted."""
     if findings:
+        return False
+    if mechanical:
         return False
     if diff_chars is not None and diff_chars < _DEGENERATE_MIN_DIFF_CHARS:
         return False
@@ -451,6 +521,9 @@ class ReviewWalk:
     """Routing data for a single walk, including calls made by both Cave arms."""
 
     diff_chars: int | None = None
+    # grug#2041: the reviewed diff repeats one mechanical substitution, so a
+    # short empty answer on it is trusted.
+    mechanical_diff: bool = False
     author_family: str | None = None
     same_family_only: bool = False
     chunk: ChunkAttempt | None = None
@@ -505,6 +578,7 @@ def walk_review(
     author_family: str | None,
     diff_chars: int,
     chunk: ChunkAttempt | None,
+    mechanical_diff: bool = False,
     cancel_event: Event | None,
     priority: str,
     repo_public: bool,
@@ -523,6 +597,7 @@ def walk_review(
     def run(same_family_only: bool, walk_family: str | None = None) -> LlmReviewResponse:
         walk = ReviewWalk(
             diff_chars=diff_chars,
+            mechanical_diff=mechanical_diff,
             author_family=author_family if walk_family is None else walk_family,
             same_family_only=same_family_only,
             chunk=chunk,

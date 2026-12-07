@@ -93,6 +93,7 @@ import review_ladder
 from review_ladder import (
     ChunkAttempt,
     ReviewWalk,
+    is_mechanical_diff,
     _CAVE_REVIEW_CODER_DEFAULT_MODEL,
     _CAVE_REVIEW_REASONER_DEFAULT_MODEL,
     _ChunkLadder,
@@ -4273,7 +4274,10 @@ def _review_reasoner_diff_once(
     )
     pr_tags = _llmobs_tags(pr_context)
     arm = deep_shadow.resolve_deep_arm()
-    walk = ReviewWalk(diff_chars=sum(len(hunk.body) for hunk in hunks))
+    walk = ReviewWalk(
+        diff_chars=sum(len(hunk.body) for hunk in hunks),
+        mechanical_diff=is_mechanical_diff([hunk.body for hunk in hunks]),
+    )
     response = _deep_response(
         hunks, messages, variant, pr_tags, installation_id, pr_context,
         cancel_event, arm, walk,
@@ -5164,7 +5168,7 @@ def _begin_direct_call(backend: Backend, config: BackendConfig) -> int | None:
 
 def _report_direct_call(
     backend: Backend, config: BackendConfig, outcome: "AttemptOutcome", latency_s: float,
-    diff_chars: int | None,
+    diff_chars: int | None, mechanical: bool = False,
 ) -> None:
     """One `call_report` row for a direct call that reached the network. A
     config miss made no call and is not reported. Never raises."""
@@ -5172,7 +5176,7 @@ def _report_direct_call(
         return
     try:
         degenerate = outcome.error_kind is None and _is_degenerate_empty_review(
-            outcome.findings, outcome.usage_metrics, diff_chars,
+            outcome.findings, outcome.usage_metrics, diff_chars, mechanical,
         )
         result, reason = call_report.outcome_for(
             outcome.error_kind, outcome.status_code, degenerate,
@@ -5226,6 +5230,7 @@ def _run_llm_attempt(
         _report_direct_call(
             backend, config, outcome, time.monotonic() - started,
             walk.diff_chars if walk else None,
+            walk.mechanical_diff if walk else False,
         )
     if walk is not None:
         # Record transport health before treating a family mismatch as a skip.
@@ -5498,7 +5503,10 @@ def _run_review_arm(
                     "findings_truncated": attempt.findings_truncated,
                 },
             )
-        if _is_degenerate_empty_review(findings, attempt.usage_metrics, walk.diff_chars if walk else None):
+        if _is_degenerate_empty_review(
+            findings, attempt.usage_metrics, walk.diff_chars if walk else None,
+            walk.mechanical_diff if walk else False,
+        ):
             # Model answered "no findings" while spending real tokens -
             # keep a record of the (empty) LLM Obs span for
             # post-incident forensics.
@@ -6021,6 +6029,7 @@ def _review_diff_dispatch(
     return review_ladder.walk_review(
         author_family=(pr_context or {}).get("author_family"),
         diff_chars=sum(len(hunk.body) for hunk in evidence.hunks),
+        mechanical_diff=is_mechanical_diff([hunk.body for hunk in evidence.hunks]),
         chunk=chunk,
         cancel_event=cancel_event,
         priority="cave" if private else _review_backend_priority(),
@@ -6131,7 +6140,9 @@ def _run_free_provider_fallback(
         if not err:
             resolved_model = model or config.model
             untrusted_empty = not findings and (
-                _is_degenerate_empty_review(findings, attempt.usage_metrics, walk.diff_chars)
+                _is_degenerate_empty_review(
+                    findings, attempt.usage_metrics, walk.diff_chars, walk.mechanical_diff,
+                )
                 or _empty_confirms_nothing((backend, config.model))
             )
             if untrusted_empty:
@@ -6330,7 +6341,9 @@ def _run_subscription_fallback(
         # re-checked against.
         if not findings:
             usage = attempt.usage_metrics
-            degenerate = _is_degenerate_empty_review(findings, usage, walk.diff_chars)
+            degenerate = _is_degenerate_empty_review(
+                findings, usage, walk.diff_chars, walk.mechanical_diff,
+            )
             log.info(
                 "elder_subscription_lane_empty",
                 extra={
@@ -6471,7 +6484,7 @@ def _run_go_last_resort(
     resolved_model = attempt.model or config.model
     if not attempt.findings:
         degenerate = _is_degenerate_empty_review(
-            attempt.findings, attempt.usage_metrics, walk.diff_chars,
+            attempt.findings, attempt.usage_metrics, walk.diff_chars, walk.mechanical_diff,
         ) or _empty_confirms_nothing((Backend.OPENCODE_GO, config.model))
         if degenerate:
             return _untrusted_empty_review(
@@ -6535,7 +6548,9 @@ def review_second_lineage(
     avoid = (pr_context or {}).get("author_family") or (known[0] if known else "")
     messages = _build_messages(evidence, "v2")
     walk = ReviewWalk(
-        diff_chars=sum(len(hunk.body) for hunk in evidence.hunks), author_family=avoid or None,
+        diff_chars=sum(len(hunk.body) for hunk in evidence.hunks),
+        mechanical_diff=is_mechanical_diff([hunk.body for hunk in evidence.hunks]),
+        author_family=avoid or None,
     )
     response = _run_subscription_fallback(
         messages, "v2", _llmobs_tags(pr_context), list(evidence.hunks),

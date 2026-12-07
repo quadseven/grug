@@ -6552,6 +6552,100 @@ def test_small_diff_empty_answer_ends_the_cloud_chain_at_its_first_tier(monkeypa
     assert not (out.error or "").startswith("low confidence:")
 
 
+# --- grug#2041: a mechanical diff's short empty answer is a verdict ---
+
+_CONTEXT_LINES = (
+    "  annotations: { team: review, tier: production, region: us-east-1 }\n"
+    "  owner: platform-review\n"
+)
+
+
+def _version_bump_hunks(count: int = 40) -> list[Hunk]:
+    """`count` hunks that each move one version string and nothing else."""
+    return [
+        _hunk(
+            path=f"deploy/service-{i:02d}.yaml",
+            body=(
+                f"@@ -10,6 +10,6 @@\n"
+                f" metadata:\n"
+                f"   name: service-{i:02d}\n"
+                f"{_CONTEXT_LINES}"
+                f"-    image: registry.example.com/app:v1.2.3\n"
+                f"+    image: registry.example.com/app:v1.2.4\n"
+                f"   replicas: 2\n"
+            ),
+        )
+        for i in range(count)
+    ]
+
+
+def _logic_hunks(count: int = 40) -> list[Hunk]:
+    """The same shape and size, but every hunk carries a different
+    multi-token edit."""
+    return [
+        _hunk(
+            path=f"src/module_{i:02d}.py",
+            body=(
+                f"@@ -{i + 1},6 +{i + 1},6 @@\n"
+                f" def handler_{i}(value):\n"
+                f"     total = value * {i}\n"
+                f"{_CONTEXT_LINES}"
+                f"-    return total\n"
+                f"+    return compute_{i}(total, limit={i})\n"
+                f" \n"
+            ),
+        )
+        for i in range(count)
+    ]
+
+
+def _changed_chars(hunks: list[Hunk]) -> int:
+    return sum(len(hunk.body) for hunk in hunks)
+
+
+def test_mechanical_diff_classifier() -> None:
+    assert review_ladder.is_mechanical_diff([h.body for h in _version_bump_hunks(5)])
+    assert not review_ladder.is_mechanical_diff([h.body for h in _logic_hunks(5)])
+    # Pure additions are not a substitution, however repetitive.
+    assert not review_ladder.is_mechanical_diff([_large_hunk().body])
+    # One substitution is below the floor.
+    assert not review_ladder.is_mechanical_diff(["@@ -1 +1 @@\n-foo\n+bar"])
+    assert not review_ladder.is_mechanical_diff([])
+
+
+def test_mechanical_diff_short_empty_answer_is_a_trusted_verdict(monkeypatch) -> None:
+    """grug#2041: a mechanical version bump got three low-confidence passes in
+    a row, so its PR could never be approved. An empty answer on it is the
+    review."""
+    hunks = _version_bump_hunks()
+    assert _changed_chars(hunks) >= review_ladder._DEGENERATE_MIN_DIFF_CHARS
+    lanes, respond = _only_the_lane_answers(monkeypatch, 23_000)
+    with patch.object(httpx, "post", side_effect=respond):
+        out = review_diff(assemble_evidence(hunks), installation_id=1)
+
+    assert lanes
+    assert out.kind == "reviewed"
+    assert out.findings == ()
+    assert not (out.error or "").startswith("low confidence:")
+    assert evaluate_diff((), out).degraded_reason is None
+
+
+def test_logic_diff_of_the_same_size_is_still_low_confidence(monkeypatch) -> None:
+    """The classifier's conservative side: a diff of the same size whose
+    hunks carry real logic keeps the strict rule."""
+    hunks = _logic_hunks()
+    assert _changed_chars(hunks) >= review_ladder._DEGENERATE_MIN_DIFF_CHARS
+    lanes, respond = _only_the_lane_answers(monkeypatch, 23_000)
+    with patch.object(httpx, "post", side_effect=respond):
+        out = review_diff(assemble_evidence(hunks), installation_id=1)
+
+    assert lanes
+    assert out.kind == "reviewed"
+    assert out.findings == ()
+    assert out.error.startswith("low confidence:")
+    assert evaluate_diff((), out).degraded_reason == "low_confidence_review"
+
+
 def test_coerce_finding_validates_category_and_degrades_to_general() -> None:
     base = {"path": "a.py", "line": 1, "rule": "r", "severity": "low", "message": "m"}
     for given, want in [
