@@ -925,6 +925,13 @@ def _exempt_by_sibling(
     return exempt
 
 
+_ALREADY_DELIVERED_RE = re.compile(r"Done:\s*(?:#\d+|[0-9a-f]{7,})", re.I)
+
+
+def _already_delivered_by_other_pr(text: str) -> bool:
+    return bool(_ALREADY_DELIVERED_RE.search(text or ""))
+
+
 def _state_criteria(
     criteria: tuple[LinkedCriterion, ...], renamed: tuple[tuple[str, str], ...],
 ) -> list[LinkedCriterion]:
@@ -937,6 +944,7 @@ def _state_criteria(
         if (_is_runtime_criterion(c.text) or _is_live_criterion(c.text))
         and not _met_by_rename(c.text, renamed)
         and not is_future_post_merge_observation(c.text)
+        and not _already_delivered_by_other_pr(c.text)
     ]
     exempt = _exempt_by_sibling(criteria, state)
     return [c for c in state if (c.issue, c.number) not in exempt]
