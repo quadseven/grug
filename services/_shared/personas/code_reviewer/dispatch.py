@@ -2182,6 +2182,7 @@ def _merge_lane_work(
         health_issues=rendered_health_issues(linked_context),
         criteria_judge=criteria_judge_for(pr_context),
         failed=failed,
+        repo=str(pr_context.get("repo") or ""),
     )
     if skipped is not None:
         skipped.extend((f"lane-work:{rule}", kind) for rule, kind in failed)
