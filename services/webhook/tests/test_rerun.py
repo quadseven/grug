@@ -719,6 +719,42 @@ def test_hot_review_pr_read_403_completes_check_without_redrive(monkeypatch):
     assert len(attempts) == 2
 
 
+def test_hot_review_held_until_budget_reset_when_pr_read_hits_primary_limit(monkeypatch):
+    """An exhausted hourly budget is not a failure: the review is hidden until
+    the window resets instead of redriving on the queue's visibility timeout,
+    which delayed reviews up to fifteen minutes past the reset and spent a
+    receive per attempt until the job dead-lettered."""
+    now = 1_800_000_000.0
+    monkeypatch.setattr(rerun, "_now", lambda: now)
+    response = httpx.Response(
+        403,
+        headers={
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": str(int(now) + 600),
+            "X-RateLimit-Resource": "core",
+        },
+        request=httpx.Request(
+            "GET", "https://api.github.com/repos/myorg/myrepo/pulls/7",
+        ),
+    )
+
+    def exhausted(iid, fn):
+        raise httpx.HTTPStatusError("Forbidden", request=response.request, response=response)
+
+    posted = []
+    monkeypatch.setattr(rerun, "with_install_token_retry", exhausted)
+    monkeypatch.setattr(
+        rerun, "post_check_run",
+        lambda token, owner, repo, result, external_id=None: posted.append(result) or {"id": 1},
+    )
+
+    with pytest.raises(rerun_queue.JobNotDue) as held:
+        rerun._run_one(_job(kind="review", requested_head_sha="queued-head"))
+
+    assert 600 <= held.value.delay_seconds <= 600 + rerun._BUDGET_RESET_SLACK_S
+    assert posted == []
+
+
 def test_hot_review_gives_up_mid_flight_once_the_redrive_cap_is_exhausted(monkeypatch):
     """grug#773 AC3's other call site: the EXPENSIVE mid-flight staleness
     path (a real dispatch already ran) must also stop redriving once the
