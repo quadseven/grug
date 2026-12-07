@@ -45,3 +45,21 @@ def _cf_auth_bringup_mode(monkeypatch):
     fail-closed default.
     """
     monkeypatch.setenv("GRUG_CF_AUTH_FAIL_OPEN", "1")
+
+
+@pytest.fixture(autouse=True)
+def _file_reads_offline(monkeypatch):
+    """Read changed files over REST in tests by default (grug#2020).
+
+    `fetch_file_contents` asks GraphQL first and falls back to REST. Most
+    tests fake only `httpx.get`, so the real GraphQL post would reach the
+    network. Failing the transport here sends every read down the REST path
+    those tests fake; the GraphQL tests patch `_post_graphql` themselves
+    (innermost patch wins).
+    """
+    from personas import review_publish
+
+    def _offline(token, query, variables):
+        raise review_publish.GraphQLBlobsError(("OFFLINE_IN_TESTS",))
+
+    monkeypatch.setattr(review_publish, "_post_graphql", _offline)
