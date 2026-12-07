@@ -406,6 +406,38 @@ def test_hot_review_settles_then_dispatches_same_current_snapshot(monkeypatch):
     release.assert_not_called()
 
 
+def test_hot_review_settle_reuses_the_entry_read_when_the_etag_is_unchanged(monkeypatch):
+    """grug#2022: the settle re-read is conditional on the entry ETag, so an
+    unchanged PR costs no second charged read and the entry snapshot is
+    the one dispatched."""
+    entry = _pr_data(head_sha="latest")
+    monkeypatch.setattr(
+        rerun, "_fetch_current_pr_with_etag", lambda *a, **k: (entry, 'W/"entry"'),
+    )
+    seen = []
+
+    def _unchanged(_iid, _owner, _repo_name, _pr_number, etag):
+        seen.append(etag)
+        return None, etag
+
+    monkeypatch.setattr(rerun, "_fetch_pr_if_changed", _unchanged)
+    monkeypatch.setattr(rerun, "get_repo_config", lambda iid, rid: {})
+    acquire, complete, release = _patch_hot_claims(monkeypatch)
+    monkeypatch.setattr(rerun.time, "sleep", lambda seconds: None)
+    dispatch = MagicMock(return_value={"persona": "code_reviewer", "result": "pass"})
+    monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
+
+    status = rerun._run_one(_job(
+        kind="review", requested_head_sha="latest", settle_seconds=90,
+    ))
+
+    assert status == "dispatched"
+    assert seen == ['W/"entry"']
+    payload = dispatch.call_args.args[0]
+    assert payload["pull_request"]["title"] == "Improve review depth"
+    release.assert_not_called()
+
+
 def test_hot_review_cancels_when_snapshot_moves_during_quiet_window(monkeypatch):
     pulls = iter((
         _pr_data(head_sha="same-head", title="Before"),
@@ -2491,6 +2523,30 @@ def test_staleness_watch_still_cancels_when_the_etag_moves(monkeypatch):
     ])
     assert sent == ["", 'W/"one"']
     assert cancelled is True
+
+
+def test_staleness_watch_seeded_with_the_entry_etag_sends_it_first(monkeypatch):
+    """grug#2022: seeded with the entry read's ETag, the first poll is a
+    free 304 on an unchanged PR instead of a charged full read."""
+    import threading
+
+    monkeypatch.setattr(elder_review, "_STALENESS_WATCH_INTERVAL_S", 0.001)
+    monkeypatch.setattr(rerun, "with_install_token_retry", lambda _i, fn: fn("tok"))
+    stop, cancel = threading.Event(), threading.Event()
+    sent = []
+    request = httpx.Request("GET", "https://api.github.com/repos/o/r/pulls/7")
+
+    def _get(_url, headers=None, timeout=None):
+        sent.append(headers.get("If-None-Match", ""))
+        stop.set()
+        return httpx.Response(304, request=request)
+
+    monkeypatch.setattr(rerun.httpx, "get", _get)
+    elder_review._review_staleness_watch_loop(
+        1, "o", "r", 7, "aaaa1111", stop, cancel, rerun._fetch_pr_if_changed, 'W/"entry"',
+    )
+    assert sent == ['W/"entry"']
+    assert cancel.is_set() is False
 
 
 def test_diff_too_large_completes_instead_of_redriving(monkeypatch):

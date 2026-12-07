@@ -483,6 +483,7 @@ def _review_staleness_watch_loop(
     stop: threading.Event,
     cancel: threading.Event,
     fetch_pr_if_changed: FetchPrIfChanged,
+    etag: str = "",
 ) -> None:
     """Poll the PR every `_STALENESS_WATCH_INTERVAL_S` while Elder is
     actually generating a review.
@@ -496,7 +497,6 @@ def _review_staleness_watch_loop(
     spends a call from the installation's budget (grug#1537). The fetch
     returns `(None, etag)` on a 304.
     """
-    etag = ""
     while not stop.wait(_STALENESS_WATCH_INTERVAL_S):
         try:
             latest, etag = fetch_pr_if_changed(
@@ -543,15 +543,20 @@ def start_staleness_watch(
     fetch_pr_if_changed: FetchPrIfChanged,
     *,
     cancel: threading.Event | None = None,
+    etag: str = "",
 ) -> StalenessWatch:
-    """Start the background staleness watcher for an in-flight review."""
+    """Start the background staleness watcher for an in-flight review.
+
+    `etag` seeds the first poll with the ETag of the PR read that started
+    this review, so an unchanged PR answers 304 instead of a charged
+    first poll (grug#2022)."""
     stop = threading.Event()
     cancel = threading.Event() if cancel is None else cancel
     thread = threading.Thread(
         target=_review_staleness_watch_loop,
         args=(
             install_id, owner, repo_name, pr_number,
-            expected_head_sha, stop, cancel, fetch_pr_if_changed,
+            expected_head_sha, stop, cancel, fetch_pr_if_changed, etag,
         ),
         name="review-staleness-watch",
         daemon=True,
