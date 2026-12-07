@@ -19,12 +19,12 @@ import model_availability as availability
 import psycopg
 import pytest
 import review_ladder
-from adapters.pg_rate_limit_store import day_calls
+from adapters.pg_rate_limit_store import try_reserve_day_slot
 from llm_client import Backend, Hunk, review_diff
 from review_evidence import assemble_evidence
 
-_DAY_CALLS = "adapters.pg_rate_limit_store.day_calls"
-_RECORD = "adapters.pg_rate_limit_store.record_day_call"
+_RESERVE_DAY = "adapters.pg_rate_limit_store.try_reserve_day_slot"
+_RELEASE = "adapters.pg_rate_limit_store.release_day_slot"
 _PAID = "deepseek-v4.1-flash"
 _FREE_GO = "beam-free"
 _NEXT_FREE_GO = "iceman-contributor-free"
@@ -79,20 +79,22 @@ def _meter(monkeypatch, *, under: bool) -> _Meter:
 
 
 class _Counter:
-    """The floor's shared store: today's successful paid calls over the line."""
+    """The floor's shared store: today's reserved paid calls over the line."""
 
     def __init__(self, used: int = 0) -> None:
         self.used = used
         self.names: list[str] = []
 
-    def day_calls(self, *, name, now=None) -> int:
+    def try_reserve_day_slot(self, *, name, day_limit, now=None) -> bool:
         self.names.append(name)
-        return self.used
-
-    def record_day_call(self, *, name, now=None) -> int:
-        self.names.append(name)
+        if self.used >= day_limit:
+            return False
         self.used += 1
-        return self.used
+        return True
+
+    def release_day_slot(self, *, name, now) -> None:
+        self.names.append(name)
+        self.used -= 1
 
 
 class _Http:
@@ -145,11 +147,11 @@ def _review(
 ):
     """`store` is a `_Counter`, or what the floor's store raises or runs."""
     if isinstance(store, _Counter):
-        read, record = store.day_calls, store.record_day_call
+        reserve, release = store.try_reserve_day_slot, store.release_day_slot
     else:
-        read = record = store
+        reserve = release = store
     with patch.object(httpx, "post", side_effect=http), \
-         patch(_DAY_CALLS, side_effect=read), patch(_RECORD, side_effect=record):
+         patch(_RESERVE_DAY, side_effect=reserve), patch(_RELEASE, side_effect=release):
         return review_diff(
             assemble_evidence([Hunk(path="src/x.py", body=body)], pr_context=pr_context),
             installation_id=1,
@@ -177,15 +179,61 @@ def test_under_the_pace_line_paid_go_runs_past_the_floor_and_counts_nothing(monk
     assert counter.names == []
 
 
-@pytest.mark.parametrize("answer", [
-    pytest.param(httpx.Response(500), id="server-error"),
-    pytest.param(httpx.ReadTimeout("slow"), id="timeout"),
-    pytest.param(_GO_USAGE_LIMIT, id="usage-limit"),
+@pytest.mark.parametrize(("answer", "spent"), [
+    pytest.param(httpx.ConnectError("refused"), 0, id="no-connection"),
+    pytest.param(httpx.Response(400, json={"error": "bad request"}), 0, id="refused-4xx"),
+    pytest.param(_GO_USAGE_LIMIT, 0, id="usage-limit-429"),
+    pytest.param(httpx.Response(500), 1, id="server-error-kept"),
+    pytest.param(httpx.ReadTimeout("slow"), 1, id="timeout-kept"),
 ])
-def test_a_failed_paid_call_does_not_spend_the_floor(answer) -> None:
-    counter = _Counter(used=1)
+def test_only_a_call_that_cannot_have_been_billed_gives_its_floor_slot_back(answer, spent) -> None:
+    """A refusal or no connection is never billed; a timeout or a 5xx after
+    the request went out may have been, so its slot stays spent."""
+    counter = _Counter(used=0)
     _review(_Http({_PAID: answer, _FREE_GO: _finding()}), counter)
-    assert counter.used == 1
+    assert counter.used == spent
+
+
+def test_a_missing_key_gives_the_floor_slot_back(monkeypatch) -> None:
+    monkeypatch.setattr(lc, "_load_opencode_go_key", lambda: "")
+    counter = _Counter(used=0)
+    _review(_Http({_FREE_GO: _finding()}), counter)
+    assert counter.used == 0
+
+
+def test_concurrent_reviews_never_pass_the_floor() -> None:
+    """The reservation, not a later count, decides: N racing paid calls
+    against a floor of K make exactly K requests."""
+    import threading
+
+    floor, n = 2, 12
+    counter, lock = _Counter(), threading.Lock()
+
+    def reserve(**kwargs) -> bool:
+        with lock:
+            return counter.try_reserve_day_slot(**kwargs)
+
+    config = lc._BACKEND_CONFIGS[Backend.OPENCODE_GO]
+    admitted: list[bool] = []
+    barrier = threading.Barrier(n)
+
+    def attempt() -> None:
+        barrier.wait()
+        try:
+            availability._reserve_opencode_go_call(config)
+            admitted.append(True)
+        except availability.OpencodeGoCircuitOpenError:
+            admitted.append(False)
+
+    with patch(_RESERVE_DAY, side_effect=reserve), \
+         patch.object(availability, "_hold_opencode_go_until"):
+        threads = [threading.Thread(target=attempt) for _ in range(n)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    assert admitted.count(True) == floor
+    assert counter.used == floor
 
 
 @pytest.mark.usefixtures("live_free_models")
@@ -238,8 +286,8 @@ def test_a_free_go_model_never_touches_the_meter_or_the_floor(monkeypatch) -> No
     config = lc._opencode_go_extra_model_config(_FREE_GO, 5.0)
     counter = _Counter(used=2)
     with patch.object(httpx, "post", return_value=_finding()), \
-         patch(_DAY_CALLS, side_effect=counter.day_calls), \
-         patch(_RECORD, side_effect=counter.record_day_call):
+         patch(_RESERVE_DAY, side_effect=counter.try_reserve_day_slot), \
+         patch(_RELEASE, side_effect=counter.release_day_slot):
         lc._call_backend(config, [{"role": "user", "content": "hi"}])
     assert counter.names == []
     assert meter.reads == 0
@@ -247,7 +295,7 @@ def test_a_free_go_model_never_touches_the_meter_or_the_floor(monkeypatch) -> No
 
 @pytest.mark.parametrize("store", [
     pytest.param(psycopg.OperationalError("store down"), id="connection"),
-    pytest.param(day_calls, id="missing_url"),
+    pytest.param(try_reserve_day_slot, id="missing_url"),
 ])
 def test_a_store_outage_refuses_a_floor_call_and_opens_no_hold(monkeypatch, store) -> None:
     """No counter means no floor, so a paid call over the line does not go

@@ -1320,8 +1320,11 @@ runs while the weekly and monthly windows are both under their pace line
 reads the meter at most every 5 minutes and logs `opencode_go_pace_read`; an
 unreadable meter logs `opencode_go_pace_unreadable` and counts as at the line.
 At or over the line, paid Go still runs for `GRUG_OPENCODE_GO_DAILY_FLOOR`
-successful calls per UTC day across every pod, counted in `grug_kv`. Errors and
-timeouts are not counted. Past the floor grug logs `opencode_go_paced`, holds
+calls per UTC day across every pod. Each call reserves its slot in `grug_kv`
+atomically before the request, so concurrent reviews never pass the floor. A
+call that cannot have been billed (no connection, no key, a 4xx or 429
+refusal) gives its slot back; a timeout or a 5xx keeps it, since the provider
+may have billed it. Past the floor grug logs `opencode_go_paced`, holds
 paid Go for 5 minutes, and the review moves to the next tier. Free Go models
 are never gated. Unset means no gate; a value that is not a number leaves only
 the meter.

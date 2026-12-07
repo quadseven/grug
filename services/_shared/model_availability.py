@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
 import json
 import logging
 import math
@@ -258,21 +259,31 @@ def _note_opencode_go_response(resp: httpx.Response) -> None:
 # OpenCode Go pace (grug#1575, then the pace meter). The breaker above reacts
 # only after the plan is spent, and the key's flat allowance is shared with
 # the fleet's other agents. A fixed daily call count left paid allowance
-# unspent while the account was behind its pace, and counted refused and
-# timed-out calls as spent. Paid Go now runs while the account's own meter
-# (`opencode_go_pace`) is under its pace line, the line every user of the key
-# reads, so they share one budget. At or over the line, or with the meter
-# unreadable, paid Go still runs for a small daily floor of successful calls,
-# `GRUG_OPENCODE_GO_DAILY_FLOOR`, so review never starves. Only successes
-# made over the line count toward the floor; errors and timeouts spend
-# nothing. The count lives in `pg_rate_limit_store`, shared by every pod;
-# concurrent calls at the floor's edge may each pass, a bounded overrun.
-# Unset means no gate (a self-hosted deployment); a garbled value leaves only
-# the meter. A store error refuses a floor call without a hold. Free models
-# spend no allowance and are never gated.
+# unspent while the account was behind its pace, and counted refused calls as
+# spent. Paid Go now runs while the account's own meter (`opencode_go_pace`)
+# is under its pace line, the line every user of the key reads, so they share
+# one budget. That gate is a cached reading, not a counter: every call in one
+# meter period sees the same answer, and the next read sees what they spent.
+# At or over the line, or with the meter unreadable, paid Go still runs for a
+# small daily floor, `GRUG_OPENCODE_GO_DAILY_FLOOR`, so review never starves.
+# A floor call reserves its slot atomically before the request
+# (`pg_rate_limit_store`, shared by every pod), so concurrent reviews never
+# pass the floor. The slot is given back only for a failure that cannot have
+# been billed: no connection, no key, or a 4xx (429 included) refusal. A
+# timeout or a 5xx after the request went out keeps it, since the provider
+# may have billed the work. Unset means no gate (a self-hosted deployment); a
+# garbled value leaves only the meter. A store error refuses a floor call
+# without a hold. Free models spend no allowance and are never gated.
 _OPENCODE_GO_FLOOR_LIMITER = "opencode_go_floor"
 _opencode_go_pace_meter: opencode_go_pace.PaceMeter | None = None
 _opencode_go_pace_lock = threading.Lock()
+
+
+@dataclass(frozen=True)
+class GoFloorSlot:
+    """One reserved floor slot, held until the call shows whether it billed."""
+
+    reserved_at: datetime.datetime
 
 
 def _opencode_go_daily_floor() -> int | None:
@@ -321,46 +332,54 @@ def _hold_opencode_go_until(until: float) -> None:
     shared_benches.publish("go", Backend.OPENCODE_GO.value, "", until)
 
 
-def _reserve_opencode_go_call(config: BackendConfig) -> None:
+def _reserve_opencode_go_call(config: BackendConfig) -> GoFloorSlot | None:
     """`_call_backend`'s pace gate: admit a paid Go call while the meter is
-    under its line or the day's floor has room, else raise before any network
-    call, so the caller moves to its next tier."""
+    under its line, or reserve one floor slot, else raise before any network
+    call, so the caller moves to its next tier. Returns the floor slot the
+    call holds, if any."""
     if not _is_paced_go_call(config):
-        return
+        return None
     if _opencode_go_pace_meter_get().under_line():
-        return
+        return None
     floor = _opencode_go_daily_floor() or 0
     from adapters.pg_base import DatabaseUrlMissingError  # late: pg-backed
-    from adapters.pg_rate_limit_store import day_calls
+    from adapters.pg_rate_limit_store import try_reserve_day_slot
     from psycopg import OperationalError
 
+    now = datetime.datetime.now(datetime.timezone.utc)
     try:
-        used = day_calls(name=_OPENCODE_GO_FLOOR_LIMITER)
+        admitted = try_reserve_day_slot(
+            name=_OPENCODE_GO_FLOOR_LIMITER, day_limit=floor, now=now,
+        )
     except (DatabaseUrlMissingError, OperationalError) as e:
         log.warning("opencode_go_floor_store_error", extra={"kind": type(e).__name__})
         raise OpencodeGoCircuitOpenError("opencode Go floor: store unavailable") from e
-    if used < floor:
-        return
+    if admitted:
+        return GoFloorSlot(reserved_at=now)
     # The meter is read again when its cache expires, so hold only that long.
     _hold_opencode_go_until(time.time() + opencode_go_pace.TTL_SECONDS)
-    log.warning("opencode_go_paced", extra={"floor": floor, "day_count": used})
+    log.warning("opencode_go_paced", extra={"floor": floor})
     raise OpencodeGoCircuitOpenError("opencode Go is at its pace line and daily floor")
 
 
-def _count_opencode_go_success(config: BackendConfig, resp: httpx.Response) -> None:
-    """Count one successful paid call made over the pace line toward the floor."""
-    if not resp.is_success or not _is_paced_go_call(config):
-        return
-    if _opencode_go_pace_meter_get().under_line():
+def release_go_floor_slot(slot: GoFloorSlot | None) -> None:
+    """Give a floor slot back for a call that was never billed."""
+    if slot is None:
         return
     from adapters.pg_base import DatabaseUrlMissingError  # late: pg-backed
-    from adapters.pg_rate_limit_store import record_day_call
+    from adapters.pg_rate_limit_store import release_day_slot
     from psycopg import OperationalError
 
     try:
-        record_day_call(name=_OPENCODE_GO_FLOOR_LIMITER)
+        release_day_slot(name=_OPENCODE_GO_FLOOR_LIMITER, now=slot.reserved_at)
     except (DatabaseUrlMissingError, OperationalError) as e:
         log.warning("opencode_go_floor_store_error", extra={"kind": type(e).__name__})
+
+
+def unbilled_failure(error: BaseException) -> bool:
+    """A failure before the provider could start any work: no connection, or
+    no key to send. A timeout or a dropped read may follow billed work."""
+    return isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout))
 
 
 # Per-model bench. A withdrawn model (an ended free promotion, a retired
@@ -880,8 +899,11 @@ def subscription_status(config: BackendConfig | None) -> Literal["unavailable", 
 
 def prepare_call(
     config: BackendConfig, *, public: bool, cancel_event: threading.Event | None,
-) -> None:
-    """Check admission and reserve allowance before credentials or network I/O."""
+) -> GoFloorSlot | None:
+    """Check admission and reserve allowance before credentials or network I/O.
+    Returns the OpenCode Go floor slot the call holds, if any: the caller
+    passes it to `note_response`, or to `release_go_floor_slot` when the call
+    fails before it is billed."""
     _refuse_unusable_backend(config, public=public)
     if config.backend == Backend.OPENROUTER and is_free_tier_model(config.model):
         outcome = acquire_free_tier_slot(config.model, cancel_event=cancel_event)
@@ -892,14 +914,19 @@ def prepare_call(
                 f"{outcome.minute_limit}, day={outcome.day_count}/{outcome.day_limit}) "
                 f"for model {config.model!r}"
             )
-    _reserve_opencode_go_call(config)
+    return _reserve_opencode_go_call(config)
 
 
-def note_response(config: BackendConfig, resp: httpx.Response) -> None:
-    """Update the relevant breaker, pacing window and bench from one reply."""
+def note_response(
+    config: BackendConfig, resp: httpx.Response, floor_slot: GoFloorSlot | None = None,
+) -> None:
+    """Update the relevant breaker, pacing window and bench from one reply.
+    A 4xx (429 included) is a refusal before any work, so it gives back the
+    floor slot; a success or a 5xx keeps it."""
+    if 400 <= resp.status_code < 500:
+        release_go_floor_slot(floor_slot)
     if config.backend == Backend.OPENCODE_GO:
         _log_opencode_go_usage(config.model, resp)
-        _count_opencode_go_success(config, resp)
         _note_opencode_go_response(resp)
         if _opencode_go_model_is_free(config.model):
             _opencode_go_free_gate_get().note_response(config.model, resp)
