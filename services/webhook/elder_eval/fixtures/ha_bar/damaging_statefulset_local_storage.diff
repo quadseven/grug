@@ -1,0 +1,45 @@
+diff --git a/k8s/damaging_statefulset_local_storage.yaml b/k8s/damaging_statefulset_local_storage.yaml
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/k8s/damaging_statefulset_local_storage.yaml
+@@ -0,0 +1,39 @@
++apiVersion: apps/v1
++kind: StatefulSet
++metadata:
++  name: web
++spec:
++  replicas: 2
++  selector:
++    matchLabels:
++      app: web
++  template:
++    metadata:
++      labels:
++        app: web
++    spec:
++      containers:
++        - name: web
++          image: registry.example/web:1.0
++      affinity:
++        podAntiAffinity:
++          requiredDuringSchedulingIgnoredDuringExecution:
++            - labelSelector:
++                matchLabels:
++                  app: web
++              topologyKey: kubernetes.io/hostname
++  volumeClaimTemplates:
++    - metadata:
++        name: data
++      spec:
++        storageClassName: local-path
++---
++apiVersion: policy/v1
++kind: PodDisruptionBudget
++metadata:
++  name: web
++spec:
++  minAvailable: 1
++  selector:
++    matchLabels:
++      app: web
