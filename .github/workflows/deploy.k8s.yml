@@ -32,6 +32,7 @@ on:
       - 'k8s/**'
       - 'scripts/promotion.py'
       - 'scripts/rollout_gate.sh'
+      - 'scripts/edge_probe.sh'
       - '.github/workflows/deploy.k8s.yml'
   workflow_dispatch: {}
 
@@ -563,27 +564,28 @@ jobs:
           # ingress (DNS + CF worker + tunnel + TLS + the app) rather than
           # a BYON-incompatible in-cluster probe - a strictly stronger
           # signal than port-forwarding to a ClusterIP. HARD gate: a
-          # sustained-unreachable public health endpoint rolls back. Short
-          # retries absorb tunnel/cache wobble; a genuinely-down edge
-          # exhausts them.
-          edge() {  # edge <url> - require an explicit 200 (Qodo review on
-            # #526: -fsS treats a 3xx as success, and /livez can 307 on
-            # FastAPI trailing-slash with the CF worker's redirect:manual,
-            # so a redirect would silently pass the gate).
-            for _ in 1 2 3 4 5; do
-              code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 -m 12 "$1" 2>/dev/null) || true
-              code=${code:0:3}; [ -n "$code" ] || code=000
-              [ "$code" = "200" ] && return 0
-              sleep 6
-            done
-            echo "  last status for $1: ${code:-none}"
-            return 1
+          # sustained-unreachable public health endpoint rolls back.
+          # scripts/edge_probe.sh requires an explicit 200 with short
+          # retries. Its exit 3 means Cloudflare's own security rules
+          # blocked every probe (a 403 Cloudflare generated, never the
+          # app): an edge policy about where the runner sits, which says
+          # nothing about this deploy, so it warns instead of rolling back.
+          # Three healthy deploys rolled back that way on 2026-12-07.
+          edge() {  # edge <url> <failure message>
+            local rc=0
+            bash scripts/edge_probe.sh "$1" || rc=$?
+            case "$rc" in
+              0) ;;
+              3) echo "::warning::synthetic: Cloudflare blocked the runner's probe of $1 (edge security rule, not this deploy); not rolling back"
+                 echo "edge probe of $1 blocked by a Cloudflare security rule (warning, not a rollback)" >> "$GITHUB_STEP_SUMMARY" ;;
+              *) fail "$2" ;;
+            esac
           }
-          edge "https://webhook.${GRUG_DOMAIN}/livez"  || fail "public edge webhook /livez unreachable (DNS/CF/tunnel/TLS/app)"
-          edge "https://webhook.${GRUG_DOMAIN}/readyz" || fail "public edge webhook /readyz unhealthy"
-          edge "https://api.${GRUG_DOMAIN}/livez"      || fail "public edge api /livez unreachable"
-          edge "https://api.${GRUG_DOMAIN}/readyz"     || fail "public edge api /readyz unhealthy"
-          echo "public-edge endpoints OK (both services /livez + /readyz)" >> "$GITHUB_STEP_SUMMARY"
+          edge "https://webhook.${GRUG_DOMAIN}/livez"  "public edge webhook /livez unreachable (DNS/CF/tunnel/TLS/app)"
+          edge "https://webhook.${GRUG_DOMAIN}/readyz" "public edge webhook /readyz unhealthy"
+          edge "https://api.${GRUG_DOMAIN}/livez"      "public edge api /livez unreachable"
+          edge "https://api.${GRUG_DOMAIN}/readyz"     "public edge api /readyz unhealthy"
+          echo "public-edge endpoints checked (both services /livez + /readyz)" >> "$GITHUB_STEP_SUMMARY"
           # Signed PING through the FULL real path (Qodo requirement gap on
           # #526; the issue's #368 proof mechanics, automated): POST a
           # valid-HMAC ping to the PUBLIC webhook URL - it traverses DNS +
