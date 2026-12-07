@@ -15,6 +15,7 @@ from typing import Any, Callable, Literal
 import httpx
 
 import opencode_go_free
+import opencode_go_pace
 import shared_benches
 from llm_backend import Backend, BackendConfig
 from openrouter_free_limiter import RateLimitTimeoutError, acquire_free_tier_slot, is_free_tier_model
@@ -254,27 +255,59 @@ def _note_opencode_go_response(resp: httpx.Response) -> None:
     )
 
 
-# OpenCode Go daily cap (grug#1575). The breaker above reacts only after the
-# plan is spent, and the key is shared with other work. The 5-hour, weekly and
-# monthly allowances are percentages of each model's monthly dollar limit, so
-# a fixed count of paid calls per UTC day bounds a month's spend.
-# `GRUG_OPENCODE_GO_DAILY_CAP` is that count, shared by every pod through
-# `pg_rate_limit_store`. Unset means no cap; a garbled value admits nothing.
-# At the cap the breaker holds Go until the next UTC day. A store error refuses
-# the call without a hold: no counter, no bound, but no lost day either. Free
-# models spend no allowance and are never counted.
-_OPENCODE_GO_CAP_LIMITER = "opencode_go_paid"
+# OpenCode Go pace (grug#1575, then the pace meter). The breaker above reacts
+# only after the plan is spent, and the key's flat allowance is shared with
+# the fleet's other agents. A fixed daily call count left paid allowance
+# unspent while the account was behind its pace, and counted refused and
+# timed-out calls as spent. Paid Go now runs while the account's own meter
+# (`opencode_go_pace`) is under its pace line, the line every user of the key
+# reads, so they share one budget. At or over the line, or with the meter
+# unreadable, paid Go still runs for a small daily floor of successful calls,
+# `GRUG_OPENCODE_GO_DAILY_FLOOR`, so review never starves. Only successes
+# made over the line count toward the floor; errors and timeouts spend
+# nothing. The count lives in `pg_rate_limit_store`, shared by every pod;
+# concurrent calls at the floor's edge may each pass, a bounded overrun.
+# Unset means no gate (a self-hosted deployment); a garbled value leaves only
+# the meter. A store error refuses a floor call without a hold. Free models
+# spend no allowance and are never gated.
+_OPENCODE_GO_FLOOR_LIMITER = "opencode_go_floor"
+_opencode_go_pace_meter: opencode_go_pace.PaceMeter | None = None
+_opencode_go_pace_lock = threading.Lock()
 
 
-def _opencode_go_daily_cap() -> int | None:
-    raw = os.getenv("GRUG_OPENCODE_GO_DAILY_CAP", "").strip()
+def _opencode_go_daily_floor() -> int | None:
+    raw = os.getenv("GRUG_OPENCODE_GO_DAILY_FLOOR", "").strip()
     if not raw:
         return None
     try:
         return max(0, int(raw))
     except ValueError:
-        log.warning("grug_opencode_go_daily_cap_invalid", extra={"value": raw})
+        log.warning("grug_opencode_go_daily_floor_invalid", extra={"value": raw})
         return 0
+
+
+def _opencode_go_usage_fetch() -> httpx.Response:
+    from secrets_loader import get_opencode_go_api_key  # late: SSM-backed
+
+    return opencode_go_pace.default_fetch(get_opencode_go_api_key())
+
+
+def _opencode_go_pace_meter_get() -> opencode_go_pace.PaceMeter:
+    global _opencode_go_pace_meter
+    with _opencode_go_pace_lock:
+        if _opencode_go_pace_meter is None:
+            _opencode_go_pace_meter = opencode_go_pace.PaceMeter(
+                lambda: _opencode_go_usage_fetch(),
+            )
+        return _opencode_go_pace_meter
+
+
+def _is_paced_go_call(config: BackendConfig) -> bool:
+    return (
+        config.backend == Backend.OPENCODE_GO
+        and not _opencode_go_model_is_free(config.model)
+        and _opencode_go_daily_floor() is not None
+    )
 
 
 def _next_utc_midnight() -> float:
@@ -289,33 +322,45 @@ def _hold_opencode_go_until(until: float) -> None:
 
 
 def _reserve_opencode_go_call(config: BackendConfig) -> None:
-    """`_call_backend`'s daily cap: count one paid Go call, or raise before
-    any network call, so the caller moves to its next tier."""
-    if config.backend != Backend.OPENCODE_GO or _opencode_go_model_is_free(config.model):
+    """`_call_backend`'s pace gate: admit a paid Go call while the meter is
+    under its line or the day's floor has room, else raise before any network
+    call, so the caller moves to its next tier."""
+    if not _is_paced_go_call(config):
         return
-    cap = _opencode_go_daily_cap()
-    if cap is None:
+    if _opencode_go_pace_meter_get().under_line():
         return
+    floor = _opencode_go_daily_floor() or 0
     from adapters.pg_base import DatabaseUrlMissingError  # late: pg-backed
-    from adapters.pg_rate_limit_store import try_reserve_slot
+    from adapters.pg_rate_limit_store import day_calls
     from psycopg import OperationalError
 
     try:
-        # The minute window never binds first: it fills only as the day does.
-        result = try_reserve_slot(
-            name=_OPENCODE_GO_CAP_LIMITER, minute_limit=max(cap, 1), day_limit=cap,
-        )
+        used = day_calls(name=_OPENCODE_GO_FLOOR_LIMITER)
     except (DatabaseUrlMissingError, OperationalError) as e:
-        log.warning("opencode_go_daily_cap_store_error", extra={"kind": type(e).__name__})
-        raise OpencodeGoCircuitOpenError("opencode Go daily cap: store unavailable") from e
-    if result.admitted:
+        log.warning("opencode_go_floor_store_error", extra={"kind": type(e).__name__})
+        raise OpencodeGoCircuitOpenError("opencode Go floor: store unavailable") from e
+    if used < floor:
         return
-    _hold_opencode_go_until(_next_utc_midnight())
-    log.warning(
-        "opencode_go_daily_cap_reached",
-        extra={"cap": cap, "day_count": result.day_count},
-    )
-    raise OpencodeGoCircuitOpenError("opencode Go daily cap reached")
+    # The meter is read again when its cache expires, so hold only that long.
+    _hold_opencode_go_until(time.time() + opencode_go_pace.TTL_SECONDS)
+    log.warning("opencode_go_paced", extra={"floor": floor, "day_count": used})
+    raise OpencodeGoCircuitOpenError("opencode Go is at its pace line and daily floor")
+
+
+def _count_opencode_go_success(config: BackendConfig, resp: httpx.Response) -> None:
+    """Count one successful paid call made over the pace line toward the floor."""
+    if not resp.is_success or not _is_paced_go_call(config):
+        return
+    if _opencode_go_pace_meter_get().under_line():
+        return
+    from adapters.pg_base import DatabaseUrlMissingError  # late: pg-backed
+    from adapters.pg_rate_limit_store import record_day_call
+    from psycopg import OperationalError
+
+    try:
+        record_day_call(name=_OPENCODE_GO_FLOOR_LIMITER)
+    except (DatabaseUrlMissingError, OperationalError) as e:
+        log.warning("opencode_go_floor_store_error", extra={"kind": type(e).__name__})
 
 
 # Per-model bench. A withdrawn model (an ended free promotion, a retired
@@ -854,6 +899,7 @@ def note_response(config: BackendConfig, resp: httpx.Response) -> None:
     """Update the relevant breaker, pacing window and bench from one reply."""
     if config.backend == Backend.OPENCODE_GO:
         _log_opencode_go_usage(config.model, resp)
+        _count_opencode_go_success(config, resp)
         _note_opencode_go_response(resp)
         if _opencode_go_model_is_free(config.model):
             _opencode_go_free_gate_get().note_response(config.model, resp)

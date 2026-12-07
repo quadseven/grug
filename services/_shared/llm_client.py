@@ -6418,8 +6418,8 @@ def _go_last_resort_config() -> BackendConfig | None:
     """The OpenCode Go model the last-resort tier calls, or None when the tier
     is off, the model is not one of the Go models approved for private code,
     the model is a free one (the free pool already covers those), or the Go
-    breaker is open. It rides the existing key and the existing daily cap
-    (`GRUG_OPENCODE_GO_DAILY_CAP`), so it adds no spend of its own.
+    breaker is open. It rides the existing key and the existing pace gate
+    (`GRUG_OPENCODE_GO_DAILY_FLOOR`), so it adds no spend of its own.
 
     The name comes from the environment, so it is checked against the
     approved list (`_OPENCODE_GO_PRIVATE_SAFE_MODELS`) before anything is

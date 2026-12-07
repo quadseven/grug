@@ -1,9 +1,11 @@
 """grug#1575: Elder is back on OpenCode Go, and Go cannot drain the plan.
 
-Paid Go calls stop at a daily cap shared by every pod, a spent or capped Go
-falls to the next tier without failing the review, a dead backend never passes
-a review, and private code reaches only models with verified data terms. The
-HTTP boundary and the cap's store are faked."""
+Paid Go calls run while the account's pace meter is under its line, and past
+the line only for a daily floor of successful calls shared by every pod. A
+spent or paced Go falls to the next tier without failing the review, a dead
+backend never passes a review, and private code reaches only models with
+verified data terms. The HTTP boundary, the meter and the floor's store are
+faked."""
 from __future__ import annotations
 
 import json
@@ -17,11 +19,12 @@ import model_availability as availability
 import psycopg
 import pytest
 import review_ladder
-from adapters.pg_rate_limit_store import ReservationResult, try_reserve_slot
+from adapters.pg_rate_limit_store import day_calls
 from llm_client import Backend, Hunk, review_diff
 from review_evidence import assemble_evidence
 
-_RESERVE = "adapters.pg_rate_limit_store.try_reserve_slot"
+_DAY_CALLS = "adapters.pg_rate_limit_store.day_calls"
+_RECORD = "adapters.pg_rate_limit_store.record_day_call"
 _PAID = "deepseek-v4.1-flash"
 _FREE_GO = "beam-free"
 _NEXT_FREE_GO = "iceman-contributor-free"
@@ -53,22 +56,43 @@ def _env(monkeypatch):
     monkeypatch.delenv("GRUG_CLOUD_FREE_TIER_MODEL", raising=False)
     monkeypatch.delenv("GRUG_OPENCODE_GO_SECOND_MODEL", raising=False)
     monkeypatch.setenv("GRUG_DISABLED_BACKENDS", "openrouter:paid")
-    monkeypatch.setenv("GRUG_OPENCODE_GO_DAILY_CAP", "2")
+    monkeypatch.setenv("GRUG_OPENCODE_GO_DAILY_FLOOR", "2")
+    monkeypatch.setattr(availability, "_opencode_go_pace_meter", _Meter(under=False))
+
+
+class _Meter:
+    """The account's pace meter, read as under or at its line."""
+
+    def __init__(self, *, under: bool) -> None:
+        self.under = under
+        self.reads = 0
+
+    def under_line(self) -> bool:
+        self.reads += 1
+        return self.under
+
+
+def _meter(monkeypatch, *, under: bool) -> _Meter:
+    meter = _Meter(under=under)
+    monkeypatch.setattr(availability, "_opencode_go_pace_meter", meter)
+    return meter
 
 
 class _Counter:
-    """The shared store: admits up to `day_limit`, like the real counter."""
+    """The floor's shared store: today's successful paid calls over the line."""
 
     def __init__(self, used: int = 0) -> None:
         self.used = used
         self.names: list[str] = []
 
-    def __call__(self, *, name, minute_limit, day_limit, now=None) -> ReservationResult:
+    def day_calls(self, *, name, now=None) -> int:
         self.names.append(name)
-        if self.used >= day_limit:
-            return ReservationResult(admitted=False, minute_count=0, day_count=self.used)
+        return self.used
+
+    def record_day_call(self, *, name, now=None) -> int:
+        self.names.append(name)
         self.used += 1
-        return ReservationResult(admitted=True, minute_count=1, day_count=self.used)
+        return self.used
 
 
 class _Http:
@@ -116,22 +140,51 @@ def live_free_models(monkeypatch) -> None:
 
 
 def _review(
-    http: _Http, reserve: object, pr_context: dict | None = None,
+    http: _Http, store: object, pr_context: dict | None = None,
     body: str = "@@ -1 +1 @@\n-foo\n+bar",
 ):
-    with patch.object(httpx, "post", side_effect=http), patch(_RESERVE, side_effect=reserve):
+    """`store` is a `_Counter`, or what the floor's store raises or runs."""
+    if isinstance(store, _Counter):
+        read, record = store.day_calls, store.record_day_call
+    else:
+        read = record = store
+    with patch.object(httpx, "post", side_effect=http), \
+         patch(_DAY_CALLS, side_effect=read), patch(_RECORD, side_effect=record):
         return review_diff(
             assemble_evidence([Hunk(path="src/x.py", body=body)], pr_context=pr_context),
             installation_id=1,
         )
 
 
-def test_go_serves_the_review_while_the_day_has_room() -> None:
+def test_go_serves_the_review_while_the_floor_has_room() -> None:
     http, counter = _Http({_PAID: _finding()}), _Counter()
     out = _review(http, counter)
     assert out.kind == "reviewed"
     assert out.backend_used == Backend.OPENCODE_GO
     assert http.models == [_PAID]
+    assert counter.used == 1
+
+
+def test_under_the_pace_line_paid_go_runs_past_the_floor_and_counts_nothing(monkeypatch) -> None:
+    """The account is behind its pace: paid allowance the floor would leave
+    unspent is used, and the floor stays whole for later in the day."""
+    _meter(monkeypatch, under=True)
+    http, counter = _Http({_PAID: _finding(), _FREE_GO: _finding()}), _Counter(used=2)
+    out = _review(http, counter)
+    assert out.kind == "reviewed"
+    assert http.models == [_PAID]
+    assert counter.used == 2
+    assert counter.names == []
+
+
+@pytest.mark.parametrize("answer", [
+    pytest.param(httpx.Response(500), id="server-error"),
+    pytest.param(httpx.ReadTimeout("slow"), id="timeout"),
+    pytest.param(_GO_USAGE_LIMIT, id="usage-limit"),
+])
+def test_a_failed_paid_call_does_not_spend_the_floor(answer) -> None:
+    counter = _Counter(used=1)
+    _review(_Http({_PAID: answer, _FREE_GO: _finding()}), counter)
     assert counter.used == 1
 
 
@@ -157,45 +210,51 @@ def test_paid_go_runs_only_after_all_live_free_tiers_fail() -> None:
     assert out.model_name == _PAID
 
 
-def test_at_the_daily_cap_no_paid_call_is_made_and_the_free_tier_answers(caplog) -> None:
+def test_over_the_line_at_the_floor_no_paid_call_is_made_and_the_free_tier_answers(caplog) -> None:
     http, counter = _Http({_PAID: _finding(), _FREE_GO: _finding()}), _Counter(used=2)
     with caplog.at_level("WARNING"):
         out = _review(http, counter)
     assert out.kind == "reviewed"
     assert http.models == [_FREE_GO]
-    assert "opencode_go_daily_cap_reached" in [r.getMessage() for r in caplog.records]
+    assert "opencode_go_paced" in [r.getMessage() for r in caplog.records]
 
 
-def test_the_cap_holds_every_pod_off_until_the_next_utc_day() -> None:
+def test_at_the_floor_every_pod_holds_off_only_until_the_meter_is_read_again() -> None:
     with patch.object(availability.shared_benches, "publish") as publish:
+        before = availability.time.time()
         _review(_Http({_FREE_GO: _finding()}), _Counter(used=2))
-    publish.assert_called_once_with(
-        "go", Backend.OPENCODE_GO.value, "", availability._next_utc_midnight(),
-    )
+    (kind, backend, model, until), _ = publish.call_args
+    assert (kind, backend, model) == ("go", Backend.OPENCODE_GO.value, "")
+    ttl = availability.opencode_go_pace.TTL_SECONDS
+    assert before + ttl <= until < before + ttl + 5
     assert not availability._opencode_go_available()
-    assert availability._opencode_go_available(now=availability._next_utc_midnight() + 1)
+    assert availability._opencode_go_available(now=until + 1)
     assert [t.model for t in lc._cloud_chain_tiers()] == [_FREE_GO, lc._POOLSIDE_MODEL]
 
 
-def test_a_free_go_model_never_touches_the_cap(monkeypatch) -> None:
+def test_a_free_go_model_never_touches_the_meter_or_the_floor(monkeypatch) -> None:
     monkeypatch.setenv("GRUG_OPENCODE_GO_MODEL", _FREE_GO)
+    meter = _meter(monkeypatch, under=False)
     config = lc._opencode_go_extra_model_config(_FREE_GO, 5.0)
     counter = _Counter(used=2)
-    with patch.object(httpx, "post", return_value=_finding()), patch(_RESERVE, side_effect=counter):
+    with patch.object(httpx, "post", return_value=_finding()), \
+         patch(_DAY_CALLS, side_effect=counter.day_calls), \
+         patch(_RECORD, side_effect=counter.record_day_call):
         lc._call_backend(config, [{"role": "user", "content": "hi"}])
     assert counter.names == []
+    assert meter.reads == 0
 
 
-@pytest.mark.parametrize("reserve", [
+@pytest.mark.parametrize("store", [
     pytest.param(psycopg.OperationalError("store down"), id="connection"),
-    pytest.param(try_reserve_slot, id="missing_url"),
+    pytest.param(day_calls, id="missing_url"),
 ])
-def test_a_store_outage_refuses_paid_go_and_opens_no_hold(monkeypatch, reserve) -> None:
-    """No counter means no bound, so a paid call does not go out; the hold
-    stays shut so a store blip does not cost Go the rest of the day."""
+def test_a_store_outage_refuses_a_floor_call_and_opens_no_hold(monkeypatch, store) -> None:
+    """No counter means no floor, so a paid call over the line does not go
+    out; the hold stays shut so a store blip does not cost Go its next read."""
     http = _Http({_PAID: _finding(), _FREE_GO: _finding()})
     monkeypatch.delenv("GRUG_DATABASE_URL", raising=False)
-    out = _review(http, reserve)
+    out = _review(http, store)
     assert out.kind == "reviewed"
     assert http.models == [_FREE_GO]
     assert availability._opencode_go_available()
@@ -208,18 +267,21 @@ def test_go_store_programming_error_propagates_before_any_model_call() -> None:
     assert http.models == []
 
 
-def test_an_unset_cap_leaves_a_self_hosted_deployment_uncapped(monkeypatch) -> None:
-    monkeypatch.delenv("GRUG_OPENCODE_GO_DAILY_CAP")
-    counter = _Counter()
+def test_an_unset_floor_leaves_a_self_hosted_deployment_ungated(monkeypatch) -> None:
+    monkeypatch.delenv("GRUG_OPENCODE_GO_DAILY_FLOOR")
+    meter, counter = _meter(monkeypatch, under=False), _Counter()
     _review(_Http({_PAID: _finding()}), counter)
     assert counter.names == []
+    assert meter.reads == 0
 
 
-def test_a_garbled_cap_admits_nothing(monkeypatch) -> None:
-    monkeypatch.setenv("GRUG_OPENCODE_GO_DAILY_CAP", "lots")
+@pytest.mark.parametrize(("under", "served"), [(False, _FREE_GO), (True, _PAID)])
+def test_a_garbled_floor_leaves_only_the_meter(monkeypatch, under, served) -> None:
+    monkeypatch.setenv("GRUG_OPENCODE_GO_DAILY_FLOOR", "lots")
+    _meter(monkeypatch, under=under)
     http = _Http({_PAID: _finding(), _FREE_GO: _finding()})
     _review(http, _Counter())
-    assert http.models == [_FREE_GO]
+    assert http.models == [served]
 
 
 def test_a_spent_allowance_falls_to_the_next_backend_with_no_failed_review() -> None:
@@ -301,8 +363,8 @@ def test_every_workload_ships_go_on_with_paid_openrouter_and_poolside_off() -> N
     assert set(_shipped("GRUG_DISABLED_BACKENDS").values()) == {"openrouter:paid,poolside,free-pool"}
 
 
-def test_every_workload_ships_the_same_daily_cap() -> None:
-    caps = set(_shipped("GRUG_OPENCODE_GO_DAILY_CAP").values())
+def test_every_workload_ships_the_same_daily_floor() -> None:
+    caps = set(_shipped("GRUG_OPENCODE_GO_DAILY_FLOOR").values())
     assert len(caps) == 1
     assert int(caps.pop()) > 0
 

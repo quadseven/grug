@@ -247,3 +247,24 @@ def try_reserve_slot(
     return ReservationResult(
         admitted=True, minute_count=minute_count, day_count=day_count,
     )
+
+
+# A day counter with no ceiling of its own, for a limiter that counts only
+# what it should (successful calls) after the fact and decides admission
+# elsewhere (the OpenCode Go daily floor). Far above any real day.
+_UNBOUNDED = 10**9
+
+
+def record_day_call(*, name: str, now: datetime | None = None) -> int:
+    """Count one call in `name`'s UTC-day window; return the new count."""
+    ts = now or datetime.now(timezone.utc)
+    day_ttl = int(datetime.now(timezone.utc).timestamp()) + 2 * 86400
+    pg_base.maybe_purge_expired()
+    count = _try_increment(f"RATELIMIT#{name}", f"DAY#{_day_bucket(ts)}", _UNBOUNDED, day_ttl)
+    return count or 0
+
+
+def day_calls(*, name: str, now: datetime | None = None) -> int:
+    """`name`'s count for the current UTC day, without changing it."""
+    ts = now or datetime.now(timezone.utc)
+    return _peek(f"RATELIMIT#{name}", f"DAY#{_day_bucket(ts)}")

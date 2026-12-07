@@ -1312,11 +1312,19 @@ unlisted models. If the catalog is empty or unavailable, Elder keeps the
 configured Go models in order, skipping names that end in `-free`.
 `opencode_go_review_served` logs the model that served a review.
 
-`GRUG_OPENCODE_GO_DAILY_CAP` bounds paid OpenCode Go calls per UTC day across
-every pod, counted in `grug_kv`. At the cap grug logs
-`opencode_go_daily_cap_reached` and holds paid Go until the next UTC day, and
-the review moves to the next tier. Free Go models are not counted. Unset means
-no cap; a value that is not a number admits no paid call.
+Paid OpenCode Go calls follow the account's usage meter
+(`https://opencode.ai/inference/go/v1/usage`), the same meter and pace line
+the fleet's other agents on the key read, so they share one budget. Paid Go
+runs while the weekly and monthly windows are both under their pace line
+(elapsed share plus 25 points, capped at 90% until the final day). Each pod
+reads the meter at most every 5 minutes and logs `opencode_go_pace_read`; an
+unreadable meter logs `opencode_go_pace_unreadable` and counts as at the line.
+At or over the line, paid Go still runs for `GRUG_OPENCODE_GO_DAILY_FLOOR`
+successful calls per UTC day across every pod, counted in `grug_kv`. Errors and
+timeouts are not counted. Past the floor grug logs `opencode_go_paced`, holds
+paid Go for 5 minutes, and the review moves to the next tier. Free Go models
+are never gated. Unset means no gate; a value that is not a number leaves only
+the meter.
 
 Without the switch, the provider breaker limits the waste. A 401, a 402, or a
 refusal whose body says a limit is spent (`total limit`, credits,
