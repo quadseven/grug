@@ -125,10 +125,16 @@ def _judge_evidence_packet(
         )
         return None
 
+    # An `engine:private` review's judge never leaves the house (box 3 of
+    # quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work): the owned Cave arm only, no cloud judge list.
+    private = bool((getattr(evidence, "pr_context", None) or {}).get("engine_private"))
     cave_config: BackendConfig | None = _cave_judge_config()
-    cloud_configs = sorted(
-        cloud_judge_configs(),
-        key=lambda config: model_family(config.model) in avoid_families,
+    cloud_configs = (
+        [] if private
+        else sorted(
+            cloud_judge_configs(),
+            key=lambda config: model_family(config.model) in avoid_families,
+        )
     )
     if cloud_configs:
         for config in cloud_configs:
@@ -145,6 +151,11 @@ def _judge_evidence_packet(
         verdicts = attempt(cave_config, redact=False, label="cave")
         if verdicts is not None:
             return verdicts
+    if private:
+        # A marked PR's judge stays on the owned arm: never the per-install
+        # SaaS pick that answers for everyone else. The empty verdict set is
+        # the judge's usual failed-attempt shape; the caller walks on.
+        return ()
     return judge_findings(
         findings,
         evidence,

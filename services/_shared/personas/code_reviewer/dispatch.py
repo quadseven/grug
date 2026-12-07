@@ -141,6 +141,9 @@ from personas.code_reviewer.lane_work import is_lane_pr, lane_work_findings
 from personas.code_reviewer.merge_hold import (
     MAX_HOLDS, MAX_ISSUE_READS, find_holds, hold_findings,
 )
+from personas.code_reviewer.engine_private import (
+    build_facts_fetcher, pr_is_engine_private,
+)
 from personas.code_reviewer.linked_issue import (
     IssueDetailsFetcher, build_linked_issue_context, linked_issue_numbers,
     rendered_criteria, rendered_criteria_with_state, rendered_health_issues,
@@ -1806,6 +1809,33 @@ def _log_omit_markings(
         )
 
 
+def _note_engine_private(
+    pr_context: PrContext, *, installation_id: int, owner: str, repo_name: str,
+) -> None:
+    """Read the `engine:private` marker once for this review (box 3 of
+    quadseven/infra#7557, leak-guard-allow: the fleet tracker for this repo's work). A PR whose linked ticket — or that ticket's
+    parent epic — carries the label is reviewed on the Spark arms only; see
+    `engine_private` and the walk that reads the key. The read fails
+    closed: an unreadable chain marks the review private. Anything here
+    never breaks the review."""
+    try:
+        marked = pr_is_engine_private(
+            str(pr_context.get("body") or ""),
+            fetch_facts=build_facts_fetcher(installation_id=installation_id),
+            owner=owner, repo=repo_name,
+        )
+    except Exception as e:  # noqa: BLE001 - fail closed, never break the review
+        log.warning(
+            "engine_private_check_failed",
+            extra={
+                "pr": f"{owner}/{repo_name}#{pr_context.get('pr_number')}",
+                "kind": type(e).__name__,
+            },
+        )
+        marked = True
+    pr_context["engine_private"] = bool(marked)
+
+
 def _attach_linked_issue_context(
     pr_context: PrContext, *, installation_id: int, owner: str, repo_name: str,
 ) -> None:
@@ -2406,6 +2436,9 @@ def _merge_lane_work_for_pass(
                 if cur_body:
                     pr_context["body"] = cur_body
             _attach_linked_issue_context(
+                pr_context, installation_id=installation_id, owner=owner, repo_name=repo_name,
+            )
+            _note_engine_private(
                 pr_context, installation_id=installation_id, owner=owner, repo_name=repo_name,
             )
         if inputs is not None:
@@ -3344,6 +3377,11 @@ def _review_docs_and_intent(
 
     # Linked-issue acceptance criteria (#904): additive, never blocks.
     _attach_linked_issue_context(
+        run.pr_context, installation_id=run.installation_id, owner=run.owner, repo_name=run.repo_name,
+    )
+    # The engine:private marker read (quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work): before any
+    # model call, so the walk below can stay on the Spark arms.
+    _note_engine_private(
         run.pr_context, installation_id=run.installation_id, owner=run.owner, repo_name=run.repo_name,
     )
     return repo_docs_context

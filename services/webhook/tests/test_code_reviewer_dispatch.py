@@ -1290,6 +1290,9 @@ def test_dispatch_passes_identity_and_intent_to_review_diff(monkeypatch):
         "body": "Reviewer should understand the requested behavior.",
         "incremental_diff": False,
         "sensitive_review": False,
+        # The engine:private read (box 3 of quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work) always
+        # writes its verdict: False here, the body has no ticket link.
+        "engine_private": False,
     }
 
 
