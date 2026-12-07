@@ -509,6 +509,8 @@ with `@event:judge_verdicts_unparseable`. Recall/precision baseline lives at
 `services/webhook/sast_benchmark/baseline.json` (re-record via the
 `benchmark.sast` workflow, record mode).
 
+**Guard planted-corpus measurement:** Run `python guard_sast_counts.py --image-digest sha256:<full deployed consumer image digest> --output /tmp/guard-sast.json` as the command of a one-off Job pinned to that same consumer image digest. Give the Job the consumer's normal judge configuration and service identity; collect its JSON from stdout or the output file. The image includes the planted Python, YAML, and Swift fixtures from `tests/test_sast_rules.py`. This command uses Guard's scanner and exploitability judge, checks `paths.scanned` for every planted file, and exits without a report if the scan or any judge batch is incomplete. Record the image digest, per-language `planted`, `candidates`, and `guard_findings` counts, and all `swift_paths_scanned` in the deployment verification record. Use a Job, not an exec into the running consumer pod.
+
 ### Elder async offload + self-recovery
 
 <a id="deploy-rollback"></a>
@@ -733,6 +735,21 @@ before classifying review coverage. An optional `defect_paths` snapshot object
 maps the correcting PR number to a nonempty array of changed paths that carried
 the defect. The sweep rejects paths the origin and correction did not both
 change. Review of another shared file does not count as seeing the defect.
+
+#### Escaped-origin replay set
+
+`elder_eval/escape_replay.ndjson` holds the traced originating PRs, each pinned
+to its reviewed head, and `elder_eval/escape_controls.ndjson` holds one clean
+control per origin: merged within ten days of it, passed by Elder with no
+marking, and with no later captured correction on its source files. That is
+evidence of no known escape, not proof. Both files are `.ndjson` so Elder
+reads them in review; it skips `.jsonl` as bulk data. Scoring matches the finding class, not
+the exact defect. Run it with the thermal pacing described below:
+
+```bash
+python -m elder_eval --jsonl elder_eval/escape_replay.ndjson \
+  --clean-controls-jsonl elder_eval/escape_controls.ndjson --backend cave
+```
 
 ### Elder replay eval, run locally (grug#916)
 

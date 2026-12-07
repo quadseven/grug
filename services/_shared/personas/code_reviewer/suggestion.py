@@ -13,7 +13,8 @@ the exact one-line fix out in prose (a null-deref finding gave
 `checked_suggestion` is the single gate every block passes through:
 
   (a) the finding's own single-line suggestion, kept only if it changes the
-      anchored line and, for Python, keeps its recognizable anchor and parses;
+      anchored line and, for a file that is Python by suffix or by its
+      shebang, keeps its recognizable anchor and parses;
   (b) when there is none, the message's ONE inline code span, promoted only
       if it starts with the anchored line's assignment target or leading
       statement keyword, and it passes the same check;
@@ -21,13 +22,22 @@ the exact one-line fix out in prose (a null-deref finding gave
       is marked safe and confined to the anchored line (`ruff_fix_line`,
       used by lint.py), then pass the same check as (a).
 
-Only Python is parse-checked. For every other file the gate still refuses a
-candidate that reads as English prose: the review's "So speaks Grug." sign-off,
-or three or more distinct common English words outside string literals and
-the comment tail. Live instance: mod-overseer PR 1083 offered a one-click
-block that would have replaced a C++ line with the sentence describing the
-fix. Document formats (markdown, rst, plain text) are exempt from the word
-count, since a fix there is prose by nature; the sign-off is refused anywhere.
+Every block passes the prose test first, in any file (the review's "So speaks
+Grug." sign-off, or three or more distinct common English words outside string
+literals and the comment tail): a shebang file is Python for the parse check
+and still has prose in its comments. Live instance: mod-overseer PR 1083
+offered a one-click block that would have replaced a C++ line with the sentence
+describing the fix. Document formats (markdown, rst, plain text) are exempt
+from the word count, since a fix there is prose by nature; the sign-off is
+refused anywhere.
+
+A file that is Python by suffix or shebang is then parse-checked: it keeps its
+recognizable anchor and parses with the line replaced. Every other file gets
+the two rewrite tests instead: the line must have identifiers the candidate
+shares (`_not_a_rewrite_of`) and start with the line's own first token
+(`_replaces_the_line`), so a comment cannot take a code line's place, code
+cannot take a comment's, and a statement cannot begin where the line it
+replaces does not.
 
 Multi-line spans (#1759). `checked_span_suggestion` extends the gate to a
 bounded local rewrite: the finding's suggestion holds two to six lines and
@@ -57,6 +67,12 @@ from personas.code_reviewer.diff_parser import DiffParseError, parse_diff
 from personas.code_reviewer.persona import Finding
 
 _PYTHON_SUFFIXES = (".py", ".pyi")
+# Python with no Python suffix. infra's fleet scripts (`bin/crush-health`,
+# `bin/watch-file`, `bin/stale-claims`) carry `#!/usr/bin/env python3` and no
+# `.py`, so until #709's 2026-12-06 live read they were the one class of file
+# whose blocks were never anchor- or parse-checked: `data = json.loads(raw)`
+# was replaced by an `except (...)` clause and committed in one click.
+_SHEBANG_PYTHON = re.compile(r"^#![^\n]*\bpython[0-9.]*\b")
 
 # Single-backtick inline code spans. A double-backtick span or a fenced block
 # is not a one-line replacement the message is offering, so neither counts.
@@ -68,6 +84,10 @@ _ASSIGN_TARGET = re.compile(
 )
 _LEADING_WORD = re.compile(r"^([A-Za-z_]\w*)")
 _CALL_HEAD = re.compile(r"^([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\(")
+# The first whitespace-delimited token of a line: `-`, `#`, `MAX_PER_DAY=24`,
+# `await`, `data`.
+_FIRST_TOKEN = re.compile(r"^\s*(\S+)")
+_NO_SPACE = re.compile(r"\s+")
 
 # Prose detection for files the gate cannot parse-check (mod-overseer PR
 # 1083). The sign-off closes every review message, so it never belongs in
@@ -119,17 +139,57 @@ def checked_suggestion(
     candidate = _with_indent_of(candidate, original)
     if candidate.rstrip() == original.rstrip():
         return None
-    if finding.file.endswith(_PYTHON_SUFFIXES):
+    if _reads_as_prose(candidate, finding.file):
+        # The sign-off and English sentences belong in the prose Fix, never in
+        # a block, in any file: a shebang file is Python for the parse check
+        # and still has prose in its comments.
+        return None
+    if _is_python(finding.file, lines[0]):
         if not (
             _same_python_anchor(original, candidate)
             and _still_parses(lines, anchored_line, candidate)
         ):
             return None
-    elif _reads_as_prose(candidate, finding.file) or _not_a_rewrite_of(
-        original, candidate, finding.file
+    elif (
+        _not_a_rewrite_of(original, candidate, finding.file)
+        or not _replaces_the_line(original, candidate)
     ):
         return None
     return candidate
+
+
+def _is_python(path: str, first_line: str) -> bool:
+    """Python by suffix, else by the shebang the file itself carries."""
+    return path.endswith(_PYTHON_SUFFIXES) or bool(_SHEBANG_PYTHON.match(first_line))
+
+
+def _replaces_the_line(original: str, candidate: str) -> bool:
+    """True when the block starts where the line it replaces starts: the same
+    first whitespace-delimited token, or the line's own call wrapped in a new
+    statement (`GearReadOneEquipSpell(...)` -> `if (!GearRead...) return;`).
+
+    Every other file the gate cannot parse-check relies on this and on the
+    prose and identifier tests. Live 2026-12-06 (#709), after #1971: of the
+    44 blocks on files with no Python suffix, 34 did not rewrite their line
+    at all - `MAX_PER_DAY=24` became a comment about itself, a `#` comment
+    became the instruction to verify instead, and a mapping key became a list
+    entry. What survives this test is the residual the gate cannot see: a
+    block that keeps the first token and changes its meaning."""
+    before, after = original.strip(), candidate.strip()
+    if not before or not after:
+        return False
+    left, right = _FIRST_TOKEN.match(before), _FIRST_TOKEN.match(after)
+    if left is not None and right is not None and left.group(1) == right.group(1):
+        return True
+    # The wrap case: the line's own call, called whole, inside a new
+    # statement. A substring test would let `log(msg)` be replaced by
+    # `catalog(msg)`, a different call that one click would commit.
+    call = _CALL_HEAD.match(_NO_SPACE.sub("", before))
+    if call is None:
+        return False
+    return re.search(
+        rf"(?<![\w.]){re.escape(call[1])}\(", _NO_SPACE.sub("", after)
+    ) is not None
 
 
 # Live 2026-11-28 to 12-03 (#709), after #1880: on non-Python files 55 of
