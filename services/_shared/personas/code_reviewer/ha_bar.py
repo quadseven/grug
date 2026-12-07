@@ -202,18 +202,15 @@ def _message(kind: str, name: str, gaps: list[str], exemption: str | None) -> st
     )
 
 
-def scan_ha_bar(
-    hunks: tuple[DiffHunk, ...], file_contents: dict[str, str], *, repo: str,
-) -> tuple[Finding, ...]:
-    """One advisory finding per added or changed workload missing the HA bar."""
-    if not applies(repo):
-        return ()
+def _added_yaml_lines(hunks: tuple[DiffHunk, ...]) -> dict[str, dict[int, str]]:
     added: dict[str, dict[int, str]] = {}
     for hunk in hunks:
         if _is_yaml(hunk.file_path):
             added.setdefault(hunk.file_path, {}).update(added_lines(hunk))
-    if not added:
-        return ()
+    return added
+
+
+def _parse_yaml_files(file_contents: dict[str, str]) -> dict[str, list[_Doc]]:
     parsed: dict[str, list[_Doc]] = {}
     for path, text in file_contents.items():
         if not _is_yaml(path) or not text or len(text) > MAX_FILE_BYTES:
@@ -222,38 +219,61 @@ def scan_ha_bar(
             parsed[path] = _split_docs(text)
         except yaml.YAMLError:
             continue
+    return parsed
+
+
+def _content_lines(doc: _Doc) -> list[int]:
+    return [
+        n for n, ln in enumerate(doc.text.splitlines(), start=doc.start)
+        if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+
+
+def _doc_finding(
+    path: str, doc: _Doc, lines: dict[int, str], all_docs: list[object],
+) -> Finding | None:
+    """The finding for one YAML document, or None when it is not a whole
+    workload, the diff does not touch it, it carries a ticketed exemption,
+    or it meets the bar."""
+    value = doc.value
+    if not isinstance(value, dict) or value.get("kind") not in WORKLOAD_KINDS:
+        return None
+    if not isinstance(_get(value, "spec", "template", "spec"), dict):
+        return None  # a partial patch, not a whole workload
+    touched = sorted(n for n in lines if doc.start <= n <= doc.end)
+    exemption = _exemption(doc.text)
+    if not touched or exemption == "ticketed":
+        return None
+    new = all(n in lines for n in _content_lines(doc))
+    gaps = _gaps(value, all_docs, new=new)
+    if not gaps:
+        return None
+    return Finding(
+        file=path,
+        line=touched[0],
+        severity="medium",
+        rule_name=RULE,
+        message=_message(str(value["kind"]), str(_get(value, "metadata", "name") or "?"), gaps, exemption),
+        suggestion=None,
+        effort="moderate",
+        category="stability",
+    )
+
+
+def scan_ha_bar(
+    hunks: tuple[DiffHunk, ...], file_contents: dict[str, str], *, repo: str,
+) -> tuple[Finding, ...]:
+    """One advisory finding per added or changed workload missing the HA bar."""
+    if not applies(repo):
+        return ()
+    added = _added_yaml_lines(hunks)
+    if not added:
+        return ()
+    parsed = _parse_yaml_files(file_contents)
     all_docs = [d.value for docs in parsed.values() for d in docs]
-    findings: list[Finding] = []
-    for path, lines in added.items():
-        for doc in parsed.get(path, ()):
-            value = doc.value
-            if not isinstance(value, dict) or value.get("kind") not in WORKLOAD_KINDS:
-                continue
-            if not isinstance(_get(value, "spec", "template", "spec"), dict):
-                continue  # a partial patch, not a whole workload
-            touched = sorted(n for n in lines if doc.start <= n <= doc.end)
-            if not touched:
-                continue
-            exemption = _exemption(doc.text)
-            if exemption == "ticketed":
-                continue
-            content = [
-                n for n, ln in enumerate(doc.text.splitlines(), start=doc.start)
-                if ln.strip() and not ln.lstrip().startswith("#")
-            ]
-            new = all(n in lines for n in content)
-            gaps = _gaps(value, all_docs, new=new)
-            if not gaps:
-                continue
-            name = str(_get(value, "metadata", "name") or "?")
-            findings.append(Finding(
-                file=path,
-                line=touched[0],
-                severity="medium",
-                rule_name=RULE,
-                message=_message(str(value["kind"]), name, gaps, exemption),
-                suggestion=None,
-                effort="moderate",
-                category="stability",
-            ))
-    return tuple(findings)
+    findings = (
+        _doc_finding(path, doc, lines, all_docs)
+        for path, lines in added.items()
+        for doc in parsed.get(path, ())
+    )
+    return tuple(f for f in findings if f is not None)
