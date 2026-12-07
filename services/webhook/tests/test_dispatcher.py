@@ -167,17 +167,30 @@ def _fresh_enforcement_memo(monkeypatch):
     monkeypatch.setattr("github_budget.budget_is_low", lambda install_id: False)
 
 
+def _run_ensure(state, *, cfg=None, times=1):
+    """Run the PR-event ensure `times` times with ensure_enforcement
+    returning `state`; returns the ensure mock."""
+    with patch("dispatcher.is_persona_enabled", return_value=True), \
+         patch("dispatcher.get_repo_config", return_value=cfg or {}), \
+         patch("github_app_auth.with_install_token_retry") as mock_retry, \
+         patch("enforcement.ensure_enforcement", return_value=state) as mock_ensure:
+        mock_retry.side_effect = lambda install_id, fn, **_: fn("tok")
+        for _ in range(times):
+            _real_ensure_enforcement_on_pr(1, 2, "o", "r", "main")
+    return mock_ensure
+
+
 def test_ensure_enforcement_on_pr_runs_once_per_repo_within_the_memo_window():
     """Every PR event re-read the repo's rulesets to confirm a gate that was
-    already there. Once confirmed, later events skip the reads."""
-    with patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={}), \
-         patch("github_app_auth.with_install_token_retry") as mock_retry, \
-         patch("enforcement.ensure_enforcement") as mock_ensure:
-        mock_retry.side_effect = lambda install_id, fn, **_: fn("tok")
-        _real_ensure_enforcement_on_pr(1, 2, "o", "r", "main")
-        _real_ensure_enforcement_on_pr(1, 2, "o", "r", "main")
+    already there. Once Grug-managed, later events skip the reads."""
+    mock_ensure = _run_ensure("grug_managed", times=2)
     mock_ensure.assert_called_once_with("tok", "o", "r", "main", 1, 2)
+
+
+@pytest.mark.parametrize("state", ["none", "permission_denied", "external"])
+def test_ensure_enforcement_on_pr_never_memoizes_an_unenforced_state(state):
+    """Only a real Grug-managed gate is a confirmation."""
+    assert _run_ensure(state, times=2).call_count == 2
 
 
 def test_ensure_enforcement_on_pr_retries_after_a_failure():
@@ -191,15 +204,55 @@ def test_ensure_enforcement_on_pr_retries_after_a_failure():
     assert mock_retry.call_count == 2
 
 
-def test_ensure_enforcement_on_pr_yields_to_reviews_when_budget_is_low(monkeypatch):
-    """Below the non-urgent share of the hourly budget, the ensure waits so
-    the remaining calls stay with the reviews."""
+def test_ensure_enforcement_on_pr_rechecks_after_a_config_change():
+    """A changed repo config (persona modes live there) drops the record."""
+    _run_ensure("grug_managed", cfg={"tpm_enabled": True})
+    assert _run_ensure("grug_managed", cfg={"tpm_enabled": True, "x": 1}).call_count == 1
+
+
+def test_repository_ruleset_event_clears_the_memo():
+    """Any ruleset change makes a recorded confirmation stale."""
+    import dispatcher
+
+    _run_ensure("grug_managed")
+    assert (1, 2) in dispatcher._enforcement_confirmed_at
+    dispatch("repository_ruleset", {
+        "action": "edited",
+        "installation": {"id": 1},
+        "repository": {"id": 2, "name": "r", "owner": {"login": "o"}},
+        "repository_ruleset": {"id": 9, "name": "anything"},
+    })
+    assert (1, 2) not in dispatcher._enforcement_confirmed_at
+    assert _run_ensure("grug_managed").call_count == 1
+
+
+def test_failed_heal_clears_the_memo():
+    import dispatcher
+
+    _run_ensure("grug_managed")
+    with patch("github_app_auth.with_install_token_retry", side_effect=RuntimeError("boom")):
+        dispatcher._heal_enforcement_on_repo(1, 2, "o", "r", "main", 9)
+    assert (1, 2) not in dispatcher._enforcement_confirmed_at
+
+
+def test_low_budget_still_enforces_a_repo_never_confirmed(monkeypatch):
+    """A deferral must never leave an unconfirmed repo ungated."""
     monkeypatch.setattr("github_budget.budget_is_low", lambda install_id: True)
-    with patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={}), \
-         patch("github_app_auth.with_install_token_retry") as mock_retry:
-        _real_ensure_enforcement_on_pr(1, 2, "o", "r", "main")
-    mock_retry.assert_not_called()
+    assert _run_ensure("none").call_count == 1
+
+
+def test_low_budget_defers_a_repo_already_confirmed(monkeypatch):
+    """Below the non-urgent share of the budget, a repo already seen
+    Grug-managed waits once its record lapses, so reviews keep the calls."""
+    import dispatcher
+
+    _run_ensure("grug_managed")
+    dispatcher._enforcement_confirmed_at[(1, 2)] = (
+        dispatcher._enforcement_confirmed_at[(1, 2)][0] - dispatcher._ENFORCEMENT_CONFIRM_TTL_S - 1,
+        dispatcher._enforcement_confirmed_at[(1, 2)][1],
+    )
+    monkeypatch.setattr("github_budget.budget_is_low", lambda install_id: True)
+    assert _run_ensure("grug_managed").call_count == 0
 
 
 def test_ensure_enforcement_on_pr_skips_when_tpm_disabled():
