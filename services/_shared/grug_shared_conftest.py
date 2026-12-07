@@ -55,9 +55,13 @@ def _file_reads_offline(monkeypatch):
     tests fake only `httpx.get`, so the real GraphQL post would reach the
     network. Failing the transport here sends every read down the REST path
     those tests fake; the GraphQL tests patch `_post_graphql` themselves
-    (innermost patch wins).
+    (innermost patch wins). A suite run without httpx (the pg store tests)
+    cannot reach GitHub at all, so it has nothing to stub.
     """
-    from personas import review_publish
+    try:
+        from personas import review_publish
+    except ModuleNotFoundError:
+        return
 
     def _offline(token, query, variables):
         raise review_publish.GraphQLBlobsError(("OFFLINE_IN_TESTS",))
