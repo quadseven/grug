@@ -16,6 +16,8 @@ example bullets live in comments the rendered PR never shows.
   linked-issue-completeness - linked issue(s) have all non-exempt checkboxes ticked
   linked-issue-epic - every ticket the PR names is an epic or belongs to one (grug#1034)
   in-scope     - all changed files trace to the linked issue's scope (advisory)
+  operator-hold - no unticked `## Operator steps before merge` step or do-not-merge box
+  plan          - optional `## Plan` section accepted (skipped pass when absent)
 """
 
 from __future__ import annotations
@@ -287,6 +289,25 @@ def check_scope_fence(body: str) -> CheckResult:
             "## Out of scope is empty - name what this does NOT touch",
         )
     return CheckResult("scope-fence", True, f"## Out of scope has {words} words")
+
+
+def check_plan(body: str) -> CheckResult:
+    """An optional `## Plan` section, accepted, never required.
+
+    The Rex briefs now teach crushers to write the plan into the PR body
+    before the first code commit. Chief accepting it means: absent is a
+    skipped pass (exactly like a fetcher that could not run, so the rollup
+    never claims a check that did not happen), present with content is a
+    pass, and an empty heading is a skipped pass too. No PR gains a failure
+    from this check; requiring a plan stays the briefs' job, and the backlog
+    scoreboard counts how often merged PRs carry one.
+    """
+    text = section_text(body, "Plan")
+    if text is None or not _content_word_count(text):
+        return CheckResult(
+            "plan", True, "no ## Plan section; optional", skipped=True,
+        )
+    return CheckResult("plan", True, "## Plan present")
 
 
 def check_issue_link(body: str) -> CheckResult:
@@ -664,12 +685,15 @@ _BODY_LIST_PREFIX = r"[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+"
 _BODY_LIST_ITEM_PAT = re.compile(_BODY_LIST_PREFIX)
 # Match fences before comments so comment delimiters in examples stay literal.
 # A closing fence must use the same marker and be at least as long as its opener.
+# Inline code can wrap within a paragraph. Stop at common block boundaries.
 _BODY_MARKUP_PAT = re.compile(
     rf"^(?:{_BODY_LIST_PREFIX}|[ \t]*)"
     r"(?!`{3,}[^`\n]+`)"
     r"(?P<fence>(?P<marker>[`~])(?P=marker){2,})[^\n]*\n"
     r".*?(?:^[ \t]*(?P=fence)(?P=marker)*[ \t]*$|\Z)"
-    r"|(?P<inline_code>(?<!`)(?P<ticks>`+)(?!`)[^\n]*?(?<!`)(?P=ticks)(?!`))"
+    r"|(?P<inline_code>(?<!`)(?P<ticks>`+)(?!`)"
+    rf"(?:[^\n]|\n(?!{_BODY_LIST_PREFIX}|[ \t]*(?:\n|#{{1,6}}[ \t]|>|`{{3,}}|~{{3,}})))*?"
+    r"(?<!`)(?P=ticks)(?!`))"
     r"|<!--.*?(?:-->|\Z)",
     re.MULTILINE | re.DOTALL,
 )
@@ -795,6 +819,67 @@ def _hard_wrapped_body_finding(body: str) -> CheckResult | None:
     return None
 
 
+# Operator hold (Chief blocks): a body that leaves a step to a person before
+# merge, in a `## Operator steps before merge` section or in an unticked box
+# that says not to merge. Loom writes that section when a change needs a person
+# first; nothing server-side read it, so an agent merged a PR whose body said
+# "only one address is listed now, so a missing one loses kubectl/kubelet
+# access on apply" with a plain `gh pr merge`, and the apply locked the
+# cluster's own nodes out of their apiserver. A required check is the one
+# place every merge path has to pass. Release: tick each step `- [x]` once it
+# is done, or delete the section.
+OPERATOR_STEPS_HEADING = "Operator steps before merge"
+_RULE_LINE_PAT = re.compile(r"^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$")
+_NO_STEPS_PAT = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?(?:none(?: stated| needed| required)?|n/?a|nothing|no operator steps?)[ \t.]*$", re.IGNORECASE,
+)
+_TICKED_STEP_PAT = re.compile(r"^[ \t]*[-*+][ \t]+\[[xX]\]")
+_UNTICKED_BOX_PAT = re.compile(r"^[ \t]*[-*+][ \t]+\[ \][ \t]*(\S.*)$", re.MULTILINE)
+_EXPLICIT_HOLD_PAT = re.compile(
+    r"keep (?:this|the) (?:pr|pull request) (?:blocked|held|open|unmerged)"
+    r"|\bdo not merge\b|\bdon't merge\b",
+    re.IGNORECASE,
+)
+
+
+def _pending_operator_steps(body: str) -> list[str]:
+    steps = section_text(body, OPERATOR_STEPS_HEADING)
+    if steps is None:
+        return []
+    pending = []
+    for line in steps.splitlines():
+        if _RULE_LINE_PAT.match(line):
+            break  # a horizontal rule ends the section (Loom's footer follows one)
+        if _TICKED_STEP_PAT.match(line) or not _content_word_count(line):
+            continue
+        if _NO_STEPS_PAT.match(line):
+            continue  # Loom writes "none" when a PR has no operator steps
+        pending.append(line.strip().lstrip("-*+ ").removeprefix("[ ]").strip())
+    return pending
+
+
+def check_operator_hold(body: str) -> CheckResult:
+    """Fail while the PR asks a person to act before merge (see above)."""
+    text = _BODY_MARKUP_PAT.sub(
+        lambda match: "\n" * match[0].count("\n") or " ",
+        "\n".join(body.splitlines()),
+    )
+    pending = _pending_operator_steps(text)
+    if pending:
+        return CheckResult(
+            "operator-hold", False,
+            f"## {OPERATOR_STEPS_HEADING} has {len(pending)} step(s) not ticked: "
+            f"{pending[0][:200]} - tick each `- [x]` once a person has done it",
+        )
+    for m in _UNTICKED_BOX_PAT.finditer(text):
+        if _EXPLICIT_HOLD_PAT.search(m.group(1)):
+            return CheckResult(
+                "operator-hold", False,
+                f"unticked hold box: {m.group(1).strip()[:200]}",
+            )
+    return CheckResult("operator-hold", True, "no operator steps or hold boxes pending")
+
+
 _PURE_CHECKS = (
     check_why,
     check_acceptance,
@@ -802,6 +887,8 @@ _PURE_CHECKS = (
     check_scope_fence,
     check_issue_link,
     check_loom_footer,
+    check_operator_hold,
+    check_plan,
 )
 
 ALL_CHECKS = (

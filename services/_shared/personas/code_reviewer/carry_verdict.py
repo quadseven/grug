@@ -188,13 +188,17 @@ def _carried_from(req: CarryRequest, fetch_pr_diff: Callable[[], str]) -> tuple[
 
 def passed_diff_id(
     conclusion: str, *, full_diff: str | None, fetch_pr_diff: Callable[[], str],
+    vouched: bool = True,
 ) -> str:
-    """The patch-id to store beside a finished head: "" unless it passed.
+    """The patch-id to store beside a finished head: "" unless it passed
+    and Elder could vouch for it.
 
+    A carried pass approves the next head, so a pass Elder did not vouch
+    for (an unfinished security pass) stores no id and is never carried.
     `full_diff` is the review's own diff when it read the whole PR; a delta
     review passes None and the PR diff is read once. A failed read stores
     no id, so the next head reviews normally."""
-    if conclusion != "success":
+    if conclusion != "success" or not vouched:
         return ""
     try:
         return patch_id(full_diff if full_diff is not None else fetch_pr_diff())
@@ -223,7 +227,9 @@ def carry_if_unchanged(
     """Publish the carried check and return the dispatch result, or None.
 
     None means the caller runs the normal review. A check publish failure
-    returns `publish_failed`, so the durable consumer redrives."""
+    returns `publish_failed`, so the durable consumer redrives. The result
+    carries the published check's `check_id` so the caller can approve the
+    head as this run's own word."""
     carried = _carried_from(req, fetch_pr_diff)
     if carried is None:
         return None
@@ -276,4 +282,8 @@ def carry_if_unchanged(
         log.warning("elder_carry_record_failed", extra={"pr": req.pr, "kind": type(e).__name__})
     log.info("elder_verdict_carried", extra={"pr": req.pr, "from": prior[:8], "conclusion": conclusion})
     result = "pass" if conclusion == "success" else "fail"
-    return {"persona": "code_reviewer", "result": result, "carried_from": prior}
+    out: dict[str, Any] = {"persona": "code_reviewer", "result": result, "carried_from": prior}
+    check_id = (response or {}).get("id") if isinstance(response, dict) else None
+    if check_id is not None:
+        out["check_id"] = check_id
+    return out

@@ -83,6 +83,53 @@ def _diff_response(diff: str = _DIFF):
     return r
 
 
+@pytest.mark.parametrize(("value", "kept"), [
+    ("/example/service/api_key", False),
+    ("dummy-literal-secret", True),
+])
+def test_dispatch_checks_secret_findings_after_context_file_limit(monkeypatch, value, kept):
+    inventory = "config/secrets.json"
+    member = f'  "demo/keys": {{"api_key": "{value}"}}'
+    sources = {f"src/file_{i:02}.py": f"value = {i}\n" for i in range(20)}
+    diff = "".join(
+        f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+        f"@@ -1 +1 @@\n-value = None\n+{source}"
+        for path, source in sources.items()
+    ) + (
+        f"diff --git a/{inventory} b/{inventory}\n--- a/{inventory}\n+++ b/{inventory}\n"
+        f'@@ -84,3 +84,3 @@\n {{\n-  "demo/keys": {{}}\n+{member}\n }}\n'
+    )
+
+    def get(url, **kwargs):
+        if kwargs.get("headers", {}).get("Accept") == "application/vnd.github.raw":
+            path = url.split("/contents/", 1)[1]
+            if path == inventory:
+                assert kwargs["params"]["ref"] == _payload()["pull_request"]["head"]["sha"]
+                return _diff_response("\n" * 83 + "{\n" + member + "\n}\n")
+            return _diff_response(sources.get(path, ""))
+        return _diff_response(diff)
+
+    def review(evidence, **kwargs):
+        assert set(evidence.file_contents) == set(sources)
+        return LlmReviewResponse(kind="reviewed", findings=(LlmFinding(
+            path=inventory, line=85, rule="secret-in-log-or-trace",
+            severity="critical", message="The inventory exposes a secret value.",
+        ),))
+
+    posted = MagicMock(return_value={})
+    monkeypatch.setattr(cr_dispatch, "review_diff", review)
+    monkeypatch.setattr(cr_dispatch, "grade_findings", lambda *a, **kw: ())
+    monkeypatch.setattr(cr_dispatch, "refute_with_outcome", lambda *a: RefuteOutcome((), frozenset()))
+    monkeypatch.setattr(cr_dispatch, "post_review", posted)
+    monkeypatch.setattr(cr_dispatch, "post_check_run", MagicMock(return_value={}))
+
+    with patch("httpx.get", side_effect=get):
+        cr_dispatch.dispatch_code_review(_payload(), blocking=False)
+
+    comments = posted.call_args.kwargs["result"].comments
+    assert [(c.path, c.line) for c in comments] == ([(inventory, 85)] if kept else [])
+
+
 def test_dispatch_advisory_mode_posts_neutral_check_and_approve_review(monkeypatch):
     """Default mode (`code_reviewer_blocking=False`): check-run
     conclusion=neutral. The review state is the verdict in either mode
@@ -1204,6 +1251,7 @@ def test_dispatch_passes_identity_and_intent_to_review_diff(monkeypatch):
         "pr_base_sha": "base5678ijkl",
         "title": "Preserve PR intent",
         "body": "Reviewer should understand the requested behavior.",
+        "incremental_diff": False,
         "sensitive_review": False,
     }
 
@@ -4903,3 +4951,162 @@ def test_high_finding_of_muted_class_keeps_its_inline_thread(monkeypatch):
         event="REQUEST_CHANGES", muted=muted,
     )
     assert result is not None and len(result.comments) == 1
+
+
+def _run_rerun_dedup(
+    monkeypatch,
+    *,
+    prior_comments: list[dict],
+    threads: list[dict],
+    action: str = "rerun",
+    pr_author: str = "alice",
+) -> tuple[list[cr_dispatch.ReviewResult], list[cr_dispatch.CheckRunResult]]:
+    """Run dispatch_code_review with a single weakened-test finding and capture
+    posted reviews and check runs."""
+    monkeypatch.delenv("GRUG_COMMENT_BUDGET", raising=False)
+    llm = LlmReviewResponse(
+        kind="reviewed",
+        findings=(LlmFinding(
+            path="src/x.py", line=2, rule="weakened-test",
+            severity="high", message="Removed tests without citing them.",
+        ),),
+        backend_used=Backend.POOLSIDE,
+    )
+    posted_reviews: list[cr_dispatch.ReviewResult] = []
+    posted_checks: list[cr_dispatch.CheckRunResult] = []
+
+    monkeypatch.setattr(cr_dispatch, "review_diff", lambda *a, **kw: llm)
+    monkeypatch.setattr(
+        cr_dispatch, "post_check_run",
+        lambda _tok, _o, _r, result, **_kw: posted_checks.append(result) or {"id": 1},
+    )
+    monkeypatch.setattr(
+        cr_dispatch, "post_review",
+        lambda _tok, _o, _r, *, pull_number, result: posted_reviews.append(result) or {"id": 99},
+    )
+    monkeypatch.setattr(cr_dispatch, "list_reviews", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        cr_dispatch.carry_forward, "list_threads",
+        lambda *a, **kw: list(threads),
+    )
+
+    def _fake_get(url, *a, **kw):
+        if url.endswith("/comments"):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.raise_for_status = lambda: None
+            resp.json = lambda: list(prior_comments)
+            return resp
+        return _diff_response()
+
+    payload = _payload(action=action)
+    payload["pull_request"]["user"] = {"login": pr_author}
+    with patch("httpx.get", side_effect=_fake_get):
+        cr_dispatch.dispatch_code_review(payload, blocking=True)
+    return posted_reviews, posted_checks
+
+
+def test_rerun_does_not_repost_resolved_finding_on_unchanged_file(monkeypatch):
+    """#1897: On `/grug improve` (action='rerun'), a finding whose earlier
+    thread was answered and resolved on an unchanged file (line still anchored,
+    not outdated) must not be re-posted as a duplicate inline thread."""
+    prior_comments = [{
+        "path": "src/x.py",
+        "line": 2,
+        "original_line": 2,
+        "side": "RIGHT",
+        "body": (
+            "Removed tests without citing them.\n"
+            "<!-- grug-rule:weakened-test -->"
+        ),
+    }]
+    threads = [{
+        "id": "T1",
+        "isResolved": True,
+        "isOutdated": False,
+        "resolvedBy": {"login": "alice", "__typename": "User"},
+        "comments": {
+            "totalCount": 2,
+            "nodes": [
+                {
+                    "id": "C1",
+                    "author": {"login": "grug-tribe"},
+                    "body": "Removed tests without citing them.\n<!-- grug-rule:weakened-test -->",
+                    "path": "src/x.py",
+                    "line": 2,
+                    "originalLine": 2,
+                    "originalCommit": {"oid": "1" * 40},
+                },
+                {
+                    "id": "C2",
+                    "author": {"login": "alice"},
+                    "body": "Replaced by new tests in the same PR.",
+                },
+            ],
+        },
+    }]
+    posted_reviews, _ = _run_rerun_dedup(
+        monkeypatch, prior_comments=prior_comments, threads=threads, action="rerun",
+    )
+    inline_comments = [c for r in posted_reviews for c in r.comments]
+    assert inline_comments == []
+
+
+def test_rerun_reposts_resolved_finding_when_file_changed_and_defect_returned(monkeypatch):
+    """#1897: When a resolved finding's file changed (GitHub marks the prior
+    thread outdated and nulls `line` on the REST comment) and the defect is back,
+    re-reviewing MUST re-post the finding as a new inline comment."""
+    prior_comments = [{
+        "path": "src/x.py",
+        "line": None,
+        "original_line": 2,
+        "side": "RIGHT",
+        "body": (
+            "Removed tests without citing them.\n"
+            "<!-- grug-rule:weakened-test -->"
+        ),
+    }]
+    threads = [{
+        "id": "T1",
+        "isResolved": True,
+        "isOutdated": True,
+        "resolvedBy": {"login": "bob-maintainer", "__typename": "User"},
+        "comments": {
+            "totalCount": 2,
+            "nodes": [
+                {
+                    "id": "C1",
+                    "author": {"login": "grug-tribe"},
+                    "body": "Removed tests without citing them.\n<!-- grug-rule:weakened-test -->",
+                    "path": "src/x.py",
+                    "line": None,
+                    "originalLine": 2,
+                    "originalCommit": {"oid": "1" * 40},
+                },
+                {
+                    "id": "C2",
+                    "author": {"login": "alice"},
+                    "body": "Replaced by new tests in the same PR.",
+                },
+            ],
+        },
+    }]
+    posted_reviews, _ = _run_rerun_dedup(
+        monkeypatch, prior_comments=prior_comments, threads=threads, action="rerun",
+    )
+    inline_comments = [c for r in posted_reviews for c in r.comments]
+    assert len(inline_comments) == 1
+    assert inline_comments[0].path == "src/x.py"
+    assert inline_comments[0].line == 2
+    assert "changed since earlier answer" in inline_comments[0].body
+
+
+def test_rerun_posts_finding_that_was_never_commented(monkeypatch):
+    """#1897: A finding with no prior review comment is still posted on rerun."""
+    posted_reviews, _ = _run_rerun_dedup(
+        monkeypatch, prior_comments=[], threads=[], action="rerun",
+    )
+    inline_comments = [c for r in posted_reviews for c in r.comments]
+    assert len(inline_comments) == 1
+    assert inline_comments[0].path == "src/x.py"
+    assert inline_comments[0].line == 2

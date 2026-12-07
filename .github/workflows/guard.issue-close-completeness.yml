@@ -13,4 +13,4 @@ permissions:
 
 jobs:
   guard:
-    uses: quadseven/infra-public/.github/workflows/check.issue-close-completeness.yml@cd83e5727c0a7b904f780960664a51b3a3a0c685
+    uses: quadseven/infra-public/.github/workflows/check.issue-close-completeness.yml@470263c97132bc5eaf60dbe81371a97d4f6bb938

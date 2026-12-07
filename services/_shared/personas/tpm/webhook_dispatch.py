@@ -122,7 +122,7 @@ def dispatch_pull_request(ctx: PullRequestContext) -> dict[str, str]:
             )
         advisory_checks = frozenset(advisory_checks)
 
-        if cfg.get("check_run_reconcile_enabled") is True and _delivered_head_has_chief_verdict(ctx):
+        if _delivered_head_has_chief_verdict(ctx):
             log.info("tpm_head_verdict_already_present", extra={"pr_number": ctx.pr_number})
             return {"persona": "tpm", "result": "already_checked"}
 

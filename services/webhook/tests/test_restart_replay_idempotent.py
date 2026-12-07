@@ -25,8 +25,10 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import check_run_reconciler as reconciler
+import dispatcher
 import pytest
 import rerun
+from personas import registry
 from personas.code_reviewer.degraded_gate import lead_with_degraded_line
 from personas.registry import PersonaSpec
 
@@ -463,6 +465,39 @@ def _spec(key: str, check_run_name: str) -> PersonaSpec:
         dispatch_module=f"personas.{key}.webhook_dispatch",
         posts_pr_check_run=True,
     )
+
+
+@pytest.mark.parametrize("late_action", ["opened", "synchronize"])
+def test_missed_elder_delivery_and_late_webhook_review_once(world, monkeypatch, late_action):
+    gh = world.gh
+    elder = next(spec for spec in registry.REGISTRY if spec.key == "code_reviewer")
+    review, calls = _publishing_dispatch(gh)
+    monkeypatch.setattr(registry, "REGISTRY", (elder,))
+    monkeypatch.setattr(reconciler, "is_persona_enabled", lambda *_: True)
+    monkeypatch.setattr(reconciler, "is_elder_paused", lambda **_: False)
+    monkeypatch.setattr(reconciler, "_list_open_pull_requests", lambda *_: [gh.pr()])
+    monkeypatch.setattr(reconciler, "list_check_runs_for_ref", gh.list_check_runs_for_ref)
+    monkeypatch.setattr(dispatcher, "is_persona_enabled", lambda *_: True)
+    monkeypatch.setattr(dispatcher, "is_install_allowlisted", lambda *_: True)
+    monkeypatch.setattr(dispatcher, "get_repo_config", lambda *_: {})
+    monkeypatch.setattr(rerun, "dispatch_code_review", review)
+    monkeypatch.setenv("GRUG_ELDER_DURABLE_QUEUE", "1")
+    monkeypatch.setenv("GRUG_ELDER_SETTLE_SECONDS", "0")
+
+    assert reconciler.reconcile_repo("tok", 11, OWNER, REPO, 222) == (1, 0)
+    assert len(world.queue.messages) == 1
+    world.queue.deliver(world.queue.messages[0])
+    assert len(gh.elder_conclusions()) == 1
+
+    dispatcher.dispatch("pull_request", {
+        "action": late_action,
+        "installation": {"id": 11},
+        "repository": {"id": 222, "name": REPO, "owner": {"login": OWNER}},
+        "pull_request": gh.pr(),
+    }, delivery_id="00000000-0000-4000-8000-000000000001")
+    # The fake queue delivers both messages even after FIFO dedup expires.
+    world.queue.deliver(world.queue.messages[0])
+    assert len(calls) == len(gh.reviews) == len(gh.elder_conclusions()) == 1
 
 
 def test_rollout_mid_review_still_concludes_elder_with_no_manual_command(world, monkeypatch):

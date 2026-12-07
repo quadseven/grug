@@ -202,3 +202,39 @@ def test_dedup_hallucinated_rule_fails_safe_posts():
     # finding-side key uses the full raw rule → no match → kept.
     prior = {dedup.finding_key("x.py", 2, "weird")}
     assert dedup.dedup_findings((weird,), prior) == (weird,)
+
+
+def test_prior_keys_skips_outdated_comment_with_original_line():
+    """#1897: When a file changes, GitHub nulls `line` on the outdated comment
+    while keeping `original_line`. Non-complexity rules must NOT dedup against
+    an outdated comment, so a defect brought back at the same line is re-posted."""
+    comments = [{
+        "path": "tests/test_docs.py",
+        "line": None,
+        "original_line": 1,
+        "side": "RIGHT",
+        "body": "Removed tests without citing them.\n" + dedup.rule_marker("weakened-test"),
+    }]
+    prior = dedup.prior_keys_from_comments(comments)
+    assert dedup.finding_key("tests/test_docs.py", 1, "weakened-test") not in prior
+    reintroduced = _finding(file="tests/test_docs.py", line=1, rule="weakened-test")
+    assert dedup.dedup_findings((reintroduced,), prior) == (reintroduced,)
+
+
+def test_prior_keys_outdated_complexity_keeps_function_key_only():
+    """Outdated high-complexity comments still retain their function key
+    without leaking a stale line-based finding_key."""
+    comments = [{
+        "path": "src/bridge.py",
+        "line": None,
+        "original_line": 12,
+        "side": "RIGHT",
+        "body": (
+            "Function `forward_reports` too tangled -- cyclomatic 17 (cap 15).\n"
+            + dedup.rule_marker("high-complexity")
+            + "\n<!-- grug-complexity-function:forward_reports -->"
+        ),
+    }]
+    prior = dedup.prior_keys_from_comments(comments)
+    assert dedup.complexity_function_key("src/bridge.py", "forward_reports") in prior
+    assert dedup.finding_key("src/bridge.py", 12, "high-complexity") not in prior

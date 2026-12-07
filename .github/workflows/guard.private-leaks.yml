@@ -49,7 +49,7 @@ on:
 
 jobs:
   leak-scan:
-    uses: quadseven/infra-public/.github/workflows/_reusable.leak-scan.yml@0cf16bf5d6163cb070b8cba66c493d7bfa993deb
+    uses: quadseven/infra-public/.github/workflows/_reusable.leak-scan.yml@aff7db398cbfba6dd8c48916dc28679eb7d36492
     permissions:
       contents: read
       # Mint the OIDC token for the deny-list read role.

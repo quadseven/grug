@@ -128,7 +128,9 @@ def test_a_pool_entry_disables_only_that_pool(monkeypatch) -> None:
         (Backend.OPENROUTER, _FREE),
         (Backend.POOLSIDE, lc._POOLSIDE_MODEL),
     ]
-    assert lc._usable_saas_fallback_backends() == (Backend.POOLSIDE,)
+    # The paid pool is off, so the free tier asks the free review model.
+    assert lc._usable_saas_fallback_backends() == (Backend.POOLSIDE, Backend.OPENROUTER)
+    assert lc._saas_overload_fallback_config(Backend.OPENROUTER).model == _FREE
 
 
 def _shipped_env(name: str) -> str:
@@ -397,7 +399,7 @@ def test_a_spent_paid_limit_blocks_only_the_paid_pool() -> None:
             lc._call_backend(_or("anthropic/claude-haiku-4.5"), _MESSAGES)
     assert post.call_count == 1
     assert availability._provider_available(Backend.OPENROUTER, _FREE)
-    assert lc._usable_saas_fallback_backends() == (Backend.POOLSIDE,)
+    assert lc._usable_saas_fallback_backends() == (Backend.POOLSIDE, Backend.OPENROUTER)
     assert lc.select_backend(1) == Backend.POOLSIDE
 
 

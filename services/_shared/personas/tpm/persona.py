@@ -30,6 +30,7 @@ from personas.tpm.dor_checks import (
     CheckResult,
     IssueFactsFetcher,
     IssueFetcher,
+    check_operator_hold,
     has_loom_footer,
     loom_footer_lane,
     run_all,
@@ -270,6 +271,8 @@ _CHECK_DISPLAY: dict[str, str] = {
     "in-scope": "in scope",
     "linked-issue-completeness": "ticket done",
     "linked-issue-epic": "which epic",
+    "operator-hold": "wait for person",
+    "plan": "plan first",
     HARD_WRAPPED_BODY: "body wrapping",
 }
 
@@ -370,9 +373,10 @@ def evaluate_pull_request(
 
     `chief_rule` decides first. A skip rule (a fleet Loom lane footer,
     explicit opt-out, or an agent marker from an author who is not a
-    trusted operator) short-circuits to a NEUTRAL rollup with one skipped
-    row: no rule runs, no issue fetch. `author_trusted` comes from `is_trusted_operator` on
-    the PR object at the impure call site; the default False keeps the
+    trusted operator) runs only the operator hold and needs no issue fetch.
+    With no pending hold, it returns a NEUTRAL rollup with one skipped row.
+    `author_trusted` comes from `is_trusted_operator` on the PR object at
+    the impure call site; the default False keeps the
     pre-#1251 skip for a caller that cannot say. A trusted operator's
     footer naming lane `operator-session` is checked, not skipped (#1318).
     `author_outsider` comes from `is_outside_human`: an outside human's
@@ -388,9 +392,7 @@ def evaluate_pull_request(
     check_linked_issue_completeness the merged PRs on a ticket; None means
     no sibling evidence. Real callers build the
     fetchers via `personas.tpm.issue_fetcher.build_issue_fetcher`. The
-    fetchers are parameters, not call targets inside this function -- the
-    spec's purity attestation (attest_persona_purity.py) sees only the
-    allowlisted `run_all` call.
+    fetchers are parameters passed to the allowlisted `run_all` call.
 
     Hard-wrapped prose is always advisory. For other checks, org/repo config
     can pass a smaller `advisory_checks` set to promote `in-scope` to blocking.
@@ -399,9 +401,11 @@ def evaluate_pull_request(
         pr_body, author_trusted=author_trusted, author_outsider=author_outsider,
     )
     if rule not in (RULE_CHECKED, RULE_OPERATOR_CHECKED):
-        # No check runs, no issue fetch: the skip is decided on the body
-        # and the author flag alone, so it stays pure and identical on the
-        # webhook, `/grug recheck` and self-heal paths.
+        hold = check_operator_hold(pr_body)
+        if not hold.passed:
+            return TpmEvaluation(
+                passed=False, results=(hold,), conclusion="failure", rule=rule,
+            )
         return TpmEvaluation(
             passed=True,
             results=(

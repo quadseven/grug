@@ -219,6 +219,18 @@ model leaving a weaker one in the chain: search `llm_model_benched`); failures
 across every model right after a deploy point at a prompt or parser
 regression.
 
+### Subscription lanes and their standby (grug#1811)
+
+Elder's subscription tier can name more than one lane, asked in order. The first is `GRUG_SUBSCRIPTION_URL`, named by `GRUG_SUBSCRIPTION_LANE_NAME` (default `primary`). `GRUG_SUBSCRIPTION_STANDBY_URLS` adds more as comma-separated `name=url` entries, for example `standby=http://your-standby.internal:8080/v1/chat/completions`. Every lane takes the same bearer token. Unset, there is one lane and nothing changes.
+
+A lane that could not answer (a transport failure or a 5xx) hands the same call to the next lane. A 429 or a spent allowance does not, because it opens the shared subscription breaker. Names are short role words (`[a-z][a-z0-9-]{0,31}`), never a hostname, because they go into logs. A URL is never logged. A bad, unnamed or repeated entry is skipped with `grug_subscription_standby_lane_skipped`, which names only its position and the problem. A standby outside the `subscription-lane` namespace also needs an egress rule in `k8s/networkpolicy.yaml`.
+
+What to read:
+
+- `elder_last_resort_tier_served` carries `lane`: the lane that answered.
+- `elder_subscription_lane_failover` (INFO) is one lane down and the next one asked. Nothing to do while the standby serves.
+- `elder_subscription_lanes_exhausted` (ERROR) is every lane asked and none answered, with `lanes` listing them in order. This is the line to page on.
+
 ### Elder: "Grug cannot read this pull request: 403 from GitHub"
 
 Elder logs `elder_pr_read_forbidden` when GitHub denies its initial
@@ -247,6 +259,11 @@ with the installation owner. After the GET returns 200, comment
 The DoR/TPM check runs inline on the webhook. GitHub does not automatically
 redeliver a failed webhook, so recovery is owned here:
 
+- **Missing checks:** the poller scans recent open PR heads for enabled Chief
+  and Elder checks, including events absent from the delivery log. Chief
+  publishes inline and Elder goes to the same durable review queue as a webhook.
+  A late webhook reuses a completed Chief check and the same Elder review
+  snapshot. The broader stuck-check sweep is still a per-repo opt-in.
 - **Automatic:** the `grug-poller` CronJob (every 15m) calls
   `delivery_replay.replay_since()` each tick — it lists App webhook deliveries
   via `GET /app/hook/deliveries`, and `POST .../attempts` re-sends every event
@@ -492,6 +509,8 @@ with `@event:judge_verdicts_unparseable`. Recall/precision baseline lives at
 `services/webhook/sast_benchmark/baseline.json` (re-record via the
 `benchmark.sast` workflow, record mode).
 
+**Guard planted-corpus measurement:** Run `python guard_sast_counts.py --image-digest sha256:<full deployed consumer image digest> --output /tmp/guard-sast.json` as the command of a one-off Job pinned to that same consumer image digest. Give the Job the consumer's normal judge configuration and service identity; collect its JSON from stdout or the output file. The image includes the planted Python, YAML, and Swift fixtures from `tests/test_sast_rules.py`. This command uses Guard's scanner and exploitability judge, checks `paths.scanned` for every planted file, and exits without a report if the scan or any judge batch is incomplete. Record the image digest, per-language `planted`, `candidates`, and `guard_findings` counts, and all `swift_paths_scanned` in the deployment verification record. Use a Job, not an exec into the running consumer pod.
+
 ### Elder async offload + self-recovery
 
 <a id="deploy-rollback"></a>
@@ -652,9 +671,30 @@ store failure retries the idempotent learning update on the next poll.
 
 ### Escape ledger sweep
 
-Run from the checkout with a timestamped snapshot of merged pull requests and
-their recorded review evidence. The command reads local files and writes new
-ledger rows to stdout. Keep the snapshot and preview with the source evidence.
+Capture the last 90 days of merged correction candidates before the offline
+sweep. The capture fetches merged fix, revert, hotfix and regression PRs plus
+explicitly linked originating PRs, including origins older than 90 days. It
+reports candidates with no explicit origin link and origins whose review scope
+has not been supplied. Do not turn unknown review coverage into empty arrays:
+that would classify an unverified PR as `not-reviewed`.
+
+```bash
+cd services/webhook
+PYTHONPATH=../_shared python3 -m escape_capture --repo quadseven/grug \
+  --output snapshot.json
+```
+
+The capture does not infer which files Elder read from the PR's file list.
+After reviewing the actual review evidence, provide a JSON object keyed by
+originating PR number. Each value has `reviews` and `findings` arrays as
+described below; use two empty arrays only when no review is confirmed. Re-run
+the capture with `--review-evidence evidence.json` to include those records.
+Some reverts are planned rollbacks rather than escaped defects. Record those
+as a JSON object mapping correcting PR numbers to concrete reasons and pass
+`--excluded-corrections exclusions.json`; they remain visible in the snapshot
+but the sweep does not create escape rows for them.
+Keep the snapshot and preview with the source evidence. The sweep reads local
+files and writes new ledger rows to stdout.
 
 ```bash
 cd services/webhook
@@ -676,6 +716,40 @@ and `reviewer`. Use two empty arrays only when the evidence confirms no
 review took place. Omit the entry when evidence is incomplete. The sweep
 reports those correcting PRs on stderr. Review the rows before adding them
 to the ledger. Repeat with the updated ledger to skip recorded corrections.
+
+For a retrospective cohort report, run this from `services/webhook`:
+
+```bash
+PYTHONPATH=../_shared python3 -m escape_weekly snapshot.json \
+  ../../logs/review-ledger.jsonl escape-rows.jsonl
+```
+It groups origin PRs by their UTC merge week and reports accepted escaped PRs
+per 100 merged PRs, separately for agent and human authors. A PR with multiple
+fixes counts once. Unknown authors appear separately. This is a preliminary
+observed rate until the unlinked correction candidates and missing review
+evidence in the capture report have been adjudicated. Recent cohorts have less
+time to exhibit a fix, so compare only cohorts with equal follow-up windows.
+
+When a correction changes several files, adjudicate the actual defect path
+before classifying review coverage. An optional `defect_paths` snapshot object
+maps the correcting PR number to a nonempty array of changed paths that carried
+the defect. The sweep rejects paths the origin and correction did not both
+change. Review of another shared file does not count as seeing the defect.
+
+#### Escaped-origin replay set
+
+`elder_eval/escape_replay.ndjson` holds the traced originating PRs, each pinned
+to its reviewed head, and `elder_eval/escape_controls.ndjson` holds one clean
+control per origin: merged within ten days of it, passed by Elder with no
+marking, and with no later captured correction on its source files. That is
+evidence of no known escape, not proof. Both files are `.ndjson` so Elder
+reads them in review; it skips `.jsonl` as bulk data. Scoring matches the finding class, not
+the exact defect. Run it with the thermal pacing described below:
+
+```bash
+python -m elder_eval --jsonl elder_eval/escape_replay.ndjson \
+  --clean-controls-jsonl elder_eval/escape_controls.ndjson --backend cave
+```
 
 ### Elder replay eval, run locally (grug#916)
 
@@ -1270,6 +1344,17 @@ returned `http_402` four times and Poolside `http_404` three times. Both
 halves of the valve were down at once and nothing said so, because the only
 log token was `llm_backend_http_failed`, which also fires for ordinary 429s
 and is therefore not alertable.
+
+### How an operator hears about it
+
+Grug opens one issue per backend per UTC day on the repo named by
+`GRUG_OPERATOR_ALERT_REPO` (set in `k8s/`), titled
+`[grug] LLM backend unusable: <backend> (<day>)` and labelled
+`loom:factory` (grug#818). Later events that day refresh the same issue
+with the status and the last-seen time, at most once an hour per pod. The
+issue holds the backend name and status code only; the provider's error
+text stays in the log. A failed write logs `operator_alert_failed`. Unset
+the variable to turn the alert off.
 
 ### Triage
 

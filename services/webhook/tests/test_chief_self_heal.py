@@ -124,6 +124,41 @@ def test_other_checks_do_not_count_as_chief(world):
     assert heal.self_heal_installs([99]) == (1, 0)
 
 
+def test_default_repo_recovers_missing_chief_and_elder(world, monkeypatch):
+    pr = _pr(1)
+    pr.update(title="Review recovered change", base={"sha": "base-sha"})
+    world.prs = [pr]
+    monkeypatch.setattr(heal, "is_persona_enabled", lambda *_: True)
+    monkeypatch.setattr("check_run_reconciler.is_elder_paused", lambda **_: False)
+    monkeypatch.setenv("GRUG_ELDER_SETTLE_SECONDS", "0")
+    attempts = []
+
+    def send_review(**kwargs):
+        attempts.append(kwargs)
+        world.runs_by_sha["sha001xxxx"].append({"name": "Grug - Elder", "status": "in_progress"})
+
+    monkeypatch.setattr("rerun.enqueue_review", send_review)
+    with monkeypatch.context() as outage:
+        def unavailable(*_):
+            raise httpx.ConnectError("GitHub unavailable")
+
+        outage.setattr(heal, "_list_recent_open_prs", unavailable)
+        assert heal.self_heal_installs([99]) == (0, 1)
+        assert world.rechecks == attempts == []
+
+    world.runs_by_sha["sha001xxxx"] = []
+    assert heal.self_heal_installs([99]) == (1, 0)
+    assert attempts == [{
+        "install_id": 99, "repo": "o/r", "pr_number": 1,
+        "requested_base_sha": "base-sha", "requested_head_sha": "sha001xxxx",
+        "requested_title": "Review recovered change", "requested_body": "body 1",
+        "settle_seconds": 0,
+    }]
+    world.runs_by_sha["sha001xxxx"].append({"name": "Grug - Chief", "status": "completed"})
+    assert heal.self_heal_installs([99]) == (0, 0)
+    assert len(attempts) == len(world.rechecks) == 1
+
+
 def test_recently_updated_pr_is_skipped_without_any_check_list(world):
     world.prs = [_pr(1, minutes_ago=0.5)]
     assert heal.self_heal_installs([99]) == (0, 0)
@@ -212,10 +247,22 @@ def test_poller_handler_reports_self_heal_counts(monkeypatch):
     monkeypatch.setattr(poller_handler, "list_allowlisted_installs", lambda: [])
     monkeypatch.setattr(poller_handler, "_replay_missed_deliveries", lambda: {})
     monkeypatch.setenv("GRUG_ELDER_CANARY", "off")
-    monkeypatch.setattr(heal, "self_heal_installs", lambda installs: (4, 1))
+    calls = []
+
+    def self_heal(_installs):
+        calls.append("recover reviews")
+        return 4, 1
+
+    def poll_reactions(_installs):
+        calls.append("poll reactions")
+        return 0, 0, 0
+
+    monkeypatch.setattr(heal, "self_heal_installs", self_heal)
+    monkeypatch.setattr(poller_handler, "_reaction_poll_pass", poll_reactions)
     out = poller_handler.handler({}, None)
     assert out["chief_self_heal_published"] == 4
     assert out["chief_self_heal_failed"] == 1
+    assert calls == ["recover reviews", "poll reactions"]
 
 
 def test_budget_exhausted_by_the_check_list_skips_the_recheck(world, monkeypatch):

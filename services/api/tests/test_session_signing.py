@@ -294,3 +294,69 @@ def test_the_api_deployment_requires_the_dedicated_signing_key():
     text = manifest.read_text()
     assert "name: GRUG_SESSION_SIGNING_SECRET_SSM," in text
     assert "name: GRUG_SESSION_SIGNING_ALLOW_FALLBACK," not in text
+
+
+# --- Cross-replica sessions (#1870) -----------------------------------
+
+
+def _api_manifest() -> str:
+    from pathlib import Path
+
+    return (Path(__file__).resolve().parents[3] / "k8s" / "api-deployment.yaml").read_text()
+
+
+def test_a_session_from_one_api_replica_is_accepted_by_the_other(
+    real_state_secret, monkeypatch
+):
+    """#1870: a session cookie signed by one grug-api replica verifies on
+    another. Every replica comes from the one Deployment template, so each
+    reads the dedicated key from the same SSM parameter, and the session
+    generation lives in the shared store. A replica is modeled as a fresh
+    process: empty key and generation caches, the manifest's environment."""
+    import re
+
+    mod, calls, script = real_state_secret
+    manifest = _api_manifest()
+    replicas = re.search(r"^\s*replicas:\s*(\d+)\s*$", manifest, re.M)
+    assert replicas is not None and int(replicas.group(1)) >= 2
+    paths = re.findall(
+        r"name: GRUG_SESSION_SIGNING_SECRET_SSM, value: ([^\s}]+)\}", manifest
+    )
+    assert len(paths) == 1, "every replica must read one signing-key path"
+    key_path = paths[0]
+
+    monkeypatch.setenv("GRUG_ENV", "prod")
+    monkeypatch.delenv("GRUG_SESSION_SIGNING_ALLOW_FALLBACK", raising=False)
+    monkeypatch.setenv("GRUG_SESSION_SIGNING_SECRET_SSM", key_path)
+    script[key_path] = ["dedicated-key"]
+    # The generation row is in the shared store, so both replicas read 3.
+    monkeypatch.setattr(mod, "get_session_generation", lambda _gh_id: 3)
+
+    def boot_replica() -> None:
+        mod._signing_secret_cache = None
+        mod._session_gen_cache.clear()
+        mod.require_session_signing_secret_at_startup()
+
+    boot_replica()  # replica A signs in the user
+    session = mod._make_session("12345", generation=3)
+    state = mod._make_state()
+
+    boot_replica()  # replica B serves the next request
+    assert mod._verify_active_session(session) == "12345"
+    assert mod._verify_state(state) is True
+    assert calls == [key_path, key_path]
+    assert _WEBHOOK not in calls
+
+
+def test_a_replica_with_a_different_key_rejects_the_session(real_state_secret, monkeypatch):
+    """Control for the test above: the acceptance comes from the shared key,
+    not from a verifier that accepts anything."""
+    mod, _calls, script = real_state_secret
+    monkeypatch.setenv("GRUG_ENV", "prod")
+    monkeypatch.setenv("GRUG_SESSION_SIGNING_SECRET_SSM", _DEDICATED)
+    script[_DEDICATED] = ["key-a"]
+    session = mod._make_session("12345")
+
+    mod._signing_secret_cache = None
+    script[_DEDICATED] = ["key-b"]
+    assert mod._verify_session(session) is None

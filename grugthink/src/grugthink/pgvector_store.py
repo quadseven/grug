@@ -41,8 +41,10 @@ _bootstrapped = False
 
 
 def _database_url() -> str:
-    """DSN for Grug's memory. Reuses the Postgres grug already runs."""
-    return os.environ.get("GRUGTHINK_DATABASE_URL") or os.environ.get("GRUG_DATABASE_URL", "")
+    """DSN for Grug's memory. The same database holds grugthink's other state."""
+    from .state_db import database_url
+
+    return database_url()
 
 
 def pgvector_enabled() -> bool:
@@ -73,8 +75,7 @@ def _bootstrap_schema(conn) -> None:
     )
     # HNSW cosine index for ANN retrieval; scope index for get_all/delete.
     conn.execute(
-        f"CREATE INDEX IF NOT EXISTS {_TABLE}_embedding_idx "
-        f"ON {_TABLE} USING hnsw (embedding vector_cosine_ops)"
+        f"CREATE INDEX IF NOT EXISTS {_TABLE}_embedding_idx ON {_TABLE} USING hnsw (embedding vector_cosine_ops)"
     )
     conn.execute(f"CREATE INDEX IF NOT EXISTS {_TABLE}_scope_idx ON {_TABLE} (namespace, server_id)")
     conn.commit()
@@ -232,8 +233,7 @@ class PgVectorGrugDB:
         try:
             with get_pool().connection() as conn:
                 cur = conn.execute(
-                    f"SELECT content FROM {_TABLE} WHERE namespace = %s AND server_id = %s "
-                    f"ORDER BY created_at DESC",
+                    f"SELECT content FROM {_TABLE} WHERE namespace = %s AND server_id = %s ORDER BY created_at DESC",
                     (self.namespace, self.server_id),
                 )
                 return [row[0] for row in cur.fetchall()]

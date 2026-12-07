@@ -1,4 +1,4 @@
-"""Chief self-heal pass for the poller.
+"""Recover missing Chief and Elder checks for the poller.
 
 `Grug - Chief` is a REQUIRED check on several repos and is published inline
 on the webhook path with no durable retry. When GitHub refuses every
@@ -9,20 +9,21 @@ every open PR whose head SHA has no Chief check-run, it re-runs Chief
 through `dispatcher.run_chief_recheck`, the same function the slash command
 calls. Chief is never reimplemented here.
 
+Missing Elder checks use the same durable snapshot queue as webhooks.
+
 Shape reused from the other poller passes: per-install token via
 `with_install_token_retry`, per-repo and per-PR best-effort, hard caps, and
 never raising into the cron. Repo targeting follows the enforcement pass
-(GitHub's installation repo list, with the store's per-repo `tpm_enabled`
-opt-out via `is_persona_enabled`), because the store's REPO# rows exist only
-for repos with explicit config and Chief defaults to ON.
+(GitHub's installation repo list and each persona's `is_persona_enabled`),
+because the store's REPO# rows exist only for repos with explicit config.
 
 GitHub call budget per poller run (all bounded):
   - per install: ceil(repos / 100) installation-repository pages
-  - per Chief-enabled repo: 1 open-PR list (most recently updated 50)
+  - per repo with either persona enabled: 1 open-PR list (most recently updated 50)
   - per candidate PR (updated in the lookback window, quiet for 2 minutes):
     1 check-runs list (usually one page)
-  - per heal: what `/grug recheck` costs (issue fetches plus 1 check-run POST)
-The check-run lists are capped per run (`_MAX_CHECK_LISTS`), re-publish
+  - per heal: a Chief recheck or an Elder queue send plus its pending check
+The check-run lists are capped per run (`_MAX_CHECK_LISTS`), recovery
 attempts are capped per run (`_MAX_ATTEMPTS`), and a wall-clock deadline
 (`_DEADLINE_S`) is a best-effort stop boundary: it is checked before every
 PR, repo, install and before each re-publish, but an operation already in
@@ -44,16 +45,17 @@ import httpx
 from adapters.install_store import is_persona_enabled
 from github_app_auth import with_install_token_retry
 from github_checks_client import list_check_runs_for_ref
-from personas.tribe import CHECK_CHIEF, acceptable_check_names
+from personas.tribe import CHECK_CHIEF, CHECK_ELDER, acceptable_check_names
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.chief_self_heal")
 
 _GH_API = "https://api.github.com"
 _TIMEOUT = 10
 _CHIEF_NAMES = frozenset(acceptable_check_names(CHECK_CHIEF))
+_ELDER_NAMES = frozenset(acceptable_check_names(CHECK_ELDER))
 
 _MAX_PRS_PER_REPO = 50
-# Re-publish ATTEMPTS per poller run (failed attempts count: a persistent
+# Recovery attempts per poller run (failed attempts count: a persistent
 # GitHub outage must not turn into an unbounded retry storm).
 _MAX_ATTEMPTS = int(os.getenv("GRUG_CHIEF_SELF_HEAL_MAX_PUBLISH", "20"))
 _MAX_CHECK_LISTS = int(os.getenv("GRUG_CHIEF_SELF_HEAL_MAX_CHECK_LISTS", "150"))
@@ -119,11 +121,9 @@ def _parse_ts(value: Any) -> datetime | None:
         return None
 
 
-def _heal_pr(
-    run: _Run, token: str, install_id: int, owner: str, repo: str, pr: dict[str, Any],
+def _heal_chief(
+    run: _Run, install_id: int, owner: str, repo: str, pr: dict[str, Any],
 ) -> None:
-    """List the head SHA's check-runs; re-run Chief if it has none. Never
-    raises: a failure is logged with its exception kind and counted."""
     from dispatcher import run_chief_recheck  # local import: heavy persona graph
     from personas.publish_check import PUBLISH_FAILED
     from personas.tpm.persona import is_outside_human, is_trusted_operator
@@ -131,14 +131,8 @@ def _heal_pr(
     pr_number = pr.get("number")
     head_sha = (pr.get("head") or {}).get("sha")
     full = f"{owner}/{repo}"
+    run.attempts += 1
     try:
-        run.check_lists += 1
-        runs = list_check_runs_for_ref(token, owner, repo, head_sha)
-        if any(str(r.get("name") or "") in _CHIEF_NAMES for r in runs):
-            return
-        if run.exhausted():
-            return  # the check-run list may have eaten the last of the budget
-        run.attempts += 1
         _, result_map = run_chief_recheck(
             installation_id=install_id, owner=owner, repo=repo,
             head_sha=head_sha, pr_number=int(pr_number),
@@ -170,7 +164,12 @@ def _heal_pr(
     _emit("published")
 
 
-def _heal_repo(run: _Run, token: str, install_id: int, owner: str, repo: str) -> None:
+def _heal_repo(
+    run: _Run, token: str, install_id: int, owner: str, repo: str, repo_id: int,
+    *, chief_enabled: bool, elder_enabled: bool,
+) -> None:
+    from check_run_reconciler import enqueue_missing_elder_review
+
     now = datetime.now(timezone.utc)
     too_old = now - timedelta(hours=_LOOKBACK_HOURS)
     too_new = now - timedelta(seconds=_QUIET_SECONDS)
@@ -184,7 +183,30 @@ def _heal_repo(run: _Run, token: str, install_id: int, owner: str, repo: str) ->
             return  # sorted newest-first: everything after is older still
         if updated > too_new:
             continue
-        _heal_pr(run, token, install_id, owner, repo, pr)
+        head_sha = pr["head"]["sha"]
+        try:
+            run.check_lists += 1
+            checks = list_check_runs_for_ref(token, owner, repo, head_sha)
+        except Exception as e:  # noqa: BLE001 - keep scanning other PRs
+            run.failed += 1
+            log.warning(
+                "chief_self_heal_failed",
+                extra={
+                    "install_id": install_id, "repo": f"{owner}/{repo}",
+                    "pr": pr["number"], "kind": type(e).__name__,
+                },
+            )
+            _emit("failed")
+            continue
+        names = {r.get("name") for r in checks}
+        if chief_enabled and names.isdisjoint(_CHIEF_NAMES) and not run.exhausted():
+            _heal_chief(run, install_id, owner, repo, pr)
+        if (
+            elder_enabled and names.isdisjoint(_ELDER_NAMES)
+            and not pr.get("draft") and not run.exhausted()
+        ):
+            run.attempts += 1
+            enqueue_missing_elder_review(install_id, owner, repo, repo_id, pr)
 
 
 def _heal_install(run: _Run, token: str, install_id: int) -> None:
@@ -197,9 +219,15 @@ def _heal_install(run: _Run, token: str, install_id: int) -> None:
         if not sep or not name:
             continue
         try:
-            if not is_persona_enabled(install_id, int(r["id"]), "tpm"):
+            repo_id = int(r["id"])
+            chief_enabled = is_persona_enabled(install_id, repo_id, "tpm")
+            elder_enabled = is_persona_enabled(install_id, repo_id, "code_reviewer")
+            if not (chief_enabled or elder_enabled):
                 continue
-            _heal_repo(run, token, install_id, owner, name)
+            _heal_repo(
+                run, token, install_id, owner, name, repo_id,
+                chief_enabled=chief_enabled, elder_enabled=elder_enabled,
+            )
         except Exception as e:  # noqa: BLE001 - one repo must not starve the rest
             run.failed += 1
             log.warning(

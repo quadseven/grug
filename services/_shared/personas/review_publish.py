@@ -370,6 +370,7 @@ def fetch_file_contents(
     ref: str,
     *,
     only_404_skips: bool = False,
+    limit_to_context: bool = True,
 ) -> dict[str, str]:
     """Fetch the full content of each changed file at `ref` (head SHA) so the
     Elder + judge can see mitigations outside the diff hunk (#336 - the #1149
@@ -377,13 +378,14 @@ def fetch_file_contents(
     binary, 404, timeout) is skipped, not raised - the review still runs
     diff-only for that file. Returns path -> content for the files that fetched.
 
+    `limit_to_context=False` reads all requested paths for post-review filters.
     `only_404_skips` is for a caller that reads an absent file as a fact: only
     a file GitHub says is not there is skipped, and any other failure raises,
-    as does a path list over the cap (`ContextFilesTruncated`).
+    as does a path list truncated by the context cap (`ContextFilesTruncated`).
     """
-    if only_404_skips and len(paths) > _MAX_CONTEXT_FILES:
+    target_paths = paths[:_MAX_CONTEXT_FILES] if limit_to_context else paths
+    if only_404_skips and len(target_paths) < len(paths):
         raise ContextFilesTruncated(f"{len(paths)} paths over {_MAX_CONTEXT_FILES}")
-    target_paths = paths[:_MAX_CONTEXT_FILES]
     if not target_paths:
         return {}
     if len(target_paths) == 1:

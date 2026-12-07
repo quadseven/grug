@@ -7,8 +7,7 @@ spends a call on a finding they drop:
 
 1. correctness-only: a docs- or tests-only review keeps correctness rules;
 2. unreachable-defensive: a low or medium defensive finding that names no
-   reachable caller or input is dropped, with verify-only asks kept for
-   the summary;
+   reachable caller or input is dropped;
 3. checked-shell: a shell command whose exit status is already checked
    (#771) is not "unchecked";
 4. intent-mismatch: the evidence filter (#1170) and box scope (#1218).
@@ -43,8 +42,9 @@ from personas.code_reviewer.persona import (
     with_findings,
 )
 from personas.code_reviewer.repo_config import _SEVERITY_RANK
+from personas.code_reviewer.secret_flow_filter import filter_leak_route_findings
 from personas.code_reviewer.shell_flow_filter import filter_checked_shell_findings
-from personas.code_reviewer.verify_only import is_summary_only
+from personas.code_reviewer.verify_only import should_demote_inline
 from personas.tpm.ticket_compliance import closes_refs
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.persona.code_reviewer")
@@ -117,7 +117,7 @@ def drop_unreachable_defensive_findings(
         if f.rule_name in DEFENSIVE_RULES
         and f.severity in ("low", "medium")
         and not REACHABLE_SOURCE_RE.search(f.message)
-        and not is_summary_only(f.message, f.severity)
+        and not should_demote_inline(f.message, f.severity)
     )
     if not dropped:
         return evaluation, 0
@@ -140,6 +140,24 @@ def filter_checked_shell_commands(
         return evaluation
     log.info(
         "code_review_shell_flow_filter",
+        extra={"installation_id": installation_id, "pr": pr, "dropped": dropped},
+    )
+    return with_findings(evaluation, kept)
+
+
+def filter_leak_route(
+    evaluation: CodeReviewEvaluation, file_contents: Mapping[str, str], *,
+    installation_id: int = 0, pr: str = "",
+) -> CodeReviewEvaluation:
+    """Drop `secret-in-log-or-trace` findings whose statement shows no route
+    for a secret value to a log, output or plain field (#1928)."""
+    kept, dropped = filter_leak_route_findings(
+        evaluation.findings, file_contents,
+    )
+    if not dropped:
+        return evaluation
+    log.info(
+        "code_review_leak_route_filter",
         extra={"installation_id": installation_id, "pr": pr, "dropped": dropped},
     )
     return with_findings(evaluation, kept)
@@ -195,6 +213,9 @@ def filter_findings(
         evaluation = drop_non_correctness_findings(evaluation)
     evaluation, defensive_dropped = drop_unreachable_defensive_findings(evaluation)
     evaluation = filter_checked_shell_commands(
+        evaluation, file_contents, installation_id=installation_id, pr=pr,
+    )
+    evaluation = filter_leak_route(
         evaluation, file_contents, installation_id=installation_id, pr=pr,
     )
     evaluation = filter_intent_mismatches(

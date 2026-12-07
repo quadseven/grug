@@ -106,23 +106,7 @@ def save_config(config_file: str, config_data: Dict[str, Any]):
 
 def create_default_config(config_file: str, templates: Dict) -> Dict[str, Any]:
     """Create default configuration file."""
-    default_config = {
-        "version": "2.0",
-        "description": "GrugThink Multi-Bot Configuration",
-        "global_settings": {
-            "log_level": "INFO",
-            "data_directory": "./data",
-            "enable_monitoring": True,
-            "api_rate_limit": 100,
-        },
-        "environment": {"GRUGBOT_VARIANT": "prod", "LOG_LEVEL": "INFO"},
-        "api_keys": {
-            "gemini": {"primary": "", "secondary": "", "fallback": ""},
-            "google_search": {"api_key": "", "cse_id": ""},
-            "discord": {"tokens": []},
-        },
-        "bot_templates": {template_id: asdict(template) for template_id, template in templates.items()},
-    }
+    default_config = default_config_document(templates)
 
     try:
         with open(config_file, "w") as f:
@@ -143,6 +127,27 @@ def create_default_config(config_file: str, templates: Dict) -> Dict[str, Any]:
         raise
 
 
+def default_config_document(templates: Dict) -> Dict[str, Any]:
+    """The config document a fresh install starts from."""
+    return {
+        "version": "2.0",
+        "description": "GrugThink Multi-Bot Configuration",
+        "global_settings": {
+            "log_level": "INFO",
+            "data_directory": "./data",
+            "enable_monitoring": True,
+            "api_rate_limit": 100,
+        },
+        "environment": {"GRUGBOT_VARIANT": "prod", "LOG_LEVEL": "INFO"},
+        "api_keys": {
+            "gemini": {"primary": "", "secondary": "", "fallback": ""},
+            "google_search": {"api_key": "", "cse_id": ""},
+            "discord": {"tokens": []},
+        },
+        "bot_templates": {template_id: asdict(template) for template_id, template in templates.items()},
+    }
+
+
 def reload_config(config_manager, old_config: Dict[str, Any], old_env: Dict[str, str]):
     """Reload configuration and notify callbacks.
 
@@ -150,7 +155,7 @@ def reload_config(config_manager, old_config: Dict[str, Any], old_env: Dict[str,
     leaves the running configuration in place rather than replacing it.
     """
     try:
-        config_data = load_config(config_manager.config_file)
+        config_data = config_manager.store.load()
     except Exception as e:
         log.error(
             "Config reload failed; keeping the running configuration",
@@ -161,7 +166,9 @@ def reload_config(config_manager, old_config: Dict[str, Any], old_env: Dict[str,
     # Load external personalities
     from .personalities import load_external_personalities
 
-    external_personalities = load_external_personalities()
+    external_personalities = load_external_personalities(
+        include_writable=getattr(config_manager, "persists_personality_files", True)
+    )
     if external_personalities:
         inline_personalities = config_data.get("personalities", {})
         config_data["personalities"] = {**inline_personalities, **external_personalities}
@@ -228,8 +235,8 @@ def import_config(config_file: str, filename: str, config_manager) -> Dict[str, 
             old_env = config_manager.env_vars.copy()
 
         # Persist before committing in-memory state, so a failed write doesn't
-        # leave config_manager out of sync with what's on disk.
-        save_config(config_file, imported_config)
+        # leave config_manager out of sync with what is stored.
+        config_manager.store.save(imported_config)
 
         with config_manager._lock:
             config_manager.config_data = imported_config
