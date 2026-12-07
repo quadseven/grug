@@ -3439,18 +3439,25 @@ def _review_and_adjudicate_tier1(
             owner=run.owner, repo_name=run.repo_name, pull_number=run.pull_number, arm="tier1",
         )
 
-    funnel = publish_funnel(
-        evaluation, file_contents, run.pr_context,
-        grade=lambda current: grade_findings(current, evidence, run.installation_id),
-        verify=_verify_tier1,
-        falsify=lambda findings, plain, verdicts: _apply_refute_gate(
-            findings, evidence, run.installation_id, owner=run.owner,
-            repo_name=run.repo_name, pull_number=run.pull_number, arm="tier1",
-            plain_findings=plain, plain_verdicts=verdicts,
-        ),
-        installation_id=run.installation_id,
-        pr=run.pr_name,
-    )
+    # The judge and verifier calls share the review's deadline, as the
+    # quarantined and second-lineage passes already do. Unbounded, a slow
+    # judge call after a full-length review outlived the consumer's job
+    # deadline, and the watchdog restarted the process with every review on
+    # it. A call the deadline refuses leaves its findings unjudged, and those
+    # publish (fail-open).
+    with _review_deadline(run.timing.started + _staged_review_budget_s()):
+        funnel = publish_funnel(
+            evaluation, file_contents, run.pr_context,
+            grade=lambda current: grade_findings(current, evidence, run.installation_id),
+            verify=_verify_tier1,
+            falsify=lambda findings, plain, verdicts: _apply_refute_gate(
+                findings, evidence, run.installation_id, owner=run.owner,
+                repo_name=run.repo_name, pull_number=run.pull_number, arm="tier1",
+                plain_findings=plain, plain_verdicts=verdicts,
+            ),
+            installation_id=run.installation_id,
+            pr=run.pr_name,
+        )
     if funnel.suppressed:
         log.info(
             "judge_suppressed_findings",

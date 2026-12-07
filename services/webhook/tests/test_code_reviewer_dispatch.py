@@ -1225,6 +1225,43 @@ def test_dispatch_judge_grades_against_the_reviewers_own_evidence(monkeypatch):
     assert graded[0] is reviewed[0]
 
 
+def test_dispatch_judge_runs_under_the_review_deadline(monkeypatch):
+    """A slow judge after a full-length review outlived the consumer's job
+    deadline and the watchdog restarted the process. The judge now shares
+    the review's deadline, so a model call clamps to it."""
+    import llm_client
+
+    llm = LlmReviewResponse(
+        kind="reviewed",
+        findings=(LlmFinding(
+            path="src/x.py", line=2, rule="r", severity="medium", message="m",  # type: ignore[arg-type]
+        ),),
+        backend_used=Backend.POOLSIDE,
+        review_span_context={"span_id": "rs1"},
+    )
+    seen: list = []
+
+    def _fake_grade(evaluation, evidence, installation_id, *a, **kw):
+        seen.append(llm_client._REVIEW_DEADLINE.get())
+        return (FindingJudgement(0, True, "real", 0.9),)
+
+    monkeypatch.setattr(cr_dispatch, "review_diff", lambda evidence, *a, **kw: llm)
+    monkeypatch.setattr(cr_dispatch, "grade_findings", _fake_grade)
+    monkeypatch.setattr(cr_dispatch, "submit_evals", lambda *a, **kw: None)
+    monkeypatch.setattr(cr_dispatch, "post_check_run", lambda *a, **kw: {})
+    monkeypatch.setattr(cr_dispatch, "post_review", lambda *a, **kw: {})
+
+    import time as _time
+
+    before = _time.monotonic()
+    with patch("httpx.get", return_value=_diff_response()):
+        cr_dispatch.dispatch_code_review(_payload(), blocking=False)
+
+    assert len(seen) == 1 and seen[0] is not None
+    assert seen[0] <= _time.monotonic() + llm_client._staged_review_budget_s()
+    assert seen[0] >= before
+
+
 def test_dispatch_passes_identity_and_intent_to_review_diff(monkeypatch):
     """The review receives both trace coordinates and author intent."""
     captured = []
