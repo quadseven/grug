@@ -1419,3 +1419,97 @@ def _maybe_bound_names(
     if bound is None or not all(n in bound for n in names):
         return None
     return names
+
+
+# --- unresolved-symbol downgrade (grug#2040) ------------------------------
+#
+# Live instance: a blocking `mock-vs-real-divergence` marking named
+# `paces_by_engine(c)` and a ledger key `pace_by_engine`, none of which
+# appears anywhere in the head tree, while its anchor sat on an unrelated
+# model-prefix check and its suggested fix called the same absent function.
+# The quoted-code kill (#1957) is scoped to security presence claims, so
+# nothing checked it. This is a DOWNGRADE, not a kill: a name can live in a
+# file the review did not fetch (a submodule, generated code), so the marking
+# still publishes, as a non-blocking note.
+
+_MIN_SYMBOL = 3
+
+
+def _named_symbols(message: str) -> tuple[str, ...]:
+    """Identifiers the message names inside code-shaped spans, in order,
+    deduped, with one- and two-letter names dropped (an argument letter
+    proves nothing either way)."""
+    names: list[str] = []
+    for span in _quoted_code_spans(message):
+        for name in _IDENT_RE.findall(span):
+            if len(name) >= _MIN_SYMBOL and name not in names:
+                names.append(name)
+    return tuple(names)
+
+
+@dataclass(frozen=True, slots=True)
+class UnresolvedSymbolFinding:
+    finding: "Finding"  # the finding as the model produced it
+    names: tuple[str, ...]  # the named identifiers, none of which resolves
+
+
+_UNRESOLVED_NOTE = (
+    " [Downgraded to a note: the identifiers it names ({names}) appear "
+    "nowhere in this PR's head or base text.]"
+)
+
+
+def downgrade_unresolved_symbols(
+    findings: tuple["Finding", ...], *sources: dict[str, str],
+) -> tuple[tuple["Finding", ...], tuple[UnresolvedSymbolFinding, ...]]:
+    """Downgrade blocking findings whose every named symbol resolves in
+    none of `sources` (the PR's head, base and cross-file text) (grug#2040).
+
+    Only a finding whose own anchored file has head text is judged, and only
+    a blocking one: anything inconclusive keeps its severity. A finding with
+    one resolving name is kept, so a paraphrase beside a real symbol never
+    demotes a real finding. Returns (findings, downgraded); untouched
+    findings are returned as the same objects. Never raises.
+    """
+    from dataclasses import replace
+
+    words: set[str] = set()
+    for source in sources:
+        for text in source.values():
+            words.update(_IDENT_RE.findall(text))
+    head = sources[0] if sources else {}
+    out: list["Finding"] = []
+    downgraded: list[UnresolvedSymbolFinding] = []
+    for f in findings:
+        try:
+            names = _maybe_unresolved(f, head, words)
+        except Exception:  # noqa: BLE001 - verification must never abort a review
+            names = None
+        if not names:
+            out.append(f)
+            continue
+        shown = ", ".join(f"`{n}`" for n in names)
+        out.append(
+            replace(
+                f,
+                severity=_DOWNGRADED_SEVERITY,
+                message=f.message + _UNRESOLVED_NOTE.format(names=shown),
+            )
+        )
+        downgraded.append(UnresolvedSymbolFinding(finding=f, names=names))
+    return tuple(out), tuple(downgraded)
+
+
+def _maybe_unresolved(
+    finding: "Finding", head: dict[str, str], words: set[str],
+) -> tuple[str, ...] | None:
+    if finding.severity not in _BLOCKING:
+        return None
+    if _is_prose_file(finding.file):
+        return None
+    if finding.file not in head:
+        return None
+    names = _named_symbols(finding.message)
+    if not names or any(name in words for name in names):
+        return None
+    return names

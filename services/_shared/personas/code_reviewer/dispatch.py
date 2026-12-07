@@ -213,6 +213,7 @@ from personas.code_reviewer.thread_resolver import is_grug, resolve_fixed_thread
 from personas.code_reviewer.verify import (
     CheckEvidence,
     downgrade_bound_names,
+    downgrade_unresolved_symbols,
     verify_findings,
 )
 from personas.tribe import CHECK_ELDER
@@ -3497,9 +3498,15 @@ def _review_and_adjudicate_tier1(
             killed, installation_id=run.installation_id, owner=run.owner,
             repo_name=run.repo_name, pull_number=run.pull_number, arm="tier1",
         )
-        return _apply_bound_name_downgrade(
+        current = _apply_bound_name_downgrade(
             current, file_contents, installation_id=run.installation_id,
             owner=run.owner, repo_name=run.repo_name, pull_number=run.pull_number, arm="tier1",
+        )
+        return _apply_unresolved_symbol_downgrade(
+            current, file_contents, inputs.base_file_contents,
+            evidence.cross_file_contents,
+            installation_id=run.installation_id, owner=run.owner,
+            repo_name=run.repo_name, pull_number=run.pull_number, arm="tier1",
         )
 
     # The judge and verifier calls share the review's deadline, as the
@@ -4901,6 +4908,38 @@ def _apply_bound_name_downgrade(
                 "rule": d.finding.rule_name,
                 "severity": d.finding.severity,
                 "reason": "bound_name",
+                "names": list(d.names),
+                "arm": arm,
+            },
+        )
+    return with_findings(evaluation, findings)
+
+
+def _apply_unresolved_symbol_downgrade(
+    evaluation: CodeReviewEvaluation, head, base, cross, *, installation_id: int,
+    owner: str, repo_name: str, pull_number: int, arm: str,
+) -> CodeReviewEvaluation:
+    """Unresolved-symbol downgrade (grug#2040): a blocking marking whose every
+    named identifier appears in neither the head, base nor cross-file text
+    becomes a non-blocking note. Runs beside the bound-name downgrade, before
+    the refute gate, so a demoted finding no longer spends a refute call. One
+    structured row per downgrade."""
+    findings, downgraded = downgrade_unresolved_symbols(
+        evaluation.findings, head or {}, base or {}, cross or {},
+    )
+    if not downgraded:
+        return evaluation
+    for d in downgraded:
+        log.info(
+            "code_review_verification_downgraded",
+            extra={
+                "installation_id": installation_id,
+                "pr": f"{owner}/{repo_name}#{pull_number}",
+                "path": d.finding.file,
+                "line": d.finding.line,
+                "rule": d.finding.rule_name,
+                "severity": d.finding.severity,
+                "reason": "unresolved_symbol",
                 "names": list(d.names),
                 "arm": arm,
             },
