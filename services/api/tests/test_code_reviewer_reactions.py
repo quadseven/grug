@@ -16,6 +16,17 @@ import pytest
 from personas.code_reviewer import reactions as cr_reactions
 
 
+@pytest.fixture(autouse=True)
+def graphql_post(monkeypatch):
+    """Keep the existing REST fixtures offline and on the fallback path."""
+    response = httpx.Response(
+        200, request=httpx.Request("POST", "https://api.github.com/graphql"), json={"data": {}},
+    )
+    post = MagicMock(return_value=response)
+    monkeypatch.setattr(cr_reactions.httpx, "post", post)
+    return post
+
+
 def _record(comment_id=1, last_verdict=None, span={"trace_id": "t", "span_id": "s"}):
     return {
         "comment_id": comment_id,
