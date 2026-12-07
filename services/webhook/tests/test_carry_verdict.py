@@ -151,6 +151,14 @@ def test_only_a_passed_head_stores_a_patch_id():
     assert cv.passed_diff_id("success", full_diff=None, fetch_pr_diff=boom) == ""
 
 
+def test_an_unvouched_pass_stores_no_patch_id():
+    # A carried pass now approves the next head, so a pass Elder could not
+    # vouch for (an unfinished security pass) must never become carryable.
+    assert cv.passed_diff_id(
+        "success", full_diff=_DIFF, fetch_pr_diff=lambda: _DIFF, vouched=False,
+    ) == ""
+
+
 def test_store_writes_patch_and_context_ids_beside_the_head(monkeypatch):
     import adapters.pg_install_store as store
 
@@ -282,3 +290,52 @@ def test_carry_forward_still_folds_open_blocking_threads(world, monkeypatch):
     assert out["result"] == "fail"
     assert world["posted"][0][0][3].conclusion == "failure"
     assert world["stored"] == []
+
+
+def _capture_approvals(world, monkeypatch):
+    world["approvals"] = []
+    monkeypatch.setattr(
+        cr_dispatch, "_post_deferred_approval",
+        lambda **k: world["approvals"].append(k),
+    )
+
+
+def test_a_carried_pass_approves_the_new_head(world, monkeypatch):
+    # A re-review withdraws Elder's older approvals before it can carry, so
+    # the carried pass must approve the new head or the merge gate never
+    # sees a grug APPROVE on it.
+    _capture_approvals(world, monkeypatch)
+    world["record"] = _record()
+
+    out = cr_dispatch.dispatch_code_review(_payload(action="synchronize"), blocking=True)
+
+    assert out == {"persona": "code_reviewer", "result": "pass", "carried_from": _PRIOR}
+    (approval,) = world["approvals"]
+    assert approval["head_sha"] == _HEAD
+    assert approval["vouched"] is True
+    assert approval["own_check_ids"] == frozenset({9})
+
+
+def test_a_carried_block_does_not_approve(world, monkeypatch):
+    _capture_approvals(world, monkeypatch)
+    world["record"] = _record()
+    monkeypatch.setattr(
+        cv.carry_forward, "apply_to_check",
+        lambda carried, **k: ("failure", "Elder blocked", "open blocking thread"),
+    )
+
+    out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+
+    assert out["result"] == "fail"
+    assert world["approvals"] == []
+
+
+def test_a_carried_pass_on_grugs_own_pr_does_not_approve(world, monkeypatch):
+    _capture_approvals(world, monkeypatch)
+    world["record"] = _record()
+    monkeypatch.setattr(cr_dispatch, "is_grug", lambda login: True)
+
+    out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+
+    assert out["result"] == "pass"
+    assert world["approvals"] == []

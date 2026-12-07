@@ -994,3 +994,228 @@ def test_the_workloads_ship_the_lane_first_within_its_cap() -> None:
         text = (root / manifest).read_text()
         assert "name: GRUG_REVIEW_BACKEND_PRIORITY, value: subscription" in text
         assert 'name: GRUG_SUBSCRIPTION_DAILY_CAP, value: "3000"' in text
+
+
+# Elder last-resort tier: a paid OpenCode Go tier called from the cluster, behind a flag
+# that is off by default, so Elder keeps a non-free verdict with no operator
+# machine and no Sparks.
+_GO_URL = "https://opencode.ai/zen/go/v1/chat/completions"
+
+
+def _all_down_but_go(go_response) -> _Recorder:
+    return _Recorder({
+        _CAVE_URL: httpx.ConnectTimeout("cave down"),
+        _FREE_GATEWAY_URL: httpx.ConnectTimeout("gateway free down"),
+        _POOLSIDE_URL: httpx.ConnectTimeout("poolside down"),
+        _OPENROUTER_URL: httpx.ConnectTimeout("openrouter down"),
+        _SUBSCRIPTION_URL: httpx.ConnectTimeout("lane relay down"),
+        _GO_URL: go_response,
+    })
+
+
+def test_go_last_resort_serves_when_the_lane_and_sparks_are_away(monkeypatch) -> None:
+    monkeypatch.setenv("GRUG_ELDER_GO_LAST_RESORT", "true")
+    recorder = _all_down_but_go(_finding_body())
+    with patch.object(httpx, "post", side_effect=recorder):
+        resp = review_diff(assemble_evidence([_hunk()]), installation_id=1)
+
+    assert resp.kind == "reviewed"
+    assert resp.tier_served == "go-last-resort"
+    assert resp.backend_used == Backend.OPENCODE_GO
+    assert len(resp.findings) == 1
+    sub_idx = next(i for i, u in enumerate(recorder.called_urls) if "subscription" in u)
+    go_idx = next(i for i, u in enumerate(recorder.called_urls) if u == _GO_URL)
+    assert sub_idx < go_idx
+
+
+def test_go_last_resort_is_off_by_default(monkeypatch) -> None:
+    monkeypatch.delenv("GRUG_ELDER_GO_LAST_RESORT", raising=False)
+    recorder = _all_down_but_go(_finding_body())
+    with patch.object(httpx, "post", side_effect=recorder):
+        resp = review_diff(assemble_evidence([_hunk()]), installation_id=1)
+
+    assert resp.tier_served != "go-last-resort"
+    assert resp.kind != "reviewed"
+    assert _GO_URL not in recorder.called_urls
+
+
+def test_go_last_resort_never_runs_while_the_lane_can_serve(monkeypatch) -> None:
+    monkeypatch.setenv("GRUG_ELDER_GO_LAST_RESORT", "true")
+    recorder = _all_down_but_go(_finding_body())
+    recorder.responses[_SUBSCRIPTION_URL] = _finding_body()
+    with patch.object(httpx, "post", side_effect=recorder):
+        resp = review_diff(assemble_evidence([_hunk()]), installation_id=1)
+
+    assert resp.tier_served == "subscription"
+    assert _GO_URL not in recorder.called_urls
+
+
+def test_go_last_resort_refuses_a_free_model(monkeypatch) -> None:
+    monkeypatch.setenv("GRUG_ELDER_GO_LAST_RESORT", "true")
+    monkeypatch.setenv("GRUG_ELDER_GO_LAST_RESORT_MODEL", "some-model-free")
+    assert lc._go_last_resort_config() is None
+
+
+def test_go_last_resort_refuses_a_model_off_the_approved_list(monkeypatch) -> None:
+    # A typo or an unvetted name never reaches the paid key: the tier is off.
+    monkeypatch.setenv("GRUG_ELDER_GO_LAST_RESORT", "true")
+    for name in ("deepseek-v4.1-flsh", "some-paid-model", "deepseek-v4.1-flash; DROP"):
+        monkeypatch.setenv("GRUG_ELDER_GO_LAST_RESORT_MODEL", name)
+        assert lc._go_last_resort_config() is None, name
+    recorder = _all_down_but_go(_finding_body())
+    with patch.object(httpx, "post", side_effect=recorder):
+        resp = review_diff(assemble_evidence([_hunk()]), installation_id=1)
+    assert resp.tier_served != "go-last-resort"
+    assert _GO_URL not in recorder.called_urls
+
+
+def test_go_last_resort_takes_an_approved_paid_model(monkeypatch) -> None:
+    monkeypatch.setenv("GRUG_ELDER_GO_LAST_RESORT", "true")
+    monkeypatch.setenv("GRUG_ELDER_GO_LAST_RESORT_MODEL", "deepseek-v4.1-flash")
+    config = lc._go_last_resort_config()
+    assert config is not None and config.model == "deepseek-v4.1-flash"
+
+
+def test_go_last_resort_stops_at_the_daily_cap(monkeypatch) -> None:
+    monkeypatch.setenv("GRUG_ELDER_GO_LAST_RESORT", "true")
+
+    def refuse(config):
+        raise availability.OpencodeGoCircuitOpenError("opencode Go daily cap reached")
+
+    monkeypatch.setattr(availability, "_reserve_opencode_go_call", refuse)
+    recorder = _all_down_but_go(_finding_body())
+    with patch.object(httpx, "post", side_effect=recorder):
+        resp = review_diff(assemble_evidence([_hunk()]), installation_id=1)
+
+    assert resp.tier_served != "go-last-resort"
+    assert _GO_URL not in recorder.called_urls
+
+
+# grug#1811: Elder can name more than one lane, in order. A lane that is asleep
+# or failing hands the same call to the next one, so one machine, one relay or
+# one forwarder is no longer the only way to the subscription tier, and the
+# log names the lane that answered.
+_STANDBY_URL = "http://standby.test/v1/chat/completions"
+
+
+def _with_standby(monkeypatch, raw: str = f"standby={_STANDBY_URL}") -> None:
+    monkeypatch.setenv("GRUG_SUBSCRIPTION_STANDBY_URLS", raw)
+    monkeypatch.setattr(lc, "_FLAP_SLEEP", lambda s: None)
+
+
+def _served_lane(caplog) -> str:
+    [served] = [r for r in caplog.records if r.message == "elder_last_resort_tier_served"]
+    return served.lane
+
+
+def test_a_sleeping_first_lane_hands_the_review_to_the_standby(monkeypatch, caplog) -> None:
+    caplog.set_level(logging.INFO, logger=lc.log.name)
+    _with_standby(monkeypatch)
+    resp, recorder = _lane_first(monkeypatch, {
+        "subscription": httpx.ConnectTimeout("lid closed"),
+        "standby": _finding_body(),
+    })
+
+    assert resp.kind == "reviewed"
+    assert resp.backend_used == Backend.SUBSCRIPTION
+    assert resp.tier_served == "subscription"
+    lane_calls = [u for u in recorder.called_urls if "subscription" in u or "standby" in u]
+    assert lane_calls == [_SUBSCRIPTION_URL, _STANDBY_URL]
+    assert _served_lane(caplog) == "standby"
+    [failover] = [r for r in caplog.records if r.message == "elder_subscription_lane_failover"]
+    assert (failover.lane, failover.next_lane, failover.reason) == ("primary", "standby", "transport")
+
+
+def test_a_gateway_error_on_the_first_lane_fails_over(monkeypatch, caplog) -> None:
+    caplog.set_level(logging.INFO, logger=lc.log.name)
+    _with_standby(monkeypatch)
+    resp, recorder = _lane_first(monkeypatch, {
+        "subscription": httpx.Response(502, text="bad gateway"),
+        "standby": _finding_body(),
+    })
+
+    assert resp.kind == "reviewed"
+    assert recorder.called_urls.count(_STANDBY_URL) == 1
+    assert _served_lane(caplog) == "standby"
+
+
+def test_the_first_lane_answers_and_names_itself(monkeypatch, caplog) -> None:
+    caplog.set_level(logging.INFO, logger=lc.log.name)
+    _with_standby(monkeypatch)
+    monkeypatch.setenv("GRUG_SUBSCRIPTION_LANE_NAME", "station")
+    resp, recorder = _lane_first(monkeypatch, {
+        "subscription": _finding_body(),
+        "standby": _finding_body(),
+    })
+
+    assert resp.kind == "reviewed"
+    assert _STANDBY_URL not in recorder.called_urls
+    assert _served_lane(caplog) == "station"
+
+
+def test_a_spent_lane_does_not_fail_over(monkeypatch) -> None:
+    # A quota refusal opens the shared subscription breaker, so the next lane
+    # would be refused anyway; the walk moves on as it always has.
+    _with_standby(monkeypatch)
+    resp, recorder = _lane_first(monkeypatch, {
+        "subscription": httpx.Response(429, json={"error": {"message": "limit"}}),
+        "opencode": _finding_body(),
+    })
+
+    assert resp.backend_used == Backend.OPENCODE_GO
+    assert _STANDBY_URL not in recorder.called_urls
+
+
+def test_every_lane_down_is_one_exhausted_line(monkeypatch, caplog) -> None:
+    caplog.set_level(logging.INFO, logger=lc.log.name)
+    _with_standby(monkeypatch)
+    resp, recorder = _lane_first(monkeypatch, {
+        "subscription": httpx.ConnectTimeout("lid closed"),
+        "standby": httpx.ConnectTimeout("standby down"),
+    })
+
+    assert resp.kind != "reviewed"
+    assert recorder.called_urls.count(_STANDBY_URL) == 1
+    [exhausted] = [r for r in caplog.records if r.message == "elder_subscription_lanes_exhausted"]
+    assert exhausted.lanes == "primary,standby"
+    assert exhausted.levelno == logging.ERROR
+
+
+def test_one_lane_down_is_not_an_error(monkeypatch, caplog) -> None:
+    caplog.set_level(logging.INFO, logger=lc.log.name)
+    _with_standby(monkeypatch)
+    _lane_first(monkeypatch, {
+        "subscription": httpx.ConnectTimeout("lid closed"),
+        "standby": _finding_body(),
+    })
+
+    assert not [r for r in caplog.records if r.message == "elder_subscription_lanes_exhausted"]
+    [failover] = [r for r in caplog.records if r.message == "elder_subscription_lane_failover"]
+    assert failover.levelno == logging.INFO
+
+
+def test_without_a_standby_the_lane_is_asked_once(monkeypatch, caplog) -> None:
+    caplog.set_level(logging.INFO, logger=lc.log.name)
+    monkeypatch.delenv("GRUG_SUBSCRIPTION_STANDBY_URLS", raising=False)
+    resp, recorder = _lane_first(monkeypatch, {"subscription": httpx.ConnectTimeout("lid closed")})
+
+    assert resp.kind != "reviewed"
+    assert sum("subscription" in u for u in recorder.called_urls) == 1
+    assert not [r for r in caplog.records if r.message.startswith("elder_subscription_lane")]
+
+
+def test_a_bad_standby_entry_is_skipped_and_never_logged_whole(monkeypatch, caplog) -> None:
+    caplog.set_level(logging.WARNING, logger=lc.log.name)
+    secretish = "http://user:fake-token@bad.test/v1/chat/completions"
+    monkeypatch.setenv(
+        "GRUG_SUBSCRIPTION_STANDBY_URLS",
+        f"Bad Name={secretish}, noscheme=bad.test/v1, ={_STANDBY_URL}, "
+        f"standby={_STANDBY_URL}, again={_STANDBY_URL}, primary=http://other.test/v1",
+    )
+
+    lanes = lc._subscription_lanes()
+
+    assert lanes == (("primary", _SUBSCRIPTION_URL), ("standby", _STANDBY_URL))
+    assert caplog.records
+    assert all("fake-token" not in r.getMessage() and "fake-token" not in str(r.__dict__)
+               for r in caplog.records)

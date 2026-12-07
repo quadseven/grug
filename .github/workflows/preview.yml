@@ -53,6 +53,10 @@ jobs:
       - name: Join tailnet (ephemeral)
         uses: ./.github/actions/join-tailnet
         with:
+          # Parameter store first (renewed automatically); the environment
+          # secret is the fallback until deploys have run on that key.
+          aws-account-id: ${{ secrets.AWS_ACCOUNT_ID }}
+          aws-region: ${{ vars.GRUG_AWS_REGION }}
           authkey: ${{ secrets.TS_AUTHKEY }}
       - name: Resolve deployment config
         id: cfg
@@ -81,6 +85,7 @@ jobs:
         uses: ./.github/actions/write-kubeconfig
         with:
           kubeconfig-b64: ${{ secrets.KUBECONFIG_B64 }}
+          api-proxy: ${{ vars.K8S_API_PROXY }}
       - name: Registry login
         uses: ./.github/actions/registry-login
         with:
@@ -175,6 +180,10 @@ jobs:
       - name: Join tailnet (ephemeral)
         uses: ./.github/actions/join-tailnet
         with:
+          # Parameter store first (renewed automatically); the environment
+          # secret is the fallback until deploys have run on that key.
+          aws-account-id: ${{ secrets.AWS_ACCOUNT_ID }}
+          aws-region: ${{ vars.GRUG_AWS_REGION }}
           authkey: ${{ secrets.TS_AUTHKEY }}
       - name: Resolve deployment config
         id: cfg
@@ -203,6 +212,7 @@ jobs:
         uses: ./.github/actions/write-kubeconfig
         with:
           kubeconfig-b64: ${{ secrets.KUBECONFIG_B64 }}
+          api-proxy: ${{ vars.K8S_API_PROXY }}
       - name: Reap preview namespace + schema
         env:
           PR: ${{ github.event.pull_request.number }}

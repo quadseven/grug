@@ -36,6 +36,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from dataclasses import dataclass, replace
 from typing import Any, Literal
@@ -44,7 +45,7 @@ from urllib.parse import quote
 import httpx
 
 from activity_log import record_check_verdict
-from model_family import app_author_family, model_family
+from model_family import app_author_family, app_uses_author_footer, model_family
 from github_app_auth import (
     get_app_id, installation_permission_summary_note, with_install_token_retry,
 )
@@ -87,6 +88,7 @@ from personas.code_reviewer.dedup import (
     finding_key, parse_rule,
 )
 from personas.code_reviewer.diff_parser import (
+    REVIEW_LEDGER_PATH,
     added_lines,
     DiffHunk, DiffParseError, file_changes, is_tree_copy_candidate, new_file_blob_ids,
     fit_hunks_to_cohorts, parse_diff, split_duplicate_hunks,
@@ -106,6 +108,7 @@ from personas.code_reviewer.claim_check import (
     scan_claim_checks,
 )
 from personas.code_reviewer.model_metrics import emit_finding_posted
+from personas.code_reviewer.review_timing import ReviewTiming
 from personas import board
 from personas.code_reviewer.complexity import ComplexityScan, scan_complexity_full
 from personas.code_reviewer.analyzer_sandbox import SANDBOX_UNAVAILABLE
@@ -436,13 +439,14 @@ def _fetch_base_contents(
     going SILENT on a fetch error would hide real regressions, whereas falling
     back only restores the previous noise level.
     """
-    if not (base_ref and changed_paths):
+    context_paths = tuple(path for path in changed_paths if path != REVIEW_LEDGER_PATH)
+    if not (base_ref and context_paths):
         return {}
     try:
         return with_install_token_retry(
             installation_id,
             lambda token: fetch_file_contents(
-                token, owner, repo_name, changed_paths, base_ref
+                token, owner, repo_name, context_paths, base_ref
             ),
         ) or {}
     except (httpx.HTTPStatusError, httpx.RequestError) as e:
@@ -835,7 +839,7 @@ def pr_skip_rule(
 
 def _publish_config_skip(
     installation_id: int, owner: str, repo_name: str, pull_number: int,
-    head_sha: str, *, rule: str,
+    head_sha: str, *, rule: str, timing: ReviewTiming,
 ) -> dict[str, str]:
     """Complete the Elder check `success` for a PR skipped by `skip_prs`.
 
@@ -843,22 +847,21 @@ def _publish_config_skip(
     out on the base branch, so the check passes and says why. A publish
     failure returns `publish_failed` so the durable consumer redrives
     instead of leaving the enqueue's in_progress check behind."""
-    summary = skip_summary(rule)
+    result = CheckRunResult(
+        name=_CHECK_NAME, head_sha=head_sha, status="completed",
+        conclusion="success", title="Elder skipped this PR", summary=skip_summary(rule),
+    )
     try:
-        with_install_token_retry(
+        response = with_install_token_retry(
             installation_id,
             lambda token: post_check_run(
-                token, owner, repo_name,
-                CheckRunResult(
-                    name=_CHECK_NAME, head_sha=head_sha, status="completed",
-                    conclusion="success", title="Elder skipped this PR",
-                    summary=summary,
-                ),
+                token, owner, repo_name, result,
                 external_id=(
                     f"grug-cr:{owner}/{repo_name}#{pull_number}:{head_sha}"
                 ),
             ),
         )
+        timing.record_check(result, response)
     except (httpx.HTTPStatusError, httpx.RequestError) as e:
         log.error(
             "code_review_config_skip_publish_failed",
@@ -1185,21 +1188,16 @@ def _to_llm_hunks(hunks: tuple[DiffHunk, ...]) -> list[LlmHunk]:
 
 
 def _author_family(pr: Mapping[str, Any]) -> str | None:
-    """The family of the model a trusted operator's Loom footer names, or None.
-
-    For trusted operator humans, uses the Loom footer. For App authors (bots),
-    uses a trusted source mapping App logins to model families (grug#1553).
-    Both are "trusted source" but differ in how the family is derived.
-    """
-    if is_trusted_operator(pr):
-        return model_family(loom_footer_model(str(pr.get("body") or "")))
-
-    user = pr.get("user")
-    if isinstance(user, Mapping) and user.get("type") == "Bot":
+    """Read the author family from a trusted footer or the fixed App mapping."""
+    if not is_trusted_operator(pr):
+        user = pr.get("user")
+        if not isinstance(user, Mapping) or user.get("type") != "Bot":
+            return None
         app_login = user.get("login")
-        return app_author_family(str(app_login) if app_login else None)
-
-    return None
+        login = str(app_login) if app_login else None
+        if not app_uses_author_footer(login):
+            return app_author_family(login)
+    return model_family(loom_footer_model(str(pr.get("body") or "")))
 
 
 _STACK_COMMENT_TIMEOUT = 10.0
@@ -2312,7 +2310,7 @@ def _full_pr_lane_work_inputs(
             extra={"pr": f"{owner}/{repo_name}#{pull_number}", "kind": type(e).__name__},
         )
         return None
-    paths = tuple(dict.fromkeys(h.file_path for h in hunks))
+    paths = tuple(dict.fromkeys(h.file_path for h in hunks if h.file_path != REVIEW_LEDGER_PATH))
     missing = tuple(p for p in paths if p not in known_contents)
     contents = {p: known_contents[p] for p in paths if p in known_contents}
     if missing:
@@ -2479,7 +2477,7 @@ class _ReviewRun:
     mode: ReviewMode
     cancel_event: threading.Event | None
     run_started_at: datetime
-    run_started_monotonic: float
+    timing: ReviewTiming
     started_at: str
 
     @property
@@ -2489,6 +2487,11 @@ class _ReviewRun:
     @property
     def pr_name(self) -> str:
         return f"{self.full_repo}#{self.pull_number}"
+
+    def publish_timing(self) -> None:
+        self.timing.publish(
+            self.installation_id, self.owner, self.repo_name, self.pull_number, self.head_sha,
+        )
 
 
 @dataclass(frozen=True)
@@ -2683,10 +2686,13 @@ def _review_pass(
         run.pr, run.installation_id, run.owner, run.repo_name, config=base_repo_config,
     )
     if skip_rule is not None:
-        return _publish_config_skip(
+        run.timing.advance("post")
+        result = _publish_config_skip(
             run.installation_id, run.owner, run.repo_name, run.pull_number,
-            run.head_sha, rule=skip_rule,
+            run.head_sha, rule=skip_rule, timing=run.timing,
         )
+        run.publish_timing()
+        return result
 
     carry_request = _carry_request(run, base_repo_config)
     # AI-REVIEW 2026-11-12 [gpt-6.1-sol/code-review] 1730-R1 (PR #1731; issue #1730):
@@ -2696,17 +2702,38 @@ def _review_pass(
         _fetch_full_pr_diff, run.installation_id, run.owner, run.repo_name,
         run.pull_number, base_sha=run.base_sha, head_sha=run.head_sha,
     ))
-    carried = carry_verdict.carry_if_unchanged(carry_request, fetch_pr_diff=full_pr_diff)
+    carried = carry_verdict.carry_if_unchanged(
+        carry_request, fetch_pr_diff=full_pr_diff, timing=run.timing,
+    )
     if carried is not None:
+        check_id = carried.pop("check_id", None)
+        if carried.get("result") == "pass" and not is_grug(run.author_login):
+            # The re-review withdrew Elder's older approvals before the
+            # carry, so a carried pass approves the head itself; otherwise
+            # the merge gate never sees a grug APPROVE on it. Only a vouched
+            # pass stores a carryable patch-id (`passed_diff_id`), and the
+            # app never approves its own PR (`_own_pr_event`).
+            _post_deferred_approval(
+                installation_id=run.installation_id, owner=run.owner,
+                repo_name=run.repo_name, pull_number=run.pull_number,
+                head_sha=run.head_sha, run_started_at=run.run_started_at,
+                own_check_ids=frozenset({int(check_id)}) if check_id is not None else frozenset(),
+                vouched=True,
+            )
+        run.publish_timing()
         return carried
 
     try:
         diff_text, living = _fetch_review_diff(run, living, full_pr_diff)
         diff = _prepare_review_diff(run, diff_text, living, base_repo_config)
     except (httpx.HTTPStatusError, httpx.RequestError, DiffParseError) as e:
-        return _handle_diff_failure(run, e, rerun_pending=rerun_pending)
+        try:
+            return _handle_diff_failure(run, e, rerun_pending=rerun_pending)
+        finally:
+            run.publish_timing()
 
     assessment = _assess_review(run, diff, voice)
+    run.timing.advance("post")
 
     # A durable review can spend minutes in inference. Share this gate
     # between direct publication and enqueuing fallback work.
@@ -2726,16 +2753,19 @@ def _review_pass(
     plan = _plan_tier1_publication(run, diff, assessment, comments)
     # Check and review publication fail independently.
     check = _post_tier1_check(run, plan)
-    comments = _read_prior_comments(run, comments)
-    markings = _project_tier1(run, diff, assessment, comments, plan)
-    review = _post_tier1_review(run, markings.review)
-    _record_tier1_publication(run, diff, assessment, plan, check, review, markings)
-    outcome = _record_dispatch_outcome(run, assessment, plan, check, review, comments)
-    _remember_review_baseline(
-        run, diff, assessment, comments.budget, plan.conclusion, outcome,
-        carry_request, full_pr_diff,
-    )
-    _finish_tier1_review(run, diff, assessment, voice, comments, plan, check, review, markings)
+    try:
+        comments = _read_prior_comments(run, comments)
+        markings = _project_tier1(run, diff, assessment, comments, plan)
+        review = _post_tier1_review(run, markings.review)
+        _record_tier1_publication(run, diff, assessment, plan, check, review, markings)
+        outcome = _record_dispatch_outcome(run, assessment, plan, check, review, comments)
+        _remember_review_baseline(
+            run, diff, assessment, comments.budget, plan.conclusion, outcome,
+            carry_request, full_pr_diff,
+        )
+        _finish_tier1_review(run, diff, assessment, voice, comments, plan, check, review, markings)
+    finally:
+        run.publish_timing()
 
     response = {"persona": "code_reviewer", "result": outcome.result}
     if evaluation.degraded_reason:
@@ -2792,7 +2822,7 @@ def _start_review_run(
         pull_number=pull_number, head_sha=head_sha, base_sha=base_sha, snapshot_id=snapshot_id,
         action=action, author_login=author_login, labels=labels, pr_context=pr_context,
         blocking=blocking, mode=mode, cancel_event=cancel_event, run_started_at=run_started_at,
-        run_started_monotonic=run_started_monotonic, started_at=started_at,
+        timing=ReviewTiming(run_started_monotonic), started_at=started_at,
     )
 
 
@@ -2929,7 +2959,9 @@ def _fetch_review_diff(
 def _prepare_review_diff(
     run: _ReviewRun, diff_text: str, living: _LivingRange, base_repo_config: RepoConfig,
 ) -> _PreparedDiff:
+    """Normalize the fetched review diff and retain its provenance metadata."""
     run.pr_context["base_sha"] = living.prior_sha or run.base_sha
+    run.pr_context["incremental_diff"] = bool(living.prior_sha)
     hunks = parse_diff(diff_text)
     # The lane-work checks (#1179, #1363) judge the WHOLE diff, so they
     # keep every parsed hunk, including those dropped below (excluded,
@@ -2943,7 +2975,13 @@ def _prepare_review_diff(
     # #609: drop data/generated/vendored files from the LLM's plate - a
     # big JSONL/lockfile hunk balloons the prompt into parse_failed and
     # carries no review signal. Named in the summary, never silent.
-    hunks, excluded_paths = split_reviewable_hunks(hunks)
+    ledger_change = None
+    if REVIEW_LEDGER_PATH in diff_text:
+        ledger_change = next(
+            (change for change in file_changes(diff_text) if change.path == REVIEW_LEDGER_PATH),
+            None,
+        )
+    hunks, excluded_paths = split_reviewable_hunks(hunks, ledger_change=ledger_change)
     # #1649: no verdict may come from a skip. When every changed file
     # is a lock file, the model reviews them like any other file; the
     # size rules below still apply.
@@ -3077,9 +3115,10 @@ def _handle_diff_failure(
                 run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
                 reason, blocking=run.blocking,
             )
+    run.timing.advance("post", completed=False)
     degraded = _publish_degraded(
         run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
-        reason=reason, summary=check_summary, blocking=run.blocking,
+        reason=reason, summary=check_summary, blocking=run.blocking, timing=run.timing,
     )
     # Errored Activity row (PRD #301): Grug couldn't even fetch/parse the
     # diff - record it so it surfaces as `errored` (re-runnable in S3a),
@@ -3099,14 +3138,12 @@ def _handle_diff_failure(
     return degraded
 
 
-def _assemble_review_evidence(run: _ReviewRun, diff: _PreparedDiff) -> _ReviewEvidence:
-    # Full-file context (#336): fetch the whole current content of each changed
-    # file at head SHA so the Elder + judge can see mitigations OUTSIDE the diff
-    # hunk (the #1149 false-positive class). Best-effort + self-guarding - any
-    # failure degrades to the pre-#336 diff-only review, never blocks it.
-    changed_paths = tuple(dict.fromkeys(h.file_path for h in diff.hunks))
+def _fetch_head_contents(
+    run: _ReviewRun, changed_paths: tuple[str, ...],
+) -> dict[str, str]:
+    """Full-file context (#336) at head SHA. Best-effort and self-guarding."""
     try:
-        file_contents = with_install_token_retry(
+        return with_install_token_retry(
             run.installation_id,
             lambda token: fetch_file_contents(
                 token, run.owner, run.repo_name, changed_paths, run.head_sha
@@ -3117,31 +3154,51 @@ def _assemble_review_evidence(run: _ReviewRun, diff: _PreparedDiff) -> _ReviewEv
             "code_review_file_contents_unavailable",
             extra={"pr": run.pr_name, "error": str(e)},
         )
-        file_contents = {}
+        return {}
 
-    # Base revision of the SAME files, so complexity can report what THIS PR
-    # did rather than the function's pre-existing debt (#767). Measured: the
-    # absolute-threshold form was 85 of the last 120 findings, most replies
-    # saying "pre-existing" or "outside this PR".
-    #
-    # Degrades to {} on any failure, which `scan_complexity` reads as "no base"
-    # and falls back to the old absolute behavior. That direction is
-    # deliberate: going SILENT on a fetch error would hide real regressions,
-    # whereas falling back only restores the previous noise level.
-    # A renamed file's base text lives at its old path (#1365).
+
+def _fetch_head_and_cross_file(
+    run: _ReviewRun, hunks: tuple[DiffHunk, ...], changed_paths: tuple[str, ...],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Fetch changed head files, then resolve cross-file symbols from them."""
+    # Ledger evidence is bounded at the diff hunk. Older audit rows are not
+    # full-file context for a ledger append.
+    context_paths = tuple(path for path in changed_paths if path != REVIEW_LEDGER_PATH)
+    file_contents = _fetch_head_contents(run, context_paths)
+    cross_file_contents = _review_cross_file_context(run, hunks, file_contents, changed_paths)
+    return file_contents, cross_file_contents
+
+
+def _assemble_review_evidence(run: _ReviewRun, diff: _PreparedDiff) -> _ReviewEvidence:
+    # Gather independent review context stages concurrently: head files +
+    # cross-file resolution, base files (for complexity deltas), Datadog Omen
+    # runtime signal, GitHub CI check-runs, and repo docs + linked issues.
+    changed_paths = tuple(dict.fromkeys(h.file_path for h in diff.hunks))
     rename_sources = tuple(
         c.previous_path for c in file_changes(diff.text)
         if c.status == "renamed" and c.previous_path
     )
-    base_file_contents = _fetch_base_contents(
-        run.installation_id, run.owner, run.repo_name, run.pull_number,
-        tuple(dict.fromkeys(changed_paths + rename_sources)),
-        str(run.pr_context.get("base_sha") or ""),
-    )
+    base_paths = tuple(dict.fromkeys(changed_paths + rename_sources))
+    base_sha = str(run.pr_context.get("base_sha") or "")
 
-    cross_file_contents = _review_cross_file_context(run, diff.hunks, file_contents, changed_paths)
-    runtime_context, ci_context, head_check_runs = _review_runtime_and_ci(run, diff.hunks)
-    repo_docs_context = _review_docs_and_intent(run, diff, changed_paths)
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        head_cross_future = pool.submit(
+            _fetch_head_and_cross_file, run, diff.hunks, changed_paths,
+        )
+        base_future = pool.submit(
+            _fetch_base_contents,
+            run.installation_id, run.owner, run.repo_name, run.pull_number,
+            base_paths, base_sha,
+        )
+        runtime_future = pool.submit(_review_runtime_context, run, diff.hunks)
+        ci_future = pool.submit(_review_ci_context, run, diff.hunks)
+        docs_future = pool.submit(_review_docs_and_intent, run, diff, changed_paths)
+
+        file_contents, cross_file_contents = head_cross_future.result()
+        base_file_contents = base_future.result()
+        runtime_context = runtime_future.result()
+        ci_context, head_check_runs = ci_future.result()
+        repo_docs_context = docs_future.result()
 
     # The reviewer, judge, refute gate, and deep arm use the same evidence.
     evidence = assemble_evidence(
@@ -3191,15 +3248,14 @@ def _review_cross_file_context(
     return cross_file_contents
 
 
-def _review_runtime_and_ci(
+def _review_runtime_context(
     run: _ReviewRun, hunks: tuple[DiffHunk, ...],
-) -> tuple[str | None, str | None, list[dict[str, Any]]]:
+) -> str | None:
     # Production signal (#470 Omen): DD error counts for the diff's
     # files, injected as review context. FAIL-SAFE + explicit-allow: no
     # service mapping (or any failure) = None = today's review.
-    runtime_context: str | None = None
     try:
-        runtime_context = build_runtime_context(run.owner, run.repo_name, hunks)
+        return build_runtime_context(run.owner, run.repo_name, hunks)
     except Exception as e:  # noqa: BLE001 - omen is additive; never break the review
         log.info(
             "omen_degraded",
@@ -3209,7 +3265,12 @@ def _review_runtime_and_ci(
                 "kind": type(e).__name__,
             },
         )
+        return None
 
+
+def _review_ci_context(
+    run: _ReviewRun, hunks: tuple[DiffHunk, ...],
+) -> tuple[str | None, list[dict[str, Any]]]:
     # CI status (#902): the PR's OWN check-run status on the reviewed head
     # SHA, injected as review context so Elder can see whether the PR's own
     # tests passed. FAIL-SAFE + additive: any failure degrades to None =
@@ -3244,7 +3305,7 @@ def _review_runtime_and_ci(
                 "kind": type(e).__name__,
             },
         )
-    return runtime_context, ci_context, head_check_runs
+    return ci_context, head_check_runs
 
 
 def _review_docs_and_intent(
@@ -3287,11 +3348,34 @@ def _review_docs_and_intent(
     return repo_docs_context
 
 
+def _finding_file_contents(
+    findings: tuple[Finding, ...], file_contents: dict[str, str], *,
+    installation_id: int, owner: str, repo_name: str, head_sha: str,
+) -> dict[str, str]:
+    """Read missing finding files at the reviewed head for post-filters."""
+    missing = tuple(dict.fromkeys(f.file for f in findings if f.file not in file_contents))
+    if not missing or not head_sha:
+        return file_contents
+    try:
+        extra = with_install_token_retry(
+            installation_id,
+            lambda token: fetch_file_contents(
+                token, owner, repo_name, missing, head_sha, limit_to_context=False,
+            ),
+        )
+    except (httpx.HTTPStatusError, httpx.RequestError) as e:
+        log.info(
+            "code_review_finding_file_contents_unavailable",
+            extra={"repo": f"{owner}/{repo_name}", "kind": type(e).__name__},
+        )
+        return file_contents
+    return {**file_contents, **extra}
+
+
 def _review_and_adjudicate_tier1(
     run: _ReviewRun, diff: _PreparedDiff, inputs: _ReviewEvidence, voice: VoiceSelection,
 ) -> tuple[LlmReviewResponse, FunnelResult]:
     evidence = inputs.evidence
-    file_contents = inputs.file_contents
     llm_response: LlmReviewResponse = review_diff(
         evidence,
         installation_id=run.installation_id,
@@ -3319,6 +3403,10 @@ def _review_and_adjudicate_tier1(
     _log_omit_markings(
         evaluation, pr=run.pr_name, head_sha=run.head_sha,
     )
+    file_contents = _finding_file_contents(
+        evaluation.findings, inputs.file_contents, installation_id=run.installation_id,
+        owner=run.owner, repo_name=run.repo_name, head_sha=run.head_sha,
+    )
     # NOTE (#466, ADR-0012): the deterministic security suite (SAST + SCA +
     # secret + IaC scans -> exploitability judge) that used to merge into
     # THIS evaluation now runs as the GUARD persona with its own check-run
@@ -3337,6 +3425,7 @@ def _review_and_adjudicate_tier1(
         verified, killed = verify_findings(
             current.findings, file_contents,
             checks=_check_evidence(inputs.head_check_runs), head_sha=run.head_sha,
+            hunks=diff.hunks,
         )
         if killed:
             current = with_findings(current, verified)
@@ -3381,7 +3470,7 @@ def _review_additional_lineages(
     config_note = diff.config_note
     evaluation, quarantine_gap = _run_quarantined_pass(
         evaluation, diff.hunks, evidence, run.installation_id,
-        repo_config=diff.repo_config, started=run.run_started_monotonic,
+        repo_config=diff.repo_config, started=run.timing.started,
         voice=voice, cancel_event=run.cancel_event,
         owner=run.owner, repo_name=run.repo_name, pull_number=run.pull_number,
         head_sha=run.head_sha,
@@ -3397,7 +3486,7 @@ def _review_additional_lineages(
     evaluation, lineage_gap = _run_second_lineage_pass(
         evaluation, diff.hunks, evidence, run.installation_id,
         primary_models=llm_response.models_used,
-        repo_config=diff.repo_config, started=run.run_started_monotonic,
+        repo_config=diff.repo_config, started=run.timing.started,
         cancel_event=run.cancel_event, owner=run.owner, repo_name=run.repo_name,
         pull_number=run.pull_number, head_sha=run.head_sha,
         skip=(
@@ -3501,11 +3590,13 @@ def _review_documented_claims(
 
 def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) -> _ReviewAssessment:
     inputs = _assemble_review_evidence(run, diff)
+    run.timing.advance("model")
     model_response, funnel = _review_and_adjudicate_tier1(run, diff, inputs, voice)
     correctness_only = bool(run.pr_context.get("review_scope"))
     evaluation, quarantine_gap, config_note = _review_additional_lineages(
         run, diff, inputs.evidence, voice, model_response, funnel.evaluation,
     )
+    run.timing.advance("analyzers", completed=model_response.kind == "reviewed")
 
     # Deterministic evidence is added after the model finding funnel.
     evaluation = _review_complexity(run, diff, inputs, evaluation, correctness_only=correctness_only)
@@ -3615,7 +3706,7 @@ def _plan_review_comments(
     dedup_degraded = False
     budget_on = budget_enabled() and bool(evaluation.findings)
     prior_keys_read = False
-    if budget_on and run.action in {"synchronize", "reopened", "review", "rerun"}:
+    if budget_on and run.action in _RE_REVIEW_ACTIONS:
         prior_keys, dedup_degraded = prior_finding_keys(
             run.installation_id, run.owner, run.repo_name, run.pull_number,
         )
@@ -3799,6 +3890,7 @@ def _post_tier1_check(run: _ReviewRun, plan: _Tier1Publication) -> _PostedCheck:
                 external_id=f"grug-cr:{run.pr_name}:{run.head_sha}",
             ),
         )
+        run.timing.record_check(check_result, check_resp)
         return _PostedCheck(
             run_id=(check_resp or {}).get("id"),
             url=str((check_resp or {}).get("html_url") or ""),
@@ -3817,7 +3909,7 @@ def _post_tier1_check(run: _ReviewRun, plan: _Tier1Publication) -> _PostedCheck:
 
 
 def _read_prior_comments(run: _ReviewRun, comments: _ReviewComments) -> _ReviewComments:
-    if not comments.budget_on and run.action in {"synchronize", "reopened", "review"}:
+    if not comments.budget_on and run.action in _RE_REVIEW_ACTIONS:
         prior_keys, dedup_degraded = prior_finding_keys(
             run.installation_id, run.owner, run.repo_name, run.pull_number,
         )
@@ -4121,6 +4213,7 @@ def _remember_review_baseline(
                 carry_verdict.store_record(carry_request, diff_id=carry_verdict.passed_diff_id(
                     conclusion, full_diff=None if diff.living.prior_sha else diff.text,
                     fetch_pr_diff=full_pr_diff,
+                    vouched=not assessment.quarantine_gap,
                 ))
                 if diff.living.range:
                     log.info(
@@ -4222,8 +4315,11 @@ def _finish_tier1_review(
             deferred_approval=plan.deferred_approval,
             vouched=not (assessment.quarantine_gap or diff.unreviewed_paths),
             run_started_at=run.run_started_at,
+            timing=run.timing,
         )
     except Exception as e:  # noqa: BLE001 - deep append is best-effort
+        if run.timing.stage == "model":
+            run.timing.advance("post", completed=False)
         log.warning(
             "elder_async_deep_append_failed",
             extra={
@@ -4911,17 +5007,22 @@ def _grade_deep_response(
     _log_omit_markings(
         deep_eval, pr=f"{owner}/{repo_name}#{pull_number}", head_sha=head_sha,
     )
+    file_contents = _finding_file_contents(
+        deep_eval.findings, evidence.file_contents, installation_id=installation_id,
+        owner=owner, repo_name=repo_name, head_sha=head_sha,
+    )
     # The deep, quarantined and second-lineage passes publish through the
     # same funnel as tier-1 (#1586), so every filter runs on them too.
     def _verify_deep(current: CodeReviewEvaluation) -> CodeReviewEvaluation:
         verified, killed = verify_findings(
             current.findings,
-            evidence.file_contents,
+            file_contents,
             checks=_fetch_check_evidence(
                 current.findings, installation_id=installation_id, owner=owner,
                 repo_name=repo_name, pull_number=pull_number, head_sha=head_sha,
             ),
             head_sha=head_sha,
+            hunks=hunks,
         )
         if killed:
             current = with_findings(current, verified)
@@ -4934,12 +5035,12 @@ def _grade_deep_response(
             arm=arm,
         )
         return _apply_bound_name_downgrade(
-            current, evidence.file_contents, installation_id=installation_id,
+            current, file_contents, installation_id=installation_id,
             owner=owner, repo_name=repo_name, pull_number=pull_number, arm=arm,
         )
 
     funnel = publish_funnel(
-        deep_eval, evidence.file_contents, pr_context,
+        deep_eval, file_contents, pr_context,
         grade=lambda current: grade_findings(current, evidence, installation_id),
         verify=_verify_deep,
         falsify=lambda findings, plain, verdicts: _apply_refute_gate(
@@ -4963,8 +5064,13 @@ def _publish_deep_check(
     conclusion: CheckConclusion,
     title: str,
     summary: str,
+    timing: ReviewTiming,
 ) -> int | None:
     """Post the deep append's check run; its id, or None when it failed."""
+    result = CheckRunResult(
+        name=_CHECK_NAME, head_sha=head_sha, status="completed",
+        conclusion=conclusion, title=title, summary=summary,
+    )
     try:
         response = with_install_token_retry(
             installation_id,
@@ -4972,17 +5078,11 @@ def _publish_deep_check(
                 token,
                 owner,
                 repo_name,
-                CheckRunResult(
-                    name=_CHECK_NAME,
-                    head_sha=head_sha,
-                    status="completed",
-                    conclusion=conclusion,
-                    title=title,
-                    summary=summary,
-                ),
+                result,
                 external_id=f"grug-cr-deep:{owner}/{repo_name}#{pull_number}:{head_sha}",
             ),
         )
+        timing.record_check(result, response)
     except (httpx.HTTPStatusError, httpx.RequestError) as error:
         log.warning(
             "elder_async_deep_check_publish_failed",
@@ -5831,6 +5931,7 @@ def _async_deep_append_if_needed(
     deferred_approval: bool = False,
     vouched: bool,
     run_started_at: datetime,
+    timing: ReviewTiming,
 ) -> CodeReviewEvaluation | None:
     """Run reasoner after Tier-1 publish when tiered escalation fires (#646).
 
@@ -5875,6 +5976,7 @@ def _async_deep_append_if_needed(
     ):
         return None
 
+    timing.advance("model")
     deep_llm = review_reasoner_diff(
         evidence,
         installation_id=installation_id,
@@ -5894,6 +5996,7 @@ def _async_deep_append_if_needed(
         if not is_blackout(deep_llm.kind):
             # `no_diff`: nothing for the reasoner to look at is not a
             # failure to look (BENIGN_DEGRADATIONS) - nothing to qualify.
+            timing.advance("post", completed=False)
             return evaluation
         # grug#848: the reasoner did NOT run (transport or parse failure).
         # This used to `return` here, leaving Tier-1's already-published
@@ -5925,6 +6028,7 @@ def _async_deep_append_if_needed(
             pull_number=pull_number,
             head_sha=head_sha,
         )
+    timing.advance("post", completed=arm_ran)
 
     # Supersession after long reasoner/judge work (#646 FLINT).
     if cancel_event is not None and cancel_event.is_set():
@@ -6082,6 +6186,7 @@ def _async_deep_append_if_needed(
             conclusion=conclusion,
             title=title,
             summary=summary,
+            timing=timing,
         )
     _publish_deep_review(
         deep_eval,
@@ -6260,6 +6365,7 @@ def _publish_degraded(
     installation_id: int, owner: str, repo_name: str, pull_number: int,
     head_sha: str, *, reason: str, summary: str | None = None,
     blocking: bool = False,
+    timing: ReviewTiming,
 ) -> dict[str, str]:
     """Post the terminal "could not review" check-run when fetch/parse fails
     (grug#818: one voice with the other no-review surfaces). Best-effort -
@@ -6280,22 +6386,22 @@ def _publish_degraded(
     summary = lead_with_degraded_line(summary or (
         could_not_review_sentence(reason) + " " + gate_sentence(blocking)
     ), reason)
-    conclusion = degraded_conclusion(blocking)
+    result = CheckRunResult(
+        name=_CHECK_NAME, head_sha=head_sha, status="completed",
+        conclusion=degraded_conclusion(blocking), title=title, summary=summary,
+    )
     publish_failed = False
     try:
-        with_install_token_retry(
+        response = with_install_token_retry(
             installation_id,
             lambda token: post_check_run(
-                token, owner, repo_name,
-                CheckRunResult(
-                    name=_CHECK_NAME, head_sha=head_sha, status="completed",
-                    conclusion=conclusion, title=title, summary=summary,
-                ),
+                token, owner, repo_name, result,
                 external_id=(
                     f"grug-cr:{owner}/{repo_name}#{pull_number}:{head_sha}"
                 ),
             ),
         )
+        timing.record_check(result, response)
     except (httpx.HTTPStatusError, httpx.RequestError) as e:
         # No recovery path beyond logging — but a silent miss here
         # means the PR shows NO check-run at all, indistinguishable

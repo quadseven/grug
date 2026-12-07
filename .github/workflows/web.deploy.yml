@@ -49,10 +49,10 @@ jobs:
       - name: 01. Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: 02. Setup Node 20
+      - name: 02. Setup Node 24
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          node-version: '20'
+          node-version: '24'
 
       - name: 02a. Resolve deployment config
         id: cfg
@@ -151,6 +151,9 @@ jobs:
       - name: 07. Build
         working-directory: web
         env:
+          # The SPA's API base follows the configured domain; without this a
+          # self-hosted build would call the hosted API.
+          VITE_API_BASE: https://api.${{ steps.cfg.outputs.domain }}
           VITE_GRUG_DATADOG_ENABLED: ${{ env.GRUG_DATADOG_ENABLED }}
           VITE_DD_RUM_APPLICATION_ID: ${{ env.DD_RUM_APP_ID }}
           VITE_DD_RUM_CLIENT_TOKEN: ${{ env.DD_RUM_TOKEN }}

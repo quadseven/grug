@@ -42,6 +42,7 @@ from activity_log import record_check_verdict
 from github_app_auth import get_app_id, with_install_token_retry
 from github_checks_client import CheckRunResult, list_check_runs_for_ref, post_check_run
 from personas.code_reviewer import carry_forward
+from personas.code_reviewer.review_timing import ReviewTiming
 from personas.tribe import CHECK_ELDER
 
 log = logging.getLogger(
@@ -187,13 +188,17 @@ def _carried_from(req: CarryRequest, fetch_pr_diff: Callable[[], str]) -> tuple[
 
 def passed_diff_id(
     conclusion: str, *, full_diff: str | None, fetch_pr_diff: Callable[[], str],
+    vouched: bool = True,
 ) -> str:
-    """The patch-id to store beside a finished head: "" unless it passed.
+    """The patch-id to store beside a finished head: "" unless it passed
+    and Elder could vouch for it.
 
+    A carried pass approves the next head, so a pass Elder did not vouch
+    for (an unfinished security pass) stores no id and is never carried.
     `full_diff` is the review's own diff when it read the whole PR; a delta
     review passes None and the PR diff is read once. A failed read stores
     no id, so the next head reviews normally."""
-    if conclusion != "success":
+    if conclusion != "success" or not vouched:
         return ""
     try:
         return patch_id(full_diff if full_diff is not None else fetch_pr_diff())
@@ -217,12 +222,14 @@ def store_record(req: CarryRequest, *, diff_id: str) -> None:
 
 
 def carry_if_unchanged(
-    req: CarryRequest, *, fetch_pr_diff: Callable[[], str],
+    req: CarryRequest, *, fetch_pr_diff: Callable[[], str], timing: ReviewTiming,
 ) -> dict[str, Any] | None:
     """Publish the carried check and return the dispatch result, or None.
 
     None means the caller runs the normal review. A check publish failure
-    returns `publish_failed`, so the durable consumer redrives."""
+    returns `publish_failed`, so the durable consumer redrives. The result
+    carries the published check's `check_id` so the caller can approve the
+    head as this run's own word."""
     carried = _carried_from(req, fetch_pr_diff)
     if carried is None:
         return None
@@ -232,6 +239,7 @@ def carry_if_unchanged(
     )
     if threads is None:
         return None
+    timing.advance("post")
     line = f"carried from {prior[:12]}: diff unchanged"
     conclusion, title, summary = carry_forward.apply_to_check(
         carry_forward.select_carried(threads, ()),
@@ -244,18 +252,20 @@ def carry_if_unchanged(
         ),
         blocking_mode=req.blocking,
     )
+    result = CheckRunResult(
+        name=CHECK_ELDER, head_sha=req.head_sha, status="completed",
+        conclusion=conclusion, title=title, summary=summary,
+    )
     try:
-        with_install_token_retry(
+        response = with_install_token_retry(
             req.installation_id,
             lambda token: post_check_run(
                 token, req.owner, req.repo_name,
-                CheckRunResult(
-                    name=CHECK_ELDER, head_sha=req.head_sha, status="completed",
-                    conclusion=conclusion, title=title, summary=summary,
-                ),
+                result,
                 external_id=f"grug-cr:{req.pr}:{req.head_sha}",
             ),
         )
+        timing.record_check(result, response)
     except (httpx.HTTPStatusError, httpx.RequestError) as e:
         log.error("elder_carry_publish_failed", extra={"pr": req.pr, "kind": type(e).__name__})
         return {"persona": "code_reviewer", "result": "publish_failed"}
@@ -272,4 +282,8 @@ def carry_if_unchanged(
         log.warning("elder_carry_record_failed", extra={"pr": req.pr, "kind": type(e).__name__})
     log.info("elder_verdict_carried", extra={"pr": req.pr, "from": prior[:8], "conclusion": conclusion})
     result = "pass" if conclusion == "success" else "fail"
-    return {"persona": "code_reviewer", "result": result, "carried_from": prior}
+    out: dict[str, Any] = {"persona": "code_reviewer", "result": result, "carried_from": prior}
+    check_id = (response or {}).get("id") if isinstance(response, dict) else None
+    if check_id is not None:
+        out["check_id"] = check_id
+    return out

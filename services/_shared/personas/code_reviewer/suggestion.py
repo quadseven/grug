@@ -13,7 +13,8 @@ the exact one-line fix out in prose (a null-deref finding gave
 `checked_suggestion` is the single gate every block passes through:
 
   (a) the finding's own single-line suggestion, kept only if it changes the
-      anchored line and, for Python, the file still parses with it applied;
+      anchored line and, for a file that is Python by suffix or by its
+      shebang, keeps its recognizable anchor and parses;
   (b) when there is none, the message's ONE inline code span, promoted only
       if it starts with the anchored line's assignment target or leading
       statement keyword, and it passes the same check;
@@ -21,13 +22,22 @@ the exact one-line fix out in prose (a null-deref finding gave
       is marked safe and confined to the anchored line (`ruff_fix_line`,
       used by lint.py), then pass the same check as (a).
 
-Only Python is parse-checked. For every other file the gate still refuses a
-candidate that reads as English prose: the review's "So speaks Grug." sign-off,
-or three or more distinct common English words outside string literals and
-the comment tail. Live instance: mod-overseer PR 1083 offered a one-click
-block that would have replaced a C++ line with the sentence describing the
-fix. Document formats (markdown, rst, plain text) are exempt from the word
-count, since a fix there is prose by nature; the sign-off is refused anywhere.
+Every block passes the prose test first, in any file (the review's "So speaks
+Grug." sign-off, or three or more distinct common English words outside string
+literals and the comment tail): a shebang file is Python for the parse check
+and still has prose in its comments. Live instance: mod-overseer PR 1083
+offered a one-click block that would have replaced a C++ line with the sentence
+describing the fix. Document formats (markdown, rst, plain text) are exempt
+from the word count, since a fix there is prose by nature; the sign-off is
+refused anywhere.
+
+A file that is Python by suffix or shebang is then parse-checked: it keeps its
+recognizable anchor and parses with the line replaced. Every other file gets
+the two rewrite tests instead: the line must have identifiers the candidate
+shares (`_not_a_rewrite_of`) and start with the line's own first token
+(`_replaces_the_line`), so a comment cannot take a code line's place, code
+cannot take a comment's, and a statement cannot begin where the line it
+replaces does not.
 
 Multi-line spans (#1759). `checked_span_suggestion` extends the gate to a
 bounded local rewrite: the finding's suggestion holds two to six lines and
@@ -49,6 +59,7 @@ import io
 import keyword
 import re
 import tokenize
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -56,6 +67,12 @@ from personas.code_reviewer.diff_parser import DiffParseError, parse_diff
 from personas.code_reviewer.persona import Finding
 
 _PYTHON_SUFFIXES = (".py", ".pyi")
+# Python with no Python suffix. infra's fleet scripts (`bin/crush-health`,
+# `bin/watch-file`, `bin/stale-claims`) carry `#!/usr/bin/env python3` and no
+# `.py`, so until #709's 2026-12-06 live read they were the one class of file
+# whose blocks were never anchor- or parse-checked: `data = json.loads(raw)`
+# was replaced by an `except (...)` clause and committed in one click.
+_SHEBANG_PYTHON = re.compile(r"^#![^\n]*\bpython[0-9.]*\b")
 
 # Single-backtick inline code spans. A double-backtick span or a fenced block
 # is not a one-line replacement the message is offering, so neither counts.
@@ -66,6 +83,11 @@ _ASSIGN_TARGET = re.compile(
     r"^([A-Za-z_][\w.]*(?:\[[^\]]*\])?)\s*(?::[^=]+)?(?:[-+*/%&|^@]|//|>>|<<|\*\*)?=(?!=)"
 )
 _LEADING_WORD = re.compile(r"^([A-Za-z_]\w*)")
+_CALL_HEAD = re.compile(r"^([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\(")
+# The first whitespace-delimited token of a line: `-`, `#`, `MAX_PER_DAY=24`,
+# `await`, `data`.
+_FIRST_TOKEN = re.compile(r"^\s*(\S+)")
+_NO_SPACE = re.compile(r"\s+")
 
 # Prose detection for files the gate cannot parse-check (mod-overseer PR
 # 1083). The sign-off closes every review message, so it never belongs in
@@ -91,6 +113,7 @@ _BARE_WORD = re.compile(r"(?<![\w.])([A-Za-z]+)(?![\w(])")
 
 def checked_suggestion(
     finding: Finding, anchored_line: int, file_text: str,
+    *, expected_line: str | None = None, hunks: tuple[HunkView, ...] | None = None,
 ) -> str | None:
     """The exact replacement for `anchored_line` (1-based) in `file_text`,
     or None when no fix survives the checks. See the module docstring."""
@@ -98,6 +121,12 @@ def checked_suggestion(
     if not 1 <= anchored_line <= len(lines):
         return None
     original = lines[anchored_line - 1]
+    if expected_line is not None and original != expected_line:
+        return None
+    if hunks is not None and not any(
+        view.matches(anchored_line, [original]) for view in hunks
+    ):
+        return None
     # A filled field, even blank or fenced, is the model's own answer; the
     # prose span is read only when the field is None. A span that merely
     # quotes the anchored line is dropped by the unchanged-line check below.
@@ -110,12 +139,82 @@ def checked_suggestion(
     candidate = _with_indent_of(candidate, original)
     if candidate.rstrip() == original.rstrip():
         return None
-    if finding.file.endswith(_PYTHON_SUFFIXES):
-        if not _still_parses(lines, anchored_line, candidate):
+    if _reads_as_prose(candidate, finding.file):
+        # The sign-off and English sentences belong in the prose Fix, never in
+        # a block, in any file: a shebang file is Python for the parse check
+        # and still has prose in its comments.
+        return None
+    if _is_python(finding.file, lines[0]):
+        if not (
+            _same_python_anchor(original, candidate)
+            and _still_parses(lines, anchored_line, candidate)
+        ):
             return None
-    elif _reads_as_prose(candidate, finding.file):
+    elif (
+        _not_a_rewrite_of(original, candidate, finding.file)
+        or not _replaces_the_line(original, candidate)
+    ):
         return None
     return candidate
+
+
+def _is_python(path: str, first_line: str) -> bool:
+    """Python by suffix, else by the shebang the file itself carries."""
+    return path.endswith(_PYTHON_SUFFIXES) or bool(_SHEBANG_PYTHON.match(first_line))
+
+
+def _replaces_the_line(original: str, candidate: str) -> bool:
+    """True when the block starts where the line it replaces starts: the same
+    first whitespace-delimited token, or the line's own call wrapped in a new
+    statement (`GearReadOneEquipSpell(...)` -> `if (!GearRead...) return;`).
+
+    Every other file the gate cannot parse-check relies on this and on the
+    prose and identifier tests. Live 2026-12-06 (#709), after #1971: of the
+    44 blocks on files with no Python suffix, 34 did not rewrite their line
+    at all - `MAX_PER_DAY=24` became a comment about itself, a `#` comment
+    became the instruction to verify instead, and a mapping key became a list
+    entry. What survives this test is the residual the gate cannot see: a
+    block that keeps the first token and changes its meaning."""
+    before, after = original.strip(), candidate.strip()
+    if not before or not after:
+        return False
+    left, right = _FIRST_TOKEN.match(before), _FIRST_TOKEN.match(after)
+    if left is not None and right is not None and left.group(1) == right.group(1):
+        return True
+    # The wrap case: the line's own call, called whole, inside a new
+    # statement. A substring test would let `log(msg)` be replaced by
+    # `catalog(msg)`, a different call that one click would commit.
+    call = _CALL_HEAD.match(_NO_SPACE.sub("", before))
+    if call is None:
+        return False
+    return re.search(
+        rf"(?<![\w.]){re.escape(call[1])}\(", _NO_SPACE.sub("", after)
+    ) is not None
+
+
+# Live 2026-11-28 to 12-03 (#709), after #1880: on non-Python files 55 of
+# 116 posted blocks replaced a line with something that was not a rewrite of
+# it. A blank line became a statement, `#!/bin/bash` became
+# `curl --max-time 600 ...`, a YAML mount became `t=`, and a namespace label
+# became "remove the comment lines entirely". One click commits any of them.
+_PLACEHOLDER = re.compile(r"\.\.\.|\u2026")
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+
+
+def _not_a_rewrite_of(original: str, candidate: str, path: str) -> bool:
+    """True when a candidate for a file the gate cannot parse cannot be a
+    one-line rewrite of `original`: the anchored line is blank (the block
+    would insert, not replace), the candidate elides code with `...` outside
+    a string (code files only; an ellipsis is prose in a document), or the
+    line has identifiers and the candidate shares none of them."""
+    if not original.strip():
+        return True
+    if not path.lower().endswith(_DOC_SUFFIXES) and _PLACEHOLDER.search(
+        _STRING_LITERAL.sub('""', candidate)
+    ):
+        return True
+    before = set(_IDENTIFIER.findall(original))
+    return bool(before) and not before & set(_IDENTIFIER.findall(candidate))
 
 
 def _reads_as_prose(candidate: str, path: str) -> bool:
@@ -221,6 +320,27 @@ def _line_anchor(stripped_line: str) -> str | None:
     return None
 
 
+def _same_python_anchor(original: str, candidate: str) -> bool:
+    """Keep a recognizable statement or call anchor, and keep code as code.
+
+    Fragments such as dictionary entries still rely on source evidence and
+    parsing. The gate does not guess a statement anchor for those fragments.
+    """
+    original, candidate = original.strip(), candidate.strip()
+    return (
+        bool(original) and original.startswith("#") == candidate.startswith("#")
+        and _python_anchor(original) == _python_anchor(candidate)
+    )
+
+
+def _python_anchor(line: str) -> tuple[str, str] | None:
+    if anchor := _line_anchor(line):
+        return "statement", anchor
+    if call := _CALL_HEAD.match(line):
+        return "call", "".join(call[1].split())
+    return None
+
+
 def _with_indent_of(candidate: str, original: str) -> str:
     """Give an unindented candidate the anchored line's indentation. Models
     and prose drop it; GitHub commits the block verbatim as the whole line."""
@@ -280,18 +400,20 @@ _HUNK_START = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)")
 class HunkView:
     """The right (new) side of one hunk, as GitHub lets a comment anchor to it.
 
-    `visible` is every new-side line the hunk shows, added or context.
+    `right_lines` holds the text of the visible added and context lines.
     `cuts` holds each visible line that a deleted line follows, so a span that
     would run from that line to the next crosses the deletion."""
 
-    visible: frozenset[int]
+    right_lines: dict[int, str]
     cuts: frozenset[int]
 
-    def holds(self, start: int, end: int) -> bool:
-        """True when start..end are all visible with no deletion between."""
-        if not all(n in self.visible for n in range(start, end + 1)):
+    def matches(self, start: int, lines: Sequence[str]) -> bool:
+        """Check the exact new-side text with no deletion within the span."""
+        if not all(
+            self.right_lines.get(number) == text for number, text in enumerate(lines, start)
+        ):
             return False
-        return not any(n in self.cuts for n in range(start, end))
+        return not any(n in self.cuts for n in range(start, start + len(lines) - 1))
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,19 +447,19 @@ def _hunk_view(body: str) -> HunkView | None:
     if header is None:
         return None
     cursor = int(header.group(1))
-    visible: set[int] = set()
+    right_lines: dict[int, str] = {}
     cuts: set[int] = set()
     for raw in rows[1:]:
         if raw.startswith("\\"):
             continue
         if raw.startswith("-"):
-            if cursor - 1 in visible:
+            if cursor - 1 in right_lines:
                 cuts.add(cursor - 1)
             continue
         # Added, context, or an empty context line some tools trim.
-        visible.add(cursor)
+        right_lines[cursor] = raw[1:]
         cursor += 1
-    return HunkView(frozenset(visible), frozenset(cuts))
+    return HunkView(right_lines, frozenset(cuts))
 
 
 def checked_span_suggestion(
@@ -365,9 +487,9 @@ def checked_span_suggestion(
     start, end = span
     if end - start + 1 > MAX_SPAN_LINES:
         return None
-    if not any(view.holds(start, end) for view in hunks):
-        return None
     original = lines[start - 1:end]
+    if not any(view.matches(start, original) for view in hunks):
+        return None
     replacement = _indented_like(replacement, original[0])
     if [r.rstrip() for r in replacement] == [o.rstrip() for o in original]:
         return None

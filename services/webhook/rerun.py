@@ -1003,14 +1003,18 @@ def _run_one(
                 repo_name=repo_name, done=True,
             )
             return replayed
-        _record_command_run(
-            job, install_id=install_id, repo_full=repo_full,
-            pr_number=pr_number, head_sha=head_sha, started_at=_now(),
-        )
+        started_at = _now()
         # Elder re-run: the `grug:reviewing` label rides it (grug#1270).
         result = _dispatch_elder_rerun(
             payload, install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, pr=pr, cfg=cfg,
+        )
+        # Recorded only once the run returned: a record written at the start
+        # let a run killed by a restart coalesce its own redelivery, dropping
+        # the command with a +1 (grug#1983).
+        _record_command_run(
+            job, install_id=install_id, repo_full=repo_full,
+            pr_number=pr_number, head_sha=head_sha, started_at=started_at,
         )
         _settle_command_reaction(
             job, install_id=install_id, owner=owner, repo_name=repo_name,
@@ -1424,9 +1428,9 @@ def _record_command_run(
     job: dict[str, Any], *, install_id: int, repo_full: str, pr_number: int,
     head_sha: str, started_at: float,
 ) -> None:
-    """Record a command-triggered Elder run's start, so commands queued
-    before it coalesce into it (grug#1430). Best-effort: a missing row only
-    costs a repeat review."""
+    """Record the start time of a command-triggered Elder run that returned,
+    so commands queued before it coalesce into it (grug#1430). Best-effort: a
+    missing row only costs a repeat review."""
     if not job.get("comment_id") or not head_sha:
         return
     from adapters.install_store import record_elder_command_run  # type: ignore

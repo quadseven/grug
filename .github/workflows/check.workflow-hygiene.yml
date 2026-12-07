@@ -40,15 +40,37 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: quadseven/infra-public
-          ref: a7003146e7894370b9cd1720fe424277a2a46fe8
+          # The fleet pins one linter SHA (infra-public#204): every repo that
+          # runs this gate uses this rule set. Bump them together.
+          ref: c66ee2836be7ac51ae8dbdc420a317a4d0a3f79e
           path: .hygiene/infra-public
           persist-credentials: false
+
+      # Names the rule set behind the verdict below (infra-public#204): a pin
+      # that predates a rule cannot read as clean on it when the log says which
+      # linter SHA ran and which rules and trees that SHA scans or skips.
+      - name: 03. Print the linter SHA and its rule-scope ledger
+        run: |
+          set -euo pipefail
+          echo "workflow_hygiene linter: quadseven/infra-public@$(git -C .hygiene/infra-public rev-parse HEAD)"
+          python3 -B - .hygiene/infra-public/.github/scripts <<'PY'
+          import sys
+          sys.path.insert(0, sys.argv[1])
+          import workflow_hygiene as w
+          absent = "not ledgered at this pin"
+          print("implemented rules:", list(getattr(w, "IMPLEMENTED_RULES", [])) or absent)
+          for name in ("SKIPPED_RULES", "SCANNED_TREES", "UNSCANNED_TREES"):
+              ledger = getattr(w, name, None)
+              print(f"{name.lower().replace('_', ' ')}:", "" if ledger else absent)
+              for key, why in (ledger or {}).items():
+                  print(f"  {key}: {why}")
+          PY
 
       # The scanned-file count is asserted, not just the exit status: a glob
       # that silently matched nothing would also print "clean". 21 is what the
       # pinned linter counts at this pin (18 workflows + 3 composite
       # action.yml, no .sh). Lower it only when workflows are actually removed.
-      - name: 03. Lint workflows
+      - name: 04. Lint workflows
         run: |
           set -euo pipefail
           out=$(python3 .hygiene/infra-public/.github/scripts/workflow_hygiene.py) || { echo "$out"; exit 1; }

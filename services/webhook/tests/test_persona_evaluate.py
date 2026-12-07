@@ -254,7 +254,7 @@ def test_evaluate_pull_request_passes_on_good_body():
 
     assert evaluation.passed is True
     assert evaluation.conclusion == "success"
-    assert len(evaluation.results) == 9  # 9 dor checks
+    assert len(evaluation.results) == 11  # 11 dor checks (plus the optional plan check)
     assert all(r.passed for r in evaluation.results)
 
 
@@ -283,7 +283,7 @@ def test_evaluate_pull_request_without_fetcher_marks_linked_issue_skipped():
     assert "all 9 checks" not in title
     # All three IO checks name the ticket and have no fetcher here (grug#1034,
     # plus the new in-scope check).
-    assert "6/9 checks (ticket done, which epic, in scope skipped)" in title
+    assert "7/11 checks (plan first, ticket done, which epic, in scope skipped)" in title
 
 
 def test_evaluate_pull_request_fails_on_empty_body():
@@ -328,7 +328,7 @@ def test_evaluate_mixed_advisory_and_blocking_failure():
     assert scope.passed is False
     assert link.passed is False
     title, summary = persona._summary(list(evaluation.results))
-    assert title == "Hunt Plan hold - 1/9 plan checks fail (where stop; see Details)"
+    assert title == "Hunt Plan hold - 1/11 plan checks fail (where stop; see Details) (plan first skipped)"
 
 
 def test_evaluate_in_scope_fail_is_advisory_by_default():
@@ -723,6 +723,7 @@ def test_check_display_names_are_caveman_but_keys_are_not():
     """
     assert persona.check_display_name("scope-fence") == "where stop"
     assert persona.check_display_name("issue-link") == "which ticket"
+    assert persona.check_display_name("plan") == "plan first"
     # The advisory split still keys off the real name, not the label.
     assert "issue-link" in persona._ADVISORY_CHECKS
     assert persona._blocking_failures(
@@ -981,6 +982,26 @@ def test_agent_footer_from_an_untrusted_author_still_skips():
     evaluation = persona.evaluate_pull_request(_AGENT_BODY_NO_PLAN)
     assert evaluation.conclusion == "neutral"
     assert evaluation.rule == persona.RULE_SKIP_NOT_OPERATOR
+
+
+@pytest.mark.parametrize(("body", "trusted"), [
+    (_AGENT_BODY_NO_PLAN + _LOOM_FOOTER, True),
+    ("No plan here.\n\n<!-- grug:agent-authored -->\n", True),
+    (_AGENT_BODY_NO_PLAN, False),
+])
+@pytest.mark.parametrize("hold", [
+    "## Operator steps before merge\n- [ ] Confirm the maintenance window\n",
+    "## Checklist\n- [ ] Do not merge until the maintenance window\n",
+])
+def test_operator_hold_blocks_prs_that_skip_the_hunt_plan(body, trusted, hold):
+    evaluation = persona.evaluate_pull_request(body + "\n" + hold, author_trusted=trusted)
+    assert evaluation.conclusion == "failure"
+    assert [r.name for r in evaluation.results if not r.passed] == ["operator-hold"]
+    assert "maintenance window" in evaluation.results[0].detail
+
+    ticked = hold.replace("- [ ]", "- [x]")
+    assert persona.evaluate_pull_request(body + "\n" + ticked, author_trusted=trusted).conclusion == "neutral"
+    assert persona.evaluate_pull_request(body, author_trusted=trusted).conclusion == "neutral"
 
 
 def test_loom_footer_without_agent_marker_is_still_checked():

@@ -31,6 +31,34 @@ log = logging.getLogger("grug.webhook")
 # Roles Anywhere boot proof (#389) - rationale in aws_identity's docstring.
 prove_roles_anywhere_identity()
 
+# GitHub caps webhook payloads at 25 MB and sends no delivery for a larger
+# event, so a bigger body on the public route is never a GitHub delivery. The
+# receiver refuses it before it loads the secret or computes the HMAC, and
+# stops reading at the cap, so an unsigned caller cannot make the pod buffer
+# an unbounded body in memory.
+MAX_WEBHOOK_BODY_BYTES = 25 * 1024 * 1024
+
+
+async def _read_capped_body(request: Request, *, cap: int) -> bytes | None:
+    """Return the request body, or None once it is larger than `cap` bytes.
+
+    A declared Content-Length over the cap is refused without reading any of
+    the body. A chunked body, or one whose declared length understates it, is
+    read chunk by chunk and abandoned at the first chunk past the cap.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None and declared.isdigit() and int(declared) > cap:
+        return None
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > cap:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 app = FastAPI(
     title="grug-webhook",
     version="0.1.0",
@@ -109,7 +137,21 @@ async def receive_github_webhook(
     # same offload cf_auth.py's middleware uses for its sync ssm.get_parameter.
     # See docs/RUNBOOK.md#sync-vs-async-route-handlers. Closes #371 + #68
     # (spirit) + the pre-Slice-11 422 regression.
-    body = await request.body()
+    body = await _read_capped_body(request, cap=MAX_WEBHOOK_BODY_BYTES)
+    if body is None:
+        log.warning(
+            "webhook_body_too_large",
+            extra={
+                "delivery_id": x_github_delivery,
+                "event": x_github_event,
+                "declared_len": request.headers.get("content-length", ""),
+                "cap": MAX_WEBHOOK_BODY_BYTES,
+            },
+        )
+        raise HTTPException(
+            status_code=413,
+            detail="body_too_large",
+        )
 
     secret = await asyncio.to_thread(get_webhook_secret)
     if not verify_signature(secret, body, x_hub_signature_256):

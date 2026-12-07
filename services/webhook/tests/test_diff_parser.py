@@ -409,6 +409,23 @@ class TestReviewExclusionSplit:
         assert [h.file_path for h in kept] == ["src/a.py", "src/b.py"]
         assert excluded == ("logs/corpus.jsonl",)
 
+    def test_small_tsv_is_reviewed(self):
+        # A deploy target table changed one row; the model never saw it, then
+        # reported the row as missing and could not approve the head.
+        hunks = (self._hunk("deploy/targets.tsv"), self._hunk("data/x.csv"))
+        kept, excluded = split_reviewable_hunks(hunks)
+        assert [h.file_path for h in kept] == ["deploy/targets.tsv"]
+        assert excluded == ("data/x.csv",)
+
+    def test_large_tsv_stays_excluded_across_hunks(self):
+        hunk = DiffHunk(
+            file_path="data/rows.tsv", new_start=1, new_lines=frozenset({1}),
+            body="@@ -1 +1 @@\n+" + ("x" * 3000),
+        )
+        kept, excluded = split_reviewable_hunks((hunk, hunk))
+        assert kept == ()
+        assert excluded == ("data/rows.tsv",)
+
     def test_all_excluded_yields_empty_kept(self):
         kept, excluded = split_reviewable_hunks((self._hunk("x.lock"),))
         assert kept == ()

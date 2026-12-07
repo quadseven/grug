@@ -32,9 +32,10 @@ PERSONA_PATHS: tuple[Path, ...] = (
 # Adding a new entry is a deliberate spec change — it must be defensible
 # as pure (or as pure-modulo-the-allowlist) when reviewing.
 ALLOWED_CALL_NAMES: frozenset[str] = frozenset({
-    # The 5 DoR rules + the rollup helper (all defined in dor_checks.py)
+    # Pure DoR rules and their runner (all defined in dor_checks.py)
     "run_all",
     "check_why", "check_acceptance", "check_estimate", "check_scope_fence", "check_issue_link",
+    "check_operator_hold",
     # Pure dataclass constructor
     "TpmEvaluation",
     # Pure list-comprehension predicate over CheckResults — no IO,

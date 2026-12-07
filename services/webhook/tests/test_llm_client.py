@@ -1221,7 +1221,30 @@ def test_both_backends_fail_returns_all_failed_kind() -> None:
     assert out.error  # non-empty
 
 
-def test_timeout_treated_as_failure(monkeypatch) -> None:
+@pytest.fixture
+def review_attempt_pr(monkeypatch) -> lc.PrContext:
+    from adapters import pg_install_store
+
+    monkeypatch.setattr(pg_install_store, "get_repo_practices", lambda _repo: [])
+    monkeypatch.setattr(pg_install_store, "get_repo_exemplars", lambda _repo: [])
+    monkeypatch.setattr(pg_install_store, "list_learnings", lambda _repo: [])
+    return {
+        "repo": "example/project", "pr_number": 12, "head_sha": "abcdef0123456789",
+        "review_phase": "tier1", "cohort_index": 2, "cohort_count": 3,
+        "installation_id": 42, "title": "example title", "body": "example body",
+    }
+
+
+def _assert_review_attempt_log_context(event: logging.LogRecord) -> None:
+    expected = {
+        "repo": "example/project", "pr_number": "12", "head_sha": "abcdef01",
+        "review_phase": "tier1", "cohort_index": "2", "cohort_count": "3",
+    }
+    assert {key: vars(event).get(key) for key in expected} == expected
+    assert not {"installation_id", "title", "body"} & vars(event).keys()
+
+
+def test_timeout_treated_as_failure(monkeypatch, caplog, review_attempt_pr) -> None:
     """A timeout (httpx.ReadTimeout) on the coder arm should fall back to the
     reasoner arm, not crash the webhook. Both arms share the gateway URL, so the
     mock dispatches on the model in the outgoing body."""
@@ -1235,14 +1258,20 @@ def test_timeout_treated_as_failure(monkeypatch) -> None:
         # Coder arm times out; the reasoner arm answers.
         if "qwen3.5" in model:
             return success
-        raise httpx.ReadTimeout("timeout")
+        raise httpx.ReadTimeout("transport detail should stay out of logs")
 
     with patch.object(httpx, "post", side_effect=staged):
-        out = review_diff(assemble_evidence([_hunk()]), installation_id=2)
+        evidence = assemble_evidence([_hunk()], pr_context=review_attempt_pr)
+        out = review_diff(evidence, installation_id=42)
 
     assert out.kind == "reviewed"
     assert out.backend_used == Backend.CAVE_REASONER
     assert any("qwen3.5" in m for m in call_log)
+    [warning] = [r for r in caplog.records if r.message == "llm_backend_transport_failed"]
+    _assert_review_attempt_log_context(warning)
+    assert (warning.backend, warning.kind) == (Backend.CAVE.value, "ReadTimeout")
+    assert warning.requested_model == call_log[0]
+    assert "transport detail should stay out of logs" not in repr(vars(warning))
 
 
 def test_request_uses_openai_chat_completions_shape() -> None:
@@ -3099,6 +3128,145 @@ def test_build_judge_messages_includes_full_file_when_provided():
     )
     assert "FULL FILE" in msgs[1]["content"]
     assert "2: rm -f /tmp/x" in msgs[1]["content"]
+
+
+def test_oracle_judge_distinguishes_fixture_input_from_production_output():
+    path = "tests/test_lookup.py"
+    fixture = "cursor.fetchall.return_value = [{'id': 12345}]"
+    fixture_assertion = "assert lookup('example') == 12345"
+    circular_assertion = "assert lookup('example') == lookup('example')"
+    computed_fixture = "cursor.fetchall.return_value = lookup('example')"
+    computed_assertion = "assert lookup('example') == cursor.fetchall()"
+    evidence = assemble_evidence([Hunk(path=path, body=(
+        "@@ -0,0 +1,9 @@\n"
+        "+def test_fallback_lookup(cursor):\n"
+        "+    cursor.execute.side_effect = (SchemaError('old schema'), None)\n"
+        f"+    {fixture}\n"
+        f"+    {fixture_assertion}\n"
+        "+def test_circular_lookup():\n"
+        f"+    {circular_assertion}\n"
+        "+def test_production_derived_fixture(cursor):\n"
+        f"+    {computed_fixture}\n"
+        f"+    {computed_assertion}"
+    ))])
+    findings = [
+        {"rule_name": "unsourced-test-oracle", "file": path, "line": 4,
+         "severity": "medium", "message": f"Expected `12345` comes from `{fixture}`."},
+        {"rule_name": "unsourced-test-oracle", "file": path, "line": 6,
+         "severity": "medium", "message": f"`{circular_assertion}` uses one producer."},
+        {"rule_name": "unsourced-test-oracle", "file": path, "line": 9,
+         "severity": "medium", "message": f"`{computed_fixture}` gets the value from production."},
+        {"rule_name": "missing-test-coverage", "file": path, "line": 4,
+         "severity": "low", "message": "The test does not assert bound query arguments."},
+    ]
+
+    system, user = lc._build_judge_messages(findings, evidence)
+
+    assert system["content"].count("For an unsourced-test-oracle finding") == 1
+    assert "identify how the test obtains the expected value from production behavior" in system["content"]
+    assert "the same production helper to compute both sides is circular" in system["content"]
+    assert "inputs are the same and the assertion checks nothing else" in system["content"]
+    assert "return_value or side_effect is independently arranged input" in system["content"]
+    assert "trace what feeds the fixture" in system["content"].lower()
+    assert "if its only cited source is an independently arranged literal" in system["content"].lower()
+    assert "bound query arguments is a separate coverage claim" in system["content"]
+    assert fixture in user["content"]
+    assert fixture_assertion in user["content"]
+    assert circular_assertion in user["content"]
+    assert computed_fixture in user["content"]
+    assert computed_assertion in user["content"]
+    assert "The test does not assert bound query arguments." in user["content"]
+
+
+@pytest.mark.parametrize(("rule", "refute"), [
+    ("missing-test-coverage", False),
+    ("unsourced-test-oracle", True),
+])
+def test_oracle_guidance_is_scoped_to_the_ordinary_oracle_judge(rule, refute):
+    hunk = _hunk(path="tests/test_lookup.py")
+    findings = [{"rule_name": rule, "file": hunk.path, "line": 1,
+                 "severity": "medium", "message": "check the assertion"}]
+
+    system, _ = lc._build_judge_messages(findings, assemble_evidence([hunk]), refute=refute)
+
+    assert "For an unsourced-test-oracle finding" not in system["content"]
+
+
+def _capture_intent_judge_request(monkeypatch, rule, evidence, *, refute=False):
+    _capture_llmobs(monkeypatch)
+    finding = {"rule_name": rule, "file": "scheduler.py", "line": 3,
+               "severity": "medium", "message": "An ordinary retry repeatedly requeues the job."}
+    response = httpx.Response(200, json=_openai_json_response('{"verdicts": []}'))
+    with patch.object(httpx, "post", return_value=response) as post:
+        lc.judge_findings([finding], evidence, installation_id=1, refute=refute)
+    post.assert_called_once()
+    system, user = post.call_args.kwargs["json"]["messages"]
+    return system["content"], user["content"]
+
+
+def test_intent_judge_checks_the_reachable_path_before_confirming_a_repeat(monkeypatch):
+    from personas.code_reviewer.linked_issue import render_linked_issue_block
+
+    criterion = (
+        "Normal retries leave active jobs unchanged. Requeue only after inserting a distinct job. "
+        "Resume the earlier job after the distinct job finishes."
+    )
+    guarded = "store.record_retry(job)"
+    unguarded = "queue_restart(store, job)"
+    unchanged = (
+        '4: def queue_restart(store, job):\n'
+        '5:     store.set_status(job, "queued")\n'
+        '6: def interrupt(store, job, other):\n'
+        '7:     with store.transaction():\n'
+        '8:         store.insert_job(other, before=job)\n'
+        '9:         queue_restart(store, job)\n'
+        '10: def start_queued(store, job):\n'
+        '11:     if store.status(job) == "queued" and not store.has_active_intervening_job(job):\n'
+        '12:         store.set_status(job, "active")\n'
+        '13: class Store:\n'
+        '14:     def record_retry(self, job):\n'
+        '15:         self.events.append(("retry", job))'
+    )
+    context = {"linked_issue_context": render_linked_issue_block({1: [("open", criterion)]})}
+
+    def request(retry):
+        hunk = Hunk(path="scheduler.py", body=(
+            '@@ -1,3 +1,3 @@\n def normal_retry(store, job):\n'
+            '     if store.status(job) == "active":\n'
+            '-        store.record_attempt(job)\n'
+            f'+        {retry}'
+        ))
+        return _capture_intent_judge_request(monkeypatch, "intent-mismatch", assemble_evidence(
+            [hunk], pr_context=context, cross_file_contents={"store_ops.py": unchanged},
+        ))
+
+    system, guarded_user = request(guarded)
+    unguarded_system, unguarded_user = request(unguarded)
+
+    assert system == unguarded_system
+    assert "For an intent-mismatch finding" in system
+    assert "For a state-transition claim" in system
+    assert "concrete input and starting state" in system
+    assert "changed caller or guard to the writer" in system
+    assert "Only when the finding alleges repetition" in system
+    assert "second premature transition" in system
+    assert "missing context is inconclusive" in system
+    assert criterion in guarded_user and unchanged in guarded_user
+    assert f"+        {guarded}" in guarded_user
+    assert guarded_user.replace(f"+        {guarded}", f"+        {unguarded}") == unguarded_user
+
+
+@pytest.mark.parametrize(("rule", "refute", "fresh"), [
+    ("missing-test-coverage", False, False),
+    ("intent-mismatch", True, False),
+    ("intent-mismatch", True, True),
+])
+def test_intent_reachability_guidance_stays_out_of_other_judge_requests(monkeypatch, rule, refute, fresh):
+    evidence = assemble_evidence([_hunk()], pr_context={"fresh_verifier": fresh})
+
+    system, _ = _capture_intent_judge_request(monkeypatch, rule, evidence, refute=refute)
+
+    assert "For an intent-mismatch finding" not in system
 
 
 def test_build_judge_messages_receives_same_context_as_reviewer():
@@ -5266,6 +5434,16 @@ def test_breaker_caps_an_absurd_retry_after() -> None:
     )
 
 
+def test_breaker_honours_an_http_date_retry_after() -> None:
+    from email.utils import formatdate
+
+    availability._note_opencode_go_response(
+        _go_limit_429(formatdate(lc.time.time() + 1800, usegmt=True)),
+    )
+    assert not availability._opencode_go_available(now=lc.time.time() + 1700)
+    assert availability._opencode_go_available(now=lc.time.time() + 1900)
+
+
 def test_open_breaker_drops_go_from_interactive_order(monkeypatch) -> None:
     monkeypatch.setenv("GRUG_OPENCODE_GO_API_KEY_SSM", "/x")
     assert Backend.OPENCODE_GO in lc._interactive_backend_order(1)
@@ -5279,7 +5457,9 @@ def _usage_response(content: str, prompt_tokens: int, completion_tokens: int) ->
     return httpx.Response(200, json=body)
 
 
-def test_degenerate_empty_review_falls_through_to_the_next_tier(monkeypatch) -> None:
+def test_degenerate_empty_review_falls_through_to_the_next_tier(
+    monkeypatch, caplog, review_attempt_pr,
+) -> None:
     """Seen live: `{"findings": []}` in 7 output tokens for a 10-20k-token
     diff, published as a clean pass. It is a miss; Poolside answers."""
     monkeypatch.setenv("GRUG_REVIEW_BACKEND_PRIORITY", "cloud")
@@ -5297,13 +5477,21 @@ def test_degenerate_empty_review_falls_through_to_the_next_tier(monkeypatch) -> 
     with patch.object(
         httpx, "post", side_effect=[_go_limit_429(), degenerate, real],
     ) as post:
-        out = review_diff(assemble_evidence([_large_hunk()]), installation_id=1)
+        evidence = assemble_evidence([_large_hunk()], pr_context=review_attempt_pr)
+        out = review_diff(evidence, installation_id=42)
 
     assert out.kind == "reviewed"
     assert out.backend_used == Backend.POOLSIDE
     assert len(out.findings) == 1
     assert post.call_count == 3
     assert counted and counted[0][0][0] == "grug.elder.degenerate_empty_review"
+    assert counted[0][1]["tags"] == {
+        "backend": Backend.OPENROUTER.value, "model": "test-model-id",
+    }
+    [warning] = [r for r in caplog.records if r.message == "llm_review_degenerate_empty"]
+    _assert_review_attempt_log_context(warning)
+    assert (warning.backend, warning.model) == (Backend.OPENROUTER.value, "test-model-id")
+    assert (warning.input_tokens, warning.output_tokens) == (15_000, 7)
 
 
 def test_small_empty_review_is_not_degenerate() -> None:

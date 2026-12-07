@@ -17,7 +17,11 @@ from personas.code_reviewer import dispatch as cr_dispatch
 from personas.code_reviewer.diff_parser import DiffHunk
 from personas.code_reviewer.lint import _map_results
 from personas.code_reviewer.persona import CodeReviewEvaluation, Finding
-from personas.code_reviewer.suggestion import checked_suggestion, ruff_fix_line
+from personas.code_reviewer.suggestion import (
+    _replaces_the_line,
+    checked_suggestion,
+    ruff_fix_line,
+)
 
 _NULL_DEREF_FILE = (
     "def pick(options, wanted):\n"
@@ -40,6 +44,14 @@ def _finding(
     )
 
 
+def _added_diff(path, text):
+    lines = text.splitlines()
+    return (
+        f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+        f"@@ -0,0 +1,{len(lines)} @@\n" + "\n".join("+" + line for line in lines)
+    )
+
+
 def test_prose_replacement_is_promoted_to_suggestion():
     """The live miss: the exact one-line fix sat in the message as a code
     span, the suggestion field was empty, and no block was offered."""
@@ -58,11 +70,60 @@ def test_suggestion_that_breaks_parse_renders_as_prose():
     result, _ = cr_dispatch.build_review_result(
         evaluation, head_sha="a" * 40, event="COMMENT",
         file_contents={"app/pick.py": _NULL_DEREF_FILE},
+        diff_text=_added_diff("app/pick.py", _NULL_DEREF_FILE),
     )
     assert result is not None
     body = result.comments[0].body
     assert "```suggestion" not in body
     assert "next((o for o in options, None)" in body
+
+
+@pytest.mark.parametrize(("text", "line", "candidate"), [
+    ('spec = {\n    "query": "count(results)",\n    "window": 5,\n}\n', 2,
+     "    # pages = load_pages()"),
+    ("ending = '\\n'\nlines.append(value + ending)\n", 1,
+     "lines.append(value + ending)"),
+    ("count = load_count()\n", 1, "total = load_count()"),
+    ("pending.append(value)\nunrelated.clear()\n", 1, "unrelated.clear()"),
+    ("pending.append(value)\n", 1, "pending.clear()"),
+])
+def test_parseable_replacement_for_a_different_python_line_stays_as_prose(
+    text, line, candidate,
+):
+    path = "app/t.py"
+    finding = _finding(suggestion=candidate, file=path, line=line)
+    lines = text.splitlines()
+    ast.parse("\n".join(lines[:line - 1] + [candidate] + lines[line:]))
+    assert checked_suggestion(finding, line, text) is None
+    result, _ = cr_dispatch.build_review_result(
+        CodeReviewEvaluation(findings=(finding,), conclusion="failure"),
+        head_sha="a" * 40, event="COMMENT", file_contents={path: text},
+        diff_text=_added_diff(path, text),
+    )
+    body = result.comments[0].body
+    assert "```suggestion" not in body
+    assert candidate.strip() in body
+
+
+def test_same_call_can_change_arguments():
+    text = "pending . append(value)\n"
+    finding = _finding(suggestion="pending.append(normalize(value))", line=1)
+    assert checked_suggestion(finding, 1, text) == "pending.append(normalize(value))"
+
+
+def test_inline_suggestion_requires_the_hunk_line_to_match_head_text():
+    path = "app/t.py"
+    finding = _finding(suggestion="count = 3", file=path, line=1)
+    diff = f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+    diff += "@@ -1 +1 @@\n-count = 0\n+count = 1\n"
+    result, _ = cr_dispatch.build_review_result(
+        CodeReviewEvaluation(findings=(finding,), conclusion="failure"),
+        head_sha="a" * 40, event="COMMENT", file_contents={path: "count = 2\n"},
+        diff_text=diff,
+    )
+    body = result.comments[0].body
+    assert "```suggestion" not in body
+    assert "count = 3" in body
 
 
 def test_ruff_safe_fix_becomes_suggestion():
@@ -159,7 +220,8 @@ def test_dispatch_inline_body_carries_checked_suggestion_block():
     )
     result, posted = cr_dispatch.build_review_result(
         evaluation, head_sha="a" * 40, event="COMMENT",
-        file_contents={"app/pick.py": _NULL_DEREF_FILE},
+        file_contents={"app/pick.py": _NULL_DEREF_FILE.replace("\n", "\r\n")},
+        diff_text=_added_diff("app/pick.py", _NULL_DEREF_FILE),
     )
     assert result is not None
     assert posted == (finding,)
@@ -285,13 +347,31 @@ def test_prose_shapes_on_a_non_python_file_offer_no_block(prose):
 
 
 @pytest.mark.parametrize("code", [
-    "if (!ok) resolved.unresolved = true;",
     # Stopwords inside a string literal or a trailing comment are not prose.
-    'Log("set the flag when it fails and then call it");',
+    'GearReadOneEquipSpell(spell.effects, resolved); Log("set the flag when it fails and then call it");',
+    # Wrapping the line's own call in a new statement is a rewrite of it.
     "if (!GearReadOneEquipSpell(spell.effects, resolved)) return; // the and when",
 ])
 def test_real_code_line_on_a_non_python_file_is_still_offered(code):
     assert checked_suggestion(_cpp_finding(code), 3, _CPP_FILE) == "    " + code
+
+
+def test_a_block_that_starts_somewhere_the_line_does_not_is_refused():
+    """#709, live 2026-12-06: valid C++ that is not a rewrite of its line.
+    The call on line 3 disappears and an unrelated `ok` takes its place, so
+    one click would delete the call. The fix renders as prose instead."""
+    code = "if (!ok) resolved.unresolved = true;"
+    assert checked_suggestion(_cpp_finding(code), 3, _CPP_FILE) is None
+
+
+def test_the_wrap_check_matches_the_call_whole():
+    """The escape hatch for a wrapped call names that call: `log(msg);` read
+    as `catalog(msg)` is a different call that one click would commit."""
+    line = "    GearReadOneEquipSpell(spell.effects, resolved);"
+    wrap = "if (!GearReadOneEquipSpell(spell.effects, resolved)) return;"
+    assert _replaces_the_line(line, wrap)
+    assert not _replaces_the_line("    log(msg);", "if (!catalog(msg)) return;")
+    assert not _replaces_the_line("    log(msg);", "catalog(msg);")
 
 
 def test_prose_fix_on_a_markdown_file_is_still_offered():
@@ -304,3 +384,119 @@ def test_prose_fix_on_a_markdown_file_is_still_offered():
     signed = _finding(suggestion=fix + " So speaks Grug.", file="docs/SETUP.md",
                       line=3, rule="typo")
     assert checked_suggestion(signed, 3, text) is None
+
+
+# #709, live after #1880: blocks on non-Python lines that were not rewrites of
+# the anchored line. Each one would commit garbage in one click.
+_YAML_FILE = (
+    "volumeMounts:\n"
+    "  - {name: fleet-agents, mountPath: /opt/rex-fleet/agents, readOnly: true}\n"
+    "\n"
+    "  privileged: true\n"
+)
+
+
+def _yaml_finding(suggestion: str, line: int) -> Finding:
+    return _finding(suggestion=suggestion, file="deploy/deployments.yaml", line=line, rule="x")
+
+
+@pytest.mark.parametrize("candidate, line", [
+    ("t=", 2),                                   # infra#8320: a mount became t=
+    ("remove the comment lines entirely", 4),    # infra#8172: an instruction
+    ("path: /run", 4),                           # infra#7722: an unrelated key
+    ("if addr not in current: pending.pop(addr, None)", 3),  # blank line
+])
+def test_a_non_python_block_that_is_not_a_rewrite_of_its_line_is_refused(candidate, line):
+    assert checked_suggestion(_yaml_finding(candidate, line), line, _YAML_FILE) is None
+
+
+def test_a_placeholder_ellipsis_in_a_code_file_is_refused():
+    text = "#!/bin/bash\ncurl --max-time 60 https://example.test/x\n"
+    finding = _finding(suggestion="curl --max-time 600 ...", file="bin/fetch", line=2, rule="x")
+    assert checked_suggestion(finding, 2, text) is None
+    quoted = _finding(suggestion='curl --max-time 600 "https://example.test/..."', file="bin/fetch",
+                      line=2, rule="x")
+    assert checked_suggestion(quoted, 2, text) == 'curl --max-time 600 "https://example.test/..."'
+
+
+def test_a_real_rewrite_on_a_non_python_line_is_still_offered():
+    fixed = "  - {name: fleet-agents, mountPath: /opt/rex-fleet/agents, readOnly: false}"
+    assert checked_suggestion(_yaml_finding(fixed, 2), 2, _YAML_FILE) == fixed
+
+
+def test_an_ellipsis_in_a_document_is_not_a_placeholder():
+    text = "# Notes\n\nWait for the build to finish.\n"
+    fix = "Wait for the build to finish... then deploy."
+    finding = _finding(suggestion=fix, file="docs/NOTES.md", line=3, rule="typo")
+    assert checked_suggestion(finding, 3, text) == fix
+
+
+# #709, live 2026-12-06 after #1971: infra's fleet scripts are Python with no
+# .py suffix, so the anchor and parse checks never ran on them, and blocks on
+# files with no parser at all changed the line's first token.
+_SHEBANG_FILE = (
+    "#!/usr/bin/env python3\n"
+    "def scoreboard():\n"
+    "    try:\n"
+    "        data = json.loads(raw)\n"
+    "    except (OSError, ValueError):\n"
+    "        return None\n"
+    "    return data\n"
+)
+
+
+def _bin_finding(suggestion: str, line: int) -> Finding:
+    return _finding(suggestion=suggestion, file="bin/crush-health", line=line, rule="x")
+
+
+def test_a_statement_beside_the_line_is_refused_on_a_shebang_python_file():
+    """infra#8853: `data = json.loads(raw)` was replaced by the except clause
+    that belongs on the next line, and one click would commit it."""
+    clause = "    except (OSError, json.JSONDecodeError):"
+    assert checked_suggestion(_bin_finding(clause, 4), 4, _SHEBANG_FILE) is None
+
+
+def test_the_parse_check_runs_without_a_python_suffix():
+    """A file that only the shebang calls Python is still parse-checked."""
+    broken = "        data = json.loads(raw, cls="
+    assert checked_suggestion(_bin_finding(broken, 4), 4, _SHEBANG_FILE) is None
+
+
+def test_prose_on_a_shebang_python_file_is_refused():
+    prose = "use delete=True so the handle closes and removes the file, or unlink it in the except block too"
+    assert checked_suggestion(_bin_finding(prose, 4), 4, _SHEBANG_FILE) is None
+
+
+def test_the_sign_off_is_refused_on_a_shebang_python_file():
+    """A comment line parses in a Python file, so only the prose test keeps
+    the review's own sign-off out of a one-click commit there."""
+    text = "#!/usr/bin/env python3\n# note\ndef f():\n    return 1\n"
+    finding = _finding(suggestion="# So speaks Grug.", file="bin/fleet-tool", line=2, rule="x")
+    assert checked_suggestion(finding, 2, text) is None
+
+
+def test_a_real_rewrite_on_a_shebang_python_file_is_still_offered():
+    fix = "        data = json.loads(raw) if raw else {}"
+    assert checked_suggestion(_bin_finding(fix, 4), 4, _SHEBANG_FILE) == fix
+
+
+@pytest.mark.parametrize("text, line, candidate", [
+    # infra#8866: a setting became a comment about itself. The identifiers
+    # still overlap, so only the first-token test refuses it.
+    ('MAX_PER_DAY=24\n', 1, "# Escalation crusher: MAX_PER_DAY raised to 24 overnight"),
+    # infra#8835: a comment became prose that would commit in its place.
+    ("# The scan server takes 8080 from the Rex agent pods only\n", 1,
+     "verify the target pods carry the labels the NetworkPolicy selects on"),
+    # infra#8835: a mapping key became a list entry.
+    ("  path: /run/scanner\n", 1, "  - {name: scanner}"),
+])
+def test_a_block_that_does_not_start_the_line_does_not_replace_it(text, line, candidate):
+    finding = _finding(suggestion=candidate, file="deploy/fleet.yaml", line=line, rule="x")
+    assert checked_suggestion(finding, line, text) is None
+
+
+def test_a_comment_still_replaces_a_comment_on_a_file_with_no_parser():
+    text = "# 2026-12-04: six left queued escalations waiting overnight\n"
+    fix = "# six left queued escalations waiting overnight: raised 6 to 24 on 2026-12-04"
+    finding = _finding(suggestion=fix, file="conf/crushers/sol.conf", line=1, rule="x")
+    assert checked_suggestion(finding, 1, text) == fix

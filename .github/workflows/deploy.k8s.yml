@@ -10,7 +10,9 @@
 #   vars.DEPLOY_REGISTRY_HOST     - private registry hostname (since #498
 #                                   ALSO seeded at repo level for the PR
 #                                   gate's promotion push)
-#   secrets.TS_AUTHKEY            - tag-scoped ephemeral join key
+#   secrets.TS_AUTHKEY            - tag-scoped join key, the FALLBACK only:
+#                                   the join reads the key from the parameter
+#                                   store first (join-tailnet composite)
 #   secrets.REGISTRY_USERNAME     - registry push credential
 #   secrets.REGISTRY_PASSWORD
 #   secrets.KUBECONFIG_B64        - cluster credential (base64)
@@ -58,8 +60,11 @@ jobs:
       - name: Join tailnet (ephemeral)
         uses: ./.github/actions/join-tailnet
         with:
-          # Pre-minted tag:ci authkey (ephemeral+reusable, 90-day expiry
-          # tracked in the parameter store) - no OAuth client needed.
+          # tag:ci authkey read from the parameter store at run time (role
+          # grug-deploy-tailscale; renewed automatically). The environment
+          # secret is the fallback until deploys have run on that key.
+          aws-account-id: ${{ secrets.AWS_ACCOUNT_ID }}
+          aws-region: ${{ vars.GRUG_AWS_REGION }}
           authkey: ${{ secrets.TS_AUTHKEY }}
 
       - name: Resolve deployment config
@@ -263,6 +268,7 @@ jobs:
         uses: ./.github/actions/write-kubeconfig
         with:
           kubeconfig-b64: ${{ secrets.KUBECONFIG_B64 }}
+          api-proxy: ${{ vars.K8S_API_PROXY }}
 
       - name: Record last-good digests (rollback anchor, #499)
         # Runs BEFORE the destructive secret seed (codex r10): a failure
@@ -409,11 +415,16 @@ jobs:
           # janitor + Trial pods pull the same private grug image, so it needs its
           # OWN registry-pull secret. Without it every janitor run (*/15) hits
           # ImagePullBackOff ("no basic auth credentials") and pages the
-          # cluster ImagePullBackOff monitor. The namespace is (re)applied by the
-          # `kubectl apply -k k8s/` step below; create it here idempotently so the
-          # seed lands even on a first deploy. (Was a manual DEPLOY NOTE in
-          # k8s/smasher-trial-namespace.yaml that got missed -> now codified.)
-          kubectl create namespace grug-trial --dry-run=client -o yaml | kubectl apply -f -
+          # cluster ImagePullBackOff monitor. Apply the namespace's own manifest
+          # here so the seed lands even on a first deploy. (Was a manual DEPLOY
+          # NOTE in k8s/smasher-trial-namespace.yaml that got missed -> now
+          # codified.) Never a generated bare Namespace: it carries no labels, so
+          # apply would strip the restricted Pod Security enforcement until the
+          # `kubectl apply -k k8s/` step below restored it (#1893). The label
+          # selects only the Namespace: the file's CronJob still holds its image
+          # placeholder here. Unchanged, this apply only reads, which is all the
+          # deploy identity may do to the Namespace object.
+          kubectl apply -f k8s/smasher-trial-namespace.yaml -l grug-trial-namespace=true
           kubectl -n grug-trial create secret docker-registry registry-pull \
             --docker-server="$REGISTRY_HOST" \
             --docker-username="$REGISTRY_USERNAME" \
@@ -474,10 +485,11 @@ jobs:
             -e "s|RA_PROFILE_ARN_PLACEHOLDER|${RA_PROFILE}|g" \
             -e "s|RA_ROLE_ARN_PLACEHOLDER|${RA_ROLE}|g" \
             -e "s|AWS_REGION_PLACEHOLDER|${GRUG_AWS_REGION}|g" \
+            -e "s|GRUG_DOMAIN_PLACEHOLDER|${GRUG_DOMAIN}|g" \
             k8s/*.yaml
           # Post-sed sentinel: a future manifest that escapes substitution
           # must fail the deploy, not ship a literal placeholder (F7).
-          if grep -rn 'REGISTRY_PLACEHOLDER\|TAG_PLACEHOLDER\|RA_.*_ARN_PLACEHOLDER\|AWS_REGION_PLACEHOLDER' k8s/; then
+          if grep -rn 'REGISTRY_PLACEHOLDER\|TAG_PLACEHOLDER\|RA_.*_ARN_PLACEHOLDER\|AWS_REGION_PLACEHOLDER\|GRUG_DOMAIN_PLACEHOLDER' k8s/; then
             echo "::error::unsubstituted placeholder in k8s/"; exit 1
           fi
           # App bot logins allowed to run Elder re-run commands (grug#1445):

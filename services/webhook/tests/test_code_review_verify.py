@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import pytest
 
+from personas.code_reviewer.diff_parser import DiffHunk
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.verify import CheckEvidence, verify_findings
 
@@ -1155,3 +1156,218 @@ def test_placeholder_over_a_literal_or_unmatched_line_survives(line):
     kept, killed = verify_findings((f,), {_TEST_PATH: "".join(source)})
     assert kept == (f,)
     assert killed == ()
+
+
+# --- quoted_code_absent (#1957): Elder posted a critical secret-in-log marking
+# saying `subprocess.run` echoes `f'key={key}'`, on a file with no
+# subprocess.run call, no such f-string and no key at all. -----------------
+
+_ABSENT_PATH = "services/webhook/report.py"
+_ABSENT_SOURCE = (
+    "import json\n"
+    "\n"
+    "\n"
+    "def render(rows):\n"
+    "    body = json.dumps(rows, sort_keys=True)\n"
+    "    return body.encode()\n"
+)
+
+
+def _absent_finding(**kw) -> Finding:
+    base = {
+        "file": _ABSENT_PATH, "line": 5, "severity": "critical",
+        "rule_name": "secret-in-log-or-trace",
+        "message": (
+            "`subprocess.run` echoes `f'key={key}'` into its captured output, "
+            "so the key lands in the job log"
+        ),
+    }
+    base.update(kw)
+    return _finding(**base)
+
+
+def test_a_claim_quoting_only_code_the_file_lacks_is_killed():
+    f = _absent_finding()
+    kept, killed = verify_findings((f,), {_ABSENT_PATH: _ABSENT_SOURCE})
+    assert kept == ()
+    assert [k.reason for k in killed] == ["quoted_code_absent"]
+
+
+def test_one_exact_quote_present_keeps_the_finding():
+    # A paraphrase next to one real quote is a real finding.
+    f = _absent_finding(message="`json.dumps(rows, sort_keys=True)` echoes `f'key={key}'` into the log")
+    kept, killed = verify_findings((f,), {_ABSENT_PATH: _ABSENT_SOURCE})
+    assert kept == (f,)
+    assert killed == ()
+
+
+def test_an_abbreviated_quote_of_real_code_keeps_the_finding():
+    # Elder shortens calls: `json.dumps(...)` and `body.encode()` name code
+    # that is there, with its arguments left out.
+    for message in ("`json.dumps(...)` sorts keys the caller did not ask for",
+                    "`body.encode()` uses the default codec"):
+        f = _absent_finding(message=message)
+        kept, _killed = verify_findings((f,), {_ABSENT_PATH: _ABSENT_SOURCE})
+        assert kept == (f,), message
+
+
+def test_bare_words_and_paths_are_no_evidence_either_way():
+    for message in ("`render` hides a `KeyError` from callers",
+                    "see `services/webhook/other.py` and `helpers.py`"):
+        f = _absent_finding(message=message)
+        kept, killed = verify_findings((f,), {_ABSENT_PATH: _ABSENT_SOURCE})
+        assert kept == (f,), message
+        assert killed == ()
+
+
+def test_a_message_with_no_backticks_is_kept():
+    f = _absent_finding(message="the key is echoed into the log by a subprocess call")
+    kept, _killed = verify_findings((f,), {_ABSENT_PATH: _ABSENT_SOURCE})
+    assert kept == (f,)
+
+
+def test_a_prose_file_is_out_of_scope():
+    f = _absent_finding(file="docs/RUNBOOK.md", rule_name="claim-drift")
+    kept, _killed = verify_findings((f,), {"docs/RUNBOOK.md": "# Runbook\n\nNothing here.\n"})
+    assert kept == (f,)
+
+
+def test_a_redaction_placeholder_span_is_no_evidence():
+    f = _absent_finding(message="`[REDACTED:env-secret].get(key)` leaks into the log")
+    kept, _killed = verify_findings((f,), {_ABSENT_PATH: _ABSENT_SOURCE})
+    assert kept == (f,)
+
+
+def test_a_rule_outside_the_presence_claims_is_out_of_scope():
+    # A missing-pagination or cross-file claim legitimately quotes code the
+    # anchored file lacks.
+    f = _absent_finding(rule_name="missing-pagination",
+                        message="the loop reads one page and ignores `rel=\"next\"`")
+    kept, _killed = verify_findings((f,), {_ABSENT_PATH: _ABSENT_SOURCE})
+    assert kept == (f,)
+
+
+def test_a_claim_about_removed_code_is_kept():
+    # The head file rightly lacks what the diff took out.
+    f = _absent_finding(rule_name="weakened-test",
+                        message="this diff removes the `if not token: raise ValueError()` guard")
+    kept, _killed = verify_findings((f,), {_ABSENT_PATH: _ABSENT_SOURCE})
+    assert kept == (f,)
+
+
+def test_no_fetched_source_keeps_the_finding():
+    f = _absent_finding()
+    kept, killed = verify_findings((f,), {})
+    assert kept == (f,)
+    assert killed == ()
+
+
+# --- asserted text the diff adds (#1975) -------------------------------------
+
+_BRIEF_TEST = '''import unittest
+
+
+class FamilyDirectors(unittest.TestCase):
+    FAMILIES = ("grug", "jug")
+
+    def test_every_director_owns_the_fix(self):
+        shipped = read("kustomization.yaml")
+        for family in self.FAMILIES:
+            brief = read(f"agents/family-{family}.md")
+            self.assertIn(f"- fleet/agents/family-{family}.md", shipped)
+            self.assertIn("Fix it yourself.", brief)
+            self.assertIn(f"SWEEP family-{family} ", brief)
+            self.assertIn(f"family='{family.capitalize()}'", brief)
+'''
+
+_BRIEF_ADDED = (
+    "- fleet/agents/family-grug.md",
+    "Fix it yourself.",
+    "1. Plan: select from intent WHERE family='Grug'.",
+    "SWEEP family-grug <UTC time>: members N, stuck N.",
+)
+
+_BRIEF_TEST_PATH = "fleet/tests/test_fleet.py"
+
+# The two live messages, both anchored above the assertion they quote.
+_SWEEP_CLAIM = (
+    "Line 9 asserts a SWEEP line of the form 'SWEEP family-grug ' with "
+    "trailing space. Nothing in the diff produces or supports this expected "
+    "value."
+)
+_FAMILY_CLAIM = (
+    "Grug see the test speak in Grug's own name but the brief never claims "
+    "it. Line 8 asserts 'family=Grug' capitalized. Nothing in the diff "
+    "produces it."
+)
+
+
+def _added_hunk(path: str, *lines: str) -> DiffHunk:
+    body = f"@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"+{x}\n" for x in lines)
+    return DiffHunk(
+        file_path=path, new_start=1,
+        new_lines=frozenset(range(1, len(lines) + 1)), body=body,
+    )
+
+
+def _brief_claim(line: int = 9, message: str = _SWEEP_CLAIM, **kw) -> Finding:
+    base = dict(
+        file=_BRIEF_TEST_PATH, line=line, severity="medium",
+        rule_name="unsupported-claim", message=message,
+    )
+    base.update(kw)
+    return _finding(**base)
+
+
+def _verify_brief(finding, source=_BRIEF_TEST, path="fleet/agents/family-grug.md",
+                  lines=_BRIEF_ADDED):
+    hunks = (_added_hunk(path, *lines),) if lines else ()
+    return verify_findings((finding,), {finding.file: source}, hunks=hunks)
+
+
+@pytest.mark.parametrize("line,message", [(9, _SWEEP_CLAIM), (8, _FAMILY_CLAIM)])
+def test_asserted_text_the_diff_adds_kills_the_unsupported_claim(line, message):
+    kept, killed = _verify_brief(_brief_claim(line, message))
+    assert kept == ()
+    assert [k.reason for k in killed] == ["asserted_text_added"]
+
+
+def test_a_plain_containment_assert_is_read_too():
+    source = 'def test_brief():\n    assert "Fix it yourself." in brief()\n'
+    _, killed = _verify_brief(_brief_claim(2), source=source)
+    assert [k.reason for k in killed] == ["asserted_text_added"]
+
+
+@pytest.mark.parametrize("lines", [_BRIEF_ADDED[:-1], ()])
+def test_an_expected_string_the_diff_never_adds_keeps_the_claim(lines):
+    kept, killed = _verify_brief(_brief_claim(), lines=lines)
+    assert len(kept) == 1 and killed == ()
+
+
+def test_text_added_only_to_a_test_file_is_no_support():
+    kept, _ = _verify_brief(_brief_claim(), path="fleet/tests/test_other.py")
+    assert len(kept) == 1
+
+
+@pytest.mark.parametrize("extra", [
+    "self.assertEqual(brief.count('x'), 2)",
+    "self.assertNotIn('retired director', brief)",
+    "self.assertIn(EXPECTED, brief)",
+    'self.assertIn(f"SWEEP {family!r} trailing", brief)',
+    "self.assertIn('ok', brief)",
+    "assert count == 2",
+])
+def test_any_other_assertion_in_the_test_keeps_the_claim(extra):
+    kept, _ = _verify_brief(_brief_claim(), source=f"{_BRIEF_TEST}            {extra}\n")
+    assert len(kept) == 1
+
+
+@pytest.mark.parametrize("finding", [
+    _brief_claim(message="The docstring promises a retry this test never runs."),
+    _brief_claim(rule_name="insufficient-assertion"),
+    _brief_claim(file="fleet/director.py"),
+    _brief_claim(line=5),  # outside any test function
+])
+def test_other_markings_are_left_alone(finding):
+    kept, _ = _verify_brief(finding)
+    assert len(kept) == 1

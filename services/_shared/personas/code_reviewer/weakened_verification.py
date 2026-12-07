@@ -45,6 +45,14 @@ Two rules, each one finding per file:
   add back. Grants and credentials that only serve such a layer (an
   `id-token: write`, a role secret) are named with it. Medium when the
   ticket asks to remove that layer.
+  Not a removal (#1890): a bare path list entry (a matrix directory) that
+  another file of the same diff adds back, as when a matrix moves into a
+  registry script the workflow runs, as a whole quoted entry in a code
+  file the workflow runs by its full path.
+  Not a removal either: a removed `paths:` trigger entry that the file
+  still lists, unchanged, under another `paths:` key after the change (a
+  `pull_request.paths` copy of `push.paths` dropped while the push list
+  stays). This reads the file's new text; without it there is no excuse.
 
 Not evaluated (no finding): a file whose hunks are incomplete (the diff
 was cut short), and any diff past `MAX_DIFF_LINES`. Every scan is one
@@ -57,7 +65,7 @@ from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 
 from personas.code_reviewer.criteria_coverage import LinkedCriterion
@@ -166,7 +174,16 @@ _SUPPORT_RE = re.compile(
     r"id-token:\s*write|\$\{\{\s*secrets\.|role-to-assume|role-arn|\bssm\b",
     re.IGNORECASE,
 )
+# A bare list value that is a path (`- tools/x`): no key, no command.
+# A registry entry: a whole quoted path literal, optionally a list item.
+_REGISTRY_ENTRY_RE = re.compile(r"""^(?:-\s+)?["']([\w.-]+(?:/[\w.-]+)+)["'],?$""")
+_SCRIPT_SUFFIXES = (".sh", ".bash", ".py")
+_LIST_PATH_RE = re.compile(r"^-\s+['\"]?([\w.-]+(?:/[\w.-]+)+)['\"]?$")
 _USES_REF_RE = re.compile(r"@\S+")
+# A `paths:` trigger key, and one of its list items with optional quotes
+# and a trailing comment.
+_PATHS_KEY_RE = re.compile(r"^(\s*)paths:\s*(?:#.*)?$")
+_PATHS_ITEM_RE = re.compile(r"""^-\s+(["']?)(.+?)\1\s*(?:#.*)?$""")
 _KEY_RE = re.compile(r"^-?\s*([\w.-]+):")
 
 
@@ -745,12 +762,108 @@ def _layer_finding(
     )
 
 
+def _registry_entries_by_file(by_file: dict[str, list[DiffHunk]]) -> dict[str, set[str]]:
+    """Each code file's added registry entries: a whole quoted path literal
+    on its own line (`"tools/x",`). Docs, CI files, comments and paths
+    inside a call or prose are not entries."""
+    out: dict[str, set[str]] = {}
+    for path, own in by_file.items():
+        if path.endswith(_DOC_SUFFIXES) or _CI_PATH_RE.search(path):
+            continue
+        found: set[str] = set()
+        for hunk in own:
+            for raw in hunk.body.splitlines()[1:]:
+                if raw.startswith("+") and len(raw) <= _MAX_LINE:
+                    entry = _REGISTRY_ENTRY_RE.match(raw[1:].strip())
+                    if entry:
+                        found.add(entry.group(1))
+        if found:
+            out[path] = found
+    return out
+
+
+def _moved_elsewhere(
+    line: str, ci_added: list[str], entries: dict[str, set[str]],
+) -> bool:
+    """A removed bare path list entry (a matrix directory) that moved into a
+    registry the workflow now runs (#1890): another code file of the diff
+    adds it as a whole quoted entry, and the workflow's own added lines run
+    that file by its full path. A scanner step (`uses:`, `run:`, keyed settings) or a script
+    path (`./x`, `x.sh`) never counts as moved."""
+    entry = _LIST_PATH_RE.match(line)
+    if not entry:
+        return False
+    value = entry.group(1)
+    if value.startswith("./") or value.endswith(_SCRIPT_SUFFIXES):
+        return False
+    return any(value in found and _runs(ci_added, other) for other, found in entries.items())
+
+
+def _runs(ci_added: list[str], path: str) -> bool:
+    """The workflow's added lines run `path`: its full repo path as a command
+    token, bare or under `./` or a `$VAR/` workspace root. A bare list item
+    (a `paths:` trigger) names the file without running it."""
+    token = re.compile(
+        r"""(?:^|[\s"'=]|\./|\$\{?\w+\}?/)""" + re.escape(path) + r"""(?=$|[\s"';|&)])"""
+    )
+    return any(
+        token.search(line) for line in ci_added if not _REGISTRY_ENTRY_RE.match(line)
+    )
+
+
+def _paths_items(lines: Iterable[str]) -> Iterator[tuple[int, str]]:
+    """(index, stripped text) of each list item under a `paths:` key.
+    Blank and comment lines are skipped; any other line ends the list."""
+    key_indent: int | None = None
+    for i, line in enumerate(lines):
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if key_indent is not None and text.startswith("-") and indent >= key_indent:
+            yield i, text
+            continue
+        key = _PATHS_KEY_RE.match(line)
+        key_indent = len(key.group(1)) if key else None
+
+
+def _path_value(item: str) -> str:
+    m = _PATHS_ITEM_RE.match(item)
+    return m.group(2) if m else item
+
+
+def _kept_path_filters(own: list[DiffHunk], new_text: str | None) -> set[str]:
+    """Removed `paths:` entries the file still lists under a `paths:` key
+    after the change: a duplicate trigger filter dropped while the entry
+    stays (a `pull_request.paths` copy of `push.paths`). A removed line that
+    also goes from anywhere other than a `paths:` list is never kept."""
+    if not new_text:
+        return set()
+    in_paths: set[str] = set()
+    elsewhere: set[str] = set()
+    for hunk in own:
+        old = [
+            (raw[:1] == "-", raw[1:]) for raw in hunk.body.splitlines()[1:]
+            if raw[:1] in (" ", "-") and len(raw) <= _MAX_LINE
+        ]
+        filters = {i for i, _ in _paths_items(text for _, text in old)}
+        for i, (removed, text) in enumerate(old):
+            if removed:
+                (in_paths if i in filters else elsewhere).add(text.strip())
+    candidates = in_paths - elsewhere
+    if not candidates:
+        return set()
+    kept = {_path_value(t) for _, t in _paths_items(new_text.splitlines())}
+    return {t for t in candidates if _path_value(t) in kept}
+
+
 def _layer_findings(
     by_file: dict[str, list[DiffHunk]], hunks: tuple[DiffHunk, ...], ticket: str,
-    budget: list[int],
+    budget: list[int], file_contents: Mapping[str, str],
 ) -> list[Finding] | None:
     asked = _asks_layer_removal(ticket)
     findings: list[Finding] = []
+    entries: dict[str, set[str]] | None = None
     for path, own in by_file.items():
         if not _CI_PATH_RE.search(path):
             continue
@@ -759,6 +872,14 @@ def _layer_findings(
             return None
         removed, added = changed
         lost = [t for t in removed if _identity(t) not in added]
+        if any(_LIST_PATH_RE.match(t) for t in lost):
+            if entries is None:
+                entries = _registry_entries_by_file(by_file)
+            ci_added = sorted(added)
+            lost = [t for t in lost if not _moved_elsewhere(t, ci_added, entries)]
+        if lost:
+            kept = _kept_path_filters(own, file_contents.get(path))
+            lost = [t for t in lost if t not in kept]
         layer = [t for t in lost if _LAYER_RE.search(t)]
         if not layer:
             continue
@@ -777,9 +898,13 @@ def scan_weakened_verification(
     criteria: tuple[LinkedCriterion, ...] | Callable[[], tuple[LinkedCriterion, ...]],
     pr_title: str | Callable[[], str],
     diff_text: str = "",
+    file_contents: Mapping[str, str] | None = None,
 ) -> tuple[Finding, ...]:
     """`weakened-test` and `removed-verification-layer` findings, or none
     when the diff is past `MAX_DIFF_LINES` (not evaluated).
+
+    `file_contents`: each changed file's text after the change, by path. A
+    CI file missing from it gets no `paths:` duplicate excuse.
 
     Reads `pr_title` and `criteria` at review time (invoking callables if
     provided) to avoid relying on stale cached values (#1457).
@@ -812,7 +937,7 @@ def scan_weakened_verification(
         if tf is not None and _retired_test_file(tf, removed_symbols):
             del removed_files[path]
     mark_moved(tests)
-    layer = _layer_findings(by_file, hunks, ticket, budget)
+    layer = _layer_findings(by_file, hunks, ticket, budget, file_contents or {})
     if layer is None:
         return ()
     return tuple(

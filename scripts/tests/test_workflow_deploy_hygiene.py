@@ -242,3 +242,167 @@ def test_coverage_check_rejects_the_pre_1626_filter():
         "infra/cloudflare/deploy.sh",
     ):
         assert path in missed, path
+
+
+def test_deploy_never_applies_a_generated_bare_namespace():
+    # #1893: `kubectl create namespace X --dry-run=client | kubectl apply -f -`
+    # renders a Namespace with no labels, so apply strips the labels the last
+    # apply recorded, grug-trial's restricted Pod Security enforcement among
+    # them. Apply the labelled manifest, selected to the Namespace alone (its
+    # file's CronJob still holds an image placeholder at that step).
+    text = (_WORKFLOWS / "deploy.k8s.yml").read_text()
+    assert not re.search(r"kubectl create namespace [\w-]+ --dry-run", text)
+    assert "kubectl apply -f k8s/smasher-trial-namespace.yaml -l grug-trial-namespace=true" in text
+
+
+# The weekly fleet drift report (infra-public#190) flagged the two settings
+# below as judgment calls. Both are now aligned to the fleet and held here.
+#
+# Node: check.web.yml gates the build that web.deploy.yml publishes, so they
+# must run one Node major, and Node 20 left support in April 2026. The floor
+# is the newest major the fleet runs.
+_NODE_MAJOR_FLOOR = 24
+_NODE_WORKFLOWS = ("check.web.yml", "web.deploy.yml")
+
+# The shared leak-scan reusable workflow: both guards (PR diff and full tree)
+# pin one SHA, the fleet majority the drift report names. Raise it with the
+# fleet; the drift report flags a pin that falls behind again.
+_LEAK_SCAN_REUSABLE = "quadseven/infra-public/.github/workflows/_reusable.leak-scan.yml"
+_LEAK_SCAN_PIN = "aff7db398cbfba6dd8c48916dc28679eb7d36492"
+_LEAK_SCAN_GUARDS = ("guard.private-leaks.yml", "guard.private-leaks-full-tree.yml")
+
+
+def test_the_web_gate_and_the_deploy_run_one_supported_node_major():
+    versions = {}
+    for name in _NODE_WORKFLOWS:
+        found = re.findall(r"node-version:\s*'?(\d+)'?", (_WORKFLOWS / name).read_text())
+        assert found, f"{name} sets no node-version"
+        versions[name] = {int(v) for v in found}
+    majors = set().union(*versions.values())
+    assert len(majors) == 1, versions
+    assert majors.pop() >= _NODE_MAJOR_FLOOR, versions
+
+
+def test_both_leak_scan_guards_pin_the_fleet_reusable_sha():
+    pins = {}
+    for name in _LEAK_SCAN_GUARDS:
+        pins[name] = re.findall(
+            re.escape(_LEAK_SCAN_REUSABLE) + r"@([0-9a-f]{40})", (_WORKFLOWS / name).read_text()
+        )
+    assert all(pins.values()), pins
+    assert {sha for shas in pins.values() for sha in shas} == {_LEAK_SCAN_PIN}, pins
+
+
+# The deploy jobs read their tag:ci tailnet key from the parameter store at
+# run time, because nothing can renew a GitHub secret. Every job that joins
+# the tailnet from the k8s-prod or k8s-preview environment asks for it; the
+# environment secret stays as the fallback until deploys have run on the
+# parameter-store key.
+_DEPLOY_TAILNET_JOBS = {
+    ("deploy.k8s.yml", "deploy"),
+    ("grugthink.deploy.yml", "deploy"),
+    ("deploy.rollback.yml", "rollback"),
+    ("preview.yml", "deploy"),
+    ("preview.yml", "teardown"),
+}
+_COMPOSITE = _ROOT / ".github" / "actions" / "join-tailnet" / "action.yml"
+
+# The image-build check reads its OWN key through its OWN role,
+# trusted only from pull_request runs of that workflow. It has no fallback.
+_IMAGE_BUILD_JOIN = ("check.image-build.yml", "image-build")
+_IMAGE_BUILD_ROLE = "grug-image-build-tailscale"
+_IMAGE_BUILD_PARAM = "/infra/tailscale/ci_grug_image_build_authkey"
+
+
+def _tailnet_joins() -> dict[tuple[str, str], dict]:
+    joins = {}
+    for path in _all_workflows():
+        doc = yaml.safe_load(path.read_text())
+        for job_name, job in (doc.get("jobs") or {}).items():
+            for step in job.get("steps", []):
+                if step.get("uses") == "./.github/actions/join-tailnet":
+                    joins[(path.name, job_name)] = {"job": job, "doc": doc, "step": step}
+    return joins
+
+
+def test_deploy_jobs_read_the_tailnet_key_from_the_parameter_store():
+    joins = _tailnet_joins()
+    assert _DEPLOY_TAILNET_JOBS <= set(joins), set(joins)
+    for key, found in joins.items():
+        env = found["job"].get("environment")
+        with_ = found["step"].get("with") or {}
+        if key == _IMAGE_BUILD_JOIN:
+            continue  # its own role and key, pinned in the test below
+        if env not in ("k8s-prod", "k8s-preview"):
+            # Other keys (benchmark): no role trusts them, so they must not
+            # ask for the parameter store.
+            assert "aws-account-id" not in with_, key
+            continue
+        assert key in _DEPLOY_TAILNET_JOBS, f"{key}: new deploy join, add it here"
+        # Deploys use the composite's defaults: the deploy role and key.
+        assert "role-name" not in with_ and "parameter" not in with_, key
+        assert with_.get("aws-account-id") == "${{ secrets.AWS_ACCOUNT_ID }}", key
+        assert with_.get("aws-region") == "${{ vars.GRUG_AWS_REGION }}", key
+        # The fallback stays until a later change removes it on purpose.
+        assert with_.get("authkey") == "${{ secrets.TS_AUTHKEY }}", key
+        perms = found["job"].get("permissions", found["doc"].get("permissions")) or {}
+        assert perms.get("id-token") == "write", f"{key}: OIDC needs id-token: write"
+
+
+def test_image_build_reads_its_own_key_with_no_repository_secret():
+    found = _tailnet_joins()[_IMAGE_BUILD_JOIN]
+    with_ = found["step"].get("with") or {}
+    assert with_.get("aws-account-id") == "${{ secrets.AWS_ACCOUNT_ID }}"
+    assert with_.get("aws-region") == "${{ vars.GRUG_AWS_REGION }}"
+    assert with_.get("role-name") == _IMAGE_BUILD_ROLE
+    assert with_.get("parameter") == _IMAGE_BUILD_PARAM
+    # No repository-secret fallback: a revoked secret failed both legs on #1959.
+    assert "authkey" not in with_
+    assert "CI_TS_AUTHKEY" not in (_ROOT / ".github/workflows/check.image-build.yml").read_text()
+    # The join runs only on a same-repo head, via the seeding step's guard.
+    assert found["step"].get("if") == "steps.seeding.outputs.seeded == 'true'"
+    seeding = next(s for s in found["job"]["steps"] if s.get("id") == "seeding")
+    assert seeding["if"] == "github.event.pull_request.head.repo.full_name == github.repository"
+    perms = found["job"].get("permissions") or {}
+    assert perms.get("id-token") == "write"
+    assert found["doc"]["permissions"] == {"contents": "read"}
+
+
+def test_join_tailnet_prefers_the_parameter_store_key():
+    steps = {s.get("id") or s["name"]: s for s in yaml.safe_load(_COMPOSITE.read_text())["runs"]["steps"]}
+    aws = steps["aws"]
+    assert aws["uses"].startswith("aws-actions/configure-aws-credentials@")
+    assert aws["with"]["role-to-assume"].endswith(":role/${{ inputs.role-name }}")
+    inputs = yaml.safe_load(_COMPOSITE.read_text())["inputs"]
+    # The defaults are the deploy role and key, so existing deploy callers
+    # are unchanged.
+    assert inputs["role-name"]["default"] == "grug-deploy-tailscale"
+    assert inputs["parameter"]["default"] == "/infra/tailscale/ci_grug_deploy_authkey"
+    # Credentials stay in step outputs: nothing later in the job runs as
+    # this role, and the deploy's own AWS step is unaffected.
+    assert str(aws["with"]["output-env-credentials"]).lower() == "false"
+    assert str(aws["with"]["output-credentials"]).lower() == "true"
+    read = steps["ssm"]
+    assert '--name "$PARAMETER"' in read["run"]
+    assert read["env"]["PARAMETER"] == "${{ inputs.parameter }}"
+    script = read["run"]
+    # Masked before anything else can print it, and only then written out.
+    assert script.index("::add-mask::") < script.index('>> "$GITHUB_OUTPUT"')
+    # Only a single-line auth key reaches GITHUB_OUTPUT: a value carrying a
+    # newline could otherwise forge another step output.
+    check = '[[ "$key" =~ ^tskey-auth-[A-Za-z0-9]+-[A-Za-z0-9-]+$ ]]'
+    assert check in script
+    assert script.index(check) < script.index('>> "$GITHUB_OUTPUT"')
+    for optional in ("region", "aws", "ssm"):
+        assert steps[optional].get("continue-on-error") is True, optional
+    join = next(s for s in steps.values() if str(s.get("uses", "")).startswith("tailscale/github-action@"))
+    assert join["with"]["authkey"] == "${{ steps.ssm.outputs.authkey || inputs.authkey }}"
+    assert join["with"]["tags"] == "tag:ci"
+
+
+def test_composite_actions_use_the_same_aws_credentials_sha():
+    pattern = r"aws-actions/configure-aws-credentials@([0-9a-f]{40})"
+    shas = set()
+    for path in [*_all_workflows(), *sorted((_ROOT / ".github" / "actions").glob("*/action.yml"))]:
+        shas.update(re.findall(pattern, path.read_text()))
+    assert len(shas) == 1, shas
