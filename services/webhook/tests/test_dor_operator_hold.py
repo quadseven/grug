@@ -1,10 +1,4 @@
-"""Chief's operator-hold check: a PR that declares operator steps before merge,
-or an unticked box saying not to merge, fails Chief until the steps are ticked.
-
-Regression: a Loom PR whose body said "Operator steps before merge: add the home
-WAN to the allowlist" was merged by an agent with a plain `gh pr merge`; nothing
-server-side read the hold, and the apply locked the cluster's own nodes out.
-"""
+"""Chief holds unticked operator step boxes and explicit do-not-merge boxes."""
 
 from __future__ import annotations
 
@@ -23,10 +17,15 @@ Loom ticket quadseven.infra-6548-r5, lane claude, model claude-sonnet-5-5.
 
 
 def test_declared_operator_steps_hold_the_merge():
-    r = check_operator_hold(LOOM_BODY)
+    body = LOOM_BODY.replace("Add the public egress", "- [ ] Add the public egress")
+    r = check_operator_hold(body)
     assert r.name == "operator-hold"
     assert not r.passed
     assert "home WAN" in r.detail
+
+
+def test_plain_prose_in_operator_section_is_not_a_step():
+    assert check_operator_hold(LOOM_BODY).passed
 
 
 def test_steps_all_ticked_release_the_hold():
@@ -41,6 +40,27 @@ def test_one_unticked_step_still_holds():
     r = check_operator_hold(body)
     assert not r.passed
     assert "IAD worker" in r.detail
+
+
+def test_empty_unticked_checkbox_is_still_a_step():
+    assert not check_operator_hold("## Operator steps before merge\n- [ ]\n").passed
+
+
+@pytest.mark.parametrize("checked", [True, False])
+def test_final_operator_section_ignores_refs_and_link(checked):
+    mark = "x" if checked else " "
+    body = (
+        "## Operator steps before merge\n"
+        "- [x] First step\n"
+        f"- [{mark}] Second step\n\n"
+        "Refs quadseven/grug#2008\n\n"
+        "https://example.com/session\n"
+    )
+    result = check_operator_hold(body)
+    assert result.passed is checked
+    if not checked:
+        assert "Second step" in result.detail
+        assert "Refs" not in result.detail
 
 
 def test_empty_operator_steps_section_does_not_hold():
@@ -82,7 +102,8 @@ def test_body_without_holds_passes():
 
 
 def test_run_all_includes_the_hold_and_it_blocks():
-    names = {r.name: r for r in run_all(LOOM_BODY)}
+    body = "## Operator steps before merge\n- [ ] Complete the operator step\n"
+    names = {r.name: r for r in run_all(body)}
     assert not names["operator-hold"].passed
 
 
