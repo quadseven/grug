@@ -142,6 +142,17 @@ def test_new_rule_files_record_their_license():
 # --- engine-backed: the checks that would have caught the real gap --------
 
 PLANTED = {
+    "python-sql-injection": (
+        "api/query.py",
+        "def lookup(cursor, user_id):\n"
+        '    cursor.execute("SELECT * FROM users WHERE id=" + user_id)\n',
+    ),
+    "python-command-injection": (
+        "api/runner.py",
+        "import os\n"
+        "def run(user_input):\n"
+        '    os.system("echo " + user_input)\n',
+    ),
     "workflow-injection": (
         ".github/workflows/x.yml",
         "name: x\n"

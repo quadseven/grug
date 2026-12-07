@@ -272,6 +272,7 @@ _CHECK_DISPLAY: dict[str, str] = {
     "linked-issue-completeness": "ticket done",
     "linked-issue-epic": "which epic",
     "operator-hold": "wait for person",
+    "plan": "plan first",
     HARD_WRAPPED_BODY: "body wrapping",
 }
 

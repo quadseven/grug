@@ -574,6 +574,24 @@ def _call_deadline(backend: "Backend") -> float | None:
     return rung if deadline is None else min(rung, deadline)
 
 
+def _rung_deadline_spent() -> bool:
+    """Whether the rungs' share is set and too little of it is left for one call."""
+    rung = _RUNG_DEADLINE.get()
+    return rung is not None and (
+        rung - time.monotonic() < provider_wire._DEADLINE_CALL_FLOOR_SECONDS
+    )
+
+
+@contextlib.contextmanager
+def _lane_reserve_released() -> Iterator[None]:
+    """Run the block under the review's deadline alone, for a lane that refused."""
+    token = _RUNG_DEADLINE.set(None)
+    try:
+        yield
+    finally:
+        _RUNG_DEADLINE.reset(token)
+
+
 def _deadline_passed() -> bool:
     """Whether a deadline is set and too little of it is left for one call."""
     deadline = _REVIEW_DEADLINE.get()
@@ -1657,7 +1675,8 @@ def _deep_vllm_config(arm: deep_shadow.DeepArm) -> BackendConfig:
 # giving up entirely - "let it be used potentially if/when grug cave... are
 # overloaded", explicitly NOT the primary review path (that stays Cave-only,
 # owned-hardware-first). Deliberately reuses each backend's fast, low-latency
-# DEFAULT model (Poolside laguna-s-2.1 thinking-disabled, OpenRouter Haiku 4.5)
+# DEFAULT model (Poolside laguna-s-2.1 thinking-disabled; OpenRouter's is
+# replaced by the configured `:free` review model, `_saas_fallback_base`)
 # from `_BACKEND_CONFIGS`, NOT the Opus-plus-high-reasoning review override
 # in `_review_backend_config` - that config is tuned for a multi-minute
 # quality pass, not a bounded emergency valve. Single-shot (no retry budget):
@@ -1666,13 +1685,32 @@ def _deep_vllm_config(arm: deep_shadow.DeepArm) -> BackendConfig:
 _SAAS_OVERLOAD_FALLBACK_TIMEOUT_SECONDS = 40.0
 
 
+def _saas_fallback_base(backend: Backend) -> BackendConfig:
+    """The backend's default config, except that OpenRouter asks the configured
+    `:free` review model when its default cannot be used. Production switches
+    the paid pool off, so the paid default left this tier empty and a capped
+    lane ended the cohort with the free model never asked."""
+    base = _BACKEND_CONFIGS[backend]
+    if (
+        backend == Backend.OPENROUTER
+        and is_free_tier_model(_OPENROUTER_REVIEW_MODEL)
+        and not availability.backend_usable(backend, base.model)
+    ):
+        return replace(
+            base,
+            model=_OPENROUTER_REVIEW_MODEL,
+            extra_body={**base.extra_body, **_OPENROUTER_FREE_REVIEW_EXTRA_BODY},
+        )
+    return base
+
+
 def _saas_overload_fallback_config(backend: Backend) -> BackendConfig:
     """Poolside/OpenRouter config for the post-Cave-failure last resort. Two
     sequential single-shot attempts at this timeout (80s worst case) are sized
     to fit inside the slack GRUG_REVIEW_JOB_TIMEOUT_S reserves ahead of the
     Cave arms' own worst-case budget (see the k8s manifest comment)."""
     return replace(
-        _BACKEND_CONFIGS[backend],
+        _saas_fallback_base(backend),
         timeout_seconds=_SAAS_OVERLOAD_FALLBACK_TIMEOUT_SECONDS,
         retry_attempts=1,
         transport_retry_attempts=1,
@@ -1684,7 +1722,7 @@ def _usable_saas_fallback_backends() -> tuple[Backend, ...]:
     off or behind an open provider breaker (grug#1225)."""
     return tuple(
         b for b in (Backend.POOLSIDE, Backend.OPENROUTER)
-        if availability.backend_usable(b, _BACKEND_CONFIGS[b].model)
+        if availability.backend_usable(b, _saas_fallback_base(b).model)
     )
 
 
@@ -6673,7 +6711,12 @@ def _review_cave_primary(
         # No Cave arm gave a usable review, and a garbled answer is no review,
         # so it walks on like an outage. Try the free provider pool in fixed
         # order (gateway free pool, then free SaaS backends).
-        free_resp, free_parse_fail, free_err, free_low_confidence = _run_free_provider_fallback(
+        # When the Cave spent the rungs' share, the free tier would only be
+        # refused on the deadline. It waits for the lane instead and gets the
+        # lane's reserve if the lane cannot serve.
+        free_deferred = _rung_deadline_spent()
+        free_tier = partial(
+            _run_free_provider_fallback,
             messages=messages,
             variant=variant,
             pr_tags=pr_tags,
@@ -6681,6 +6724,9 @@ def _review_cave_primary(
             pr_context=pr_context,
             installation_id=installation_id,
             walk=walk,
+        )
+        free_resp, free_parse_fail, free_err, free_low_confidence = (
+            (None, None, "", None) if free_deferred else free_tier()
         )
         if free_resp is not None:
             return free_resp
@@ -6706,6 +6752,22 @@ def _review_cave_primary(
         # report; a parse failure stays the more specific answer below.
         if sub_resp is not None and sub_resp.kind == "reviewed":
             return sub_resp
+        if free_deferred and not (cancel_event is not None and cancel_event.is_set()):
+            log.info(
+                "elder_free_tier_after_lane",
+                extra={
+                    "lane": sub_resp.kind if sub_resp is not None else "not_asked",
+                    "installation_id": installation_id,
+                },
+            )
+            with _lane_reserve_released():
+                free_resp, free_parse_fail, free_err, free_low_confidence = free_tier()
+            if free_resp is not None:
+                return free_resp
+            if free_parse_fail is not None and first_parse_fail is None:
+                first_parse_fail = free_parse_fail
+            if free_err:
+                last_error = free_err
         # Tier 4 (off by default): a paid Go model from the cluster, so the
         # walk still ends in a real verdict with no operator machine up.
         if sub_resp is None or sub_resp.kind != "reviewed":
