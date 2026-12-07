@@ -511,12 +511,19 @@ def walk_review(
     cloud: Callable[[ReviewWalk], _CloudPrimaryResult],
     cave: Callable[[ReviewWalk], LlmReviewResponse],
     pr_context: PrContext | None,
+    engine_private: bool = False,
 ) -> LlmReviewResponse:
-    """Try other families first, then the author's family if neither path answered."""
-    def run(same_family_only: bool) -> LlmReviewResponse:
+    """Try other families first, then the author's family if neither path answered.
+
+    On an `engine:private` review (quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work) the caller has
+    already forced the Cave-first priority, and the fallback is the
+    Nemotron family rather than a cloud family: the cloud rungs are
+    skipped for a private review, so the walk's last chance inside the
+    house is the Nemotron arms."""
+    def run(same_family_only: bool, walk_family: str | None = None) -> LlmReviewResponse:
         walk = ReviewWalk(
             diff_chars=diff_chars,
-            author_family=author_family,
+            author_family=author_family if walk_family is None else walk_family,
             same_family_only=same_family_only,
             chunk=chunk,
             lane_first=_lane_reviews_first(priority, repo_public),
@@ -542,7 +549,16 @@ def walk_review(
         return low_confidence
 
     response = run(False)
-    if not author_family or response.kind == "reviewed" or (cancel_event and cancel_event.is_set()):
+    if response.kind == "reviewed" or (cancel_event and cancel_event.is_set()):
+        return response
+    if engine_private:
+        # The family rule's fallback for a marked PR: the Nemotron arms,
+        # never a cloud family (box 3 of quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work). When the
+        # author's own family is nemotron this is the same-family pass the
+        # rule would have run anyway.
+        nemotron = run(True, walk_family="nemotron")
+        return nemotron if nemotron.kind == "reviewed" else response
+    if not author_family:
         return response
     same_family = run(True)
     return same_family if same_family.kind == "reviewed" else response

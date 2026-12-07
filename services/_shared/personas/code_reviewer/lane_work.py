@@ -30,6 +30,9 @@ and the offline corpus runner call exactly the same code:
   the deterministic mapping cannot decide; the corpus runner does not.
 - sanitisers (#1497): a text-stripping function that changes ordinary
   text, or that has no test asserting ordinary text comes back unchanged.
+- HA bar: a Kubernetes workload the diff adds or changes without replicas,
+  spread, a PodDisruptionBudget or node-free state, and no ticketed
+  `ha-exempt` comment. Advisory, and only for repos in `ha_bar.HA_OWNERS`.
 
 Pure: diff text, parsed hunks, file contents and PR text in; findings out.
 """
@@ -48,6 +51,7 @@ from personas.code_reviewer.dead_on_arrival import drop_superseded, scan_dead_on
 from personas.code_reviewer.destructive_edit import scan_destructive_edits
 from personas.code_reviewer.diff_parser import DiffHunk, FileChange, file_changes
 from personas.code_reviewer.fabricated_result import scan_fabricated_results
+from personas.code_reviewer.ha_bar import scan_ha_bar
 from personas.code_reviewer.intent_filter import body_claims_box
 from personas.code_reviewer.measurement_only import scan_measurement_only
 from personas.code_reviewer.partial_delivery import CriteriaJudge, scan_partial_delivery
@@ -138,6 +142,7 @@ def lane_work_findings(
     health_issues: Iterable[int] = (),
     criteria_judge: CriteriaJudge | None = None,
     failed: list[tuple[str, str]] | None = None,
+    repo: str = "",
 ) -> tuple[Finding, ...]:
     """Every deterministic lane-work finding for one PR.
 
@@ -150,7 +155,8 @@ def lane_work_findings(
     without it a PR title starting `Health:` marks one. `criteria_judge`
     decides the criteria the partial-delivery mapping cannot (#1389).
     Each rule runs apart: one that raises is appended to `failed` as
-    (rule name, exception kind) and the rest still run (#1834)."""
+    (rule name, exception kind) and the rest still run (#1834). `repo`
+    (`owner/name`) gates the HA bar check to `ha_bar.HA_OWNERS`."""
     if changes is None:
         changes = file_changes(diff_text)
     boxes = tuple(boxes() if callable(boxes) else boxes)
@@ -181,6 +187,7 @@ def lane_work_findings(
     ))
     run("sanitizers", lambda: scan_sanitizers(changes, hunks))
     run("fabricated-results", lambda: scan_fabricated_results(changes, hunks))
+    run("ha-bar", lambda: scan_ha_bar(hunks, file_contents, repo=repo))
     run("unbacked-claims", lambda: scan_unbacked_claims(
         pr_body, criteria=criteria, hunks=hunks,
     ))

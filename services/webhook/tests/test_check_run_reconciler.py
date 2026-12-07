@@ -38,6 +38,7 @@ _ELDER = _spec("code_reviewer", "Grug - Elder")
 @pytest.fixture(autouse=True)
 def _unpaused_elder(monkeypatch):
     monkeypatch.setattr(reconciler, "is_elder_paused", lambda **_: False)
+    monkeypatch.setattr(reconciler, "budget_is_low", lambda install_id: False)
 
 
 def _iso(minutes_ago: int) -> str:
@@ -432,6 +433,19 @@ def test_reconcile_installs_skips_installs_with_no_opted_in_repos():
         total, failed = reconciler.reconcile_installs([1, 2])
     assert (total, failed) == (0, 0)
     mock_retry.assert_not_called()
+
+
+def test_reconcile_installs_yields_to_reviews_when_budget_is_low(monkeypatch):
+    """Each tick lists every open PR and reads every head's check-runs, about
+    300 charged calls on a busy installation. Below the non-urgent share of
+    the hourly budget that spend starved the reviews it exists to repair."""
+    monkeypatch.setattr(reconciler, "budget_is_low", lambda install_id: install_id == 1)
+    with patch("check_run_reconciler.list_check_run_reconcile_repos",
+               return_value=[{"id": 9, "full_name": "o/r"}]) as mock_repos, \
+         patch("check_run_reconciler.with_install_token_retry", return_value=[(2, 1)]):
+        total, failed = reconciler.reconcile_installs([1, 2])
+    assert (total, failed) == (3, 0)
+    mock_repos.assert_called_once_with(2)
 
 
 def test_reconcile_installs_sums_dispatched_and_swept_across_repos():

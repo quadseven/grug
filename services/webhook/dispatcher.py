@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import copy
 import importlib
+import json
 import logging
 import os
+import time
 from typing import Any
 
 from adapters.install_store import (
@@ -174,6 +176,11 @@ def _handle_installation_repositories(payload: dict[str, Any]) -> dict[str, Any]
 
 def _handle_repository_ruleset(payload: dict[str, Any]) -> dict[str, str]:
     action = payload.get("action", "")
+    # Any ruleset change makes a recorded confirmation stale.
+    event_install_id = (payload.get("installation") or {}).get("id")
+    event_repo_id = (payload.get("repository") or {}).get("id")
+    if event_install_id and event_repo_id:
+        _forget_enforcement(int(event_install_id), int(event_repo_id))
     if action != "deleted":
         return {"status": "no_op", "reason": f"repository_ruleset action={action} not gated"}
 
@@ -237,12 +244,32 @@ def _heal_enforcement_on_repo(
             purpose=TokenPurpose.RULESET,
         )
     except Exception:
+        _forget_enforcement(install_id, repo_id)
         log.warning(
             "self_heal_failed",
             extra={"install_id": install_id, "repo": f"{owner}/{repo_name}",
                    "old_ruleset_id": old_ruleset_id},
             exc_info=True,
         )
+
+
+# (install_id, repo_id) -> (monotonic time, repo-config fingerprint) of the
+# last ensure that came back `grug_managed` in this process. Every PR event
+# used to list and read the repo's rulesets to confirm a gate that was
+# already there, which made it one of the webhook's largest spenders of the
+# installation's hourly budget. Only a real Grug-managed gate is recorded;
+# any repository_ruleset event, a failed heal, or a changed repo config
+# drops the record, and it lapses after a short TTL either way.
+_ENFORCEMENT_CONFIRM_TTL_S = 600.0
+_enforcement_confirmed_at: dict[tuple[int, int], tuple[float, str]] = {}
+
+
+def _config_fingerprint(cfg: Any) -> str:
+    return json.dumps(cfg, sort_keys=True, default=str)
+
+
+def _forget_enforcement(install_id: int, repo_id: int) -> None:
+    _enforcement_confirmed_at.pop((install_id, repo_id), None)
 
 
 def _ensure_enforcement_on_pr(
@@ -279,18 +306,42 @@ def _ensure_enforcement_on_pr(
         return
     if cfg.get("force_disable_enforcement", False):
         return
+    key = (install_id, repo_id)
+    fingerprint = _config_fingerprint(cfg)
+    record = _enforcement_confirmed_at.get(key)
+    if record is not None and record[1] != fingerprint:
+        _forget_enforcement(install_id, repo_id)
+        record = None
+    if record is not None and time.monotonic() - record[0] < _ENFORCEMENT_CONFIRM_TTL_S:
+        return
+    import github_budget  # type: ignore
+
+    # Housekeeping, not a review: below the non-urgent share of the budget a
+    # repo this process already saw Grug-managed waits for a later event, so
+    # the reviews keep what is left. A repo never confirmed is enforced anyway.
+    if record is not None and github_budget.budget_is_low(install_id):
+        log.info(
+            "pr_enforcement_deferred_budget_low",
+            extra={"install_id": install_id, "repo": f"{owner}/{repo_name}"},
+        )
+        return
     from github_app_auth import TokenPurpose, with_install_token_retry  # type: ignore
     from enforcement import ensure_enforcement  # type: ignore
 
     try:
-        with_install_token_retry(
+        state = with_install_token_retry(
             install_id,
             lambda token, o=owner, r=repo_name, db=default_branch, iid=install_id, rid=repo_id: (
                 ensure_enforcement(token, o, r, db, iid, rid)
             ),
             purpose=TokenPurpose.RULESET,
         )
+        if state == "grug_managed":
+            _enforcement_confirmed_at[key] = (time.monotonic(), fingerprint)
+        else:
+            _forget_enforcement(install_id, repo_id)
     except Exception:
+        _forget_enforcement(install_id, repo_id)
         log.warning(
             "pr_enforcement_ensure_failed",
             extra={"install_id": install_id, "repo": f"{owner}/{repo_name}"},

@@ -19,4 +19,4 @@ sys.path.insert(1, str(_HERE.parent / "_shared"))
 # AWS_CONFIG_FILE import-time scrub lives in grug_shared_conftest (imported
 # below) - see its header.
 
-from grug_shared_conftest import _cf_auth_bringup_mode  # noqa: E402,F401
+from grug_shared_conftest import _cf_auth_bringup_mode, _file_reads_offline  # noqa: E402,F401

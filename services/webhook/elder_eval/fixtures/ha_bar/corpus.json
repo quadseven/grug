@@ -1,0 +1,61 @@
+{
+  "about": "Kubernetes workloads a pull request adds, checked against the HA bar: at least two replicas, required hostname anti-affinity or a DoNotSchedule hostname spread, a PodDisruptionBudget, no hostname pin and no node-local state, unless a ticketed `ha-exempt` comment explains why. Each fixture is a new file; `expected` lists phrases the single ha-bar finding must name, and a clean case must raise none.",
+  "cases": [
+    {
+      "fixture": "damaging_singleton_deployment.diff",
+      "label": "damaging",
+      "expected": [
+        "replicas",
+        "anti-affinity",
+        "PodDisruptionBudget"
+      ]
+    },
+    {
+      "fixture": "damaging_hostname_pin_and_hostpath.diff",
+      "label": "damaging",
+      "expected": [
+        "pinned to one hostname",
+        "node-local state"
+      ]
+    },
+    {
+      "fixture": "damaging_unticketed_exemption.diff",
+      "label": "damaging",
+      "expected": [
+        "names no ticket"
+      ]
+    },
+    {
+      "fixture": "damaging_statefulset_local_storage.diff",
+      "label": "damaging",
+      "expected": [
+        "node-local state"
+      ]
+    },
+    {
+      "fixture": "clean_ha_deployment.diff",
+      "label": "clean",
+      "expected": []
+    },
+    {
+      "fixture": "clean_spread_with_hpa.diff",
+      "label": "clean",
+      "expected": []
+    },
+    {
+      "fixture": "clean_ticketed_exemption.diff",
+      "label": "clean",
+      "expected": []
+    },
+    {
+      "fixture": "clean_partial_patch.diff",
+      "label": "clean",
+      "expected": []
+    },
+    {
+      "fixture": "clean_daemonset.diff",
+      "label": "clean",
+      "expected": []
+    }
+  ]
+}

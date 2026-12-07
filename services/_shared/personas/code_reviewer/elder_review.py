@@ -452,7 +452,13 @@ def check_review_job_cancelled() -> None:
         raise ReviewJobCancelled("Elder review exceeded its job deadline")
 
 
-_STALENESS_WATCH_INTERVAL_S = 10.0
+# The PR JSON changes far more often than its head: mergeable state, labels,
+# and bot edits move it while checks run, so most polls return a charged 200,
+# not a free 304. At 10s the watch was the largest single spender of the
+# installation's hourly budget. An average review runs about two minutes, so a
+# minute still cancels most superseded work, and the publish-time freshness
+# check catches the rest.
+_STALENESS_WATCH_INTERVAL_S = 60.0
 
 # `(install_id, owner, repo_name, pr_number, etag) -> (pr or None, etag)`:
 # the PR JSON and its new ETag, or None and the same ETag when unchanged.

@@ -362,6 +362,91 @@ def _fetch_one_file(
         return path, None
 
 
+_GRAPHQL_URL = "https://api.github.com/graphql"
+# Files per GraphQL query. The context cap (20) fits in one; an uncapped
+# read is split so one query stays far below GraphQL's node and size limits.
+_GRAPHQL_BLOBS_PER_QUERY = 50
+
+
+class GraphQLBlobsError(RuntimeError):
+    """GitHub answered the blob query with an `errors` array. `types` holds
+    GitHub's error type codes, never the messages, which can echo paths."""
+
+    def __init__(self, types: tuple[str, ...] = ()):
+        super().__init__("graphql returned errors: " + ",".join(types))
+        self.types = types
+
+
+def _post_graphql(install_token: str, query: str, variables: dict[str, str]) -> dict:
+    """POST one GraphQL query and return its `data`. Raises on a transport
+    failure, a non-2xx status, or an `errors` array."""
+    resp = httpx.post(
+        _GRAPHQL_URL,
+        json={"query": query, "variables": variables},
+        headers={
+            "Authorization": f"Bearer {install_token}",
+            "Accept": "application/vnd.github+json",
+        },
+        timeout=DIFF_FETCH_TIMEOUT,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    if payload.get("errors"):
+        raise GraphQLBlobsError(tuple(
+            str(e.get("type") or "") for e in payload["errors"] if isinstance(e, dict)
+        ))
+    return payload.get("data") or {}
+
+
+def _blob_query(count: int) -> str:
+    """A query reading `count` blobs. Each path arrives as a variable, so no
+    repository content is ever spliced into the query text."""
+    params = "".join(f", $e{i}: String!" for i in range(count))
+    fields = "".join(
+        f" f{i}: object(expression: $e{i}) {{ __typename ... on Blob {{ text isBinary isTruncated }} }}"
+        for i in range(count)
+    )
+    return (
+        f"query($owner: String!, $name: String!{params}) "
+        f"{{ repository(owner: $owner, name: $name) {{{fields} }} }}"
+    )
+
+
+def _read_blobs_graphql(
+    install_token: str, owner: str, repo: str, paths: tuple[str, ...], ref: str,
+) -> tuple[dict[str, str], set[str]]:
+    """Read `paths` at `ref` through GraphQL, which bills its own budget
+    rather than the installation's REST core budget (grug#2020).
+
+    Returns `(texts, absent)`. A path in neither GraphQL could not answer in
+    full (binary, truncated, not a blob), so the caller reads it over REST.
+    Raises when a query fails, so the caller reads every path over REST."""
+    texts: dict[str, str] = {}
+    absent: set[str] = set()
+    for start in range(0, len(paths), _GRAPHQL_BLOBS_PER_QUERY):
+        chunk = paths[start:start + _GRAPHQL_BLOBS_PER_QUERY]
+        variables = {"owner": owner, "name": repo}
+        variables.update({f"e{i}": f"{ref}:{path}" for i, path in enumerate(chunk)})
+        data = _post_graphql(install_token, _blob_query(len(chunk)), variables)
+        repository = data.get("repository")
+        if not isinstance(repository, dict):
+            raise GraphQLBlobsError(("NO_REPOSITORY",))
+        for i, path in enumerate(chunk):
+            obj = repository.get(f"f{i}")
+            if obj is None:
+                absent.add(path)
+                continue
+            text = obj.get("text") if isinstance(obj, dict) else None
+            if (
+                obj.get("__typename") == "Blob"
+                and isinstance(text, str)
+                and not obj.get("isBinary")
+                and not obj.get("isTruncated")
+            ):
+                texts[path] = text
+    return texts, absent
+
+
 def fetch_file_contents(
     install_token: str,
     owner: str,
@@ -388,14 +473,32 @@ def fetch_file_contents(
         raise ContextFilesTruncated(f"{len(paths)} paths over {_MAX_CONTEXT_FILES}")
     if not target_paths:
         return {}
-    if len(target_paths) == 1:
+    try:
+        texts, absent = _read_blobs_graphql(install_token, owner, repo, target_paths, ref)
+    except (httpx.HTTPError, GraphQLBlobsError, ValueError) as e:
+        # GraphQL is an optimization: any failure reads every file over REST,
+        # exactly as before grug#2020.
+        log.info(
+            "code_review_file_graphql_degraded",
+            extra={"ref": ref, "files": len(target_paths), "error": str(e)[:200]},
+        )
+        texts, absent = {}, set()
+    for path in absent:
+        log.info(
+            "code_review_file_fetch_skipped",
+            extra={"path": path, "ref": ref, "error": "absent at ref (graphql)"},
+        )
+    rest_paths = [p for p in target_paths if p not in texts and p not in absent]
+    if not rest_paths:
+        return texts
+    if len(rest_paths) == 1:
         path, text = _fetch_one_file(
-            install_token, owner, repo, target_paths[0], ref,
+            install_token, owner, repo, rest_paths[0], ref,
             only_404_skips=only_404_skips,
         )
-        return {path: text} if text is not None else {}
+        return {**texts, path: text} if text is not None else texts
 
-    workers = min(_FETCH_MAX_WORKERS, len(target_paths))
+    workers = min(_FETCH_MAX_WORKERS, len(rest_paths))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [
             pool.submit(
@@ -403,10 +506,10 @@ def fetch_file_contents(
                 install_token, owner, repo, path, ref,
                 only_404_skips=only_404_skips,
             )
-            for path in target_paths
+            for path in rest_paths
         ]
         results = [future.result() for future in futures]
-    return {path: text for path, text in results if text is not None}
+    return {**texts, **{path: text for path, text in results if text is not None}}
 
 
 def fetch_review_comment_body(
