@@ -24,6 +24,7 @@ import copy
 import importlib
 import logging
 import os
+import time
 from typing import Any
 
 from adapters.install_store import (
@@ -245,6 +246,15 @@ def _heal_enforcement_on_repo(
         )
 
 
+# repo_id -> monotonic time this process last saw ensure_enforcement succeed.
+# Every PR event used to list and read the repo's rulesets to confirm a gate
+# that was already there, which made it one of the webhook's largest
+# spenders of the installation's hourly budget. Ruleset deletions heal
+# through their own event, so a confirmed repo is not re-read for an hour.
+_ENFORCEMENT_CONFIRM_TTL_S = 3600.0
+_enforcement_confirmed_at: dict[int, float] = {}
+
+
 def _ensure_enforcement_on_pr(
     install_id: int,
     repo_id: int,
@@ -279,6 +289,19 @@ def _ensure_enforcement_on_pr(
         return
     if cfg.get("force_disable_enforcement", False):
         return
+    confirmed_at = _enforcement_confirmed_at.get(repo_id)
+    if confirmed_at is not None and time.monotonic() - confirmed_at < _ENFORCEMENT_CONFIRM_TTL_S:
+        return
+    import github_budget  # type: ignore
+
+    # Housekeeping, not a review: below the non-urgent share of the budget
+    # it waits for a later event so the reviews keep what is left.
+    if github_budget.budget_is_low(install_id):
+        log.info(
+            "pr_enforcement_deferred_budget_low",
+            extra={"install_id": install_id, "repo": f"{owner}/{repo_name}"},
+        )
+        return
     from github_app_auth import TokenPurpose, with_install_token_retry  # type: ignore
     from enforcement import ensure_enforcement  # type: ignore
 
@@ -290,6 +313,7 @@ def _ensure_enforcement_on_pr(
             ),
             purpose=TokenPurpose.RULESET,
         )
+        _enforcement_confirmed_at[repo_id] = time.monotonic()
     except Exception:
         log.warning(
             "pr_enforcement_ensure_failed",

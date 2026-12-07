@@ -158,6 +158,50 @@ def test_pull_request_skips_enforcement_when_no_repo_id():
     mock_ensure.assert_not_called()
 
 
+@pytest.fixture(autouse=True)
+def _fresh_enforcement_memo(monkeypatch):
+    """Each test starts with no confirmed repos and a healthy budget."""
+    import dispatcher
+
+    monkeypatch.setattr(dispatcher, "_enforcement_confirmed_at", {})
+    monkeypatch.setattr("github_budget.budget_is_low", lambda install_id: False)
+
+
+def test_ensure_enforcement_on_pr_runs_once_per_repo_within_the_memo_window():
+    """Every PR event re-read the repo's rulesets to confirm a gate that was
+    already there. Once confirmed, later events skip the reads."""
+    with patch("dispatcher.is_persona_enabled", return_value=True), \
+         patch("dispatcher.get_repo_config", return_value={}), \
+         patch("github_app_auth.with_install_token_retry") as mock_retry, \
+         patch("enforcement.ensure_enforcement") as mock_ensure:
+        mock_retry.side_effect = lambda install_id, fn, **_: fn("tok")
+        _real_ensure_enforcement_on_pr(1, 2, "o", "r", "main")
+        _real_ensure_enforcement_on_pr(1, 2, "o", "r", "main")
+    mock_ensure.assert_called_once_with("tok", "o", "r", "main", 1, 2)
+
+
+def test_ensure_enforcement_on_pr_retries_after_a_failure():
+    """A failed ensure is not a confirmation: the next event tries again."""
+    with patch("dispatcher.is_persona_enabled", return_value=True), \
+         patch("dispatcher.get_repo_config", return_value={}), \
+         patch("github_app_auth.with_install_token_retry") as mock_retry:
+        mock_retry.side_effect = RuntimeError("boom")
+        _real_ensure_enforcement_on_pr(1, 2, "o", "r", "main")
+        _real_ensure_enforcement_on_pr(1, 2, "o", "r", "main")
+    assert mock_retry.call_count == 2
+
+
+def test_ensure_enforcement_on_pr_yields_to_reviews_when_budget_is_low(monkeypatch):
+    """Below the non-urgent share of the hourly budget, the ensure waits so
+    the remaining calls stay with the reviews."""
+    monkeypatch.setattr("github_budget.budget_is_low", lambda install_id: True)
+    with patch("dispatcher.is_persona_enabled", return_value=True), \
+         patch("dispatcher.get_repo_config", return_value={}), \
+         patch("github_app_auth.with_install_token_retry") as mock_retry:
+        _real_ensure_enforcement_on_pr(1, 2, "o", "r", "main")
+    mock_retry.assert_not_called()
+
+
 def test_ensure_enforcement_on_pr_skips_when_tpm_disabled():
     """Operator opt-out (tpm disabled) -> never gate the repo."""
     with patch("dispatcher.is_persona_enabled", return_value=False), \
