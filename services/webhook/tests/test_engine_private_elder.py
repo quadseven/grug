@@ -382,8 +382,22 @@ def test_a_ref_in_code_spans_is_not_a_linked_ticket() -> None:
     )
 
 
-def test_refs_are_capped() -> None:
+def test_overflow_fails_closed() -> None:
+    """A cap on reads cannot cap the label's reach: more linked tickets
+    than the read bound is unread work, and unread work is not proven
+    unmarked — the PR is marked without any read."""
     body = " ".join(f"Refs quadseven/infra#{n}" for n in (1, 2, 3, 4, 5))  # leak-guard-allow: the cross-repo ref shape
+
+    def fetch(owner, repo, number):
+        raise AssertionError("over the read bound the chain is unread")
+
+    assert ep.pr_is_engine_private(
+        body, fetch_facts=fetch, owner="quadseven", repo="grug",
+    )
+
+
+def test_at_the_read_bound_every_ticket_is_still_read() -> None:
+    body = " ".join(f"Refs quadseven/infra#{n}" for n in (1, 2, 3))  # leak-guard-allow: the cross-repo ref shape
     seen: list[int] = []
 
     def fetch(owner, repo, number):
@@ -393,7 +407,7 @@ def test_refs_are_capped() -> None:
     assert not ep.pr_is_engine_private(
         body, fetch_facts=fetch, owner="quadseven", repo="grug",
     )
-    assert len(seen) == ep.MAX_LINKED_TICKETS
+    assert sorted(seen) == [1, 2, 3]
 
 
 def test_unreadable_ticket_fails_closed_after_three_tries() -> None:

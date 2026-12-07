@@ -40,6 +40,9 @@ ENGINE_PRIVATE_LABEL = "engine:private"
 # One review reads at most this many linked tickets, each with at most two
 # reads (the ticket and its parent), so a long ref list cannot drain the
 # App's GitHub rate limit. Same bound as linked_issue.MAX_LINKED_ISSUES.
+# A bound on READS is not a bound on the label's reach: refs past this
+# bound go unread, and unread is not proven unmarked, so `pr_is_engine_
+# private` fails closed when the ref count passes it.
 MAX_LINKED_TICKETS = 3
 
 # Copied from the fleet side: try, wait 2s, try, wait 5s, try; the third
@@ -63,14 +66,17 @@ FactsFetcher = Callable[[str, str, int], IssueFacts]
 
 
 def marked_ticket_refs(
-    pr_body: str, *, owner: str, repo: str, limit: int = MAX_LINKED_TICKETS,
+    pr_body: str, *, owner: str, repo: str,
 ) -> tuple[tuple[str, str, int], ...]:
     """The tickets a PR links, in Chief's order (closing keywords first,
-    then `Refs`/`Part of`), same-repo before cross-repo, deduped, capped.
-    Text in code spans does not count."""
+    then `Refs`/`Part of`), same-repo before cross-repo, deduped — not
+    truncated: a ref dropped before its read is a label that cannot mark
+    the PR, so the overflow decision belongs to `pr_is_engine_private`,
+    which fails closed past the read bound. Text in code spans does not
+    count."""
     body = pr_body or ""
     refs: dict[tuple[str, str, int], None] = {}
-    for number in linked_issue_numbers(body, owner=owner, repo=repo):
+    for number in linked_issue_numbers(body, owner=owner, repo=repo, limit=None):
         refs.setdefault((owner, repo, number), None)
     clean_body = strip_code_spans(body)
     for match in _CROSS_REPO_REF_RE.finditer(clean_body):
@@ -83,7 +89,7 @@ def marked_ticket_refs(
         ):
             continue  # same repo, already counted above
         refs.setdefault((ref_owner, ref_repo, number), None)
-    return tuple(refs)[:limit]
+    return tuple(refs)
 
 
 def read_facts(
@@ -146,9 +152,17 @@ def pr_is_engine_private(
     pr_body: str, *, fetch_facts: FactsFetcher, owner: str, repo: str,
 ) -> bool:
     """Whether this PR's review must stay on the Spark arms: the label on a
-    linked ticket or its parent epic, or a chain that cannot be read. A PR
-    that links no ticket is not marked by this rule."""
+    linked ticket or its parent epic, a chain that cannot be read, or a
+    ticket list too long to read in full (the read bound cannot become a
+    cap on the label's reach). A PR that links no ticket is not marked by
+    this rule."""
     refs = marked_ticket_refs(pr_body, owner=owner, repo=repo)
+    if len(refs) > MAX_LINKED_TICKETS:
+        log.warning(
+            "engine_private_overflow_fail_closed",
+            extra={"refs": len(refs), "cap": MAX_LINKED_TICKETS},
+        )
+        return True
     if not refs:
         return False
     return chain_marked(refs, fetch_facts)
