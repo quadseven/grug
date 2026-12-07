@@ -16,10 +16,16 @@ Loom ticket quadseven.infra-6548-r5, lane claude, model claude-sonnet-5-5.
 """
 
 
-def test_plain_prose_in_operator_section_is_not_a_step():
-    r = check_operator_hold(LOOM_BODY)
+def test_declared_operator_steps_hold_the_merge():
+    body = LOOM_BODY.replace("Add the public egress", "- [ ] Add the public egress")
+    r = check_operator_hold(body)
     assert r.name == "operator-hold"
-    assert r.passed
+    assert not r.passed
+    assert "home WAN" in r.detail
+
+
+def test_plain_prose_in_operator_section_is_not_a_step():
+    assert check_operator_hold(LOOM_BODY).passed
 
 
 def test_steps_all_ticked_release_the_hold():
