@@ -8,7 +8,7 @@ doc covers running it yourself.
 
 - AWS account with an IAM user that has admin or PowerUser access (used
   once for Pulumi bootstrap; Pulumi-provisioned OIDC role takes over after)
-- Cloudflare account (for proxied DNS + Workers + Pages)
+- Cloudflare account (for proxied DNS + Transform Rules + Pages)
 - Pulumi Cloud account (free tier OK; alternative is self-managed S3
   backend — see `infra/pulumi/__main__.py` + `docs/NETWORK-TOPOLOGY.md` for the layout)
 - No Datadog account is needed: the Pulumi program manages nothing in
@@ -63,7 +63,7 @@ aws ssm put-parameter --name /grug/cloudflare-account-id --value "<your_account_
 aws ssm put-parameter --name /shared/pulumi-access-token --value "<pulumi_token>" --type SecureString
 ```
 
-CF token needs: Zone:DNS:Edit, Workers Scripts:Edit, Workers Routes:Edit,
+CF token needs: Zone:DNS:Edit, Zone:Transform Rules:Edit,
 **Account → Cloudflare Pages: Edit** (this last one is easy to miss).
 
 ### 3. Configure your Pulumi stack
@@ -92,7 +92,7 @@ Repository variables:
 | Name | Required | Read by | What it is for |
 | --- | --- | --- | --- |
 | `GRUG_AWS_REGION` | no | all deploy workflows, `scripts/deploy_config.sh` | AWS region. Falls back to `aws:region` in `infra/pulumi/Pulumi.prod.yaml` (the hosted stack file; edit it or set the variable). |
-| `GRUG_DOMAIN` | no | all deploy workflows, `infra/cloudflare/*.sh`, Makefile `smoke`, api pods | Public apex domain. Falls back to `grug:domain` in the same stack file. It becomes the smoke URLs, the Worker routes, the SPA's `VITE_API_BASE`, and the api pods' `GRUG_DOMAIN` (OAuth return URL and CORS origin). |
+| `GRUG_DOMAIN` | no | all deploy workflows, `infra/cloudflare/pages-bootstrap.sh`, Makefile `smoke`, api pods | Public apex domain. Falls back to `grug:domain` in the same stack file. It becomes the smoke URLs, the SPA's `VITE_API_BASE`, and the api pods' `GRUG_DOMAIN` (OAuth return URL and CORS origin). |
 | `GRUG_ALLOWED_APP_BOT_LOGINS` | no | `deploy.k8s.yml` | Comma separated App bot logins allowed to run Elder re-run commands. Written to the `grug-webhook-config` ConfigMap each deploy. Unset on a fresh cluster means empty, which turns the feature off. |
 | `DEPLOY_REGISTRY_HOST` | yes | `deploy.k8s.yml`, `preview.yml`, `grugthink.deploy.yml`, `check.image-build.yml` | Hostname of the image registry the deploy pushes to and pulls from. |
 | `K8S_API_PROXY` | no | `deploy.k8s.yml`, `preview.yml`, `grugthink.deploy.yml`, `deploy.rollback.yml` | Tailnet hostname of a cluster API proxy. When set and reachable the kubeconfig points at it. Empty uses the endpoint in the kubeconfig. |
@@ -118,9 +118,8 @@ Parameter store entries the deploy reads (account and region above):
   `/infra/roles-anywhere/grug/profile_arn` and
   `/infra/roles-anywhere/grug/role_arn` into the AWS config ConfigMap. Those
   ARNs carry the account id, so the repository only holds placeholders.
-- `infra/cloudflare/deploy.sh` reads `/grug/cloudflare-api-token`,
-  `/grug/cloudflare-account-id`, `/grug/cloudflare-zone-id`, and the upstream
-  hosts `/grug/webhook-upstream-host` and `/grug/api-upstream-host`.
+- `infra/cloudflare/pages-bootstrap.sh` reads `/grug/cloudflare-api-token`
+  and `/grug/cloudflare-account-id`.
 - `web.deploy.yml` reads `/grug/cloudflare-api-token` and
   `/grug/cloudflare-account-id`, and `/grug/dd-rum-application-id` and
   `/grug/dd-rum-client-token` only when `GRUG_DATADOG_ENABLED` is `true`.
@@ -138,7 +137,9 @@ Order of first-time setup:
    described in step 5, and `AWS_ACCOUNT_ID` must be set before any later run.
 4. Create the `k8s-prod` and `k8s-preview` environments with their secrets,
    and set `DEPLOY_REGISTRY_HOST` (and optionally `K8S_API_PROXY`).
-5. Deploy the Cloudflare Workers with `infra/cloudflare/deploy.sh`, then run
+5. Create a request-header Transform Rule that sets `X-Grug-CF-Secret` and
+   `X-Grug-Client-IP` for both hosts, and route both hostnames through your
+   cloudflared tunnel, then run
    `deploy.k8s.yml` (step 6) and `web.deploy.yml`.
 6. Point the App's webhook at your domain (step 7) and seed the admin (step 8).
 7. Optionally set `GRUG_ALLOWED_APP_BOT_LOGINS` and run `deploy.k8s.yml` again.
@@ -195,9 +196,9 @@ them to your registry, seeds the in-cluster Secrets from SSM/SQS/S3, and
 `kubectl apply -k k8s/`. You need:
 - a Kubernetes cluster (arm64 nodes) + an image registry
 - a Cloudflare tunnel routing `api`/`webhook.<your-domain>` to the
-  in-cluster Services on `:8080`, with the `*-host-rewrite` Workers
-  deployed via `infra/cloudflare/deploy.sh` (sets `X-Grug-CF-Secret` +
-  the `/grug/{api,webhook}-upstream-host` upstream)
+  in-cluster Services on `:8080`, plus a request-header Transform Rule
+  that sets `X-Grug-CF-Secret` (value from `/grug/cf-shared-secret`) and
+  `X-Grug-Client-IP` (`ip.src`) for both hosts
 
 See [`docs/RUNBOOK.md`](RUNBOOK.md) and
 [`docs/NETWORK-TOPOLOGY.md`](NETWORK-TOPOLOGY.md) for the full deploy and

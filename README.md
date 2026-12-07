@@ -76,7 +76,7 @@ flowchart TB
 
     subgraph cf["Cloudflare"]
         pages["web SPA<br/>Cloudflare Pages"]
-        tunnel["Worker + tunnel"]
+        tunnel["Transform Rule + tunnel"]
     end
 
     subgraph k8s["Kubernetes"]

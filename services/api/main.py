@@ -68,7 +68,7 @@ app.add_middleware(BodySizeLimitMiddleware)
 
 # CF→AWS auth boundary — reject direct Function URL hits that bypass
 # Cloudflare. Fail-open when the env var/SSM secret isn't configured
-# yet so deploy ordering across Pulumi + Workers + service can race
+# yet so deploy ordering across Pulumi + the edge rule + service can race
 # without breaking production traffic.
 app.add_middleware(CfAuthMiddleware)
 

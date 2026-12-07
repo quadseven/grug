@@ -34,7 +34,7 @@ on:
       - '.github/workflows/check.attesters.yml'
       # Every root and file the attesters read (#1626). The list above
       # predates attesters that read further afield, so a PR touching only
-      # services/_shared/cf_auth.py or infra/cloudflare/deploy.sh landed
+      # services/_shared/cf_auth.py or an infra/ script landed
       # without a run and the next unrelated PR went red.
       # attest_no_vendor_names.py scans these four roots whole.
       - 'services/**'

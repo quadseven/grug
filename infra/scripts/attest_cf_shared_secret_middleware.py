@@ -11,11 +11,9 @@ Proves three of the five contract bools by AST-walking real source:
   - `middleware_exempts_livez_and_uses_constant_time_compare_per_security_invariant`
     cf_auth.py references `/livez` and `hmac.compare_digest`.
 
-The Pulumi + CF-worker contract bools are attested by separate scripts
-(infra/scripts/attest_cf_shared_secret_pulumi.py + ..._worker.py would
-land in a follow-up if/when AST coverage of worker.js becomes useful;
-for now the cf_shared_secret_pulumi attester is the natural extension
-once spec coverage of infra/pulumi grows).
+The edge half of the contract (the Cloudflare Transform Rule that sets
+the header) lives in the private infra repo and is
+tested there.
 """
 from __future__ import annotations
 
@@ -33,15 +31,13 @@ MAIN_PATHS = (
     REPO_ROOT / "services/webhook/main.py",
 )
 
-# Cross-source structural-drift guard: the header literal must match
-# across the shared middleware and the deploy script that templates the
-# CF Workers. If either side renames the header without the other, the
-# auth boundary silently fails. (The Datadog mismatch monitor that also
-# carried it was retired with the Datadog components, #1223.)
+# The header literal the middleware checks. The Cloudflare Transform Rule
+# that sets it lives in the private infra repo (pulumi/cloudflare/
+# grug_records.py), which pins the same literal in its own
+# test; the host-rewrite Workers that once templated it are retired.
 HEADER_LITERAL = "X-Grug-CF-Secret"
 HEADER_LITERAL_SOURCES = (
     REPO_ROOT / "services/_shared/cf_auth.py",
-    REPO_ROOT / "infra/cloudflare/deploy.sh",
 )
 
 
@@ -137,8 +133,8 @@ def main() -> int:
         if HEADER_LITERAL not in path.read_text():
             failures.append(
                 f"FAIL: {path} — missing header literal '{HEADER_LITERAL}'. "
-                "Renaming the header requires updating ALL of: "
-                "cf_auth.py (services/_shared/) and deploy.sh."
+                "Renaming the header requires updating cf_auth.py "
+                "(services/_shared/) and the infra repo's Transform Rule."
             )
 
     # 2 + 3. cf_auth.py-side bools
@@ -171,9 +167,7 @@ def main() -> int:
         "both services/{api,webhook}/main.py, secret sourced from SSM via "
         "GRUG_CF_SHARED_SECRET_SSM env var with WithDecryption=True, /livez "
         "exempt, hmac.compare_digest used for header validation, and the "
-        f"'{HEADER_LITERAL}' literal is present in all "
-        f"{len(HEADER_LITERAL_SOURCES)} cross-source sites "
-        "(cf_auth.py, deploy.sh)."
+        f"'{HEADER_LITERAL}' literal is present in cf_auth.py."
     )
     return 0
 
