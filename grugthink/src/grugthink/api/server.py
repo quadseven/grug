@@ -18,7 +18,7 @@ from ..__version__ import __version__
 from ..bot_manager import BotManager
 from ..config.manager import ConfigManager
 from ..logging_config import get_logger, setup_logging
-from . import dependencies
+from . import dependencies, forwarding
 from .routers import admin, bots, config, memories, personalities, system
 
 log = get_logger(__name__)
@@ -34,7 +34,7 @@ if SENTRY_ENABLED:
         SENTRY_ENABLED = False
 
 
-def create_app(bot_manager: BotManager, config_manager: ConfigManager) -> FastAPI:
+def create_app(bot_manager: BotManager, config_manager: ConfigManager, forwarder=None) -> FastAPI:
     """Create and configure the FastAPI application."""
     app = FastAPI(
         title="GrugThink Management API",
@@ -99,6 +99,10 @@ def create_app(bot_manager: BotManager, config_manager: ConfigManager) -> FastAP
             log.info("Sentry monitoring enabled for API requests")
         except Exception as e:
             log.warning(f"Failed to add Sentry middleware: {e}")
+
+    # A standby replica forwards API calls to the Discord lease holder.
+    if forwarder is not None:
+        forwarding.install(app, forwarder)
 
     # Include routers
     app.include_router(bots.router)
