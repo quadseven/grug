@@ -87,6 +87,13 @@ evidence contradicts:
   claimed its allowlist was stale. The kill records the covering check's
   name as its ``detail``.
 
+- ``asserted_text_added`` (#1975): an ``unsupported-claim`` marking on a
+  Python test saying nothing in the diff supports the expected text, while
+  EVERY assertion in the anchored test is a string containment check whose
+  text the diff adds to a non-test file. An f-string value stands for one
+  word. The whole test is read, not the anchored line, because the live
+  markings were anchored five lines above the assertion they quoted.
+
 Inconclusive is NOT a kill: a missing file, an unparseable module, a
 module-level line, or a suggestion with no code tokens all keep the
 finding. The bias is asymmetric on purpose - a false kill silently
@@ -106,9 +113,12 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from personas.code_reviewer.diff_parser import added_lines
+from personas.code_reviewer.test_paths import is_test_file
 from redact import SECRET_PATTERNS
 
 if TYPE_CHECKING:  # import cycle guard: persona imports nothing from here
+    from personas.code_reviewer.diff_parser import DiffHunk
     from personas.code_reviewer.persona import Finding
 
 
@@ -118,7 +128,8 @@ class KilledFinding:
     # "non_code_file" | "sync_context" | "fix_already_present" |
     # "fix_block_present" | "mitigation_present" | "collection_lockstep" |
     # "return_value_used" | "callee_not_async" | "redaction_artifact" |
-    # "covered_by_passing_check"
+    # "covered_by_passing_check" | "quoted_code_absent" |
+    # "asserted_text_added"
     reason: str
     # Free-text evidence for the kill; for covered_by_passing_check, the
     # name of the covering check run (#763). Empty for the other reasons.
@@ -783,6 +794,104 @@ def _kills_as_quoted_code_absent(finding: "Finding", source: str) -> bool:
     return True
 
 
+# The marking must deny that anything backs the expected text; an
+# unsupported-claim about something else in the same test is left alone.
+_NO_SUPPORT_RE = re.compile(
+    r"\bnothing\b[^.]{0,80}\b(?:produces?|supports?|contains?)\b"
+    r"|\bnever (?:claims|says|contains)\b",
+    re.IGNORECASE,
+)
+# Fixed characters an asserted string needs before finding it means anything.
+_MIN_ASSERTED_CHARS = 8
+
+
+def _asserted_pattern(node: ast.expr) -> re.Pattern[str] | None:
+    """The text a containment assertion expects, as a pattern, or None.
+
+    A plain interpolation in an f-string stands for one word; a conversion or
+    format spec makes the value unknowable here."""
+    parts = node.values if isinstance(node, ast.JoinedStr) else [node]
+    pattern: list[str] = []
+    fixed = 0
+    for part in parts:
+        if isinstance(part, ast.Constant) and isinstance(part.value, str):
+            pattern.append(re.escape(part.value))
+            fixed += len(part.value.strip())
+        elif (
+            isinstance(part, ast.FormattedValue)
+            and part.conversion == -1
+            and part.format_spec is None
+        ):
+            pattern.append(r"[\w.-]+")
+        else:
+            return None
+    if fixed < _MIN_ASSERTED_CHARS:
+        return None
+    return re.compile("".join(pattern))
+
+
+def _asserted_patterns(source: str, line: int) -> tuple[re.Pattern[str], ...]:
+    """The expected texts of the test function holding `line`.
+
+    Empty unless every assertion in that function is a readable positive
+    containment check (``assertIn(text, x)`` / ``assert text in x``): any
+    other assertion could be the one the marking is about."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return ()
+    chain = _function_chain(tree, line)
+    if not chain or not chain[-1].name.startswith("test"):
+        return ()
+    needles: list[ast.expr] = []
+    for node in ast.walk(chain[-1]):
+        if isinstance(node, ast.Assert):
+            test = node.test
+            if not (
+                isinstance(test, ast.Compare)
+                and len(test.ops) == 1
+                and isinstance(test.ops[0], ast.In)
+            ):
+                return ()
+            needles.append(test.left)
+        elif isinstance(node, ast.Call):
+            name = _call_name(node) or ""
+            if name == "assertIn" and node.args:
+                needles.append(node.args[0])
+            elif name.startswith(("assert", "fail")):
+                return ()
+    patterns = [_asserted_pattern(n) for n in needles]
+    if any(p is None for p in patterns):
+        return ()
+    return tuple(p for p in patterns if p is not None)
+
+
+def _kills_as_asserted_text_added(
+    finding: "Finding", source: str, hunks: tuple["DiffHunk", ...],
+) -> bool:
+    """An unsupported test expectation the diff itself supplies (#1975).
+
+    Text added only to test files is no support: a test cannot vouch for a
+    test."""
+    if (
+        finding.rule_name != "unsupported-claim"
+        or not finding.file.endswith(".py")
+        or not is_test_file(finding.file)
+        or not _NO_SUPPORT_RE.search(finding.message)
+    ):
+        return False
+    patterns = _asserted_patterns(source, finding.line)
+    if not patterns:
+        return False
+    added = [
+        text
+        for hunk in hunks
+        if not is_test_file(hunk.file_path)
+        for _, text in added_lines(hunk)
+    ]
+    return all(any(p.search(text) for text in added) for p in patterns)
+
+
 def _is_prose_file(path: str) -> bool:
     return path.lower().endswith(_PROSE_SUFFIXES)
 
@@ -954,7 +1063,10 @@ def _kills_as_mitigation_present(finding: "Finding", source: str) -> bool:
     return _all_interpolations_sanitized(window) is True
 
 
-def _verify_one(finding: "Finding", contents: dict[str, str]) -> str | None:
+def _verify_one(
+    finding: "Finding", contents: dict[str, str],
+    hunks: tuple["DiffHunk", ...] = (),
+) -> str | None:
     """Return a kill reason, or None to keep."""
     source = contents.get(finding.file)
 
@@ -1031,17 +1143,22 @@ def _verify_one(finding: "Finding", contents: dict[str, str]) -> str | None:
     if _kills_as_quoted_code_absent(finding, source):
         return "quoted_code_absent"
 
+    if _kills_as_asserted_text_added(finding, source, hunks):
+        return "asserted_text_added"
+
     return None
 
 
 def verify_findings(
     findings: tuple["Finding", ...], file_contents: dict[str, str],
     *, checks: tuple[CheckEvidence, ...] = (), head_sha: str = "",
+    hunks: tuple["DiffHunk", ...] = (),
 ) -> tuple[tuple["Finding", ...], tuple[KilledFinding, ...]]:
     """Partition findings into (kept, killed-with-reasons). Order-preserving.
 
     `checks` are the PR's check runs and `head_sha` the reviewed head; with
-    either empty the covered_by_passing_check kill never fires.
+    either empty the covered_by_passing_check kill never fires. `hunks` is
+    the reviewed diff; without it the asserted_text_added kill never fires.
 
     Never raises on malformed inputs: any per-finding verification error
     keeps the finding (inconclusive-keeps bias, documented above).
@@ -1051,7 +1168,7 @@ def verify_findings(
     for f in findings:
         detail = ""
         try:
-            reason = _verify_one(f, file_contents)
+            reason = _verify_one(f, file_contents, hunks)
             if reason is None:
                 covering = _covering_check(f, checks, head_sha)
                 if covering is not None:

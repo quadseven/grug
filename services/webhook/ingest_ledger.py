@@ -18,7 +18,7 @@ import json
 import logging
 import sys
 
-from ledger import parse_comment_table, parse_row
+from ledger import TELEMETRY_REVIEWERS, parse_comment_table, parse_row
 
 log = logging.getLogger("grug.ingest_ledger")
 
@@ -74,8 +74,17 @@ def _ingest_rows(
         put(row)  # key is content-derived in the store; ingest order irrelevant
         parsed_by_repo.setdefault(lr.repo, []).append(lr)
         ingested += 1
-    refreshed = _refresh_practices(parsed_by_repo, put_practices)
-    exemplars_refreshed = _refresh_exemplars(parsed_by_repo, put_exemplars)
+    # Telemetry rows belong in the ledger, but are not review findings and
+    # must not replace learned practices or exemplars with escape labels.
+    learning_by_repo = {
+        repo: eligible
+        for repo, repo_rows in parsed_by_repo.items()
+        if (eligible := [
+            row for row in repo_rows if row.reviewer not in TELEMETRY_REVIEWERS
+        ])
+    }
+    refreshed = _refresh_practices(learning_by_repo, put_practices)
+    exemplars_refreshed = _refresh_exemplars(learning_by_repo, put_exemplars)
     return {
         "ingested": ingested,
         "skipped": skipped,

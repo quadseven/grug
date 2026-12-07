@@ -254,7 +254,7 @@ def test_evaluate_pull_request_passes_on_good_body():
 
     assert evaluation.passed is True
     assert evaluation.conclusion == "success"
-    assert len(evaluation.results) == 10  # 10 dor checks
+    assert len(evaluation.results) == 11  # 11 dor checks (plus the optional plan check)
     assert all(r.passed for r in evaluation.results)
 
 
@@ -283,7 +283,7 @@ def test_evaluate_pull_request_without_fetcher_marks_linked_issue_skipped():
     assert "all 9 checks" not in title
     # All three IO checks name the ticket and have no fetcher here (grug#1034,
     # plus the new in-scope check).
-    assert "7/10 checks (ticket done, which epic, in scope skipped)" in title
+    assert "7/11 checks (plan first, ticket done, which epic, in scope skipped)" in title
 
 
 def test_evaluate_pull_request_fails_on_empty_body():
@@ -328,7 +328,7 @@ def test_evaluate_mixed_advisory_and_blocking_failure():
     assert scope.passed is False
     assert link.passed is False
     title, summary = persona._summary(list(evaluation.results))
-    assert title == "Hunt Plan hold - 1/10 plan checks fail (where stop; see Details)"
+    assert title == "Hunt Plan hold - 1/11 plan checks fail (where stop; see Details) (plan first skipped)"
 
 
 def test_evaluate_in_scope_fail_is_advisory_by_default():
@@ -723,6 +723,7 @@ def test_check_display_names_are_caveman_but_keys_are_not():
     """
     assert persona.check_display_name("scope-fence") == "where stop"
     assert persona.check_display_name("issue-link") == "which ticket"
+    assert persona.check_display_name("plan") == "plan first"
     # The advisory split still keys off the real name, not the label.
     assert "issue-link" in persona._ADVISORY_CHECKS
     assert persona._blocking_failures(

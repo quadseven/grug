@@ -3434,6 +3434,7 @@ def _review_and_adjudicate_tier1(
         verified, killed = verify_findings(
             current.findings, file_contents,
             checks=_check_evidence(inputs.head_check_runs), head_sha=run.head_sha,
+            hunks=diff.hunks,
         )
         if killed:
             current = with_findings(current, verified)
@@ -5031,6 +5032,7 @@ def _grade_deep_response(
                 repo_name=repo_name, pull_number=pull_number, head_sha=head_sha,
             ),
             head_sha=head_sha,
+            hunks=hunks,
         )
         if killed:
             current = with_findings(current, verified)

@@ -162,7 +162,9 @@ def _published_findings(
     contents = dict(evidence.file_contents or {})
 
     def verify(evaluation):
-        verified, _ = verify_findings(evaluation.findings, contents)
+        verified, _ = verify_findings(
+            evaluation.findings, contents, hunks=tuple(hunks),
+        )
         return with_findings(evaluation, verified)
 
     def falsify(findings, _plain, _verdicts):

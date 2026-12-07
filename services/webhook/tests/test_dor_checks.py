@@ -17,6 +17,7 @@ from personas.tpm.dor_checks import (
     check_linked_issue_completeness,
     check_linked_issue_in_epic,
     check_loom_footer,
+    check_plan,
     check_scope_fence,
     IssueFacts,
     check_why,
@@ -123,6 +124,28 @@ def test_estimate_accepts_explicit_size_prefix_variants():
         assert check_estimate(body).passed, f"should accept: {body!r}"
 
 
+def test_plan_absent_is_a_skipped_pass():
+    # ## Plan is optional in Chief. Absent must never fail a PR,
+    # and must read as skipped so the rollup cannot claim it ran.
+    r = check_plan("## Why\nWe need this for the launch tomorrow morning")
+    assert r.passed and r.skipped and r.name == "plan"
+
+
+def test_plan_present_passes():
+    body = (
+        "## Plan\n\nFiles: a.py, then b.py. Tests: test_a. Riskiest: the diff.\n\n"
+        "## Test plan\n\n- one\n- two\n- three"
+    )
+    r = check_plan(body)
+    assert r.passed and not r.skipped
+
+
+def test_plan_empty_heading_is_a_skipped_pass_not_a_failure():
+    for body in ("## Plan\n", "## Plan\n\n## Test plan\n\n- one", "## Plan\n\n- [ ]\n"):
+        r = check_plan(body)
+        assert r.passed and r.skipped, body
+
+
 def test_scope_fence_pass():
     assert check_scope_fence("## Out of scope\nstuff").passed
 
@@ -161,13 +184,13 @@ def test_loom_footer_passes_not_skipped_for_non_loom_pr():
     assert r.passed and not r.skipped
 
 
-def test_run_all_returns_10():
+def test_run_all_returns_11():
     results = run_all("")
-    assert len(results) == 10
+    assert len(results) == 11
     assert {r.name for r in results} == {
         "why", "acceptance", "estimate", "scope-fence", "issue-link",
         "loom-footer", "linked-issue-completeness", "linked-issue-epic",
-        "in-scope", "operator-hold",
+        "in-scope", "operator-hold", "plan",
     }
 
 
