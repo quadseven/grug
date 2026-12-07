@@ -2453,6 +2453,28 @@ def test_redact_secrets_strips_aws_github_pem_env_patterns() -> None:
     assert "[REDACTED:pem-private-key]" in out
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        # A string that holds `token=value` lost its closing quote, so Elder
+        # read valid code as an unclosed string literal.
+        ('self.assertIn("token=ghs_free", gh.stdout)',
+         'self.assertIn("token=[REDACTED:env-secret]", gh.stdout)'),
+        ("token='hunter22hunter22'", "token='[REDACTED:env-secret]'"),
+        ('PASSWORD="supersecretvalue12345"', 'PASSWORD="[REDACTED:env-secret]"'),
+        ("TOKEN=abcdefgh12 next", "TOKEN=[REDACTED:env-secret] next"),
+        # An opening quote whose close was cut off upstream still redacts.
+        ('secret="abcdefgh12', 'secret="[REDACTED:env-secret]'),
+    ],
+)
+def test_redact_secrets_keeps_the_delimiters_around_an_env_secret(raw, expected) -> None:
+    """The env-secret sweep masks the value only: every quote around it
+    survives, so the redacted code still parses the way the original did."""
+    out = lc._redact_secrets(raw)
+    assert out == expected
+    assert out.count('"') == raw.count('"') and out.count("'") == raw.count("'")
+
+
 def test_redact_payload_walks_message_list_structure() -> None:
     """The OpenAI-compat `messages` payload is `list[dict[str, str]]`.
     Redaction must walk the structure — not just stringify it — so
