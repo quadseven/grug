@@ -670,7 +670,7 @@ def test_merge_lane_work_reads_review_time_title_and_criteria_making_removal_non
     with (
         patch(
             "personas.code_reviewer.dispatch._fetch_pr_title_and_body",
-            return_value=("Retire the reaction-only acknowledgment and remove tests", "Closes #9"),
+            return_value=("Retire the reaction-only acknowledgment and remove tests", "Closes #9", []),
         ),
         patch("personas.code_reviewer.dispatch._full_pr_lane_work_inputs", return_value=inputs),
         patch("personas.code_reviewer.dispatch._attach_linked_issue_context") as mock_attach,
@@ -696,7 +696,7 @@ def test_merge_lane_work_reads_review_time_title_and_criteria_making_removal_non
     with (
         patch(
             "personas.code_reviewer.dispatch._fetch_pr_title_and_body",
-            return_value=("Normal title", "Closes #9"),
+            return_value=("Normal title", "Closes #9", []),
         ),
         patch("personas.code_reviewer.dispatch._full_pr_lane_work_inputs", return_value=inputs),
         patch("personas.code_reviewer.dispatch._attach_linked_issue_context"),
