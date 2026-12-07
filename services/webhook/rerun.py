@@ -934,6 +934,9 @@ def _run_one(
     try:
         pr = _fetch_current_pr(install_id, owner, repo_name, pr_number)
     except httpx.HTTPStatusError as error:
+        # An exhausted budget holds every persona until the reset (grug#2020),
+        # not only the hot review: a raise here redrove the job to the DLQ.
+        _hold_until_budget_reset(error)
         if persona not in _CODE_REVIEWER:
             raise
         head_sha = str(job.get("requested_head_sha") or "")
