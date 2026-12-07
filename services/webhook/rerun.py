@@ -34,7 +34,12 @@ import boto3
 import httpx
 
 from adapters.install_store import get_repo_config, is_elder_paused  # type: ignore
-from github_app_auth import get_app_id, is_github_permission_denied, with_install_token_retry
+from github_app_auth import (
+    get_app_id,
+    is_github_permission_denied,
+    primary_rate_limit_reset_epoch,
+    with_install_token_retry,
+)
 from github_budget import count_review_calls
 from check_run_reconciler import _STUCK_IN_PROGRESS_MAX_AGE_MINUTES
 from github_checks_client import (
@@ -1992,6 +1997,30 @@ def _redrive_review(decision: Decision, *, repo_full: str, pr_number: int) -> Ru
     return RuntimeError(decision.status)
 
 
+# Seconds past the budget's reset stamp before a held review is due again,
+# so the first read after the hold lands in the new window.
+_BUDGET_RESET_SLACK_S = 15
+
+
+def _hold_until_budget_reset(error: httpx.HTTPStatusError) -> None:
+    """Hold a review whose PR read the exhausted hourly budget refused.
+
+    Every call fails until the window resets, so running the review sooner
+    only spends a receive. Raising into the queue's redrive instead waited
+    out the visibility timeout (up to fifteen minutes past the reset) and
+    dead-lettered reviews that met the wall a few times. Returns when the
+    refusal is not a primary rate limit."""
+    reset = primary_rate_limit_reset_epoch(error.response)
+    remaining = reset - _now()
+    if reset <= 0 or remaining <= 0:
+        return
+    log.warning(
+        "elder_review_held_for_budget_reset",
+        extra={"reset_epoch": reset, "hold_s": int(remaining) + _BUDGET_RESET_SLACK_S},
+    )
+    raise JobNotDue(remaining + _BUDGET_RESET_SLACK_S) from error
+
+
 def _run_hot_review(
     job: dict[str, Any], install_id: int, repo_full: str, pr_number: int,
     receive_count: int = 0, first_received_at: float = 0.0,
@@ -2028,6 +2057,7 @@ def _run_hot_review(
     try:
         before = _fetch_current_pr(install_id, owner, repo_name, pr_number)
     except httpx.HTTPStatusError as error:
+        _hold_until_budget_reset(error)
         if not _complete_forbidden_pr_read(
             error, install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, head_sha=str(job.get("requested_head_sha") or ""),

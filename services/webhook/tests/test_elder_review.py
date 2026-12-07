@@ -233,6 +233,12 @@ def test_stop_staleness_watch_none_is_noop():
     stop_staleness_watch(None)
 
 
+def test_staleness_watch_polls_at_most_once_a_minute():
+    # Most polls of a PR under CI return a charged 200, so at 10s the watch
+    # spent more of the hourly GitHub budget than any other caller.
+    assert _STALENESS_WATCH_INTERVAL_S >= 60.0
+
+
 def test_staleness_watch_cancels_on_head_sha_change(monkeypatch):
     monkeypatch.setattr(
         "personas.code_reviewer.elder_review._STALENESS_WATCH_INTERVAL_S", 0.05,
