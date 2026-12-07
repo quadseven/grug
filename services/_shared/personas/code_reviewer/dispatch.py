@@ -190,7 +190,10 @@ from personas.code_reviewer.finding_funnel import (
     drop_non_correctness_findings, drop_unreachable_defensive_findings,
     filter_checked_shell_commands, filter_intent_mismatches, publish_funnel,
 )
-from personas.code_reviewer.elder_review import review_freshness_id_from_pr
+from personas.code_reviewer.elder_review import (
+    check_review_job_cancelled,
+    review_freshness_id_from_pr,
+)
 from personas.code_reviewer import carry_forward, carry_verdict, hunt_link, living_review
 from personas.hunt_recorder import PrRef, now as hunt_now
 from personas.code_reviewer.outage_advisory import (
@@ -2706,6 +2709,7 @@ def _review_pass(
     low-confidence ones wait only on a blocking repo (`_hold_for_rerun`).
     Never set for the last scheduled attempt.
     """
+    check_review_job_cancelled()
     run = _start_review_run(payload, blocking, cancel_event)
     living = _living_review_range(run)
     voice = _resolve_review_voice(run)
@@ -2733,6 +2737,7 @@ def _review_pass(
     skip_rule = pr_skip_rule(
         run.pr, run.installation_id, run.owner, run.repo_name, config=base_repo_config,
     )
+    check_review_job_cancelled()
     if skip_rule is not None:
         run.timing.advance("post")
         result = _publish_config_skip(
@@ -2799,6 +2804,7 @@ def _review_pass(
 
     comments = _plan_review_comments(run, diff, assessment)
     plan = _plan_tier1_publication(run, diff, assessment, comments)
+    check_review_job_cancelled()
     # Check and review publication fail independently.
     check = _post_tier1_check(run, plan)
     try:
@@ -2934,7 +2940,7 @@ def _resolve_review_voice(run: _ReviewRun) -> VoiceSelection:
 def _stale_queued_review(run: _ReviewRun) -> dict[str, str] | None:
     if run.action != "review":
         return None
-    return _review_snapshot_freshness_failure(
+    stale = _review_snapshot_freshness_failure(
         installation_id=run.installation_id,
         owner=run.owner,
         repo_name=run.repo_name,
@@ -2942,6 +2948,8 @@ def _stale_queued_review(run: _ReviewRun) -> dict[str, str] | None:
         expected_snapshot_id=run.snapshot_id,
         expected_head_sha=run.head_sha,
     )
+    check_review_job_cancelled()
+    return stale
 
 
 def _carry_request(run: _ReviewRun, base_repo_config: RepoConfig) -> carry_verdict.CarryRequest:
@@ -3437,6 +3445,7 @@ def _review_and_adjudicate_tier1(
         voice=voice,
         cancel_event=run.cancel_event,
     )
+    check_review_job_cancelled()
     if llm_response.kind != "reviewed":
         # Without this log, a 100% LLM-outage rate looks identical to
         # "no findings" in operational dashboards - both yield
@@ -3651,6 +3660,7 @@ def _review_documented_claims(
 
 
 def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) -> _ReviewAssessment:
+    check_review_job_cancelled()
     inputs = _assemble_review_evidence(run, diff)
     run.timing.advance("model")
     model_response, funnel = _review_and_adjudicate_tier1(run, diff, inputs, voice)

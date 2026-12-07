@@ -42,6 +42,7 @@ from activity_log import record_check_verdict
 from github_app_auth import get_app_id, with_install_token_retry
 from github_checks_client import CheckRunResult, list_check_runs_for_ref, post_check_run
 from personas.code_reviewer import carry_forward
+from personas.code_reviewer.elder_review import check_review_job_cancelled
 from personas.code_reviewer.review_timing import ReviewTiming
 from personas.tribe import CHECK_ELDER
 
@@ -256,6 +257,7 @@ def carry_if_unchanged(
         name=CHECK_ELDER, head_sha=req.head_sha, status="completed",
         conclusion=conclusion, title=title, summary=summary,
     )
+    check_review_job_cancelled()
     try:
         response = with_install_token_retry(
             req.installation_id,
