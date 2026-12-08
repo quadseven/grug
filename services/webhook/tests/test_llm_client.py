@@ -6561,13 +6561,15 @@ _CONTEXT_LINES = (
 
 
 def _version_bump_hunks(count: int = 40) -> list[Hunk]:
-    """`count` hunks that each move one version string and nothing else."""
+    """`count` hunks in one file that each move one version string and
+    nothing else. One file keeps the diff in one review cohort, so the
+    #1642 size rule sees the whole diff, as it did in the incident."""
     return [
         _hunk(
-            path=f"deploy/service-{i:02d}.yaml",
+            path="deploy/values.yaml",
             body=(
-                f"@@ -10,6 +10,6 @@\n"
-                f" metadata:\n"
+                f"@@ -{i * 10 + 1},6 +{i * 10 + 1},6 @@\n"
+                f" service-{i:02d}:\n"
                 f"   name: service-{i:02d}\n"
                 f"{_CONTEXT_LINES}"
                 f"-    image: registry.example.com/app:v1.2.3\n"
@@ -6580,13 +6582,13 @@ def _version_bump_hunks(count: int = 40) -> list[Hunk]:
 
 
 def _logic_hunks(count: int = 40) -> list[Hunk]:
-    """The same shape and size, but every hunk carries a different
+    """The same file, shape and size, but every hunk carries a different
     multi-token edit."""
     return [
         _hunk(
-            path=f"src/module_{i:02d}.py",
+            path="src/handlers.py",
             body=(
-                f"@@ -{i + 1},6 +{i + 1},6 @@\n"
+                f"@@ -{i * 10 + 1},6 +{i * 10 + 1},6 @@\n"
                 f" def handler_{i}(value):\n"
                 f"     total = value * {i}\n"
                 f"{_CONTEXT_LINES}"
@@ -6599,18 +6601,55 @@ def _logic_hunks(count: int = 40) -> list[Hunk]:
     ]
 
 
+def _repeated(old: str, new: str, count: int = 12) -> list[str]:
+    """One edit repeated in `count` hunks."""
+    return [f"@@ -{i},1 +{i},1 @@\n-{old}\n+{new}" for i in range(count)]
+
+
 def _changed_chars(hunks: list[Hunk]) -> int:
     return sum(len(hunk.body) for hunk in hunks)
 
 
 def test_mechanical_diff_classifier() -> None:
-    assert review_ladder.is_mechanical_diff([h.body for h in _version_bump_hunks(5)])
-    assert not review_ladder.is_mechanical_diff([h.body for h in _logic_hunks(5)])
+    mechanical = review_ladder.is_mechanical_diff
+    assert mechanical([h.body for h in _version_bump_hunks(5)])
+    assert mechanical(_repeated("version = '1.2.3'", "version = '1.3.0'"))
+    assert mechanical(_repeated("image: app@sha256:3f2a9c1e", "image: app@sha256:7b4d0e88"))
+    assert mechanical(_repeated("ref: v2.1", "ref: v2.2-rc.1"))
+    assert not mechanical([h.body for h in _logic_hunks(5)])
     # Pure additions are not a substitution, however repetitive.
-    assert not review_ladder.is_mechanical_diff([_large_hunk().body])
+    assert not mechanical([_large_hunk().body])
     # One substitution is below the floor.
-    assert not review_ladder.is_mechanical_diff(["@@ -1 +1 @@\n-foo\n+bar"])
-    assert not review_ladder.is_mechanical_diff([])
+    assert not mechanical(["@@ -1 +1 @@\n-app:v1.2.3\n+app:v1.2.4"])
+    assert not mechanical([])
+
+
+def test_repeated_logic_edit_is_never_mechanical() -> None:
+    """The classifier's strict side: an edit repeated in many hunks still
+    carries logic unless all it moves is a version string."""
+    mechanical = review_ladder.is_mechanical_diff
+    for old, new in [
+        ("    check_auth(user)", "    pass"),
+        ("    return True", "    return False"),
+        ("    if count > limit:", "    if count >= limit:"),
+        ("    retries = 5", "    retries = 6"),
+        ("    timeout = 1.5", "    timeout = 2.5"),
+        ("    window_us = 3000000", "    window_us = 6000000"),
+        ("    api: v1", "    api: v2"),
+        ("    mode: defaced", "    mode: effaced"),
+        ("    image: app:v1.2.3", "    image: evil:v1.2.4"),
+        ("    image: app:v1.2.3  # pinned", "    image: app:v1.2.4  # unpinned"),
+    ]:
+        assert not mechanical(_repeated(old, new)), (old, new)
+    # A version bump beside a removed line is not a pure bump.
+    assert not mechanical(
+        _repeated("app:v1.2.3", "app:v1.2.4")
+        + ["@@ -90,2 +90,1 @@\n-app:v1.2.3\n-    check_auth(user)\n+app:v1.2.4"]
+    )
+    # Many unrelated bumps are not one mechanical change.
+    assert not mechanical(
+        [f"@@ -{i},1 +{i},1 @@\n-lib{i}==1.0.{i}\n+lib{i}==1.1.{i}" for i in range(12)]
+    )
 
 
 def test_mechanical_diff_short_empty_answer_is_a_trusted_verdict(monkeypatch) -> None:
