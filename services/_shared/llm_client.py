@@ -7326,7 +7326,24 @@ def judge_findings(
                 )
                 return ()
         else:
-            config = _BACKEND_CONFIGS[select_backend(installation_id)]
+            # Per-install SaaS pick (#1225): hand off to the other SaaS
+            # backend when the preferred one is switched off or breaker-open.
+            # When BOTH are unusable (production ships Poolside off and the
+            # OpenRouter judge model under the `openrouter:paid` switch),
+            # fall through to the in-cluster Cave judge — the unpaid backend
+            # that already serves the exposed-secret class — instead of
+            # returning an empty verdict. Redaction rules still apply to any
+            # call that stays on a SaaS backend; the caller's `redact` flag is
+            # carried through unchanged.
+            preferred = select_backend(installation_id)
+            if availability.backend_usable(preferred, _BACKEND_CONFIGS[preferred].model):
+                config = _BACKEND_CONFIGS[preferred]
+            else:
+                cave = _cave_judge_config()
+                if cave is not None:
+                    config = cave
+                else:
+                    config = _BACKEND_CONFIGS[preferred]
     # Codex PR #486 CRITICAL: without this, `backend` is unbound on the
     # override path - the span setup's backend.value raised
     # UnboundLocalError BEFORE _call_backend, the caller read it as a
