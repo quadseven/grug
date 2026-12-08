@@ -25,6 +25,8 @@ import time
 from dataclasses import dataclass, replace
 from typing import Optional, cast
 
+import model_availability as _model_availability
+
 from llm_client import (
     BackendConfig,
     FindingJudgement,
@@ -34,8 +36,10 @@ from llm_client import (
     JudgeFindingRepr,
     PrContext,
     _cave_judge_config,
+    _BACKEND_CONFIGS,
     cloud_judge_configs,
     judge_findings,
+    select_backend,
     submit_finding_evaluation,
 )
 from model_family import model_family
@@ -155,6 +159,19 @@ def _judge_evidence_packet(
         # A marked PR's judge stays on the owned arm: never the per-install
         # SaaS pick that answers for everyone else. The empty verdict set is
         # the judge's usual failed-attempt shape; the caller walks on.
+        return ()
+    # The per-install SaaS pick is only worth trying when it is actually
+    # usable. When it is switched off (production ships it off), the cave
+    # above already had its turn, so do not re-route the fallback back to
+    # it and double the call. Fail closed instead.
+    try:
+        _saas_pick = select_backend(installation_id)
+        _saas_usable = _model_availability.backend_usable(
+            _saas_pick, _BACKEND_CONFIGS[_saas_pick].model,
+        )
+    except Exception:  # noqa: BLE001
+        _saas_usable = False
+    if not _saas_usable:
         return ()
     return judge_findings(
         findings,
