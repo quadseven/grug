@@ -7326,15 +7326,7 @@ def judge_findings(
                 )
                 return ()
         else:
-            preferred = select_backend(installation_id)
-            if availability.backend_usable(preferred, _BACKEND_CONFIGS[preferred].model):
-                config = _BACKEND_CONFIGS[preferred]
-            else:
-                cave = _cave_judge_config()
-                if cave is not None:
-                    config = cave
-                else:
-                    config = _BACKEND_CONFIGS[preferred]
+            config = _BACKEND_CONFIGS[select_backend(installation_id)]
     # Codex PR #486 CRITICAL: without this, `backend` is unbound on the
     # override path - the span setup's backend.value raised
     # UnboundLocalError BEFORE _call_backend, the caller read it as a
