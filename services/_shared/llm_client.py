@@ -6038,6 +6038,7 @@ def _review_diff_dispatch(
         cave=partial(_review_cave_primary, evidence, installation_id, voice, cancel_event, review_map),
         pr_context=pr_context,
         engine_private=private,
+        repo_private=(pr_context or {}).get("repo_private") is True,
     )
 
 
@@ -6319,6 +6320,10 @@ def _run_subscription_fallback(
             },
         )
         _emit_subscription_cap_metric()
+        # Every model behind the lane refused, so it cannot answer until its
+        # Retry-After. Held, it stops taking each cohort's reserve, and the
+        # Sparks get that time back.
+        availability.hold_subscription_lane(sub_config, resp)
         return LlmReviewResponse(
             kind="subscription_limit_reached",
             error="subscription limit reached",

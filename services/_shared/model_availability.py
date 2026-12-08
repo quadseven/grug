@@ -943,6 +943,23 @@ def _log_left_out(
             _warn_left_out("llm_cloud_tier_left_out", tier.backend.value, tier.model, reason)
 
 
+# A lane refusal holds the lane for its Retry-After, at most this long, so a
+# model behind it that comes back under its pace line is asked again soon.
+_SUBSCRIPTION_HOLD_DEFAULT_SECONDS = 300.0
+_SUBSCRIPTION_HOLD_MAX_SECONDS = 900.0
+
+
+def hold_subscription_lane(config: BackendConfig, resp: httpx.Response) -> None:
+    """Hold the subscription lane after it refused a call (every model behind
+    it at a limit). While held, `subscription_status` reads unavailable, so the
+    lane is not asked and no cohort keeps time back for it."""
+    seconds = parse_retry_after(resp.headers.get("retry-after"))
+    if seconds is None or seconds <= 0:
+        seconds = _SUBSCRIPTION_HOLD_DEFAULT_SECONDS
+    until = time.time() + min(seconds, _SUBSCRIPTION_HOLD_MAX_SECONDS)
+    _open_provider_breaker(config, resp, (_backend_pool(config.backend, config.model),), until)
+
+
 def subscription_status(config: BackendConfig | None) -> Literal["unavailable", "capped", "ready"]:
     if config is None or not backend_usable(config.backend, config.model):
         return "unavailable"
