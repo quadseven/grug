@@ -7326,15 +7326,6 @@ def judge_findings(
                 )
                 return ()
         else:
-            # Per-install SaaS pick (#1225): hand off to the other SaaS
-            # backend when the preferred one is switched off or breaker-open.
-            # When BOTH are unusable (production ships Poolside off and the
-            # OpenRouter judge model under the `openrouter:paid` switch),
-            # fall through to the in-cluster Cave judge — the unpaid backend
-            # that already serves the exposed-secret class — instead of
-            # returning an empty verdict. Redaction rules still apply to any
-            # call that stays on a SaaS backend; the caller's `redact` flag is
-            # carried through unchanged.
             preferred = select_backend(installation_id)
             if availability.backend_usable(preferred, _BACKEND_CONFIGS[preferred].model):
                 config = _BACKEND_CONFIGS[preferred]

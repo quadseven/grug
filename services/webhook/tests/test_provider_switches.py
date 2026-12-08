@@ -316,8 +316,6 @@ def test_judge_moves_off_a_disabled_backend(monkeypatch) -> None:
 
 
 def test_judge_routes_to_cave_when_saas_switched_off(monkeypatch) -> None:
-    """Production ships Poolside off and the OpenRouter judge model under the
-    paid switch: the non-secret judge batch must reach the in-cluster Cave."""
     monkeypatch.setenv("GRUG_DISABLED_BACKENDS", "openrouter:paid,poolside")
     verdicts = _ok('{"verdicts": [{"index": 0, "is_real_bug": true, "reasoning": "r"}]}')
     fake = _Recorder({"cave.test": verdicts})
