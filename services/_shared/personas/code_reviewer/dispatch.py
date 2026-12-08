@@ -213,6 +213,7 @@ from personas.code_reviewer.thread_resolver import is_grug, resolve_fixed_thread
 from personas.code_reviewer.verify import (
     CheckEvidence,
     downgrade_bound_names,
+    downgrade_unanchored_quotes,
     verify_findings,
 )
 from personas.tribe import CHECK_ELDER
@@ -4884,24 +4885,31 @@ def _apply_bound_name_downgrade(
     whose every named identifier is bound in an enclosing scope of the
     post-change file becomes a non-blocking note. Runs after the
     verification kills and before the refute gate, so a downgraded finding
-    no longer spends a refute call. One structured row per downgrade."""
+    no longer spends a refute call. One structured row per downgrade.
+
+    The unanchored-quote downgrade runs here too: a blocking marking none of
+    whose quoted code is at its anchor in the reviewed head becomes an
+    unverified note."""
     findings, downgraded = downgrade_bound_names(
         evaluation.findings, file_contents or {},
     )
-    if not downgraded:
+    findings, unanchored = downgrade_unanchored_quotes(findings, file_contents or {})
+    if not downgraded and not unanchored:
         return evaluation
-    for d in downgraded:
+    rows = [(d.finding, "bound_name", list(d.names)) for d in downgraded]
+    rows += [(u.finding, "unanchored_quote", list(u.spans)) for u in unanchored]
+    for finding, reason, names in rows:
         log.info(
             "code_review_verification_downgraded",
             extra={
                 "installation_id": installation_id,
                 "pr": f"{owner}/{repo_name}#{pull_number}",
-                "path": d.finding.file,
-                "line": d.finding.line,
-                "rule": d.finding.rule_name,
-                "severity": d.finding.severity,
-                "reason": "bound_name",
-                "names": list(d.names),
+                "path": finding.file,
+                "line": finding.line,
+                "rule": finding.rule_name,
+                "severity": finding.severity,
+                "reason": reason,
+                "names": names,
                 "arm": arm,
             },
         )
