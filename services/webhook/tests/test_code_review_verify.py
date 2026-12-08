@@ -14,7 +14,11 @@ import pytest
 
 from personas.code_reviewer.diff_parser import DiffHunk
 from personas.code_reviewer.persona import Finding
-from personas.code_reviewer.verify import CheckEvidence, verify_findings
+from personas.code_reviewer.verify import (
+    CheckEvidence,
+    downgrade_unresolved_symbols,
+    verify_findings,
+)
 
 
 def _finding(**kw) -> Finding:
@@ -1371,3 +1375,149 @@ def test_any_other_assertion_in_the_test_keeps_the_claim(extra):
 def test_other_markings_are_left_alone(finding):
     kept, _ = _verify_brief(finding)
     assert len(kept) == 1
+
+
+# --- unresolved-symbol downgrade (grug#2040): the live infra#9591 finding
+# named `paces_by_engine(c)` and a ledger key `pace_by_engine` that exist
+# nowhere in the head or base tree. It also named the real, resolving
+# `scale_spec(c, paces)` as context, anchored on unrelated code, and suggested
+# a call to the absent function. It still publishes, as a non-blocking note. --
+
+_INCIDENT_PATH = "production/oke/manifests/rex/fleet/bin/herd-worker"
+_INCIDENT_HEAD = (
+    "def model_is_private(model):\n"
+    "    return model.startswith('spark/')\n"
+)
+_INCIDENT_CONTEXT_PATH = "production/oke/manifests/rex/fleet/bin/lead"
+_INCIDENT_CONTEXT = (
+    "def scale_spec(c, paces):\n"
+    "    return paces, c\n"
+)
+
+_UNRESOLVED_PATH = "services/lead/lead.py"
+_UNRESOLVED_HEAD = (
+    "def home(root):\n"
+    "    root.mkdir(parents=True, exist_ok=True)\n"
+    "    return root\n"
+)
+
+
+def _incident_finding(**kw) -> Finding:
+    base = dict(
+        file=_INCIDENT_PATH,
+        line=1187,
+        severity="high",
+        rule_name="mock-vs-real-divergence",
+        message=(
+            "Grug see a guard that keys on a name the real ledger never writes. "
+            "`scale_spec(c, paces)` calls `paces_by_engine(c)` and expects a "
+            "dict keyed by engine name, but the ledger emits `pace_by_engine` "
+            "under key `pace_by_engine`, not `paces`. Rename the ledger key or "
+            "the read so both sides name the same stone."
+        ),
+    )
+    base.update(kw)
+    return _finding(**base)
+
+
+def _unresolved_finding(**kw) -> Finding:
+    base = dict(
+        file=_UNRESOLVED_PATH,
+        line=2,
+        severity="high",
+        rule_name="mock-vs-real-divergence",
+        message=(
+            "`paces_by_engine(c)` diverges from the mock, whose ledger key "
+            "`pace_by_engine` is never written. Call `pace_by_engine(c)` here."
+        ),
+    )
+    base.update(kw)
+    return _finding(**base)
+
+
+def test_the_infra_9591_finding_is_downgraded_despite_resolving_context():
+    f = _incident_finding()
+    kept, downgraded = downgrade_unresolved_symbols(
+        (f,),
+        {_INCIDENT_PATH: _INCIDENT_HEAD, _INCIDENT_CONTEXT_PATH: _INCIDENT_CONTEXT},
+    )
+    assert len(kept) == 1
+    assert kept[0].severity == "low"
+    assert "Downgraded" in kept[0].message
+    assert downgraded[0].names == ("paces_by_engine",)
+    assert downgraded[0].finding is f
+
+
+def test_a_blocking_finding_naming_only_absent_symbols_is_downgraded():
+    f = _unresolved_finding()
+    kept, downgraded = downgrade_unresolved_symbols(
+        (f,), {_UNRESOLVED_PATH: _UNRESOLVED_HEAD},
+    )
+    assert len(kept) == 1
+    assert kept[0].severity == "low"
+    assert "Downgraded" in kept[0].message
+    assert downgraded[0].names == ("paces_by_engine", "pace_by_engine")
+    assert downgraded[0].finding is f
+
+
+def test_a_cross_file_symbol_resolving_without_local_grounding_is_kept():
+    f = _incident_finding(message="`scale_spec(c, paces)` keys the wrong dict")
+    kept, downgraded = downgrade_unresolved_symbols(
+        (f,),
+        {_INCIDENT_PATH: _INCIDENT_HEAD, _INCIDENT_CONTEXT_PATH: _INCIDENT_CONTEXT},
+    )
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_a_named_symbol_the_head_file_has_keeps_the_finding():
+    f = _unresolved_finding(message="`home(root)` is called twice")
+    kept, downgraded = downgrade_unresolved_symbols(
+        (f,), {_UNRESOLVED_PATH: _UNRESOLVED_HEAD},
+    )
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_a_symbol_only_the_base_file_has_still_resolves():
+    f = _unresolved_finding(message="`legacy_home()` was the old entry point")
+    kept, downgraded = downgrade_unresolved_symbols(
+        (f,), {_UNRESOLVED_PATH: _UNRESOLVED_HEAD},
+        {_UNRESOLVED_PATH: "def legacy_home():\n    return None\n"},
+    )
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_one_resolving_symbol_keeps_the_finding():
+    f = _unresolved_finding(message="`paces_by_engine(c)` bypasses `home(root)`")
+    kept, downgraded = downgrade_unresolved_symbols(
+        (f,), {_UNRESOLVED_PATH: _UNRESOLVED_HEAD},
+    )
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_a_low_severity_finding_is_left_alone():
+    f = _unresolved_finding(severity="low")
+    kept, downgraded = downgrade_unresolved_symbols(
+        (f,), {_UNRESOLVED_PATH: _UNRESOLVED_HEAD},
+    )
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_a_prose_file_is_out_of_scope_for_unresolved_symbols():
+    f = _unresolved_finding(file="docs/RUNBOOK.md")
+    kept, downgraded = downgrade_unresolved_symbols(
+        (f,), {"docs/RUNBOOK.md": "# Runbook\n\nNothing here.\n"},
+    )
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_a_file_with_no_head_text_is_not_judged():
+    f = _unresolved_finding()
+    kept, downgraded = downgrade_unresolved_symbols((f,), {})
+    assert kept == (f,)
+    assert downgraded == ()
