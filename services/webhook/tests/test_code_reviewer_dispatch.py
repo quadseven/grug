@@ -2837,17 +2837,23 @@ def test_summary_markdown_escapes_hostile_finding_fields():
 
 
 def test_inline_comment_body_defuses_tilde_fences_in_message():
-    """A model message with ~~~ must not open a GFM fence in unfenced prose."""
+    """A model message with ~~~ must not open a GFM fence in rendered prose,
+    wherever the prose sits (grug#2045 folded it inside <details>)."""
     from personas.code_reviewer.persona import Finding
     f = Finding(
         file="x.py", line=1, severity="high", rule_name="null-deref",
         message="~~~\nsecret\n~~~", suggestion=None,
     )
     body = cr_dispatch._inline_comment_body(f)
-    # Prose head (before agent-prompt details) must not carry a live fence.
+    # The one-liner head (before the first fold) must not carry a live fence.
     head = body.split("<details>", 1)[0]
     assert "~~~" not in head
-    assert "**Where:**" in head
+    # The folded prose renders as markdown when expanded, so it must carry
+    # the defused message, the where-line, and no live fence either.
+    fold = body.split("<details>", 1)[1].split("</details>", 1)[0]
+    assert "~~~" not in fold
+    assert "**What Elder sees**" in fold
+    assert "**Where:**" in fold
     assert "<!-- grug-rule:null-deref -->" in body
 
 

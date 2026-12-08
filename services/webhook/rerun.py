@@ -411,6 +411,26 @@ def _posted_elder_review(
     return None
 
 
+def _replay_conclusion(state: str) -> tuple[str, str, str]:
+    """The check `(conclusion, title, summary sentence)` a replay concludes
+    from the review state Elder already posted on the head (grug#2017).
+
+    Under ADR-0028 Elder posts `APPROVED` only from a read-and-clean run
+    that was not degraded, on the current head, so an approval concludes
+    `success`, as a live run on that head would. `CHANGES_REQUESTED` is a
+    blocking finding and concludes `failure`. Anything else (`COMMENTED`
+    for a degraded, superseded or empty run, or a `DISMISSED` review) is
+    not a verdict and stays `neutral`."""
+    if state == "APPROVED":
+        return (
+            "success", "Elder clear - review posted before restart",
+            "It approved this commit.",
+        )
+    if state == "CHANGES_REQUESTED":
+        return "failure", "Elder requested changes", "It requested changes."
+    return "neutral", "Elder review posted", "It requested no changes."
+
+
 def _replayed_review_status(
     *,
     install_id: int,
@@ -472,7 +492,7 @@ def _replayed_review_status(
     )
     if review is None:
         return None
-    changes_requested = str(review.get("state") or "") == "CHANGES_REQUESTED"
+    conclusion, title, outcome = _replay_conclusion(str(review.get("state") or ""))
     review_url = str(review.get("html_url") or "")
     posted = _complete_elder_check_open(
         install_id=install_id,
@@ -480,21 +500,15 @@ def _replayed_review_status(
         repo_name=repo_name,
         pr_number=pr_number,
         head_sha=head_sha,
-        title=(
-            "Elder requested changes"
-            if changes_requested else "Elder review posted"
-        ),
+        title=title,
         summary=(
             "Elder's review of this commit was posted before its consumer "
             "restarted, so this check is concluded from that review instead "
             "of posting a second one"
             + (f": {review_url}" if review_url else ".")
-            + (
-                " It requested changes."
-                if changes_requested else " It requested no changes."
-            )
+            + f" {outcome}"
         ),
-        conclusion="failure" if changes_requested else "neutral",
+        conclusion=conclusion,
     )
     if not posted:
         raise RuntimeError("Elder replay check completion did not land")

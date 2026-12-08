@@ -248,7 +248,23 @@ def call(
     is the entire cost this gate adds to their calls."""
     if cancel_event is not None and cancel_event.is_set():
         raise httpx.RequestError("cancelled before dispatch")
-    availability.prepare_call(config, public=public, cancel_event=cancel_event)
+    floor_slot = availability.prepare_call(config, public=public, cancel_event=cancel_event)
+    try:
+        resp = _send(config, messages, cancel_event, deadline, sleep)
+    except BaseException as e:
+        # Nothing reached the provider, so nothing was billed: give the slot back.
+        if isinstance(e, _BackendConfigError) or availability.unbilled_failure(e):
+            availability.release_go_floor_slot(floor_slot)
+        raise
+    availability.note_response(config, resp, floor_slot)
+    return resp
+
+
+def _send(
+    config: BackendConfig, messages: list[dict], cancel_event: threading.Event | None,
+    deadline: float | None, sleep: Callable[[float], None],
+) -> httpx.Response:
+    """Load the key and post, with retries; the admission step is done."""
     try:
         key = config.key_loader()
     except Exception as e:
@@ -279,7 +295,6 @@ def call(
             resp = _post_with_retries_cancellable(
                 config, body, headers, transport_attempts, cancel_event, deadline, sleep=sleep,
             )
-    availability.note_response(config, resp)
     return resp
 
 
