@@ -315,8 +315,22 @@ def test_judge_moves_off_a_disabled_backend(monkeypatch) -> None:
     assert fake.hosts() == {_POOLSIDE_URL}
 
 
+def test_judge_routes_to_cave_when_saas_switched_off(monkeypatch) -> None:
+    """Production ships Poolside off and the OpenRouter judge model under the
+    paid switch: the non-secret judge batch must reach the in-cluster Cave."""
+    monkeypatch.setenv("GRUG_DISABLED_BACKENDS", "openrouter:paid,poolside")
+    verdicts = _ok('{"verdicts": [{"index": 0, "is_real_bug": true, "reasoning": "r"}]}')
+    fake = _Recorder({"cave.test": verdicts})
+    findings = [{"rule_name": "r", "file": "src/x.py", "line": 1, "message": "m"}]
+    with patch.object(httpx, "post", side_effect=fake):
+        out = lc.judge_findings(findings, assemble_evidence([_hunk()]), installation_id=1)
+    assert len(out) == 1
+    assert fake.hosts() == {_CAVE_URL}
+
+
 def test_judge_with_every_backend_disabled_makes_no_call(monkeypatch) -> None:
     monkeypatch.setenv("GRUG_DISABLED_BACKENDS", "openrouter,poolside")
+    monkeypatch.delenv("GRUG_CAVE_GATEWAY_URL", raising=False)
     findings = [{"rule_name": "r", "file": "src/x.py", "line": 1, "message": "m"}]
     with patch.object(httpx, "post") as post:
         assert lc.judge_findings(findings, assemble_evidence([_hunk()]), installation_id=1) == ()
