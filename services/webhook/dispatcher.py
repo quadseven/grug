@@ -1264,6 +1264,29 @@ def _refuse_persona_disabled(
         )
 
 
+def _refuse_autofix_disabled(
+    installation_id: int, owner: str, repo_name: str, pr_number: int,
+) -> None:
+    """Explain that agent-authored stacked PRs require a repo opt-in."""
+    from github_app_auth import with_install_token_retry  # type: ignore
+    from interactive import _reply  # type: ignore
+
+    try:
+        _reply(
+            lambda fn: with_install_token_retry(installation_id, fn),
+            owner, repo_name, pr_number,
+            "Grug refused `/grug autofix`: it is turned off for this repo. "
+            "Enable Autofix in the repository settings, then comment "
+            "`/grug autofix` again.",
+        )
+    except Exception as e:  # noqa: BLE001 - refusal remains a no-op if reply fails
+        log.warning(
+            "autofix_disabled_reply_failed",
+            extra={"owner": owner, "repo": repo_name, "pr_number": pr_number,
+                   "kind": type(e).__name__},
+        )
+
+
 def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
     action = payload.get("action", "")
     if action != "created":
@@ -1322,6 +1345,17 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
                 repo_name=repo_name, pr_number=int(pr_number), verb=cmd.verb,
             )
         return {"status": "no_op", "reason": f"{persona} disabled for this repo"}
+
+    # Agent edits and the resulting CI runs are a separate opt-in from Elder.
+    # Missing repository identity/config stays disabled.
+    if cmd.verb == "autofix":
+        cfg = get_repo_config(int(installation_id), int(repo_id)) if repo_id is not None else {}
+        if not cfg.get("autofix_enabled", False):
+            if sender_type != "Bot":
+                _refuse_autofix_disabled(
+                    int(installation_id), owner, repo_name, int(pr_number),
+                )
+            return {"status": "no_op", "reason": "autofix disabled for this repo"}
 
     # grug#1405: accepting a deleted guard clears a blocking finding, so it
     # takes a stricter gate than a re-run. The comment's author must be a
@@ -1863,6 +1897,8 @@ def _handle_check_suite(payload: dict[str, Any]) -> dict[str, Any]:
     this dispatches with an EMPTY skip_personas (every enabled persona
     runs), the same as an ordinary fresh `pull_request` webhook."""
     action = payload.get("action", "")
+    if action == "completed":
+        return _record_autofix_verification(payload)
     if action != "rerequested":
         return {"status": "no_op", "reason": f"check_suite action={action} not gated"}
 
@@ -1880,6 +1916,31 @@ def _handle_check_suite(payload: dict[str, Any]) -> dict[str, Any]:
         for pr_ref in pull_requests
     ]
     return {"status": "dispatched", "trigger": "check_suite_rerequested", "results": results}
+
+
+def _record_autofix_verification(payload: dict[str, Any]) -> dict[str, Any]:
+    """Update a stacked PR when a repository check suite completes."""
+    suite = payload.get("check_suite") or {}
+    repo = payload.get("repository") or {}
+    installation_id = (payload.get("installation") or {}).get("id")
+    full_name = str(repo.get("full_name") or "")
+    if not str(suite.get("head_branch") or "").startswith("grug/autofix/pr-"):
+        return {"status": "no_op", "reason": "not an autofix branch"}
+    if not installation_id or "/" not in full_name:
+        return {"status": "skip", "reason": "incomplete_check_suite_payload"}
+    if not is_install_allowlisted(int(installation_id)):
+        return {"status": "no_op", "reason": "installer not allowlisted"}
+
+    from autofix import update_autofix_verification  # type: ignore
+    from github_app_auth import with_install_token_retry  # type: ignore
+
+    owner, repo_name = full_name.split("/", 1)
+    return update_autofix_verification(
+        owner=owner, repo=repo_name,
+        head_branch=str(suite.get("head_branch") or ""),
+        head_sha=str(suite.get("head_sha") or ""),
+        token_fn=lambda fn: with_install_token_retry(int(installation_id), fn),
+    )
 
 
 def _propose_rules_from_decline(

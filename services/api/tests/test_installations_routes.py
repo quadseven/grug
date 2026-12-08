@@ -118,6 +118,12 @@ def test_repo_config_payload_accepts_smasher_enabled(_mod):
     assert _mod.RepoConfigPayload().smasher_enabled is None
 
 
+def test_repo_config_payload_accepts_autofix_enabled(_mod):
+    p = _mod.RepoConfigPayload(autofix_enabled=True)
+    assert p.autofix_enabled is True
+    assert _mod.RepoConfigPayload().autofix_enabled is None
+
+
 def test_list_installations_skips_corrupt_pk_rows(_mod):
     """silent-failure-hunter P2 #6 regression: corrupt GSI1 row PK
     must skip + log, not crash entire endpoint."""

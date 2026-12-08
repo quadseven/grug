@@ -767,6 +767,29 @@ def test_fix_claims_before_running(monkeypatch):
     assert claimed == ["grugcmd:1"]
 
 
+def test_autofix_routes_and_claims_before_running(monkeypatch):
+    fake = _FakeHttp(); monkeypatch.setattr(interactive, "httpx", fake)
+    import autofix as fix_module
+
+    called = {}
+
+    def fake_run(**kwargs):
+        called.update(kwargs)
+        return {"status": "dispatched", "verb": "autofix"}
+
+    monkeypatch.setattr(fix_module, "run_agent_autofix", fake_run)
+    claimed = []
+    result = interactive.run_command(
+        "autofix", "", install_id=3, owner="example-owner", repo="sample-repo",
+        pr_number=9, comment_id=11, token_fn=_tok,
+        claim=lambda key: claimed.append(key) or True, head_sha="a" * 40,
+    )
+
+    assert result == {"status": "dispatched", "verb": "autofix"}
+    assert claimed == ["grugcmd:11"]
+    assert called["comment_id"] == 11 and called["head_sha"] == "a" * 40
+
+
 def test_fix_is_not_an_elder_rerun_verb():
     """fix must not be in ELDER_RERUN_VERBS - it is not budget-deferred."""
     from grug_commands import ELDER_RERUN_VERBS

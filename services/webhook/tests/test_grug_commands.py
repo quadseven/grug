@@ -11,6 +11,7 @@ def test_parses_each_verb():
     assert parse_command("/grug test-gaps").verb == "test-gaps"
     assert parse_command("/grug test_gaps").verb == "test-gaps"  # underscore alias
     assert parse_command("/grug fix").verb == "fix"
+    assert parse_command("/grug autofix").verb == "autofix"
     assert parse_command("/grug docstrings").verb == "docstrings"
     assert parse_command("/grug tests").verb == "tests"
     assert parse_command("/GRUG Fix").verb == "fix"
@@ -114,3 +115,4 @@ def test_every_verb_names_a_persona_toggle():
     assert VERB_PERSONA["recheck"] == "tpm"
     assert VERB_PERSONA["improve"] == "code_reviewer"
     assert VERB_PERSONA["ask"] == "code_reviewer"
+    assert VERB_PERSONA["autofix"] == "code_reviewer"
