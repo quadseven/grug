@@ -401,9 +401,9 @@ def _yaml_finding(suggestion: str, line: int) -> Finding:
 
 
 @pytest.mark.parametrize("candidate, line", [
-    ("t=", 2),                                   # infra#8320: a mount became t=
-    ("remove the comment lines entirely", 4),    # infra#8172: an instruction
-    ("path: /run", 4),                           # infra#7722: an unrelated key
+    ("t=", 2),                                   # a mount became t=
+    ("remove the comment lines entirely", 4),    # an instruction
+    ("path: /run", 4),                           # an unrelated key
     ("if addr not in current: pending.pop(addr, None)", 3),  # blank line
 ])
 def test_a_non_python_block_that_is_not_a_rewrite_of_its_line_is_refused(candidate, line):
@@ -450,7 +450,7 @@ def _bin_finding(suggestion: str, line: int) -> Finding:
 
 
 def test_a_statement_beside_the_line_is_refused_on_a_shebang_python_file():
-    """infra#8853: `data = json.loads(raw)` was replaced by the except clause
+    """`data = json.loads(raw)` was replaced by the except clause
     that belongs on the next line, and one click would commit it."""
     clause = "    except (OSError, json.JSONDecodeError):"
     assert checked_suggestion(_bin_finding(clause, 4), 4, _SHEBANG_FILE) is None
@@ -481,13 +481,13 @@ def test_a_real_rewrite_on_a_shebang_python_file_is_still_offered():
 
 
 @pytest.mark.parametrize("text, line, candidate", [
-    # infra#8866: a setting became a comment about itself. The identifiers
+    # a setting became a comment about itself. The identifiers
     # still overlap, so only the first-token test refuses it.
     ('MAX_PER_DAY=24\n', 1, "# Escalation crusher: MAX_PER_DAY raised to 24 overnight"),
-    # infra#8835: a comment became prose that would commit in its place.
+    # a comment became prose that would commit in its place.
     ("# The scan server takes 8080 from the Rex agent pods only\n", 1,
      "verify the target pods carry the labels the NetworkPolicy selects on"),
-    # infra#8835: a mapping key became a list entry.
+    # a mapping key became a list entry.
     ("  path: /run/scanner\n", 1, "  - {name: scanner}"),
 ])
 def test_a_block_that_does_not_start_the_line_does_not_replace_it(text, line, candidate):
