@@ -88,6 +88,23 @@ def _opencode_go_free_discovery_on() -> bool:
     return os.getenv("GRUG_OPENCODE_GO_FREE_DISCOVERY", "").strip().lower() in ("1", "true", "yes")
 
 
+# grug#1985: a reviewer missing from a walk is named, once an hour per model
+# and reason in each process, so the loss shows without a line per cohort.
+_LEFT_OUT_LOG_SECONDS = 3600.0
+_left_out_logged: dict[tuple[str, str, str], float] = {}
+_left_out_lock = threading.Lock()
+
+
+def _warn_left_out(event: str, backend: str, model: str, reason: str) -> None:
+    key = (backend, model, reason)
+    now = time.time()
+    with _left_out_lock:
+        if now - _left_out_logged.get(key, -math.inf) < _LEFT_OUT_LOG_SECONDS:
+            return
+        _left_out_logged[key] = now
+    log.warning(event, extra={"backend": backend, "model": model, "reason": reason})
+
+
 def go_chain_tiers(
     configured: list[BackendConfig | None],
     discovered_config: Callable[[str], BackendConfig],
@@ -98,6 +115,12 @@ def go_chain_tiers(
     free, priced = _opencode_go_free_catalog_get().model_prices()
     if priced is None or (not free and not priced):
         return [tier for tier in configured if tier and not _opencode_go_model_is_free(tier.model)]
+    for tier in configured:
+        if tier and tier.model not in free and tier.model not in priced:
+            _warn_left_out(
+                "opencode_go_configured_model_unlisted",
+                tier.backend.value, tier.model, "unlisted",
+            )
     configured_free = [tier for tier in configured if tier and tier.model in free]
     configured_paid = [tier for tier in configured if tier and tier.model in priced]
     limit = _env_number("GRUG_OPENCODE_GO_FREE_MAX_TIERS", 2, int)
@@ -885,10 +908,39 @@ def _backend_error_message(resp: httpx.Response) -> str:
 
 def cloud_tiers(candidates: list[BackendConfig | None]) -> list[BackendConfig]:
     """Keep the earliest recovering slow tier when all usable tiers are slow."""
-    tiers = _usable_tiers(candidates, skip_slow=True)
-    if tiers:
-        return tiers
-    return sorted(_usable_tiers(candidates, skip_slow=False), key=_slow_bench_expiry)[:1]
+    tiers = _usable_tiers(candidates, skip_slow=True) or sorted(
+        _usable_tiers(candidates, skip_slow=False), key=_slow_bench_expiry,
+    )[:1]
+    _log_left_out(candidates, tiers)
+    return tiers
+
+
+def _left_out_reason(tier: BackendConfig) -> str | None:
+    """Why a tier is not in the walk, or None for one switched off by
+    configuration, which is a choice and not a loss."""
+    if not _backend_enabled(tier.backend, tier.model):
+        return None
+    if not _provider_available(tier.backend, tier.model):
+        return "provider_breaker"
+    if _model_is_benched(tier.backend.value, tier.model):
+        return "model_bench"
+    if not _go_allowance_available(tier.backend, tier.model):
+        return "go_usage_limit"
+    if _model_is_slow_benched(tier.backend.value, tier.model):
+        return "slow_bench"
+    return None
+
+
+def _log_left_out(
+    candidates: list[BackendConfig | None], chosen: list[BackendConfig],
+) -> None:
+    running = {(tier.backend, tier.model) for tier in chosen}
+    for tier in candidates:
+        if tier is None or (tier.backend, tier.model) in running:
+            continue
+        reason = _left_out_reason(tier)
+        if reason is not None:
+            _warn_left_out("llm_cloud_tier_left_out", tier.backend.value, tier.model, reason)
 
 
 def subscription_status(config: BackendConfig | None) -> Literal["unavailable", "capped", "ready"]:
