@@ -20,7 +20,8 @@ import re
 import threading
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -424,6 +425,33 @@ class ReviewClaimLease:
 # Staleness watch (mid-flight cancellation)
 # ---------------------------------------------------------------------------
 
+class ReviewJobCancelled(RuntimeError):
+    """The consumer cancelled this delivery at its review deadline."""
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewJobCancellation:
+    deadline: threading.Event = field(default_factory=threading.Event)
+    inference: threading.Event = field(default_factory=threading.Event)
+
+    def request(self) -> None:
+        self.deadline.set()
+        self.inference.set()
+
+
+# Scoped to the delivery's worker thread. Model calls get the inference
+# event explicitly, since the staleness watcher can also set that event.
+review_job_cancellation: ContextVar[ReviewJobCancellation | None] = ContextVar(
+    "review_job_cancellation", default=None,
+)
+
+
+def check_review_job_cancelled() -> None:
+    cancellation = review_job_cancellation.get()
+    if cancellation is not None and cancellation.deadline.is_set():
+        raise ReviewJobCancelled("Elder review exceeded its job deadline")
+
+
 # The PR JSON changes far more often than its head: mergeable state, labels,
 # and bot edits move it while checks run, so most polls return a charged 200,
 # not a free 304. At 10s the watch was the largest single spender of the
@@ -513,10 +541,12 @@ def start_staleness_watch(
     pr_number: int,
     expected_head_sha: str,
     fetch_pr_if_changed: FetchPrIfChanged,
+    *,
+    cancel: threading.Event | None = None,
 ) -> StalenessWatch:
     """Start the background staleness watcher for an in-flight review."""
     stop = threading.Event()
-    cancel = threading.Event()
+    cancel = threading.Event() if cancel is None else cancel
     thread = threading.Thread(
         target=_review_staleness_watch_loop,
         args=(

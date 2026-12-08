@@ -180,7 +180,7 @@ spec:
             # The cap counts paid Go calls per UTC day across every pod. 200 calls at
             # 40k tokens is about 78% of the plan over 27 days (doc prices, 2026-11-01);
             # the shared key keeps the rest. Identical on all three Elder workloads.
-            - {name: GRUG_OPENCODE_GO_DAILY_CAP, value: "200"}
+            - {name: GRUG_OPENCODE_GO_DAILY_FLOOR, value: "60"}
             # Free-model discovery: Elder reads OpenCode Go's public price list (cached 45 min)
             # and also tries the models priced exactly zero, at most 2 per walk, paced by an
             # hourly ceiling, a concurrency bound and a Retry-After cool-down. No new spend.

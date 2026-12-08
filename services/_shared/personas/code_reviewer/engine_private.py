@@ -1,10 +1,11 @@
 """The `engine:private` marker read behind Elder's review dispatch (box 3 of
 quadseven/infra#7557, leak-guard-allow: the fleet tracker for this repo's work).
 
-A pull request whose linked ticket — or that ticket's parent epic — carries
-the `engine:private` label is private work: Elder reviews it on the Spark
-arms only and never calls a cloud model. Nothing in grug read a label before
-this module; `model_family.py` compares families only after a review ran.
+A pull request that carries the `engine:private` label itself — or whose
+linked ticket, or that ticket's parent epic, carries it — is private work:
+Elder reviews it on the Spark arms only and never calls a cloud model.
+Nothing in grug read a label before this module; `model_family.py` compares
+families only after a review ran.
 
 The read semantics are copied from the merged fleet side (the pick gate in
 the fleet's crusher wrapper): every GitHub read is retried twice with a
@@ -25,7 +26,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from personas.code_reviewer.linked_issue import linked_issue_numbers
 from personas.tpm.dor_checks import IssueFacts
@@ -150,12 +151,17 @@ def chain_marked(refs: tuple[tuple[str, str, int], ...], fetch_facts: FactsFetch
 
 def pr_is_engine_private(
     pr_body: str, *, fetch_facts: FactsFetcher, owner: str, repo: str,
+    pr_labels: Sequence[str] = (),
 ) -> bool:
-    """Whether this PR's review must stay on the Spark arms: the label on a
-    linked ticket or its parent epic, a chain that cannot be read, or a
-    ticket list too long to read in full (the read bound cannot become a
-    cap on the label's reach). A PR that links no ticket is not marked by
-    this rule."""
+    """Whether this PR's review must stay on the Spark arms: the label on
+    the PR itself, on a linked ticket, or on that ticket's parent epic; a
+    chain that cannot be read; or a ticket list too long to read in full
+    (the read bound cannot become a cap on the label's reach). The PR's own
+    labels are checked first, before any GitHub read, so the label alone
+    marks a PR that links no ticket. A PR with no marker anywhere is not
+    marked by this rule."""
+    if ENGINE_PRIVATE_LABEL in set(pr_labels or ()):
+        return True
     refs = marked_ticket_refs(pr_body, owner=owner, repo=repo)
     if len(refs) > MAX_LINKED_TICKETS:
         log.warning(

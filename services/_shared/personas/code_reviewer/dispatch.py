@@ -190,7 +190,10 @@ from personas.code_reviewer.finding_funnel import (
     drop_non_correctness_findings, drop_unreachable_defensive_findings,
     filter_checked_shell_commands, filter_intent_mismatches, publish_funnel,
 )
-from personas.code_reviewer.elder_review import review_freshness_id_from_pr
+from personas.code_reviewer.elder_review import (
+    check_review_job_cancelled,
+    review_freshness_id_from_pr,
+)
 from personas.code_reviewer import carry_forward, carry_verdict, hunt_link, living_review
 from personas.hunt_recorder import PrRef, now as hunt_now
 from personas.code_reviewer.outage_advisory import (
@@ -1811,18 +1814,23 @@ def _log_omit_markings(
 
 def _note_engine_private(
     pr_context: PrContext, *, installation_id: int, owner: str, repo_name: str,
+    pr_labels: Sequence[str] | None = None,
 ) -> None:
     """Read the `engine:private` marker once for this review (box 3 of
-    quadseven/infra#7557, leak-guard-allow: the fleet tracker for this repo's work). A PR whose linked ticket — or that ticket's
-    parent epic — carries the label is reviewed on the Spark arms only; see
-    `engine_private` and the walk that reads the key. The read fails
-    closed: an unreadable chain marks the review private. Anything here
+    quadseven/infra#7557, leak-guard-allow: the fleet tracker for this repo's work). A PR that carries the label itself — or whose
+    linked ticket, or that ticket's parent epic, carries it — is reviewed on
+    the Spark arms only; see `engine_private` and the walk that reads the
+    key. The PR's own labels (`pr_labels`, from the webhook payload or the
+    PR read) are checked before any GitHub call. The read fails closed: an
+    unreadable chain marks the review private, and a re-read never demotes
+    a mark an earlier pass on this context already made. Anything here
     never breaks the review."""
     try:
         marked = pr_is_engine_private(
             str(pr_context.get("body") or ""),
             fetch_facts=build_facts_fetcher(installation_id=installation_id),
             owner=owner, repo=repo_name,
+            pr_labels=pr_labels or (),
         )
     except Exception as e:  # noqa: BLE001 - fail closed, never break the review
         log.warning(
@@ -1833,7 +1841,9 @@ def _note_engine_private(
             },
         )
         marked = True
-    pr_context["engine_private"] = bool(marked)
+    pr_context["engine_private"] = bool(marked) or bool(
+        pr_context.get("engine_private"),
+    )
 
 
 def _attach_linked_issue_context(
@@ -2370,12 +2380,14 @@ def _full_pr_lane_work_inputs(
 
 def _fetch_pr_title_and_body(
     installation_id: int, owner: str, repo_name: str, pull_number: int,
-) -> tuple[str, str] | None:
-    """Read PR title and body from GitHub at review time (#1457)."""
+) -> tuple[str, str, list[str]] | None:
+    """Read PR title, body and label names from GitHub at review time
+    (#1457; the labels ride the same response for the engine:private marker
+    read)."""
     if not (installation_id and owner and repo_name and pull_number):
         return None
     try:
-        def _get(token: str) -> tuple[str, str]:
+        def _get(token: str) -> tuple[str, str, list[str]]:
             resp = httpx.get(
                 f"https://api.github.com/repos/{quote(owner, safe='')}/"
                 f"{quote(repo_name, safe='')}/pulls/{pull_number}",
@@ -2388,7 +2400,10 @@ def _fetch_pr_title_and_body(
             )
             resp.raise_for_status()
             body = resp.json() or {}
-            return str(body.get("title") or ""), str(body.get("body") or "")
+            return (
+                str(body.get("title") or ""), str(body.get("body") or ""),
+                [str(label.get("name") or "") for label in body.get("labels") or []],
+            )
 
         return with_install_token_retry(installation_id, _get)
     except (httpx.HTTPStatusError, httpx.RequestError, ValueError) as e:
@@ -2426,11 +2441,12 @@ def _merge_lane_work_for_pass(
         if living_range or action in _RE_REVIEW_ACTIONS:
             # Re-read PR title and linked issue criteria at review time (#1457):
             # prevents carrying forward stale title or criteria from the first pass.
+            fetched_labels: Sequence[str] | None = None
             pr_details = _fetch_pr_title_and_body(
                 installation_id, owner, repo_name, pull_number,
             )
             if pr_details is not None:
-                cur_title, cur_body = pr_details
+                cur_title, cur_body, fetched_labels = pr_details
                 if cur_title:
                     pr_context["title"] = cur_title
                 if cur_body:
@@ -2440,6 +2456,7 @@ def _merge_lane_work_for_pass(
             )
             _note_engine_private(
                 pr_context, installation_id=installation_id, owner=owner, repo_name=repo_name,
+                pr_labels=fetched_labels,
             )
         if inputs is not None:
             hunks, contents = inputs.hunks, inputs.file_contents
@@ -2692,6 +2709,7 @@ def _review_pass(
     low-confidence ones wait only on a blocking repo (`_hold_for_rerun`).
     Never set for the last scheduled attempt.
     """
+    check_review_job_cancelled()
     run = _start_review_run(payload, blocking, cancel_event)
     living = _living_review_range(run)
     voice = _resolve_review_voice(run)
@@ -2719,6 +2737,7 @@ def _review_pass(
     skip_rule = pr_skip_rule(
         run.pr, run.installation_id, run.owner, run.repo_name, config=base_repo_config,
     )
+    check_review_job_cancelled()
     if skip_rule is not None:
         run.timing.advance("post")
         result = _publish_config_skip(
@@ -2785,6 +2804,7 @@ def _review_pass(
 
     comments = _plan_review_comments(run, diff, assessment)
     plan = _plan_tier1_publication(run, diff, assessment, comments)
+    check_review_job_cancelled()
     # Check and review publication fail independently.
     check = _post_tier1_check(run, plan)
     try:
@@ -2920,7 +2940,7 @@ def _resolve_review_voice(run: _ReviewRun) -> VoiceSelection:
 def _stale_queued_review(run: _ReviewRun) -> dict[str, str] | None:
     if run.action != "review":
         return None
-    return _review_snapshot_freshness_failure(
+    stale = _review_snapshot_freshness_failure(
         installation_id=run.installation_id,
         owner=run.owner,
         repo_name=run.repo_name,
@@ -2928,6 +2948,8 @@ def _stale_queued_review(run: _ReviewRun) -> dict[str, str] | None:
         expected_snapshot_id=run.snapshot_id,
         expected_head_sha=run.head_sha,
     )
+    check_review_job_cancelled()
+    return stale
 
 
 def _carry_request(run: _ReviewRun, base_repo_config: RepoConfig) -> carry_verdict.CarryRequest:
@@ -3380,9 +3402,11 @@ def _review_docs_and_intent(
         run.pr_context, installation_id=run.installation_id, owner=run.owner, repo_name=run.repo_name,
     )
     # The engine:private marker read (quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work): before any
-    # model call, so the walk below can stay on the Spark arms.
+    # model call, so the walk below can stay on the Spark arms. The payload's
+    # labels answer the PR's own label without a GitHub call.
     _note_engine_private(
         run.pr_context, installation_id=run.installation_id, owner=run.owner, repo_name=run.repo_name,
+        pr_labels=run.labels,
     )
     return repo_docs_context
 
@@ -3421,6 +3445,7 @@ def _review_and_adjudicate_tier1(
         voice=voice,
         cancel_event=run.cancel_event,
     )
+    check_review_job_cancelled()
     if llm_response.kind != "reviewed":
         # Without this log, a 100% LLM-outage rate looks identical to
         # "no findings" in operational dashboards - both yield
@@ -3635,6 +3660,7 @@ def _review_documented_claims(
 
 
 def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) -> _ReviewAssessment:
+    check_review_job_cancelled()
     inputs = _assemble_review_evidence(run, diff)
     run.timing.advance("model")
     model_response, funnel = _review_and_adjudicate_tier1(run, diff, inputs, voice)

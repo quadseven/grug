@@ -907,45 +907,41 @@ def _provenance_block(f: Finding) -> str:
     return _details_block("Evidence and provenance", "\n".join(lines))
 
 
-def _inline_comment_body(
-    f: Finding, precedent_note: str = "", *, committable: bool = True,
-    span: SpanSuggestion | None = None,
-) -> str:
-    """Format one finding as a structured Marking (#553 / #617 / Markings v2).
+# The one-line title's cap, in characters. A finding message can run long;
+# the full text stays in the fold, so the title only names the problem.
+_ONE_LINER_CHARS = 120
 
-    Shape (Markings Board):
-      - severity · category · rule · effort chip
-      - What Elder sees (the finding)
-      - Why it matters (taxonomy impact one-liner)
-      - Where (file:line, always)
-      - Fix (committable suggestion when safe, else fenced prose)
-      - Lore (precedent + measured confidence when the ledger has history)
-      - Prompt for AI agents (CR-style verify + copy-paste repair brief)
+# Rows of the review body's findings table. The table and the folds share
+# one cap, aligned with the board's `_STACK_TABLE_ROWS`.
+_REVIEW_TABLE_ROWS = 10
 
-    Appends a hidden `grug-rule` marker (rendered invisibly by GitHub)
-    so a later `synchronize` push can recognise this comment as a Grug
-    finding for dedup (#189) — see dedup.parse_rule. The marker stays
-    LAST (dedup.parse_rule reads the last marker in the body).
 
-    `committable=False` renders any suggestion as fenced prose: dispatch
-    passes it when `checked_suggestion` (#1149) could not verify the fix.
+def _one_liner(f: Finding) -> str:
+    """The finding's one-line title: first sentence of the message, bounded.
 
-    `span` (#1759) is a multi-line replacement `checked_span_suggestion`
-    verified; it renders as one block over its lines. The text sits inside a
-    fence, which renders no mention, and must stay byte-exact to commit."""
-    cat = _category_for_finding(f)
-    # CR-dense header: severity chip | category | rule | effort chip
-    chip = (
-        f"{severity_chip(f.severity)} | _{_md_code_span(cat)}_ | "
-        f"`{_md_code_span(f.rule_name)}`"
-    )
-    if f.effort:
-        chip += f" | {_effort_chip(f.effort)}"
+    The review body's table row, the fold summary and the inline one-liner
+    all read this. The full message stays verbatim in the collapsed prose,
+    so the title only has to name the problem in one flat line."""
+    flat = _defused(" ".join((f.message or "").split()))
+    for stop in (". ", " -- "):
+        head, sep, _ = flat.partition(stop)
+        if sep:
+            flat = head
+    flat = flat.rstrip(".")
+    if len(flat) > _ONE_LINER_CHARS:
+        flat = flat[: _ONE_LINER_CHARS - 3].rstrip() + "..."
+    return flat or _md_code_span(f.rule_name)
+
+
+def _finding_prose(f: Finding, precedent_note: str = "") -> str:
+    """The reasoning prose of one finding, word for word as it has always
+    read: What Elder sees (the message, anchor refs repaired), the evidence
+    line, why it matters, where it anchors, and lore. Callers fold this
+    into a `<details>` block; the text itself does not change."""
     evidence = ""
     if f.evidence_ref is not None:
         evidence = f"**Evidence:** `{_md_code_span(f.evidence_ref.path)}:{f.evidence_ref.line}`\n\n"
-    head = (
-        f"{chip}\n\n"
+    prose = (
         # grug#1398 publish-time check: a Where the model wrote into the
         # message names the anchor, the same line the footer renders.
         f"**What Elder sees**\n\n"
@@ -959,7 +955,55 @@ def _inline_comment_body(
         # blockquote under the message. _defused() neutralizes any user text
         # that reached the note via file paths; the note itself is our own
         # rendered string.
-        head += f"\n\n**Lore**\n\n> {_defused(precedent_note)}"
+        prose += f"\n\n**Lore**\n\n> {_defused(precedent_note)}"
+    return prose
+
+
+def _fold(summary: str, prose: str) -> str:
+    """`<details>` around prose that must render as markdown when expanded.
+    The blank lines inside are load-bearing for GitHub rendering."""
+    return f"<details>\n<summary>{summary}</summary>\n\n{prose}\n\n</details>"
+
+
+def _inline_comment_body(
+    f: Finding, precedent_note: str = "", *, committable: bool = True,
+    span: SpanSuggestion | None = None,
+) -> str:
+    """Format one finding as a structured Marking (#553 / #617 / Markings v2),
+    compacted to a one-liner over a collapsed fold (grug#2045).
+
+    Shape (Markings Board):
+      - one line: severity · category · rule · effort chip · file:line · title
+      - What Elder sees / why it matters / where / lore, folded (text unchanged)
+      - Fix (committable suggestion when safe, else fenced prose)
+      - Prompt for AI agents (CR-style verify + copy-paste repair brief)
+
+    The one-liner keeps the severity as the last word before the first
+    pipe: carry-forward reads it there. The prose text inside the fold is
+    byte-identical to the pre-fold render - nothing is deleted, only
+    collapsed.
+
+    Appends a hidden `grug-rule` marker (rendered invisibly by GitHub)
+    so a later `synchronize` push can recognise this comment as a Grug
+    finding for dedup (#189) — see dedup.parse_rule. The marker stays
+    LAST (dedup.parse_rule reads the last marker in the body).
+
+    `committable=False` renders any suggestion as fenced prose: dispatch
+    passes it when `checked_suggestion` (#1149) could not verify the fix.
+
+    `span` (#1759) is a multi-line replacement `checked_span_suggestion`
+    verified; it renders as one block over its lines. The text sits inside a
+    fence, which renders no mention, and must stay byte-exact to commit."""
+    cat = _category_for_finding(f)
+    # One line: severity chip | category | rule | effort chip | where | title.
+    chip = (
+        f"{severity_chip(f.severity)} | _{_md_code_span(cat)}_ | "
+        f"`{_md_code_span(f.rule_name)}`"
+    )
+    if f.effort:
+        chip += f" | {_effort_chip(f.effort)}"
+    head = f"{chip} | `{_md_code_span(f.file)}:{f.line}` | {_one_liner(f)}"
+    fold = _fold("What Elder sees", _finding_prose(f, precedent_note))
     # strip wrapping NEWLINES only (not spaces): GitHub commits the block
     # verbatim as the full replacement line, so leading indentation must
     # survive, but a bare "\n\n\n" suggestion must not slip through as a
@@ -967,7 +1011,7 @@ def _inline_comment_body(
     stripped_suggestion = f.suggestion.strip("\n\r") if f.suggestion else ""
     if span is not None and committable:
         body = (
-            f"{head}\n\n**Fix** (one-click, lines "
+            f"{head}\n\n{fold}\n\n**Fix** (one-click, lines "
             f"{span.start_line}-{span.end_line}):\n"
             f"```suggestion\n{span.text}\n```"
         )
@@ -987,7 +1031,7 @@ def _inline_comment_body(
         # CR is a line ending to CommonMark, so it counts as multi-line
         # (#709), the same rule as suggestion._single_line.
         body = (
-            f"{head}\n\n**Fix** (one-click, line-exact):\n"
+            f"{head}\n\n{fold}\n\n**Fix** (one-click, line-exact):\n"
             f"```suggestion\n{stripped_suggestion}\n```"
         )
     elif f.suggestion:
@@ -996,12 +1040,12 @@ def _inline_comment_body(
         # ```suggestion would otherwise render as a live committable block
         # - the sanitizer must not route the payload around itself).
         body = (
-            f"{head}\n\n**Fix** "
+            f"{head}\n\n{fold}\n\n**Fix** "
             f"(anchored at line {f.line} - verify scope before applying):\n"
             f"{_fenced(f.suggestion)}"
         )
     else:
-        body = head
+        body = f"{head}\n\n{fold}"
     provenance = _provenance_block(f)
     if provenance:
         body += f"\n\n{provenance}"
@@ -1520,13 +1564,58 @@ def review_run_started(body: str | None) -> datetime | None:
     return started if started.tzinfo is not None else None
 
 
-_VERDICT_LINES: dict[str, str] = {
-    "APPROVE": "Nothing blocking stands on this head.",
-    "REQUEST_CHANGES": (
-        "A blocking finding still stands on this head; the Grug - Elder "
-        "check lists it."
-    ),
+_VERDICT_WORDS: dict[str, str] = {
+    "APPROVE": "approved",
+    "REQUEST_CHANGES": "changes requested",
+    "COMMENT": "commented",
 }
+
+
+def _verdict_word(event: str) -> str:
+    return _VERDICT_WORDS.get(event, _VERDICT_WORDS["COMMENT"])
+
+
+def _review_verdict_line(
+    head_sha: str, event: str, finding_count: int,
+) -> str:
+    """The review body's one verdict line (grug#2045): persona, verdict
+    state, head, finding count. The head sha is the short form; the full
+    sha stays on the `Reviewed head` pin line below, unchanged."""
+    head = f" · head `{_md_code_span(head_sha[:12])}`" if head_sha else ""
+    return (
+        f"**Grug {_PERSONA}** · {_verdict_word(event)}{head}"
+        f" · {finding_count} finding(s)"
+    )
+
+
+def _review_findings_table(findings: tuple["Finding", ...]) -> str:
+    """The review body's findings table: severity, file:line, finding id,
+    one-line title (grug#2045). Rows cap at `_REVIEW_TABLE_ROWS`, aligned
+    with the board's table."""
+    rows = [
+        "| Severity | File:Line | Finding | Title |",
+        "|---|---|---|---|",
+    ]
+    rows.extend(
+        f"| {severity_chip(f.severity)} | `{_md_code_span(f.file)}:{f.line}` | "
+        f"`{_md_code_span(f.rule_name)}` | {_md_table_cell(_one_liner(f))} |"
+        for f in findings[:_REVIEW_TABLE_ROWS]
+    )
+    if len(findings) > _REVIEW_TABLE_ROWS:
+        rows.append(f"| +{len(findings) - _REVIEW_TABLE_ROWS} more | | | |")
+    return "\n".join(rows)
+
+
+def _finding_fold(f: Finding, precedent_note: str = "") -> str:
+    """One finding's collapsed prose for the review body: the summary
+    repeats the table row's facts, the fold carries the reasoning text
+    unchanged. The Fix and the agent prompt do not ride here - they live
+    on the inline comment anchored to the code."""
+    summary = (
+        f"{severity_chip(f.severity)} `{_md_code_span(f.rule_name)}` "
+        f"at `{_md_code_span(f.file)}:{f.line}` - {_one_liner(f)}"
+    )
+    return _fold(summary, _finding_prose(f, precedent_note))
 
 
 def _tags(persona: str, run_started_at: datetime | None) -> str:
@@ -1547,7 +1636,7 @@ def _verdict_only_review(
         event=event,
         body=(
             f'<img src="{_PERSONA_PORTRAIT}" width="46" align="left" alt="Grug {_PERSONA}" />'
-            f"\n\n**Grug {_PERSONA}** gaze upon your PR - {_VERDICT_LINES[event]}"
+            f"\n\n{_review_verdict_line(head_sha, event, 0)}"
             + (f"\n\n{pin_line(head_sha)}" if head_sha else "")
             + _tags(persona, run_started_at)
         ),
@@ -1654,13 +1743,22 @@ def build_review_result(
         )
         for f in new_findings
     )
+    verdict_line = _review_verdict_line(head_sha, event, len(comments))
+    folds = "\n\n".join(
+        _finding_fold(
+            f, notes.get(finding_key(f.file, f.line, f.rule_name), ""),
+        )
+        for f in new_findings[:_REVIEW_TABLE_ROWS]
+    )
     return ReviewResult(
         commit_id=head_sha,
         event=event,
         body=(
             f'<img src="{_PERSONA_PORTRAIT}" width="46" align="left" alt="Grug {_PERSONA}" />'
-            f"\n\n**Grug {_PERSONA}** gaze upon your PR · {len(comments)} finding(s)"
+            f"\n\n{verdict_line}"
             + (f"\n\n{pin_line(head_sha)}" if head_sha else "")
+            + f"\n\n{_review_findings_table(new_findings)}"
+            + f"\n\n{folds}"
             + _tags(persona, run_started_at)
         ),
         comments=comments,

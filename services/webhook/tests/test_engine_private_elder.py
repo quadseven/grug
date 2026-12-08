@@ -18,6 +18,7 @@ import model_availability as availability
 import pytest
 from llm_client import Backend, BackendConfig, Hunk, judge_findings, review_diff
 from personas.code_reviewer import criteria_judge
+from personas.code_reviewer import dispatch as cr_dispatch
 from personas.code_reviewer import engine_private as ep
 from personas.code_reviewer.criteria_coverage import LinkedCriterion
 from personas.code_reviewer.diff_parser import DiffHunk
@@ -357,6 +358,105 @@ def test_no_linked_ticket_does_not_mark_the_pr() -> None:
     assert not ep.pr_is_engine_private(
         "just a body", fetch_facts=fetch, owner="quadseven", repo="grug",
     )
+
+
+# --- the marker on the PR itself --------------------------------------------
+
+
+def test_the_pr_own_label_marks_it_without_any_read() -> None:
+    """The label on the PR itself is the marker too, and it answers before
+    any GitHub read: even a body with ticket refs stays unread when the own
+    label already marked the PR."""
+    def fetch(owner, repo, number):
+        raise AssertionError("the PR's own label needs no ticket read")
+
+    assert ep.pr_is_engine_private(
+        f"Refs {_TICKET}", fetch_facts=fetch, owner="quadseven", repo="grug",
+        pr_labels=("engine:private",),
+    )
+
+
+def test_the_pr_own_label_marks_a_pr_that_links_no_ticket() -> None:
+    def fetch(owner, repo, number):
+        raise AssertionError("no ticket, no read")
+
+    assert ep.pr_is_engine_private(
+        "just a body", fetch_facts=fetch, owner="quadseven", repo="grug",
+        pr_labels=("engine:private", "security"),
+    )
+
+
+def test_other_pr_labels_do_not_mark_the_pr() -> None:
+    def fetch(owner, repo, number):
+        raise AssertionError("no ticket, no read")
+
+    assert not ep.pr_is_engine_private(
+        "just a body", fetch_facts=fetch, owner="quadseven", repo="grug",
+        pr_labels=("security", "class:docs"),
+    )
+
+
+def test_the_note_passes_the_pr_labels_through() -> None:
+    context: dict = {"repo": "quadseven/grug", "pr_number": 1, "body": "no refs here"}
+    cr_dispatch._note_engine_private(
+        context, installation_id=1, owner="quadseven", repo_name="grug",
+        pr_labels=("engine:private",),
+    )
+    assert context["engine_private"] is True
+
+
+def test_the_note_keeps_an_earlier_mark_when_labels_cannot_be_reread() -> None:
+    """The lane-work pass re-notes the marker after a PR read; labels it
+    could not fetch must not demote the mark the payload's labels already
+    made on this context."""
+    context: dict = {
+        "repo": "quadseven/grug", "pr_number": 1, "body": "no refs here",
+        "engine_private": True,
+    }
+    cr_dispatch._note_engine_private(
+        context, installation_id=1, owner="quadseven", repo_name="grug",
+        pr_labels=None,
+    )
+    assert context["engine_private"] is True
+
+
+def test_an_unmarked_pr_stays_unmarked_through_the_note() -> None:
+    context: dict = {"repo": "quadseven/grug", "pr_number": 1, "body": "no refs here"}
+    cr_dispatch._note_engine_private(
+        context, installation_id=1, owner="quadseven", repo_name="grug",
+        pr_labels=("security",),
+    )
+    assert context["engine_private"] is False
+
+
+def test_a_label_marked_pr_walks_only_the_gateway(monkeypatch) -> None:
+    """End to end from the marker source this slice adds: the PR's own
+    label marks the context, and the review walk dials the gateway and
+    nothing else, under a cloud-priority deployment."""
+    monkeypatch.setenv("GRUG_REVIEW_BACKEND_PRIORITY", "cloud")
+    monkeypatch.setenv("GRUG_CAVE_GATEWAY_URL", "http://gateway.test")
+    monkeypatch.setenv("GRUG_CAVE_REVIEW_MODEL", CODER)
+    context = {
+        "repo": "o/r", "pr_number": 1, "head_sha": "a" * 40,
+        "body": "no ticket refs",
+    }
+    cr_dispatch._note_engine_private(
+        context, installation_id=1, owner="o", repo_name="r",
+        pr_labels=("engine:private",),
+    )
+    calls: list[tuple[str, str]] = []
+
+    def post(url, **kwargs):
+        calls.append((str(url), kwargs["json"]["model"]))
+        return _findings_answer()
+
+    with patch.object(httpx, "post", side_effect=post):
+        out = review_diff(
+            assemble_evidence([_hunk()], pr_context=context), installation_id=1,
+        )
+
+    assert out.kind == "reviewed"
+    assert calls == [(GATEWAY_URL, CODER)]
 
 
 def test_same_repo_ref_is_read_from_this_repo() -> None:

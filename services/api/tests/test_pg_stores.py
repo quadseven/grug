@@ -1558,6 +1558,45 @@ def test_reserve_slot_concurrent_day_limit_binds_even_with_minute_headroom(pg):
     assert results.count(False) == n - day_limit
 
 
+def test_reserve_day_slot_concurrent_threads_admit_exactly_the_floor(pg):
+    """The OpenCode Go floor reserves before the call: N racing admits
+    against a floor of K admit exactly K, and a released slot admits one
+    more and no more."""
+    from adapters import pg_rate_limit_store as store
+
+    name = f"rl-floor-{uuid.uuid4()}"
+    floor = 5
+    n = 40
+    results: list[bool] = []
+    barrier = threading.Barrier(n)
+
+    def attempt():
+        barrier.wait()
+        results.append(store.try_reserve_day_slot(name=name, day_limit=floor, now=_RL_FIXED_NOW))
+
+    threads = [threading.Thread(target=attempt) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results.count(True) == floor
+    store.release_day_slot(name=name, now=_RL_FIXED_NOW)
+    assert store.try_reserve_day_slot(name=name, day_limit=floor, now=_RL_FIXED_NOW)
+    assert not store.try_reserve_day_slot(name=name, day_limit=floor, now=_RL_FIXED_NOW)
+
+
+def test_release_day_slot_never_goes_below_zero(pg):
+    from adapters import pg_rate_limit_store as store
+
+    name = f"rl-floor-zero-{uuid.uuid4()}"
+    store.release_day_slot(name=name, now=_RL_FIXED_NOW)
+    assert store.try_reserve_day_slot(name=name, day_limit=1, now=_RL_FIXED_NOW)
+    store.release_day_slot(name=name, now=_RL_FIXED_NOW)
+    store.release_day_slot(name=name, now=_RL_FIXED_NOW)
+    assert store.try_reserve_day_slot(name=name, day_limit=1, now=_RL_FIXED_NOW)
+    assert not store.try_reserve_day_slot(name=name, day_limit=1, now=_RL_FIXED_NOW)
+
+
 def _mp_free_tier_worker(
     db_url: str, name: str, limit: int, barrier, result_queue, worker_index: int,
 ) -> None:
