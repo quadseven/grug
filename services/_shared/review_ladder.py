@@ -328,7 +328,7 @@ def is_mechanical_diff(bodies: Sequence[str]) -> bool:
         removed, added = _changed_lines(body)
         if not removed or len(removed) != len(added):
             return False
-        for old, new in zip(removed, added):
+        for old, new in zip(removed, added, strict=True):
             swap = _version_substitution(old, new)
             if swap is None:
                 return False
