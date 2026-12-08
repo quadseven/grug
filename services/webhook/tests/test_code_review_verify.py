@@ -1377,18 +1377,18 @@ def test_other_markings_are_left_alone(finding):
     assert len(kept) == 1
 
 
-# --- unresolved-symbol downgrade (grug#2040): the live infra#9591 finding
+# --- unresolved-symbol downgrade (grug#2040): the live finding in a private tracker
 # named `paces_by_engine(c)` and a ledger key `pace_by_engine` that exist
 # nowhere in the head or base tree. It also named the real, resolving
 # `scale_spec(c, paces)` as context, anchored on unrelated code, and suggested
 # a call to the absent function. It still publishes, as a non-blocking note. --
 
-_INCIDENT_PATH = "production/oke/manifests/rex/fleet/bin/herd-worker"
+_INCIDENT_PATH = "path/to/herd-worker"
 _INCIDENT_HEAD = (
     "def model_is_private(model):\n"
     "    return model.startswith('spark/')\n"
 )
-_INCIDENT_CONTEXT_PATH = "production/oke/manifests/rex/fleet/bin/lead"
+_INCIDENT_CONTEXT_PATH = "path/to/lead"
 _INCIDENT_CONTEXT = (
     "def scale_spec(c, paces):\n"
     "    return paces, c\n"
