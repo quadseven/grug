@@ -14,7 +14,7 @@ from pathlib import Path
 from personas.code_reviewer.diff_parser import DiffHunk, parse_diff
 from personas.code_reviewer.sast import Candidate, scan_candidates
 
-FIXTURE_SOURCE = Path(__file__).parent / "tests" / "test_sast_rules.py"
+FIXTURE_SOURCE = Path(__file__).parent / "planted_corpus.py"
 LANGUAGES = ("python", "yaml", "swift")
 LANGUAGE_BY_SUFFIX = {
     ".py": "python",

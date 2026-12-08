@@ -24,6 +24,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from planted_corpus import PLANTED
+
 import pytest
 import yaml
 
@@ -140,8 +142,6 @@ def test_new_rule_files_record_their_license():
 
 
 # --- engine-backed: the checks that would have caught the real gap --------
-
-PLANTED = {
     "python-sql-injection": (
         "api/query.py",
         "def lookup(cursor, user_id):\n"
@@ -215,7 +215,7 @@ PLANTED = {
         '    return FileManager.default.contents(atPath: "/var/data/" + name)\n'
         "}\n",
     ),
-}
+"""
 
 
 def _scan(files: dict[str, str]) -> list[str]:
@@ -322,3 +322,9 @@ def test_clean_files_produce_no_findings():
             "}\n",
     }
     assert _scan(clean) == []
+
+
+def test_planted_fixtures_match_harness_corpus():
+    from sast_candidate_counts import load_planted
+
+    assert PLANTED == load_planted()
