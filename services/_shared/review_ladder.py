@@ -598,6 +598,7 @@ def walk_review(
     cave: Callable[[ReviewWalk], LlmReviewResponse],
     pr_context: PrContext | None,
     engine_private: bool = False,
+    repo_private: bool = False,
 ) -> LlmReviewResponse:
     """Try other families first, then the author's family if neither path answered.
 
@@ -605,7 +606,22 @@ def walk_review(
     already forced the Cave-first priority, and the fallback is the
     Nemotron family rather than a cloud family: the cloud rungs are
     skipped for a private review, so the walk's last chance inside the
-    house is the Nemotron arms."""
+    house is the Nemotron arms.
+
+    A diff from a private repo walks the Sparks first: no free cloud model
+    may read it, and the Cave path then asks the subscription lane, so the
+    paid OpenCode Go plan comes last rather than first."""
+    def sparks_first(walk: ReviewWalk) -> LlmReviewResponse:
+        response = cave(walk)
+        if response.kind == "reviewed" or (cancel_event and cancel_event.is_set()):
+            return response
+        result = cloud(walk)
+        if result.answer is not None:
+            return result.answer
+        if result.low_confidence is not None and response.kind in ("all_failed", "parse_failed"):
+            return result.low_confidence
+        return response
+
     def run(same_family_only: bool, walk_family: str | None = None) -> LlmReviewResponse:
         walk = ReviewWalk(
             diff_chars=diff_chars,
@@ -615,6 +631,8 @@ def walk_review(
             chunk=chunk,
             lane_first=_lane_reviews_first(priority, repo_public),
         )
+        if priority != "cave" and repo_private:
+            return sparks_first(walk)
         result = cloud(walk) if priority != "cave" else _CloudPrimaryResult()
         if result.answer is not None:
             return result.answer

@@ -439,7 +439,8 @@ def test_a_model_off_the_list_never_receives_a_private_diff(
     http = _Http({_PAID: httpx.ConnectError("down"), _FREE_GO: _finding()})
     _review(http, _Counter(), pr_context)
     assert off_list not in http.models
-    assert http.models == [_PAID, _FREE_GO]
+    # A private diff asks the Sparks before Go, so compare the Go calls only.
+    assert [m for m in http.models if m in (_PAID, _FREE_GO)] == [_PAID, _FREE_GO]
 
 
 def test_a_model_off_the_list_may_read_a_public_diff(monkeypatch) -> None:
