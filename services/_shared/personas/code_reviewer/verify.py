@@ -1421,6 +1421,100 @@ def _maybe_bound_names(
     return names
 
 
+# --- unanchored-quote downgrade -------------------------------------------
+#
+# A degraded review of a private repo pull request (head 9f0498b, cave arm,
+# 2026-12-08) posted three high findings at line 1 of a renamed test file.
+# Each quoted code the reviewed head does not hold there: a bare `except:`
+# that exists nowhere, `str(stop.exception)` after it, and
+# `start.index('home.mkdir')`, which the pull request had just removed from a
+# different file. The model blended the two sides of a hunk and the anchor
+# fell on the module docstring. A finding is a claim about the code at its
+# anchor, so when none of the code it quotes is there, nothing ties the claim
+# to the reviewed head. This is a downgrade, not a kill: the #1957
+# measurement showed real findings sometimes quote code from another file, so
+# the finding still publishes, as a non-blocking note marked unverified.
+
+# Lines either side of an anchor outside any function; an anchor inside a
+# function reads the whole function instead.
+_QUOTE_WINDOW_RADIUS = 5
+
+_UNANCHORED_NOTE = (
+    " [Unverified: none of the code this finding quotes is at line {line} of "
+    "the reviewed head, so it is a note and does not block.]"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class UnanchoredFinding:
+    finding: "Finding"  # the finding as the model produced it
+    spans: tuple[str, ...]  # the quoted code, none of it found at the anchor
+
+
+def _quote_window(source: str, line: int) -> str | None:
+    """The head text a finding at `line` can be about: its enclosing
+    function, else a few lines either side. None when the file has no such
+    line."""
+    lines = source.splitlines()
+    if not 1 <= line <= len(lines):
+        return None
+    span = _enclosing_def_span(source, line)
+    if span is not None:
+        return "\n".join(lines[span[0] - 1 : span[1]])
+    return _anchor_window(source, line, radius=_QUOTE_WINDOW_RADIUS)
+
+
+def _unanchored_spans(
+    finding: "Finding", file_contents: dict[str, str],
+) -> tuple[str, ...] | None:
+    """The quoted spans of a blocking finding when not one of them is at its
+    anchor in the reviewed head; None keeps the finding as it is."""
+    if finding.severity not in _BLOCKING or _is_prose_file(finding.file):
+        return None
+    source = file_contents.get(finding.file)
+    if source is None:
+        return None  # no evidence either way
+    spans = _quoted_code_spans(finding.message)
+    if not spans:
+        return None
+    window = _quote_window(source, finding.line)
+    if window is None:
+        return spans  # the anchor line is not in the head file
+    # Same paraphrase tolerance as the quoted-code kill: a span counts as at
+    # the anchor when every identifier in it is a word of the window.
+    words = set(_IDENT_RE.findall(window))
+    for span in spans:
+        idents = _IDENT_RE.findall(span)
+        if not idents or all(name in words for name in idents):
+            return None
+    return spans
+
+
+def downgrade_unanchored_quotes(
+    findings: tuple["Finding", ...], file_contents: dict[str, str],
+) -> tuple[tuple["Finding", ...], tuple[UnanchoredFinding, ...]]:
+    """Downgrade a blocking finding none of whose quoted code is at its
+    anchor in the reviewed head to an unverified, non-blocking note. Returns
+    (findings, downgraded); order is preserved and untouched findings are the
+    same objects. Never raises: any per-finding error keeps the finding."""
+    from dataclasses import replace
+
+    out: list["Finding"] = []
+    downgraded: list[UnanchoredFinding] = []
+    for f in findings:
+        try:
+            spans = _unanchored_spans(f, file_contents)
+        except Exception:  # noqa: BLE001 - verification must never abort a review
+            spans = None
+        if not spans:
+            out.append(f)
+            continue
+        note = _UNANCHORED_NOTE.format(line=f.line)
+        out.append(replace(f, severity=_DOWNGRADED_SEVERITY, message=f.message + note))
+        downgraded.append(UnanchoredFinding(finding=f, spans=spans))
+    return tuple(out), tuple(downgraded)
+
+
 # --- unresolved-symbol downgrade (grug#2040) ------------------------------
 #
 # Live instance: a blocking `mock-vs-real-divergence` marking named
