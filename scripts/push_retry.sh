@@ -23,12 +23,26 @@ ref=$1
 delay=${PUSH_RETRY_DELAY:-15}
 server_error='received unexpected HTTP status: 5[0-9][0-9]'
 
-err=$(mktemp)
+err=$(mktemp "${TMPDIR:-/tmp}/push_retry.XXXXXX")
+child=""
 trap 'rm -f "$err"' EXIT
+# A cancelled job sends TERM. Bash runs a trap only once its foreground
+# command returns, so docker runs in the background and is waited on: the
+# signal then stops the push and exits, and the exit runs the cleanup above.
+# shellcheck disable=SC2329  # invoked from the traps below
+on_signal() {
+  [ -n "$child" ] && kill -TERM "$child" 2>/dev/null
+  exit "$1"
+}
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 
 push() {
-  docker push "$ref" 2> "$err"
+  docker push "$ref" 2> "$err" &
+  child=$!
+  wait "$child"
   local rc=$?
+  child=""
   cat "$err" >&2
   return "$rc"
 }
@@ -41,3 +55,4 @@ fi
 echo "push_retry: registry answered a 5xx for $ref (exit $rc), retrying once in ${delay}s" >&2
 sleep "$delay"
 push
+exit $?

@@ -10,8 +10,10 @@ clears on its own. These tests run scripts/push_retry.sh against a fake
 from __future__ import annotations
 
 import os
+import signal
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import yaml
@@ -102,6 +104,29 @@ def test_a_non_5xx_failure_fails_at_once(tmp_path):
         assert proc.returncode == 1, msg
         assert len(calls) == 1, msg
         assert "retrying" not in proc.stderr, msg
+
+
+def test_a_terminated_push_exits_and_leaves_no_temp_file(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    docker.write_text("#!/usr/bin/env bash\nexec sleep 30\n")
+    docker.chmod(docker.stat().st_mode | stat.S_IEXEC)
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    env = dict(os.environ)
+    env.update(PATH=f"{bin_dir}{os.pathsep}{env['PATH']}", TMPDIR=str(tmp), PUSH_RETRY_DELAY="0")
+    proc = subprocess.Popen(["bash", str(_SCRIPT), _REF], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + 10
+    while not any(tmp.iterdir()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert any(tmp.iterdir()), "the script never made its temp file"
+    time.sleep(0.2)
+    proc.send_signal(signal.SIGTERM)
+    rc = proc.wait(timeout=10)
+    assert rc == 143
+    assert list(tmp.iterdir()) == []
 
 
 def test_deploy_pushes_through_the_retry():
