@@ -2121,7 +2121,7 @@ def _withheld_reason(
         reasons.append("the security pass on sensitive paths did not finish")
     if not threads_listed:
         reasons.append("Elder could not list its earlier findings on this pull request")
-    return "; ".join(reasons) or "this pass could not vouch for the whole head"
+    return "; ".join(reasons)
 
 
 def _unreviewed_prompt_context(
