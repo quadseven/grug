@@ -333,7 +333,7 @@ def test_fixture_data_path_drops_shape_findings():
         ),
         conclusion="success",
     )
-    filtered, _ = filter_findings(evaluation, {}, {})
+    filtered = filter_findings(evaluation, {}, {}).evaluation
     kept = [(f.rule_name, f.file) for f in filtered.findings]
     assert ("dead-code", fixture) not in kept
     assert ("high-complexity", fixture) not in kept
