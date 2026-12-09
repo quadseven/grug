@@ -5,6 +5,7 @@ LLM → evaluate → publish check-run + inline review. Mocks every
 downstream call; no real network or DDB."""
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -21,7 +22,7 @@ from personas import review_publish
 from personas.code_reviewer import dispatch as cr_dispatch
 from personas.code_reviewer.judge import RefuteOutcome
 from personas.review_publish import plan_publish
-from review_evidence import ElderEvidence
+from review_evidence import ElderEvidence, assemble_evidence
 from review_pipeline import ReviewCoverage, ReviewabilityConcern
 
 
@@ -81,6 +82,46 @@ def _diff_response(diff: str = _DIFF):
     r.raise_for_status = MagicMock()
     r.text = diff
     return r
+
+
+def _review_context_with_unreviewed_paths(paths):
+    run = SimpleNamespace(
+        installation_id=11, owner="myorg", repo_name="myrepo",
+        pr_context={"pr_base_sha": "base"}, labels=(),
+    )
+    diff = SimpleNamespace(
+        hunks=(), repo_config=object(), unreviewed_paths=paths,
+    )
+    return cr_dispatch._review_docs_and_intent(run, diff, paths)
+
+
+def test_review_context_names_withheld_oversized_paths(monkeypatch):
+    path = "data/oversized.json"
+    monkeypatch.setattr(cr_dispatch, "_load_repo_docs", lambda *args: "Base repo docs")
+    monkeypatch.setattr(cr_dispatch, "with_instructions", lambda context, *args: context)
+    monkeypatch.setattr(cr_dispatch, "_attach_linked_issue_context", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cr_dispatch, "_note_engine_private", lambda *args, **kwargs: None)
+
+    context = _review_context_with_unreviewed_paths((path,))
+    evidence = assemble_evidence((), repo_docs_context=context)
+
+    assert evidence.repo_docs_context is not None
+    assert '"data/oversized.json"' in evidence.repo_docs_context
+    assert "REVIEW COVERAGE" in evidence.repo_docs_context
+    assert "Do not report `unsupported-claim` solely" in evidence.repo_docs_context
+    assert "it says nothing about the paths' contents" in evidence.repo_docs_context
+
+
+def test_review_context_is_unchanged_when_all_paths_are_reviewed(monkeypatch):
+    monkeypatch.setattr(cr_dispatch, "_load_repo_docs", lambda *args: "Base repo docs")
+    monkeypatch.setattr(cr_dispatch, "with_instructions", lambda context, *args: context)
+    monkeypatch.setattr(cr_dispatch, "_attach_linked_issue_context", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cr_dispatch, "_note_engine_private", lambda *args, **kwargs: None)
+
+    context = _review_context_with_unreviewed_paths(())
+    evidence = assemble_evidence((), repo_docs_context=context)
+
+    assert evidence.repo_docs_context == "Base repo docs"
 
 
 @pytest.mark.parametrize(("value", "kept"), [
