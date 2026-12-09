@@ -202,6 +202,17 @@ class FilteredFindings:
     defensive_dropped: int
 
 
+
+def is_fixture_data_path(path: str) -> bool:
+    """True for a path containing a fixtures directory followed later by a files
+    directory."""
+    parts = path.split("/")
+    try:
+        fixtures_idx = parts.index("fixtures")
+        return "files" in parts[fixtures_idx + 1:]
+    except ValueError:
+        return False
+
 def filter_findings(
     evaluation: CodeReviewEvaluation, file_contents: Mapping[str, str],
     pr_context: Mapping[str, Any], *, installation_id: int = 0, pr: str = "",
@@ -217,6 +228,17 @@ def filter_findings(
     )
     evaluation = filter_leak_route(
         evaluation, file_contents, installation_id=installation_id, pr=pr,
+    )
+    # Drop shape findings on fixture data files.
+    evaluation = with_findings(
+        evaluation,
+        tuple(
+            f for f in evaluation.findings
+            if not (
+                f.rule_name in NON_CORRECTNESS_RULES
+                and is_fixture_data_path(f.file)
+            )
+        ),
     )
     evaluation = filter_intent_mismatches(
         evaluation, pr_context, installation_id=installation_id, pr=pr,
