@@ -2229,6 +2229,72 @@ def _coerce_evidence_ref(raw: object) -> EvidenceReference | None:
     return None
 
 
+# Text cut off mid-answer. The Cave arms decode under a JSON schema
+# (`_CAVE_FINDINGS_RESPONSE_FORMAT`), so an unescaped `"` the model meant as
+# part of a code quote ends the string there and the grammar moves on to the
+# next key. Live 2026-12-09: a high finding published as "Grug see `node=~",
+# its PromQL selector cut at the first quote, and two fixes ended at
+# `stack.get(` and `{job=`. The lost text cannot be recovered, so a message is
+# trimmed back to its last whole sentence before the open quote, a fix that
+# stops at an open bracket is dropped, and a finding with nothing left to say
+# is not published.
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_SENTENCE_END_RE = re.compile(r"[.!?](?=\s|$)")
+_MIN_CUT_MESSAGE_CHARS = 20
+_CUT_MESSAGE_NOTE = (
+    " [Cut off: the reviewer's answer ended inside a code quote, so the rest "
+    "of this finding is missing.]"
+)
+_BRACKET_PAIRS = {"(": ")", "[": "]", "{": "}"}
+# `{` is left out: `if (ok) {` is a whole line in a brace language.
+_CUT_CODE_ENDINGS = frozenset("([=,~")
+
+
+def _open_code_span_start(text: str) -> int | None:
+    """The offset of a backtick run that opens a code span and never closes
+    (a run closes only on a later run of the same length), or None."""
+    runs = list(_BACKTICK_RUN_RE.finditer(text))
+    i = 0
+    while i < len(runs):
+        width = len(runs[i].group())
+        close = next(
+            (j for j in range(i + 1, len(runs)) if len(runs[j].group()) == width),
+            None,
+        )
+        if close is None:
+            return runs[i].start()
+        i = close + 1
+    return None
+
+
+def _trim_cut_message(message: str) -> str | None:
+    """`message` unchanged when every code span closes. Otherwise the text up
+    to its last whole sentence before the open span, with a visible note, or
+    None when no whole sentence of usable length is left."""
+    start = _open_code_span_start(message)
+    if start is None:
+        return message
+    before = message[:start]
+    ends = list(_SENTENCE_END_RE.finditer(before))
+    kept = before[: ends[-1].end()].strip() if ends else ""
+    if len(kept) < _MIN_CUT_MESSAGE_CHARS:
+        return None
+    return kept + _CUT_MESSAGE_NOTE
+
+
+def _suggestion_is_cut(suggestion: str) -> bool:
+    """True when a fix stops at `(`, `[`, `=`, `,` or `~` with more brackets
+    opened than closed: code cut off mid-expression, which a
+    committable block would paste into source half-written."""
+    stripped = suggestion.rstrip()
+    if not stripped or stripped[-1] not in _CUT_CODE_ENDINGS:
+        return False
+    return any(
+        stripped.count(opener) > stripped.count(closer)
+        for opener, closer in _BRACKET_PAIRS.items()
+    )
+
+
 def _coerce_finding(raw: Any) -> tuple[Optional[Finding], str]:
     """Validate one raw dict from the LLM into a `Finding`. Returns
     `(finding, "")` on success or `(None, reason)` on rejection so
@@ -2289,8 +2355,17 @@ def _coerce_finding(raw: Any) -> tuple[Optional[Finding], str]:
     # OUTLIVES a force-push that scrubs the diff. Every downstream surface
     # (inline comment, agent prompts, summary table) inherits this.
     message = _redact_secrets(message)
-    if len(message) > _MAX_FINDING_MESSAGE_CHARS:
+    # A message at the cap ran into it: the Cave schema enforces the same
+    # bound as `maxLength`, so the model's text stopped there unmarked.
+    if len(message) >= _MAX_FINDING_MESSAGE_CHARS:
         message = message[:_MAX_FINDING_MESSAGE_CHARS] + " [truncated]"
+    else:
+        trimmed = _trim_cut_message(message)
+        if trimmed is None:
+            return None, "message_cut_off"
+        message = trimmed
+    if suggestion is not None and _suggestion_is_cut(suggestion):
+        suggestion = None
     if suggestion is not None:
         redacted = _redact_secrets(suggestion)
         if redacted != suggestion:

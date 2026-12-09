@@ -364,7 +364,7 @@ def _finished():
         diff_text=_DIFF, linked_issues=(42,), precedent_notes={}, muted={},
         prior_keys=frozenset(), held_back=frozenset(), held_note="",
         repo_config=None, posts_verdict=True,
-        run_started_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        run_started_at=datetime(2026, 1, 1, tzinfo=timezone.utc), withheld="",
     )
 
 
