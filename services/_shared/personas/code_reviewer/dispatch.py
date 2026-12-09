@@ -28,6 +28,7 @@ failing does not skip the other.
 from __future__ import annotations
 
 import functools
+import json
 import logging
 from math import ceil
 import os
@@ -2078,6 +2079,51 @@ def _unreviewed_note(paths: tuple[str, ...]) -> str:
     )
 
 
+def _unreviewed_prompt_context(
+    repo_docs_context: str | None, paths: tuple[str, ...],
+) -> str | None:
+    """Tell every Elder review arm which changed paths were withheld.
+
+    The list is coverage metadata, not evidence about a path's contents. A
+    bounded JSON representation keeps unusual path characters from changing
+    the surrounding prompt while preserving enough scope for unsupported-claim
+    checks.
+    """
+    if not paths:
+        return repo_docs_context
+
+    named: list[str] = []
+    used_chars = 0
+    for path in paths:
+        rendered = json.dumps(path, ensure_ascii=True)
+        added_chars = len(rendered) + bool(named)
+        if len(named) >= _UNREVIEWED_NAMED or used_chars + added_chars > 8_192:
+            break
+        named.append(rendered)
+        used_chars += added_chars
+    omitted = len(paths) - len(named)
+    omitted_note = (
+        f"\n{omitted} additional unreviewed path(s) were omitted to bound "
+        "this context; their absence from this list does not mean they were "
+        "reviewed."
+        if omitted else ""
+    )
+    coverage = (
+        "### REVIEW COVERAGE (machine-generated metadata)\n"
+        "The changed paths below were withheld from Elder's review hunks "
+        "because they were excluded, oversized, or ignored. This reports "
+        "review coverage only; it says nothing about the paths' contents. "
+        "Do not report `unsupported-claim` solely because a claim about a "
+        "listed path has no matching hunk. Do not assert a withheld path's "
+        "contents without separate evidence in the supplied context; assess "
+        "claims only against evidence that is actually supplied.\n"
+        "Unreviewed changed paths (JSON strings):\n"
+        + "\n".join(f"- {path}" for path in named)
+        + omitted_note
+    )
+    return "\n\n".join(part for part in (repo_docs_context, coverage) if part)
+
+
 def _lock_findings(
     parsed_hunks: tuple[DiffHunk, ...], *, installation_id: int, owner: str,
     repo_name: str, head_sha: str, base_sha: str,
@@ -3397,6 +3443,9 @@ def _review_docs_and_intent(
     # (tier-1, deep, cohorts) carries them without new plumbing.
     repo_docs_context = with_instructions(
         repo_docs_context, changed_paths, diff.repo_config,
+    )
+    repo_docs_context = _unreviewed_prompt_context(
+        repo_docs_context, diff.unreviewed_paths,
     )
 
     # Linked-issue acceptance criteria (#904): additive, never blocks.

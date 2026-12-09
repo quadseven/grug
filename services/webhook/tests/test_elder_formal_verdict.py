@@ -96,7 +96,7 @@ def _review(rid, *, state, commit="old0000", submitted_at=None):
 def _run(monkeypatch, llm, *, blocking, action="opened", threads=(),
          carried=(), reviews=(), author="alice", head_state="current",
          rerun_pending=False, diff=_DIFF, checks=None, head=_HEAD, model_prompts=None,
-         respond=None):
+         pr_body=None, respond=None):
     """Drive one Tier-1 review; return (posted reviews, dismissed ids).
     `checks`, when given, collects every posted check-run.
 
@@ -141,6 +141,8 @@ def _run(monkeypatch, llm, *, blocking, action="opened", threads=(),
     payload = _payload(action)
     payload["pull_request"]["user"]["login"] = author
     payload["pull_request"]["head"]["sha"] = head
+    if pr_body is not None:
+        payload["pull_request"]["body"] = pr_body
     with patch("httpx.get", return_value=_diff_response(diff)):
         cr_dispatch.dispatch_code_review(
             payload, blocking=blocking, rerun_pending=rerun_pending,
@@ -513,10 +515,35 @@ def test_unreviewed_path_never_approves_and_is_named(monkeypatch, kind, blocking
     )
     assert "APPROVE" not in [r.event for r in posted]
     if kind == "ledger-other-path":
-        assert path not in prompts[0]
+        assert path in prompts[0]
+        assert "REVIEW COVERAGE" in prompts[0]
+        assert "Do not report `unsupported-claim` solely" in prompts[0]
     summary = checks[-1].summary
     assert "Elder does not approve this head" in summary
     assert f"`{path}`" in summary.split("Elder does not approve this head", 1)[1]
+
+
+def test_prompt_names_oversized_single_line_json_described_in_pr_body(monkeypatch):
+    """A claim about an oversized JSON path sees the exact coverage reason,
+    even while a separate changed Python file remains reviewable."""
+    path = "pr_903581e4.json"
+    payload = '{"records":"' + "x" * 3000 + '"}'
+    diff = _with_file(path, f"+{payload}\n")
+    monkeypatch.setattr(cr_dispatch, "review_cohort_char_budget", lambda: 2000)
+    prompts: list = []
+    checks: list = []
+    posted, _ = _run(
+        monkeypatch, _clean(), blocking=True, diff=diff, checks=checks,
+        model_prompts=prompts,
+        pr_body=f"This change updates generated records in `{path}`.",
+    )
+
+    assert "APPROVE" not in [review.event for review in posted]
+    assert path in prompts[0]
+    assert "This change updates generated records" in prompts[0]
+    assert "REVIEW COVERAGE" in prompts[0]
+    assert "Do not report `unsupported-claim` solely" in prompts[0]
+    assert "Elder does not approve this head" in checks[-1].summary
 
 
 def test_hunk_that_splits_into_a_few_pieces_is_read_and_the_note_says_so(monkeypatch):
