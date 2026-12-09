@@ -56,6 +56,7 @@ from github_checks_client import (
     list_check_runs_for_ref,
     post_check_run,
 )
+from direction_claims import is_direction_claim
 from github_reviews_client import (  # noqa: F401 - InlineComment, ReviewResult re-exported
     InlineComment, ReviewEvent, ReviewResult, dismiss_review, get_review_comments,
     list_reviews, post_review, update_review_body,
@@ -213,6 +214,7 @@ from personas.code_reviewer.publish_retry import (
 from personas.code_reviewer.thread_resolver import is_grug, resolve_fixed_threads
 from personas.code_reviewer.verify import (
     CheckEvidence,
+    check_direction_claims,
     downgrade_bound_names,
     downgrade_unanchored_quotes,
     downgrade_unresolved_symbols,
@@ -4860,7 +4862,13 @@ def _apply_refute_gate(
     real at the refute floor. A critical never softens. One
     `code_review_refute_unverified_downgraded` row per downgrade, plus the
     `grug.elder.refute_unverified_downgraded` gauge for the #707 scoreboard."""
-    high = tuple(f for f in findings if f.severity in ("high", "critical"))
+    # #2077: a medium direction claim (logic said to read backwards) meets
+    # the verifier too; models most often get that class backwards themselves.
+    high = tuple(
+        f for f in findings
+        if f.severity in ("high", "critical")
+        or (f.severity == "medium" and is_direction_claim(f.rule_name, f.message))
+    )
     if not high:
         return findings
     cost = None
@@ -4956,7 +4964,9 @@ def _apply_bound_name_downgrade(
     findings, unanchored = downgrade_unanchored_quotes(
         findings, file_contents or {}, hunks=hunks,
     )
-    if not downgraded and not unanchored:
+    # #2077: after re-anchoring, so a moved finding is judged at its new line.
+    findings, directions = check_direction_claims(findings, file_contents or {})
+    if not downgraded and not unanchored and not directions:
         return evaluation
     reasons = {
         "downgraded": "unanchored_quote",
@@ -4965,6 +4975,9 @@ def _apply_bound_name_downgrade(
     }
     rows = [(d.finding, "bound_name", list(d.names)) for d in downgraded]
     rows += [(u.finding, reasons[u.action], list(u.spans)) for u in unanchored]
+    rows += [
+        (d.finding, f"direction_claim_{d.action}", list(d.spans)) for d in directions
+    ]
     for finding, reason, names in rows:
         log.info(
             "code_review_verification_downgraded",

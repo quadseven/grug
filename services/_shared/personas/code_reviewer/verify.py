@@ -1654,6 +1654,120 @@ def downgrade_unanchored_quotes(
     return tuple(out), tuple(rows)
 
 
+# --- direction claims (#2077) ----------------------------------------------
+#
+# Live instances 2026-12-09. A high `inverted-logic` finding said an actor
+# without write permission still triggers a command; the handler returns
+# first, and it quoted no condition, only two names. A low
+# `stale-test-assertion` finding pointed the wrong way, quoting an assertion
+# from a sibling test, not the one it was anchored in. A claim that a
+# condition is reversed is only checkable against the condition itself, so
+# the finding must quote one that is in its anchored function. Whether the
+# quoted condition really reads backwards is the verifier's to trace
+# (`direction_claims.DIRECTION_GUIDANCE`); this step only asks that there is
+# a condition to trace.
+
+# A condition, comparison or assertion: what a direction claim is about.
+_CONDITION_SHAPE_RE = re.compile(
+    r"==|!=|<=|>=|&&|\|\||(?<![-<=>])<(?![<=])|(?<![-=>])>(?![>=])|![\w(]"
+    r"|\b(?:not|and|or|if|elif|unless|return|is|in|assert\w*|expect)\b"
+)
+_ANY_SPAN_RE = re.compile(r"`([^`\n]+)`")
+_DIRECTION_WINDOW_RADIUS = 25
+_DIRECTION_NOTE = (
+    " [Unverified: this finding says logic is reversed but quotes no condition "
+    "from the code around line {line} of the reviewed head, so it is a note "
+    "and does not block.]"
+)
+
+
+@dataclass(frozen=True)
+class DirectionClaimRow:
+    finding: "Finding"  # the finding as it arrived
+    spans: tuple[str, ...]  # its quoted conditions, none found at the anchor
+    # "downgraded" (published as a note) or "held" (not published).
+    action: str
+
+
+def _condition_spans(message: str) -> tuple[str, ...]:
+    """The backticked spans of `message` that read as a condition."""
+    spans = []
+    for span in _ANY_SPAN_RE.findall(message):
+        span = span.strip()
+        if 3 <= len(span) <= 200 and _CONDITION_SHAPE_RE.search(span):
+            spans.append(span)
+    return tuple(spans)
+
+
+def _direction_window(source: str, line: int) -> str | None:
+    """The anchored function, else the lines around the anchor."""
+    lines = source.splitlines()
+    if not 1 <= line <= len(lines):
+        return None
+    span = _enclosing_def_span(source, line)
+    if span is not None:
+        return "\n".join(lines[span[0] - 1 : span[1]])
+    return _anchor_window(source, line, radius=_DIRECTION_WINDOW_RADIUS)
+
+
+def _direction_outcome(
+    finding: "Finding", file_contents: dict[str, str],
+) -> tuple[str, tuple[str, ...]] | None:
+    """("downgraded" | "held", spans) for a direction claim with no quoted
+    condition at its anchor; None keeps the finding."""
+    from direction_claims import is_direction_claim, is_direction_rule
+
+    if not is_direction_claim(finding.rule_name, finding.message):
+        return None
+    if _is_prose_file(finding.file):
+        return None
+    source = file_contents.get(finding.file)
+    if source is None:
+        return None  # no evidence either way
+    spans = _condition_spans(finding.message)
+    window = _direction_window(source, finding.line)
+    if window is not None:
+        flat = _squash(window)
+        if any(_squash(span) in flat for span in spans):
+            return None
+    if finding.severity in _BLOCKING:
+        return "downgraded", spans
+    # A non-blocking note from a direction rule that cites nothing checkable
+    # is a guess about which way the code runs: held back. A finding of
+    # another rule that only uses the words keeps its note.
+    return ("held", spans) if is_direction_rule(finding.rule_name) else None
+
+
+def check_direction_claims(
+    findings: tuple["Finding", ...], file_contents: dict[str, str],
+) -> tuple[tuple["Finding", ...], tuple[DirectionClaimRow, ...]]:
+    """A finding that claims logic is inverted, backwards, reversed or in the
+    wrong order must quote a condition found in its anchored function in the
+    reviewed head. Otherwise a blocking one becomes an unverified,
+    non-blocking note, and a non-blocking one from a direction rule is held
+    back (not returned). Returns (findings, rows); order is preserved and
+    untouched findings are the same objects. Never raises: any per-finding
+    error keeps the finding."""
+    from dataclasses import replace
+
+    out: list["Finding"] = []
+    rows: list[DirectionClaimRow] = []
+    for f in findings:
+        try:
+            outcome = _direction_outcome(f, file_contents)
+        except Exception:  # noqa: BLE001 - verification must never abort a review
+            outcome = None
+        if outcome is None:
+            out.append(f)
+            continue
+        action, spans = outcome
+        rows.append(DirectionClaimRow(finding=f, spans=spans, action=action))
+        if action == "downgraded":
+            note = _DIRECTION_NOTE.format(line=f.line)
+            out.append(replace(f, severity=_DOWNGRADED_SEVERITY, message=f.message + note))
+    return tuple(out), tuple(rows)
+
+
 # --- unresolved-symbol downgrade (grug#2040) ------------------------------
 #
 # Live instance: a blocking `mock-vs-real-divergence` marking named

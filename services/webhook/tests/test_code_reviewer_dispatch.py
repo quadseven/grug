@@ -2761,7 +2761,7 @@ def test_dispatch_suggestion_survives_pipe_to_inline_comment(monkeypatch):
         kind="reviewed",
         findings=(LlmFinding(
             path="src/x.py", line=2, rule="inverted-logic",
-            severity="medium", message="The gate inverts the enabled flag",  # type: ignore[arg-type]
+            severity="medium", message="The gate inverts the enabled flag: `allowed = not enabled`",  # type: ignore[arg-type]
             suggestion="allowed = enabled", effort="quick-win",
         ),),
         backend_used=Backend.POOLSIDE,
@@ -2963,7 +2963,7 @@ def test_dispatch_refute_gate_kills_confidently_refuted_high_finding(monkeypatch
         findings=(
             LlmFinding(
                 path="src/x.py", line=2, rule="inverted-logic",
-                severity="high", message="condition reads backwards",  # type: ignore[arg-type]
+                severity="high", message="condition `y > 2` reads backwards",  # type: ignore[arg-type]
             ),
             LlmFinding(
                 path="src/x.py", line=3, rule="nit",
@@ -2981,7 +2981,7 @@ def test_dispatch_refute_gate_kills_confidently_refuted_high_finding(monkeypatch
     )
     monkeypatch.setattr(
         cr_dispatch, "fetch_file_contents",
-        lambda token, owner, repo, paths, sha: {"src/x.py": "x = 1\ny = 2\nz = 3\n"},
+        lambda token, owner, repo, paths, sha: {"src/x.py": "x = 1\nif y > 2:\nz = 3\n"},
     )
     refute_calls = []
 
