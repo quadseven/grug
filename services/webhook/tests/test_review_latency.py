@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -395,11 +396,20 @@ def test_real_fixtures_rebuild_through_elder_path_and_beat_synthetic_diff():
 
 
 def test_fixture_files_contain_no_token_shaped_strings():
-    paths = sorted(_FIXTURES_DIR.glob("*.json"))
+    paths = sorted(path for path in _FIXTURES_DIR.rglob("*") if path.is_file())
     assert paths
     for path in paths:
         hit = _TOKEN_SHAPES.search(path.read_text(encoding="utf-8"))
         assert hit is None, f"{path.name} has a token-shaped string"
+
+
+def test_moved_fixture_uses_placeholder_paths():
+    source = (
+        _FIXTURES_DIR / "pr_903581e4" / "files" / "services" / "webhook"
+        / "tests" / "test_diff_parser.py"
+    ).read_text(encoding="utf-8")
+    assert '"src/pkg/x.py"' in source
+    assert '"copies/pkg/x.py"' in source
 
 
 def test_dry_run_real_prints_one_line_per_fixture_without_network(monkeypatch, capsys):
@@ -424,6 +434,40 @@ def test_dry_run_default_lists_only_synthetic(capsys):
     assert cli.main(["--dry-run"]) == 0
     names = [ln.split(":")[0] for ln in capsys.readouterr().out.strip().splitlines()]
     assert names == [f.name for f in default_fixtures()]
+
+
+def test_real_fixture_loads_multiline_file_contents_from_sidecar(monkeypatch, tmp_path):
+    from review_latency import fixtures as fx
+
+    sidecar = tmp_path / "files" / "source.py"
+    sidecar.parent.mkdir()
+    contents = "first = 1\nsecond = 2\n"
+    sidecar.write_text(contents, encoding="utf-8")
+    spec = {
+        "name": "sidecar",
+        "title": "multiline sidecar",
+        "hunks": [],
+        "file_contents": {"source.py": {"sidecar": "files/source.py"}},
+    }
+    (tmp_path / "fixture.json").write_text(json.dumps(spec), encoding="utf-8")
+    monkeypatch.setattr(fx, "_REAL_FIXTURES_DIR", tmp_path)
+
+    fixture = fx.real_fixtures()[0]
+    assert fixture.file_contents == {"source.py": contents}
+
+
+def test_real_fixture_sidecar_cannot_escape_fixture_directory(monkeypatch, tmp_path):
+    from review_latency import fixtures as fx
+
+    spec = {
+        "name": "outside",
+        "file_contents": {"source.py": {"sidecar": "../outside.py"}},
+    }
+    (tmp_path / "fixture.json").write_text(json.dumps(spec), encoding="utf-8")
+    monkeypatch.setattr(fx, "_REAL_FIXTURES_DIR", tmp_path)
+
+    with pytest.raises(ValueError, match="invalid file_contents sidecar"):
+        fx.real_fixtures()
 
 
 def test_unreadable_real_fixture_fails_loudly_with_its_name(monkeypatch, tmp_path):
