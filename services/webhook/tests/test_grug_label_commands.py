@@ -198,3 +198,19 @@ def test_trigger_labels_are_created_for_a_repo_on_first_use(monkeypatch):
     assert ensure_command_labels("test-token", "sample-owner", repo)
     assert [label["name"] for label in posts] == ["grug:improve", "grug:recheck"]
     assert len(gets) == 2
+
+
+def test_the_ready_cache_is_bounded(monkeypatch):
+    from grug_command_labels import ensure_command_labels
+
+    monkeypatch.setattr("grug_command_labels._READY_MAX", 2)
+    monkeypatch.setattr("grug_command_labels._READY", set())
+    monkeypatch.setattr(
+        "grug_command_labels.httpx.get", lambda url, **kwargs: _http_response(200),
+    )
+    for n in range(5):
+        assert ensure_command_labels("test-token", "sample-owner", f"repo-{n}")
+    import grug_command_labels
+
+    assert len(grug_command_labels._READY) <= 2
+    assert ("sample-owner", "repo-4") in grug_command_labels._READY

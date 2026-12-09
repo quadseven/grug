@@ -12,6 +12,9 @@ _LABELS = (
     ("grug:improve", "8250df", "Queue an Elder re-review."),
     ("grug:recheck", "1f6feb", "Run the Chief plan check."),
 )
+# Repos whose labels are known to exist. Bounded: past _READY_MAX the set is
+# emptied and repos are checked again, which also catches a label someone deleted.
+_READY_MAX = 4096
 _READY: set[tuple[str, str]] = set()
 
 
@@ -41,5 +44,7 @@ def ensure_command_labels(token: str, owner: str, repo: str) -> bool:
         # 422 is the harmless race where another worker created it first.
         if created.status_code not in (201, 422):
             return False
+    if len(_READY) >= _READY_MAX:
+        _READY.clear()
     _READY.add(key)
     return True
