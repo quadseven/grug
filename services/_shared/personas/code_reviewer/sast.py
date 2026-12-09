@@ -577,17 +577,40 @@ def _judge_batch(
         (Hunk(path=h.file_path, body=h.body) for h in hunks),
         pr_context=without_author_text(pr_context), file_contents=file_contents,
     )
-    try:
-        judgements = judge_findings(
-            reprs, evidence, installation_id, config=config, redact=redact,
-        )
-    except Exception as e:  # noqa: BLE001 — judge failure must not crash the review
-        log.warning(
-            "sast_judge_unavailable_candidates_suppressed",
-            extra={"installation_id": installation_id, "candidates": len(candidates),
-                   "kind": type(e).__name__},
-        )
-        return (), False
+    def call_judge(config, redact: bool) -> tuple[FindingJudgement, ...]:
+        try:
+            return judge_findings(
+                reprs, evidence, installation_id, config=config, redact=redact,
+            )
+        except Exception as e:  # noqa: BLE001 — judge failure must not crash the review
+            log.warning(
+                "sast_judge_unavailable_candidates_suppressed",
+                extra={"installation_id": installation_id, "candidates": len(candidates),
+                       "backend": config.backend.value if config is not None else None,
+                       "kind": type(e).__name__},
+            )
+            return ()
+
+    judgements = call_judge(config, redact)
+    # Non-secret SAST candidates normally use the per-install SaaS judge with
+    # redacted evidence. If that pick is disabled or unavailable, the Cave is
+    # the unpaid, in-cluster fallback. Private reviews already use only Cave
+    # inside judge_findings, so do not issue a duplicate Cave request there.
+    # Exposed-secret batches are never eligible: their separate routing above
+    # keeps their raw value off SaaS and fails closed when Cave is unavailable.
+    if (
+        not judgements
+        and config is None
+        and redact
+        and not bool((pr_context or {}).get("engine_private"))
+    ):
+        cave = _cave_judge_config()
+        if cave is not None:
+            log.info(
+                "sast_judge_falling_back_to_cave",
+                extra={"installation_id": installation_id, "candidates": len(candidates)},
+            )
+            judgements = call_judge(cave, False)
     if not judgements:
         # judge_findings' ()-on-failure shape for a non-empty batch.
         return (), False
