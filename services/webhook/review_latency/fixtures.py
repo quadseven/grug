@@ -154,14 +154,47 @@ def _build_real_fixture(spec: dict) -> RealLatencyFixture:
     )
 
 
+def _load_file_contents(spec: dict, fixture_path: Path) -> dict[str, str]:
+    """Load inline contents or UTF-8 sidecars confined to the fixture folder."""
+    raw_contents = spec.get("file_contents") or {}
+    if not isinstance(raw_contents, dict):
+        raise ValueError("file_contents must be an object")
+
+    fixture_root = fixture_path.parent.resolve()
+    contents: dict[str, str] = {}
+    for source_path, value in raw_contents.items():
+        if isinstance(value, str):
+            contents[source_path] = value
+            continue
+        if (
+            not isinstance(value, dict)
+            or set(value) != {"sidecar"}
+            or not isinstance(value["sidecar"], str)
+        ):
+            raise ValueError("file_contents entries must be text or sidecar references")
+
+        relative_path = Path(value["sidecar"])
+        if relative_path.is_absolute():
+            raise ValueError("sidecar references must be relative")
+        try:
+            sidecar_path = (fixture_root / relative_path).resolve(strict=True)
+            sidecar_path.relative_to(fixture_root)
+            contents[source_path] = sidecar_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
+            raise ValueError("invalid file_contents sidecar") from exc
+    return contents
+
+
 def _load_real_specs() -> tuple[dict, ...]:
     out: list[dict] = []
     if not _REAL_FIXTURES_DIR.exists():
         return ()
-    for path in sorted(_REAL_FIXTURES_DIR.glob("*.json")):
+    for path in sorted(_REAL_FIXTURES_DIR.rglob("*.json")):
         try:
             with path.open(encoding="utf-8") as fh:
-                out.append(json.load(fh))
+                spec = json.load(fh)
+            spec["file_contents"] = _load_file_contents(spec, path)
+            out.append(spec)
         except (OSError, ValueError) as exc:
             raise ValueError(f"unreadable real fixture {path.name}: {exc}") from exc
     return tuple(out)
