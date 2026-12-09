@@ -29,6 +29,10 @@ _PAID = "deepseek-v4.1-flash"
 _FREE_GO = "beam-free"
 _NEXT_FREE_GO = "iceman-contributor-free"
 _MANIFESTS = ("consumer-deployment.yaml", "webhook-deployment.yaml", "poller-cronjob.yaml")
+# A free Go model trains or keeps data, so it serves known-public repos only
+# (grug#2031): `_review` defaults to a public repo.
+_PRIVATE = {"repo": "o/r", "pr_number": 1, "repo_private": True}
+_PUBLIC = {"repo": "o/r", "pr_number": 1, "repo_private": False}
 _GO_USAGE_LIMIT = httpx.Response(
     429,
     headers={"retry-after": "3600"},
@@ -142,7 +146,7 @@ def live_free_models(monkeypatch) -> None:
 
 
 def _review(
-    http: _Http, store: object, pr_context: dict | None = None,
+    http: _Http, store: object, pr_context: dict | None = _PUBLIC,
     body: str = "@@ -1 +1 @@\n-foo\n+bar",
 ):
     """`store` is a `_Counter`, or what the floor's store raises or runs."""
@@ -163,7 +167,7 @@ def test_go_serves_the_review_while_the_floor_has_room() -> None:
     out = _review(http, counter)
     assert out.kind == "reviewed"
     assert out.backend_used == Backend.OPENCODE_GO
-    assert http.models == [_PAID]
+    assert _FREE_GO not in http.models and http.models[0] == _PAID
     assert counter.used == 1
 
 
@@ -282,6 +286,7 @@ def test_at_the_floor_every_pod_holds_off_only_until_the_meter_is_read_again() -
 
 def test_a_free_go_model_never_touches_the_meter_or_the_floor(monkeypatch) -> None:
     monkeypatch.setenv("GRUG_OPENCODE_GO_MODEL", _FREE_GO)
+    monkeypatch.setattr(lc, "_spark_data_class_header", lambda: "public")
     meter = _meter(monkeypatch, under=False)
     config = lc._opencode_go_extra_model_config(_FREE_GO, 5.0)
     counter = _Counter(used=2)
@@ -425,10 +430,6 @@ def test_every_shipped_go_model_has_verified_data_terms() -> None:
     assert shipped <= availability._OPENCODE_GO_PRIVATE_SAFE_MODELS
 
 
-_PRIVATE = {"repo": "o/r", "pr_number": 1, "repo_private": True}
-_PUBLIC = {"repo": "o/r", "pr_number": 1, "repo_private": False}
-
-
 @pytest.mark.parametrize("off_list", ["muse-spark-1.3-contributor", "iceman-contributor-free"])
 @pytest.mark.parametrize("pr_context", [_PRIVATE, {"repo": "o/r", "pr_number": 1}, None],
                          ids=["private", "visibility-unknown", "no-context"])
@@ -439,8 +440,24 @@ def test_a_model_off_the_list_never_receives_a_private_diff(
     http = _Http({_PAID: httpx.ConnectError("down"), _FREE_GO: _finding()})
     _review(http, _Counter(), pr_context)
     assert off_list not in http.models
-    # A private diff asks the Sparks before Go, so compare the Go calls only.
-    assert [m for m in http.models if m in (_PAID, _FREE_GO)] == [_PAID, _FREE_GO]
+    # A private diff asks the Sparks before Go, so compare the Go calls only;
+    # the free Go model is not private-safe, so only the paid one is asked.
+    assert [m for m in http.models if m in (_PAID, _FREE_GO)] == [_PAID]
+
+
+@pytest.mark.parametrize("trains", [
+    "beam-free", "beam-contributor", "muse-spark-1.3-contributor",
+    "iceman-contributor-free", "subq-savant-1.4-free",
+])
+def test_a_training_go_model_serves_known_public_repos_only(trains) -> None:
+    """grug#2031: OpenCode retired Beam Free for Beam Contributor, which
+    trains on request data. No Beam, contributor or SubQ model may be
+    approved for private code, and the gate refuses it before the network."""
+    assert trains not in availability._OPENCODE_GO_PRIVATE_SAFE_MODELS
+    tier = lc._opencode_go_extra_model_config(trains, 5.0)
+    with pytest.raises(lc.BackendDisabledError):
+        availability._refuse_unusable_backend(tier, public=False)
+    availability._refuse_unusable_backend(tier, public=True)
 
 
 def test_a_model_off_the_list_may_read_a_public_diff(monkeypatch) -> None:
@@ -461,7 +478,7 @@ def test_a_review_go_served_reports_go_not_the_free_pool(monkeypatch) -> None:
     }
     with patch.object(httpx, "post", return_value=httpx.Response(200, json=body)):
         out = lc.review_diff(
-            assemble_evidence([lc.Hunk(path="src/x.py", body="@@ -1 +1 @@\n-a\n+b")]),
+            assemble_evidence([lc.Hunk(path="src/x.py", body="@@ -1 +1 @@\n-a\n+b")], pr_context=_PUBLIC),
             installation_id=1,
         )
 

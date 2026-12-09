@@ -205,8 +205,10 @@ class OpencodeGoCircuitOpenError(httpx.RequestError):
 # private code. Unknown visibility counts as private.
 #   deepseek-v4.1-flash: not used for training, 0 days under a zero-retention
 #     agreement valid through 2026-11-30, renewed monthly.
-#   beam-free: not used for training, retained 30 days for safety.
-_OPENCODE_GO_PRIVATE_SAFE_MODELS = frozenset({"deepseek-v4.1-flash", "beam-free"})
+# grug#2031: beam-free left the list on 2026-12-07. OpenCode retired it for
+# beam-contributor, which the catalogue marks `training: true, zdr: false`;
+# every `*-contributor` model and subq-savant-*-free train on request data.
+_OPENCODE_GO_PRIVATE_SAFE_MODELS = frozenset({"deepseek-v4.1-flash"})
 
 
 def _opencode_go_model_is_free(model: str) -> bool:

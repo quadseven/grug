@@ -88,9 +88,10 @@ spec:
                 # can read (ChatGPT "Improve the model for everyone"; Claude "Model Improvement").
                 - {name: GRUG_REVIEW_BACKEND_PRIORITY, value: subscription}
                 - {name: GRUG_OPENCODE_GO_API_KEY_SSM, value: /infra/llm/opencode_go_api_key}
-                # Published terms read 2026-11-01: prompts are not used for training, data is
-                # retained 30 days for safety. _OPENCODE_GO_PRIVATE_SAFE_MODELS gates private code.
-                - {name: GRUG_OPENCODE_GO_FALLBACK_MODEL, value: "beam-free"}
+                # grug#2031: the fallback names the private-safe primary, so the chain collapses
+                # to one Go tier. Beam Free is retired and its successor, Beam Contributor, trains
+                # on request data; discovery may still use it for known-public repos only.
+                - {name: GRUG_OPENCODE_GO_FALLBACK_MODEL, value: "deepseek-v4.1-flash"}
                 # grug#1225: a listed backend is never called. Re-enable one by deleting
                 # its entry; `openrouter:free` or `openrouter:paid` narrows to one pool.
                 # grug#1269: OpenRouter's paid pool stays off. grug#1575: OpenCode Go is back
