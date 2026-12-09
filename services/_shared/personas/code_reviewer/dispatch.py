@@ -3551,6 +3551,7 @@ def _review_and_adjudicate_tier1(
         current = _apply_bound_name_downgrade(
             current, file_contents, installation_id=run.installation_id,
             owner=run.owner, repo_name=run.repo_name, pull_number=run.pull_number, arm="tier1",
+            hunks=diff.hunks,
         )
         return _apply_unresolved_symbol_downgrade(
             current, file_contents, inputs.base_file_contents,
@@ -4936,6 +4937,7 @@ def _apply_refute_gate(
 def _apply_bound_name_downgrade(
     evaluation: CodeReviewEvaluation, file_contents, *, installation_id: int,
     owner: str, repo_name: str, pull_number: int, arm: str,
+    hunks: tuple[DiffHunk, ...] = (),
 ) -> CodeReviewEvaluation:
     """Bound-name downgrade (#1227): a blocking "is not defined" marking
     whose every named identifier is bound in an enclosing scope of the
@@ -4943,17 +4945,26 @@ def _apply_bound_name_downgrade(
     verification kills and before the refute gate, so a downgraded finding
     no longer spends a refute call. One structured row per downgrade.
 
-    The unanchored-quote downgrade runs here too: a blocking marking none of
-    whose quoted code is at its anchor in the reviewed head becomes an
+    The unanchored-quote step runs here too: a blocking marking whose cited
+    code sits elsewhere in its file on a diff line moves there, one whose
+    cited code names something the file never uses is held back (#2068),
+    and one none of whose quoted code is at its anchor becomes an
     unverified note."""
     findings, downgraded = downgrade_bound_names(
         evaluation.findings, file_contents or {},
     )
-    findings, unanchored = downgrade_unanchored_quotes(findings, file_contents or {})
+    findings, unanchored = downgrade_unanchored_quotes(
+        findings, file_contents or {}, hunks=hunks,
+    )
     if not downgraded and not unanchored:
         return evaluation
+    reasons = {
+        "downgraded": "unanchored_quote",
+        "reanchored": "cited_code_reanchored",
+        "held": "cited_code_not_in_file",
+    }
     rows = [(d.finding, "bound_name", list(d.names)) for d in downgraded]
-    rows += [(u.finding, "unanchored_quote", list(u.spans)) for u in unanchored]
+    rows += [(u.finding, reasons[u.action], list(u.spans)) for u in unanchored]
     for finding, reason, names in rows:
         log.info(
             "code_review_verification_downgraded",
@@ -5206,6 +5217,7 @@ def _grade_deep_response(
         return _apply_bound_name_downgrade(
             current, file_contents, installation_id=installation_id,
             owner=owner, repo_name=repo_name, pull_number=pull_number, arm=arm,
+            hunks=hunks,
         )
 
     funnel = publish_funnel(
