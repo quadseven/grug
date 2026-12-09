@@ -301,3 +301,41 @@ def test_funnel_ranks_defects_before_style_kinds():
         "null-deref", "race-condition", "missing-test-coverage",
         "high-complexity", "broad-except-masks-bug",
     ]
+
+
+def test_fixture_data_path_drops_shape_findings():
+    from personas.code_reviewer.finding_funnel import (
+        filter_findings,
+        is_fixture_data_path,
+    )
+    fixture = (
+        "services/webhook/review_latency/fixtures/pr_903581e4/files/services/"
+        "_shared/personas/code_reviewer/diff_parser.py"
+    )
+    assert is_fixture_data_path(fixture)
+    assert not is_fixture_data_path(
+        "services/_shared/personas/code_reviewer/diff_parser.py"
+    )
+
+    def finding(file, rule, severity="medium"):
+        return Finding(
+            file=file, line=10, severity=severity, rule_name=rule,
+            message="m", suggestion=None,
+        )
+
+    evaluation = CodeReviewEvaluation(
+        findings=(
+            finding(fixture, "dead-code"),
+            finding(fixture, "high-complexity"),
+            finding("services/_shared/personas/code_reviewer/diff_parser.py",
+                    "dead-code"),
+            finding(fixture, "missing-timeout", severity="high"),
+        ),
+        conclusion="success",
+    )
+    filtered = filter_findings(evaluation, {}, {}).evaluation
+    kept = [(f.rule_name, f.file) for f in filtered.findings]
+    assert ("dead-code", fixture) not in kept
+    assert ("high-complexity", fixture) not in kept
+    assert ("dead-code", "services/_shared/personas/code_reviewer/diff_parser.py") in kept
+    assert ("missing-timeout", fixture) in kept
