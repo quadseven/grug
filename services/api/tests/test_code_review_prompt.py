@@ -232,3 +232,17 @@ def test_nonreentrant_lock_self_deadlock_rule_present():
     assert rule.bug_class == "concurrency"
     assert rule.severity == "high"
     assert "nonreentrant-lock-self-deadlock" in crp.build_system_prompt()
+
+
+def test_insufficient_assertion_rule_requires_concrete_counterexample():
+    """The insufficient-assertion rule must exist, carry a unique description,
+    and demand that every finding name a concrete counterexample input. It
+    fails on main, where the rule is absent."""
+    rule = next((r for r in crp.RULES if r.name == "insufficient-assertion"), None)
+    assert rule is not None, "insufficient-assertion missing from RULES"
+    descriptions = [r.description for r in crp.RULES]
+    assert descriptions.count(rule.description) == 1, "description is not unique among RULES"
+    text = rule.description.lower()
+    assert "concrete input" in text, "description must ask for a concrete input"
+    assert "counterexample" in text, "description must require a counterexample"
+    assert "insufficient-assertion" in crp.build_system_prompt()

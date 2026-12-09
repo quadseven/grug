@@ -339,6 +339,37 @@ def test_negative_fixture_flags_nothing_in_recorded_baseline():
         )
 
 
+def test_weak_assertion_negative_fixture_present_beside_positive():
+    fixture = _fixture("weak_assertion_fixed_attester_negative")
+    assert fixture.is_negative is True
+    assert fixture.path == mc.ATTESTER_PATH
+    assert fixture.finding_class == "weak-assertion"
+    assert fixture.reachability == mc.PROMPT_RULE
+    assert fixture.counterexample == ""
+    # Sits beside the positive weak-assertion fixture.
+    names = [f.name for f in mc.load_fixtures()]
+    i_pos = names.index("weak_assertion_keyword_only_forwarding")
+    i_neg = names.index("weak_assertion_fixed_attester_negative")
+    assert i_pos < i_neg
+
+
+def test_weak_assertion_negative_fixture_flags_nothing_on_clean_findings():
+    fixture = _fixture("weak_assertion_fixed_attester_negative")
+    # Clean findings on the fixed-attester forwarding lines draw no catch:
+    # neither message names a keyword/body./constant counterexample.
+    clean_findings = [
+        _F(mc.ATTESTER_PATH, 200, "Clean forwarding check, each value matches its flag"),
+        _F(mc.ATTESTER_PATH, 140, "high complexity"),
+    ]
+    assert not mc.caught(fixture, clean_findings)
+
+    # An erroneous finding alleging the weak keyword-only assertion is detected.
+    erroneous_finding = [
+        _F(mc.ATTESTER_PATH, 200, "records only keyword names; body.guard_enabled would pass"),
+    ]
+    assert mc.caught(fixture, erroneous_finding)
+
+
 def test_cave_baseline_catches_stale_ui_mapping():
     baseline = json.loads(mc.BASELINE_PATH.read_text())
     assert "cave" in baseline["measurements"]

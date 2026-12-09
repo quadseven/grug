@@ -24,7 +24,7 @@
       "backend_attribution": {},
       "cases_scored": 25,
       "errored_cases": [],
-      "measured_prompt_sha": "198a383c8e1523e42252dca54733082e779158d1323227faeda41bb2b111dd64",
+      "measured_prompt_sha": "adaed8ae5fc45af18b1e066bf6175f443673cbb24d498138c9ecd8cfdcc97055",
       "model": "spark:warm-any",
       "noise_rate": 0.0,
       "output_truncated_cases": [
@@ -98,7 +98,7 @@
       "backend_attribution": {},
       "cases_scored": 20,
       "errored_cases": [],
-      "measured_prompt_sha": "198a383c8e1523e42252dca54733082e779158d1323227faeda41bb2b111dd64",
+      "measured_prompt_sha": "adaed8ae5fc45af18b1e066bf6175f443673cbb24d498138c9ecd8cfdcc97055",
       "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
       "noise_rate": 0.0,
       "output_truncated_cases": [],
@@ -136,5 +136,5 @@
       "truncated_cases": []
     }
   },
-  "prompt_sha": "198a383c8e1523e42252dca54733082e779158d1323227faeda41bb2b111dd64"
+  "prompt_sha": "adaed8ae5fc45af18b1e066bf6175f443673cbb24d498138c9ecd8cfdcc97055"
 }
