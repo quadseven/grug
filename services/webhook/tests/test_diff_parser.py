@@ -520,9 +520,9 @@ class TestDuplicateHunkSplit:
 
     def test_second_byte_identical_copy_is_excluded_and_named(self):
         content = "line\n" * 60  # well over _MIN_DUPLICATE_CHARS
-        original = self._new_file("production/zippie/travel/bond-agent/x.py", content)
+        original = self._new_file("src/pkg/x.py", content)
         copy = self._new_file(
-            "production/oke/manifests/zippie-home/zippie-pkg/x.py", content,
+            "copies/pkg/x.py", content,
         )
         kept, duplicates = split_duplicate_hunks((original, copy))
 
