@@ -1,0 +1,46 @@
+diff --git a/k8s/damaging_hostname_in_one_node.yaml b/k8s/damaging_hostname_in_one_node.yaml
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/k8s/damaging_hostname_in_one_node.yaml
+@@ -0,0 +1,40 @@
++apiVersion: apps/v1
++kind: Deployment
++metadata:
++  name: job-dispatcher
++spec:
++  replicas: 2
++  selector:
++    matchLabels:
++      app: job-dispatcher
++  template:
++    metadata:
++      labels:
++        app: job-dispatcher
++    spec:
++      affinity:
++        nodeAffinity:
++          requiredDuringSchedulingIgnoredDuringExecution:
++            nodeSelectorTerms:
++              - matchExpressions:
++                  - key: kubernetes.io/hostname
++                    operator: In
++                    values: [node-big]
++        podAntiAffinity:
++          requiredDuringSchedulingIgnoredDuringExecution:
++            - topologyKey: kubernetes.io/hostname
++              labelSelector:
++                matchLabels: {app: job-dispatcher}
++      containers:
++        - name: dispatcher
++          image: registry.example/tools@sha256:1111111111111111111111111111111111111111111111111111111111111111
++---
++apiVersion: policy/v1
++kind: PodDisruptionBudget
++metadata:
++  name: job-dispatcher
++spec:
++  minAvailable: 1
++  selector:
++    matchLabels:
++      app: job-dispatcher

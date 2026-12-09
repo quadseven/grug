@@ -19,6 +19,13 @@
       ]
     },
     {
+      "fixture": "damaging_hostname_in_one_node.diff",
+      "label": "damaging",
+      "expected": [
+        "pinned to one hostname"
+      ]
+    },
+    {
       "fixture": "damaging_unticketed_exemption.diff",
       "label": "damaging",
       "expected": [
@@ -54,6 +61,11 @@
     },
     {
       "fixture": "clean_daemonset.diff",
+      "label": "clean",
+      "expected": []
+    },
+    {
+      "fixture": "clean_hostname_not_in.diff",
       "label": "clean",
       "expected": []
     }
