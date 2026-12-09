@@ -509,7 +509,7 @@ with `@event:judge_verdicts_unparseable`. Recall/precision baseline lives at
 `services/webhook/sast_benchmark/baseline.json` (re-record via the
 `benchmark.sast` workflow, record mode).
 
-**Guard planted-corpus measurement:** Run `python guard_sast_counts.py --image-digest sha256:<full deployed consumer image digest> --output /tmp/guard-sast.json` as the command of a one-off Job pinned to that same consumer image digest. Give the Job the consumer's normal judge configuration and service identity; collect its JSON from stdout or the output file. The image includes the planted Python, YAML, and Swift fixtures from `tests/test_sast_rules.py`. This command uses Guard's scanner and exploitability judge, checks `paths.scanned` for every planted file, and exits without a report if the scan or any judge batch is incomplete. Record the image digest, per-language `planted`, `candidates`, and `guard_findings` counts, and all `swift_paths_scanned` in the deployment verification record. Use a Job, not an exec into the running consumer pod.
+**Guard planted-corpus measurement:** Run `python guard_sast_counts.py --image-digest sha256:<full deployed consumer image digest> --output /tmp/guard-sast.json` as the command of a one-off Job pinned to that same consumer image digest. Give the Job the consumer's normal judge configuration and service identity; collect its JSON from stdout or the output file. The image includes the planted Python, YAML, and Swift fixtures from `services/webhook/sast_planted_corpus.py`. This command uses Guard's scanner and exploitability judge, checks `paths.scanned` for every planted file, and exits without a report if the scan or any judge batch is incomplete. Record the image digest, per-language `planted`, `candidates`, and `guard_findings` counts, and all `swift_paths_scanned` in the deployment verification record. Use a Job, not an exec into the running consumer pod.
 
 ### Elder async offload + self-recovery
 
@@ -1312,11 +1312,22 @@ unlisted models. If the catalog is empty or unavailable, Elder keeps the
 configured Go models in order, skipping names that end in `-free`.
 `opencode_go_review_served` logs the model that served a review.
 
-`GRUG_OPENCODE_GO_DAILY_CAP` bounds paid OpenCode Go calls per UTC day across
-every pod, counted in `grug_kv`. At the cap grug logs
-`opencode_go_daily_cap_reached` and holds paid Go until the next UTC day, and
-the review moves to the next tier. Free Go models are not counted. Unset means
-no cap; a value that is not a number admits no paid call.
+Paid OpenCode Go calls follow the account's usage meter
+(`https://opencode.ai/inference/go/v1/usage`), the same meter and pace line
+the fleet's other agents on the key read, so they share one budget. Paid Go
+runs while the weekly and monthly windows are both under their pace line
+(elapsed share plus 25 points, capped at 90% until the final day). Each pod
+reads the meter at most every 5 minutes and logs `opencode_go_pace_read`; an
+unreadable meter logs `opencode_go_pace_unreadable` and counts as at the line.
+At or over the line, paid Go still runs for `GRUG_OPENCODE_GO_DAILY_FLOOR`
+calls per UTC day across every pod. Each call reserves its slot in `grug_kv`
+atomically before the request, so concurrent reviews never pass the floor. A
+call that cannot have been billed (no connection, no key, a 4xx or 429
+refusal) gives its slot back; a timeout or a 5xx keeps it, since the provider
+may have billed it. Past the floor grug logs `opencode_go_paced`, holds
+paid Go for 5 minutes, and the review moves to the next tier. Free Go models
+are never gated. Unset means no gate; a value that is not a number leaves only
+the meter.
 
 Without the switch, the provider breaker limits the waste. A 401, a 402, or a
 refusal whose body says a limit is spent (`total limit`, credits,

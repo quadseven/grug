@@ -21,7 +21,9 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 @pytest.fixture
 def _rsa_pem() -> tuple[str, str]:
     """Mint a fresh RSA keypair per test (PEM strings)."""
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    # 3072, not 2048: the post-quantum bar treats
+    # RSA below 3072 bits as weak, even for a throwaway fixture key.
+    key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
     private_pem = key.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,

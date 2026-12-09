@@ -93,6 +93,7 @@ import review_ladder
 from review_ladder import (
     ChunkAttempt,
     ReviewWalk,
+    is_mechanical_diff,
     _CAVE_REVIEW_CODER_DEFAULT_MODEL,
     _CAVE_REVIEW_REASONER_DEFAULT_MODEL,
     _ChunkLadder,
@@ -294,6 +295,14 @@ class PrContext(TypedDict, total=False):
     # The model family that wrote this pull request, read from its footer
     # (grug#1437). Unset means unknown, which keeps today's arm order.
     author_family: str
+    # The dispatch's `engine:private` read (box 3 of quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work):
+    # the PR's linked ticket, or that ticket's parent epic, carries the
+    # label — or the read failed closed. Written only by dispatch, and only
+    # an explicit True restricts: the walk then runs the Spark arms first,
+    # falls back to the Nemotron family rather than a cloud family, and the
+    # judges make no cloud call. Unset (direct callers, canaries) keeps
+    # today's arm order.
+    engine_private: bool
 
 
 def _elapsed_ms(start_ns: int) -> int:
@@ -4269,7 +4278,10 @@ def _review_reasoner_diff_once(
     )
     pr_tags = _llmobs_tags(pr_context)
     arm = deep_shadow.resolve_deep_arm()
-    walk = ReviewWalk(diff_chars=sum(len(hunk.body) for hunk in hunks))
+    walk = ReviewWalk(
+        diff_chars=sum(len(hunk.body) for hunk in hunks),
+        mechanical_diff=is_mechanical_diff([hunk.body for hunk in hunks]),
+    )
     response = _deep_response(
         hunks, messages, variant, pr_tags, installation_id, pr_context,
         cancel_event, arm, walk,
@@ -4297,7 +4309,9 @@ def _deep_response(
     priority, then the reasoner arm (`_run_deep_arm`)."""
     # grug#1097: a short empty cloud answer, kept if the reasoner fails too.
     low_confidence: LlmReviewResponse | None = None
-    if _cloud_chain_enabled():
+    # An `engine:private` review's deep append runs the reasoner arm alone:
+    # the cloud chain never hears a marked PR (quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work).
+    if _cloud_chain_enabled() and not _engine_private(pr_context):
         cloud_result = _try_cloud_primary(
             hunks, messages, variant, pr_tags, installation_id, pr_context, cancel_event, walk=walk,
         )
@@ -5179,7 +5193,7 @@ def _begin_direct_call(backend: Backend, config: BackendConfig) -> int | None:
 
 def _report_direct_call(
     backend: Backend, config: BackendConfig, outcome: "AttemptOutcome", latency_s: float,
-    diff_chars: int | None,
+    diff_chars: int | None, mechanical: bool = False,
 ) -> None:
     """One `call_report` row for a direct call that reached the network. A
     config miss made no call and is not reported. Never raises."""
@@ -5187,7 +5201,7 @@ def _report_direct_call(
         return
     try:
         degenerate = outcome.error_kind is None and _is_degenerate_empty_review(
-            outcome.findings, outcome.usage_metrics, diff_chars,
+            outcome.findings, outcome.usage_metrics, diff_chars, mechanical,
         )
         result, reason = call_report.outcome_for(
             outcome.error_kind, outcome.status_code, degenerate,
@@ -5241,6 +5255,7 @@ def _run_llm_attempt(
         _report_direct_call(
             backend, config, outcome, time.monotonic() - started,
             walk.diff_chars if walk else None,
+            walk.mechanical_diff if walk else False,
         )
     if walk is not None:
         # Record transport health before treating a family mismatch as a skip.
@@ -5513,7 +5528,10 @@ def _run_review_arm(
                     "findings_truncated": attempt.findings_truncated,
                 },
             )
-        if _is_degenerate_empty_review(findings, attempt.usage_metrics, walk.diff_chars if walk else None):
+        if _is_degenerate_empty_review(
+            findings, attempt.usage_metrics, walk.diff_chars if walk else None,
+            walk.mechanical_diff if walk else False,
+        ):
             # Model answered "no findings" while spending real tokens -
             # keep a record of the (empty) LLM Obs span for
             # post-incident forensics.
@@ -5772,6 +5790,14 @@ def decide_deep_escalation(
 _REVIEW_BACKEND_PRIORITY_VALUES = ("cave", "cloud", "subscription")
 
 
+def _engine_private(pr_context: PrContext | None) -> bool:
+    """Whether this review must stay inside the house: the dispatch read
+    the `engine:private` label (on the PR's linked ticket or its parent
+    epic) and it was there, or the read failed closed. Only an explicit
+    True restricts — an unset key is a caller that never asked."""
+    return bool((pr_context or {}).get("engine_private"))
+
+
 def _review_backend_priority() -> str:
     """Which backend family `review_diff` tries FIRST. grug#906: a
     self-hosted deployment's hardware/budget/reliability needs are not
@@ -6022,16 +6048,22 @@ def _review_diff_dispatch(
     chunk: ChunkAttempt | None = None,
 ) -> LlmReviewResponse:
     pr_context = evidence.pr_context
+    # An `engine:private` review never leads with a cloud chain, whatever
+    # the deployment's priority says (box 3 of quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work).
+    private = _engine_private(pr_context)
     return review_ladder.walk_review(
         author_family=(pr_context or {}).get("author_family"),
         diff_chars=sum(len(hunk.body) for hunk in evidence.hunks),
+        mechanical_diff=is_mechanical_diff([hunk.body for hunk in evidence.hunks]),
         chunk=chunk,
         cancel_event=cancel_event,
-        priority=_review_backend_priority(),
+        priority="cave" if private else _review_backend_priority(),
         repo_public=(pr_context or {}).get("repo_private") is False,
         cloud=partial(_review_cloud_primary, evidence, installation_id, voice, cancel_event, review_map),
         cave=partial(_review_cave_primary, evidence, installation_id, voice, cancel_event, review_map),
         pr_context=pr_context,
+        engine_private=private,
+        repo_private=(pr_context or {}).get("repo_private") is True,
     )
 
 
@@ -6134,7 +6166,9 @@ def _run_free_provider_fallback(
         if not err:
             resolved_model = model or config.model
             untrusted_empty = not findings and (
-                _is_degenerate_empty_review(findings, attempt.usage_metrics, walk.diff_chars)
+                _is_degenerate_empty_review(
+                    findings, attempt.usage_metrics, walk.diff_chars, walk.mechanical_diff,
+                )
                 or _empty_confirms_nothing((backend, config.model))
             )
             if untrusted_empty:
@@ -6311,6 +6345,10 @@ def _run_subscription_fallback(
             },
         )
         _emit_subscription_cap_metric()
+        # Every model behind the lane refused, so it cannot answer until its
+        # Retry-After. Held, it stops taking each cohort's reserve, and the
+        # Sparks get that time back.
+        availability.hold_subscription_lane(sub_config, resp)
         return LlmReviewResponse(
             kind="subscription_limit_reached",
             error="subscription limit reached",
@@ -6333,7 +6371,9 @@ def _run_subscription_fallback(
         # re-checked against.
         if not findings:
             usage = attempt.usage_metrics
-            degenerate = _is_degenerate_empty_review(findings, usage, walk.diff_chars)
+            degenerate = _is_degenerate_empty_review(
+                findings, usage, walk.diff_chars, walk.mechanical_diff,
+            )
             log.info(
                 "elder_subscription_lane_empty",
                 extra={
@@ -6421,8 +6461,8 @@ def _go_last_resort_config() -> BackendConfig | None:
     """The OpenCode Go model the last-resort tier calls, or None when the tier
     is off, the model is not one of the Go models approved for private code,
     the model is a free one (the free pool already covers those), or the Go
-    breaker is open. It rides the existing key and the existing daily cap
-    (`GRUG_OPENCODE_GO_DAILY_CAP`), so it adds no spend of its own.
+    breaker is open. It rides the existing key and the existing pace gate
+    (`GRUG_OPENCODE_GO_DAILY_FLOOR`), so it adds no spend of its own.
 
     The name comes from the environment, so it is checked against the
     approved list (`_OPENCODE_GO_PRIVATE_SAFE_MODELS`) before anything is
@@ -6474,7 +6514,7 @@ def _run_go_last_resort(
     resolved_model = attempt.model or config.model
     if not attempt.findings:
         degenerate = _is_degenerate_empty_review(
-            attempt.findings, attempt.usage_metrics, walk.diff_chars,
+            attempt.findings, attempt.usage_metrics, walk.diff_chars, walk.mechanical_diff,
         ) or _empty_confirms_nothing((Backend.OPENCODE_GO, config.model))
         if degenerate:
             return _untrusted_empty_review(
@@ -6538,7 +6578,9 @@ def review_second_lineage(
     avoid = (pr_context or {}).get("author_family") or (known[0] if known else "")
     messages = _build_messages(evidence, "v2")
     walk = ReviewWalk(
-        diff_chars=sum(len(hunk.body) for hunk in evidence.hunks), author_family=avoid or None,
+        diff_chars=sum(len(hunk.body) for hunk in evidence.hunks),
+        mechanical_diff=is_mechanical_diff([hunk.body for hunk in evidence.hunks]),
+        author_family=avoid or None,
     )
     response = _run_subscription_fallback(
         messages, "v2", _llmobs_tags(pr_context), list(evidence.hunks),
@@ -6572,6 +6614,10 @@ def _review_cave_primary(
     )
     hunks = list(evidence.hunks)
     pr_context = evidence.pr_context
+    # An `engine:private` review walks the Spark arms and then the family
+    # rule's Nemotron fallback, never the cloud rungs below (box 3 of
+    # quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work).
+    private = _engine_private(pr_context)
     messages = _build_messages(
         evidence, variant,
         team_practices=_team_practices_block(pr_context),
@@ -6751,7 +6797,7 @@ def _review_cave_primary(
             walk=walk,
         )
         free_resp, free_parse_fail, free_err, free_low_confidence = (
-            (None, None, "", None) if free_deferred else free_tier()
+            (None, None, "", None) if (free_deferred or private) else free_tier()
         )
         if free_resp is not None:
             return free_resp
@@ -6764,7 +6810,7 @@ def _review_cave_primary(
         # Only after every self-hosted target and every free provider has failed.
         # Uses headless subscription lanes, never pay-per-token API keys.
         # Bounded by configured daily cap.
-        sub_resp = None if walk.lane_asked else _run_subscription_fallback(
+        sub_resp = None if (walk.lane_asked or private) else _run_subscription_fallback(
             messages=messages,
             variant=variant,
             pr_tags=pr_tags,
@@ -6777,7 +6823,10 @@ def _review_cave_primary(
         # report; a parse failure stays the more specific answer below.
         if sub_resp is not None and sub_resp.kind == "reviewed":
             return sub_resp
-        if free_deferred and not (cancel_event is not None and cancel_event.is_set()):
+        if (
+            free_deferred and not private
+            and not (cancel_event is not None and cancel_event.is_set())
+        ):
             log.info(
                 "elder_free_tier_after_lane",
                 extra={
@@ -6796,9 +6845,11 @@ def _review_cave_primary(
         # Tier 4 (off by default): a paid Go model from the cluster, so the
         # walk still ends in a real verdict with no operator machine up.
         if sub_resp is None or sub_resp.kind != "reviewed":
-            go_resp = _run_go_last_resort(
-                messages=messages, variant=variant, pr_tags=pr_tags, hunks=hunks,
-                pr_context=pr_context, installation_id=installation_id, walk=walk,
+            go_resp = (
+                None if private else _run_go_last_resort(
+                    messages=messages, variant=variant, pr_tags=pr_tags, hunks=hunks,
+                    pr_context=pr_context, installation_id=installation_id, walk=walk,
+                )
             )
             if go_resp is not None and go_resp.kind == "reviewed":
                 if not (go_resp.error or "").startswith(_LOW_CONFIDENCE_PREFIX):
@@ -7306,14 +7357,27 @@ def judge_findings(
     # default None keeps today's per-install SaaS pick. `redact` masks
     # secret-shaped values in the prompt for SaaS-bound calls (2d).
     if config is None:
-        backend = select_backend(installation_id)
-        config = _BACKEND_CONFIGS[backend]
-    else:
-        # Codex PR #486 CRITICAL: without this, `backend` is unbound on the
-        # override path - the span setup's backend.value raised
-        # UnboundLocalError BEFORE _call_backend, the caller read it as a
-        # Cave outage, and the raw secret batch fell back to SaaS.
-        backend = config.backend
+        if _engine_private(evidence.pr_context):
+            # An `engine:private` review's judge stays on the owned arm
+            # (quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work): never the per-install SaaS pick, and
+            # with no gateway configured, no call at all — the same ()
+            # shape as any judge outage.
+            config = _cave_judge_config()
+            if config is None:
+                log.info(
+                    "judge_skipped_private_no_cave",
+                    extra={"installation_id": installation_id,
+                           "findings": len(findings_repr)},
+                )
+                return ()
+        else:
+            config = _BACKEND_CONFIGS[select_backend(installation_id)]
+    # Codex PR #486 CRITICAL: without this, `backend` is unbound on the
+    # override path - the span setup's backend.value raised
+    # UnboundLocalError BEFORE _call_backend, the caller read it as a
+    # Cave outage, and the raw secret batch fell back to SaaS. Every
+    # config choice above leaves here with the backend its config names.
+    backend = config.backend
     pr_context = evidence.pr_context
     # A fresh context carries no prior frame: no practices, examples, or
     # learnings that could argue for or against the finding (#1567).

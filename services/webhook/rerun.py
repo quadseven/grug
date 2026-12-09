@@ -34,7 +34,12 @@ import boto3
 import httpx
 
 from adapters.install_store import get_repo_config, is_elder_paused  # type: ignore
-from github_app_auth import get_app_id, is_github_permission_denied, with_install_token_retry
+from github_app_auth import (
+    get_app_id,
+    is_github_permission_denied,
+    primary_rate_limit_reset_epoch,
+    with_install_token_retry,
+)
 from github_budget import count_review_calls
 from check_run_reconciler import _STUCK_IN_PROGRESS_MAX_AGE_MINUTES
 from github_checks_client import (
@@ -64,7 +69,9 @@ from personas.code_reviewer.elder_review import (
     ReviewClaimLease,
     Transition,
     _MAX_ELDER_SETTLE_SECONDS,
+    check_review_job_cancelled,
     decide_redrive,
+    review_job_cancellation,
     review_snapshot_id,
     review_snapshot_id_from_pr,
     start_staleness_watch,
@@ -404,6 +411,26 @@ def _posted_elder_review(
     return None
 
 
+def _replay_conclusion(state: str) -> tuple[str, str, str]:
+    """The check `(conclusion, title, summary sentence)` a replay concludes
+    from the review state Elder already posted on the head (grug#2017).
+
+    Under ADR-0028 Elder posts `APPROVED` only from a read-and-clean run
+    that was not degraded, on the current head, so an approval concludes
+    `success`, as a live run on that head would. `CHANGES_REQUESTED` is a
+    blocking finding and concludes `failure`. Anything else (`COMMENTED`
+    for a degraded, superseded or empty run, or a `DISMISSED` review) is
+    not a verdict and stays `neutral`."""
+    if state == "APPROVED":
+        return (
+            "success", "Elder clear - review posted before restart",
+            "It approved this commit.",
+        )
+    if state == "CHANGES_REQUESTED":
+        return "failure", "Elder requested changes", "It requested changes."
+    return "neutral", "Elder review posted", "It requested no changes."
+
+
 def _replayed_review_status(
     *,
     install_id: int,
@@ -465,7 +492,7 @@ def _replayed_review_status(
     )
     if review is None:
         return None
-    changes_requested = str(review.get("state") or "") == "CHANGES_REQUESTED"
+    conclusion, title, outcome = _replay_conclusion(str(review.get("state") or ""))
     review_url = str(review.get("html_url") or "")
     posted = _complete_elder_check_open(
         install_id=install_id,
@@ -473,21 +500,15 @@ def _replayed_review_status(
         repo_name=repo_name,
         pr_number=pr_number,
         head_sha=head_sha,
-        title=(
-            "Elder requested changes"
-            if changes_requested else "Elder review posted"
-        ),
+        title=title,
         summary=(
             "Elder's review of this commit was posted before its consumer "
             "restarted, so this check is concluded from that review instead "
             "of posting a second one"
             + (f": {review_url}" if review_url else ".")
-            + (
-                " It requested changes."
-                if changes_requested else " It requested no changes."
-            )
+            + f" {outcome}"
         ),
-        conclusion="failure" if changes_requested else "neutral",
+        conclusion=conclusion,
     )
     if not posted:
         raise RuntimeError("Elder replay check completion did not land")
@@ -929,6 +950,9 @@ def _run_one(
     try:
         pr = _fetch_current_pr(install_id, owner, repo_name, pr_number)
     except httpx.HTTPStatusError as error:
+        # An exhausted budget holds every persona until the reset (grug#2020),
+        # not only the hot review: a raise here redrove the job to the DLQ.
+        _hold_until_budget_reset(error)
         if persona not in _CODE_REVIEWER:
             raise
         head_sha = str(job.get("requested_head_sha") or "")
@@ -1992,6 +2016,30 @@ def _redrive_review(decision: Decision, *, repo_full: str, pr_number: int) -> Ru
     return RuntimeError(decision.status)
 
 
+# Seconds past the budget's reset stamp before a held review is due again,
+# so the first read after the hold lands in the new window.
+_BUDGET_RESET_SLACK_S = 15
+
+
+def _hold_until_budget_reset(error: httpx.HTTPStatusError) -> None:
+    """Hold a review whose PR read the exhausted hourly budget refused.
+
+    Every call fails until the window resets, so running the review sooner
+    only spends a receive. Raising into the queue's redrive instead waited
+    out the visibility timeout (up to fifteen minutes past the reset) and
+    dead-lettered reviews that met the wall a few times. Returns when the
+    refusal is not a primary rate limit."""
+    reset = primary_rate_limit_reset_epoch(error.response)
+    remaining = reset - _now()
+    if reset <= 0 or remaining <= 0:
+        return
+    log.warning(
+        "elder_review_held_for_budget_reset",
+        extra={"reset_epoch": reset, "hold_s": int(remaining) + _BUDGET_RESET_SLACK_S},
+    )
+    raise JobNotDue(remaining + _BUDGET_RESET_SLACK_S) from error
+
+
 def _run_hot_review(
     job: dict[str, Any], install_id: int, repo_full: str, pr_number: int,
     receive_count: int = 0, first_received_at: float = 0.0,
@@ -2024,10 +2072,14 @@ def _run_hot_review(
     if not sep or not owner or not repo_name:
         raise ValueError(f"invalid repo coordinate: {repo_full!r}")
     where = {"repo_full": repo_full, "pr_number": pr_number}
+    cancellation = review_job_cancellation.get()
 
+    check_review_job_cancelled()
     try:
         before = _fetch_current_pr(install_id, owner, repo_name, pr_number)
     except httpx.HTTPStatusError as error:
+        check_review_job_cancelled()
+        _hold_until_budget_reset(error)
         if not _complete_forbidden_pr_read(
             error, install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, head_sha=str(job.get("requested_head_sha") or ""),
@@ -2035,6 +2087,7 @@ def _run_hot_review(
             raise
         forbidden = decide_review(job, None)
         return _review_step(forbidden.step, forbidden.status, **where)
+    check_review_job_cancelled()
     head_sha = str((before.get("head") or {}).get("sha") or "")
     if not head_sha:
         raise ValueError("current PR has no head SHA")
@@ -2120,6 +2173,7 @@ def _run_hot_review(
     # the finally runs on every in-process exit (normal, abort, raise), so the
     # shutdown sweep only ever sees claims whose handler was killed mid-flight.
     try:
+        check_review_job_cancelled()
         settle_seconds = min(
             _MAX_ELDER_SETTLE_SECONDS,
             max(0, int(job.get("settle_seconds", 0))),
@@ -2135,9 +2189,14 @@ def _run_hot_review(
                     "settle_seconds": settle_seconds,
                 },
             )
-            time.sleep(settle_seconds)
+            if cancellation is None:
+                time.sleep(settle_seconds)
+            else:
+                cancellation.deadline.wait(settle_seconds)
+            check_review_job_cancelled()
 
         after = _fetch_current_pr(install_id, owner, repo_name, pr_number)
+        check_review_job_cancelled()
         current_head = str((after.get("head") or {}).get("sha") or "")
         current_snapshot_id = review_snapshot_id_from_pr(after)
         settled = decide_review(
@@ -2198,6 +2257,7 @@ def _run_hot_review(
             lease.settle(Transition.COMPLETE, "after replayed review")
             return _review_step(NextStep.COMPLETE, replayed, **where)
 
+        check_review_job_cancelled()
         cfg = get_repo_config(install_id, repo_id)
         # The Elder mode is read ONCE and frozen for this pass: the review
         # and every degraded terminal check below conclude under the same
@@ -2230,6 +2290,7 @@ def _run_hot_review(
                 install_id, owner, repo_name, pr_number,
                 str((after.get("head") or {}).get("sha") or ""),
                 fetch_pr_if_changed=_fetch_pr_if_changed,
+                cancel=cancellation.inference if cancellation is not None else None,
             )
             try:
                 with count_review_calls(repo_full, pr_number):

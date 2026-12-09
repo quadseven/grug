@@ -5,6 +5,7 @@ LLM → evaluate → publish check-run + inline review. Mocks every
 downstream call; no real network or DDB."""
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -21,7 +22,7 @@ from personas import review_publish
 from personas.code_reviewer import dispatch as cr_dispatch
 from personas.code_reviewer.judge import RefuteOutcome
 from personas.review_publish import plan_publish
-from review_evidence import ElderEvidence
+from review_evidence import ElderEvidence, assemble_evidence
 from review_pipeline import ReviewCoverage, ReviewabilityConcern
 
 
@@ -81,6 +82,46 @@ def _diff_response(diff: str = _DIFF):
     r.raise_for_status = MagicMock()
     r.text = diff
     return r
+
+
+def _review_context_with_unreviewed_paths(paths):
+    run = SimpleNamespace(
+        installation_id=11, owner="myorg", repo_name="myrepo",
+        pr_context={"pr_base_sha": "base"}, labels=(),
+    )
+    diff = SimpleNamespace(
+        hunks=(), repo_config=object(), unreviewed_paths=paths,
+    )
+    return cr_dispatch._review_docs_and_intent(run, diff, paths)
+
+
+def test_review_context_names_withheld_oversized_paths(monkeypatch):
+    path = "data/oversized.json"
+    monkeypatch.setattr(cr_dispatch, "_load_repo_docs", lambda *args: "Base repo docs")
+    monkeypatch.setattr(cr_dispatch, "with_instructions", lambda context, *args: context)
+    monkeypatch.setattr(cr_dispatch, "_attach_linked_issue_context", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cr_dispatch, "_note_engine_private", lambda *args, **kwargs: None)
+
+    context = _review_context_with_unreviewed_paths((path,))
+    evidence = assemble_evidence((), repo_docs_context=context)
+
+    assert evidence.repo_docs_context is not None
+    assert '"data/oversized.json"' in evidence.repo_docs_context
+    assert "REVIEW COVERAGE" in evidence.repo_docs_context
+    assert "Do not report `unsupported-claim` solely" in evidence.repo_docs_context
+    assert "it says nothing about the paths' contents" in evidence.repo_docs_context
+
+
+def test_review_context_is_unchanged_when_all_paths_are_reviewed(monkeypatch):
+    monkeypatch.setattr(cr_dispatch, "_load_repo_docs", lambda *args: "Base repo docs")
+    monkeypatch.setattr(cr_dispatch, "with_instructions", lambda context, *args: context)
+    monkeypatch.setattr(cr_dispatch, "_attach_linked_issue_context", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cr_dispatch, "_note_engine_private", lambda *args, **kwargs: None)
+
+    context = _review_context_with_unreviewed_paths(())
+    evidence = assemble_evidence((), repo_docs_context=context)
+
+    assert evidence.repo_docs_context == "Base repo docs"
 
 
 @pytest.mark.parametrize(("value", "kept"), [
@@ -1225,6 +1266,43 @@ def test_dispatch_judge_grades_against_the_reviewers_own_evidence(monkeypatch):
     assert graded[0] is reviewed[0]
 
 
+def test_dispatch_judge_runs_under_the_review_deadline(monkeypatch):
+    """A slow judge after a full-length review outlived the consumer's job
+    deadline and the watchdog restarted the process. The judge now shares
+    the review's deadline, so a model call clamps to it."""
+    import llm_client
+
+    llm = LlmReviewResponse(
+        kind="reviewed",
+        findings=(LlmFinding(
+            path="src/x.py", line=2, rule="r", severity="medium", message="m",  # type: ignore[arg-type]
+        ),),
+        backend_used=Backend.POOLSIDE,
+        review_span_context={"span_id": "rs1"},
+    )
+    seen: list = []
+
+    def _fake_grade(evaluation, evidence, installation_id, *a, **kw):
+        seen.append(llm_client._REVIEW_DEADLINE.get())
+        return (FindingJudgement(0, True, "real", 0.9),)
+
+    monkeypatch.setattr(cr_dispatch, "review_diff", lambda evidence, *a, **kw: llm)
+    monkeypatch.setattr(cr_dispatch, "grade_findings", _fake_grade)
+    monkeypatch.setattr(cr_dispatch, "submit_evals", lambda *a, **kw: None)
+    monkeypatch.setattr(cr_dispatch, "post_check_run", lambda *a, **kw: {})
+    monkeypatch.setattr(cr_dispatch, "post_review", lambda *a, **kw: {})
+
+    import time as _time
+
+    before = _time.monotonic()
+    with patch("httpx.get", return_value=_diff_response()):
+        cr_dispatch.dispatch_code_review(_payload(), blocking=False)
+
+    assert len(seen) == 1 and seen[0] is not None
+    assert seen[0] <= _time.monotonic() + llm_client._staged_review_budget_s()
+    assert seen[0] >= before
+
+
 def test_dispatch_passes_identity_and_intent_to_review_diff(monkeypatch):
     """The review receives both trace coordinates and author intent."""
     captured = []
@@ -1253,6 +1331,9 @@ def test_dispatch_passes_identity_and_intent_to_review_diff(monkeypatch):
         "body": "Reviewer should understand the requested behavior.",
         "incremental_diff": False,
         "sensitive_review": False,
+        # The engine:private read (box 3 of quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work) always
+        # writes its verdict: False here, the body has no ticket link.
+        "engine_private": False,
     }
 
 
@@ -2797,17 +2878,23 @@ def test_summary_markdown_escapes_hostile_finding_fields():
 
 
 def test_inline_comment_body_defuses_tilde_fences_in_message():
-    """A model message with ~~~ must not open a GFM fence in unfenced prose."""
+    """A model message with ~~~ must not open a GFM fence in rendered prose,
+    wherever the prose sits (grug#2045 folded it inside <details>)."""
     from personas.code_reviewer.persona import Finding
     f = Finding(
         file="x.py", line=1, severity="high", rule_name="null-deref",
         message="~~~\nsecret\n~~~", suggestion=None,
     )
     body = cr_dispatch._inline_comment_body(f)
-    # Prose head (before agent-prompt details) must not carry a live fence.
+    # The one-liner head (before the first fold) must not carry a live fence.
     head = body.split("<details>", 1)[0]
     assert "~~~" not in head
-    assert "**Where:**" in head
+    # The folded prose renders as markdown when expanded, so it must carry
+    # the defused message, the where-line, and no live fence either.
+    fold = body.split("<details>", 1)[1].split("</details>", 1)[0]
+    assert "~~~" not in fold
+    assert "**What Elder sees**" in fold
+    assert "**Where:**" in fold
     assert "<!-- grug-rule:null-deref -->" in body
 
 

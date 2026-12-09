@@ -142,7 +142,13 @@ def judge_criteria(
         log.info("criteria_judge_skipped_large_diff", extra={"criteria": len(criteria)})
         return {}
     cave = _cave_judge_config()
-    attempts = [(c, True) for c in cloud_judge_configs()] + ([(cave, False)] if cave else [])
+    # An `engine:private` review's criteria judge never leaves the house
+    # (box 3 of quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work): the owned Cave arm only.
+    private = bool((pr_context or {}).get("engine_private"))
+    attempts = (
+        ([] if private else [(c, True) for c in cloud_judge_configs()])
+        + ([(cave, False)] if cave else [])
+    )
     for config, redact in attempts:
         try:
             answer = _ask(config, seal(raw, redact=redact), pr_context)

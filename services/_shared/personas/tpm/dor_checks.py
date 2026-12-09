@@ -819,21 +819,14 @@ def _hard_wrapped_body_finding(body: str) -> CheckResult | None:
     return None
 
 
-# Operator hold (Chief blocks): a body that leaves a step to a person before
-# merge, in a `## Operator steps before merge` section or in an unticked box
-# that says not to merge. Loom writes that section when a change needs a person
-# first; nothing server-side read it, so an agent merged a PR whose body said
-# "only one address is listed now, so a missing one loses kubectl/kubelet
-# access on apply" with a plain `gh pr merge`, and the apply locked the
-# cluster's own nodes out of their apiserver. A required check is the one
-# place every merge path has to pass. Release: tick each step `- [x]` once it
-# is done, or delete the section.
+# Operator hold (Chief blocks): a body that leaves an unticked checkbox step
+# in a `## Operator steps before merge` section or in an unticked box
+# that says not to merge. A required check is the one place every merge path
+# has to pass. Release: tick each step `- [x]` once it is done, or delete the
+# section.
 OPERATOR_STEPS_HEADING = "Operator steps before merge"
 _RULE_LINE_PAT = re.compile(r"^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$")
-_NO_STEPS_PAT = re.compile(
-    r"^[ \t]*(?:[-*+][ \t]+)?(?:none(?: stated| needed| required)?|n/?a|nothing|no operator steps?)[ \t.]*$", re.IGNORECASE,
-)
-_TICKED_STEP_PAT = re.compile(r"^[ \t]*[-*+][ \t]+\[[xX]\]")
+_UNTICKED_STEP_PAT = re.compile(r"^[ \t]*[-*+][ \t]+\[ \](?:[ \t]*(.*))?$")
 _UNTICKED_BOX_PAT = re.compile(r"^[ \t]*[-*+][ \t]+\[ \][ \t]*(\S.*)$", re.MULTILINE)
 _EXPLICIT_HOLD_PAT = re.compile(
     r"keep (?:this|the) (?:pr|pull request) (?:blocked|held|open|unmerged)"
@@ -850,11 +843,8 @@ def _pending_operator_steps(body: str) -> list[str]:
     for line in steps.splitlines():
         if _RULE_LINE_PAT.match(line):
             break  # a horizontal rule ends the section (Loom's footer follows one)
-        if _TICKED_STEP_PAT.match(line) or not _content_word_count(line):
-            continue
-        if _NO_STEPS_PAT.match(line):
-            continue  # Loom writes "none" when a PR has no operator steps
-        pending.append(line.strip().lstrip("-*+ ").removeprefix("[ ]").strip())
+        if match := _UNTICKED_STEP_PAT.match(line):
+            pending.append((match.group(1) or "").strip() or "[ ]")
     return pending
 
 

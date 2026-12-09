@@ -1,0 +1,24 @@
+diff --git a/k8s/clean_ticketed_exemption.yaml b/k8s/clean_ticketed_exemption.yaml
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/k8s/clean_ticketed_exemption.yaml
+@@ -0,0 +1,18 @@
++# ha-exempt: one radio on one host (#1234)
++apiVersion: apps/v1
++kind: Deployment
++metadata:
++  name: web
++spec:
++  replicas: 1
++  selector:
++    matchLabels:
++      app: web
++  template:
++    metadata:
++      labels:
++        app: web
++    spec:
++      containers:
++        - name: web
++          image: registry.example/web:1.0

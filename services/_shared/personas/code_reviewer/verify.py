@@ -1419,3 +1419,207 @@ def _maybe_bound_names(
     if bound is None or not all(n in bound for n in names):
         return None
     return names
+
+
+# --- unanchored-quote downgrade -------------------------------------------
+#
+# A degraded review of a private repo pull request (head 9f0498b, cave arm,
+# 2026-12-08) posted three high findings at line 1 of a renamed test file.
+# Each quoted code the reviewed head does not hold there: a bare `except:`
+# that exists nowhere, `str(stop.exception)` after it, and
+# `start.index('home.mkdir')`, which the pull request had just removed from a
+# different file. The model blended the two sides of a hunk and the anchor
+# fell on the module docstring. A finding is a claim about the code at its
+# anchor, so when none of the code it quotes is there, nothing ties the claim
+# to the reviewed head. This is a downgrade, not a kill: the #1957
+# measurement showed real findings sometimes quote code from another file, so
+# the finding still publishes, as a non-blocking note marked unverified.
+
+# Lines either side of an anchor outside any function; an anchor inside a
+# function reads the whole function instead.
+_QUOTE_WINDOW_RADIUS = 5
+
+_UNANCHORED_NOTE = (
+    " [Unverified: none of the code this finding quotes is at line {line} of "
+    "the reviewed head, so it is a note and does not block.]"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class UnanchoredFinding:
+    finding: "Finding"  # the finding as the model produced it
+    spans: tuple[str, ...]  # the quoted code, none of it found at the anchor
+
+
+def _quote_window(source: str, line: int) -> str | None:
+    """The head text a finding at `line` can be about: its enclosing
+    function, else a few lines either side. None when the file has no such
+    line."""
+    lines = source.splitlines()
+    if not 1 <= line <= len(lines):
+        return None
+    span = _enclosing_def_span(source, line)
+    if span is not None:
+        return "\n".join(lines[span[0] - 1 : span[1]])
+    return _anchor_window(source, line, radius=_QUOTE_WINDOW_RADIUS)
+
+
+def _unanchored_spans(
+    finding: "Finding", file_contents: dict[str, str],
+) -> tuple[str, ...] | None:
+    """The quoted spans of a blocking finding when not one of them is at its
+    anchor in the reviewed head; None keeps the finding as it is."""
+    if finding.severity not in _BLOCKING or _is_prose_file(finding.file):
+        return None
+    source = file_contents.get(finding.file)
+    if source is None:
+        return None  # no evidence either way
+    spans = _quoted_code_spans(finding.message)
+    if not spans:
+        return None
+    window = _quote_window(source, finding.line)
+    if window is None:
+        return spans  # the anchor line is not in the head file
+    # Same paraphrase tolerance as the quoted-code kill: a span counts as at
+    # the anchor when every identifier in it is a word of the window.
+    words = set(_IDENT_RE.findall(window))
+    for span in spans:
+        idents = _IDENT_RE.findall(span)
+        if not idents or all(name in words for name in idents):
+            return None
+    return spans
+
+
+def downgrade_unanchored_quotes(
+    findings: tuple["Finding", ...], file_contents: dict[str, str],
+) -> tuple[tuple["Finding", ...], tuple[UnanchoredFinding, ...]]:
+    """Downgrade a blocking finding none of whose quoted code is at its
+    anchor in the reviewed head to an unverified, non-blocking note. Returns
+    (findings, downgraded); order is preserved and untouched findings are the
+    same objects. Never raises: any per-finding error keeps the finding."""
+    from dataclasses import replace
+
+    out: list["Finding"] = []
+    downgraded: list[UnanchoredFinding] = []
+    for f in findings:
+        try:
+            spans = _unanchored_spans(f, file_contents)
+        except Exception:  # noqa: BLE001 - verification must never abort a review
+            spans = None
+        if not spans:
+            out.append(f)
+            continue
+        note = _UNANCHORED_NOTE.format(line=f.line)
+        out.append(replace(f, severity=_DOWNGRADED_SEVERITY, message=f.message + note))
+        downgraded.append(UnanchoredFinding(finding=f, spans=spans))
+    return tuple(out), tuple(downgraded)
+
+
+# --- unresolved-symbol downgrade (grug#2040) ------------------------------
+#
+# Live instance: a blocking `mock-vs-real-divergence` marking named
+# `paces_by_engine(c)` and a ledger key `pace_by_engine`, none of which
+# appears anywhere in the head tree, while its anchor sat on an unrelated
+# model-prefix check and its suggested fix called the same absent function.
+# The quoted-code kill (#1957) is scoped to security presence claims, so
+# nothing checked it. This is a DOWNGRADE, not a kill: a name can live in a
+# file the review did not fetch (a submodule, generated code), so the marking
+# still publishes, as a non-blocking note.
+
+_MIN_SYMBOL = 3
+
+
+def _named_symbols(message: str) -> tuple[str, ...]:
+    """Identifiers the message names inside code-shaped spans, in order,
+    deduped, with one- and two-letter names dropped (an argument letter
+    proves nothing either way)."""
+    names: list[str] = []
+    for span in _quoted_code_spans(message):
+        for name in _IDENT_RE.findall(span):
+            if len(name) >= _MIN_SYMBOL and name not in names:
+                names.append(name)
+    return tuple(names)
+
+
+@dataclass(frozen=True, slots=True)
+class UnresolvedSymbolFinding:
+    finding: "Finding"  # the finding as the model produced it
+    names: tuple[str, ...]  # the named identifiers that resolve nowhere
+
+
+_UNRESOLVED_NOTE = (
+    " [Downgraded to a note: the identifiers it names ({names}) appear "
+    "nowhere in this PR's head or base text.]"
+)
+
+
+def downgrade_unresolved_symbols(
+    findings: tuple["Finding", ...], *sources: dict[str, str],
+) -> tuple[tuple["Finding", ...], tuple[UnresolvedSymbolFinding, ...]]:
+    """Downgrade blocking findings that rest on unresolved symbols (grug#2040).
+
+    `sources` are the PR's head, base and cross-file text. A finding is
+    judged only when it is blocking and its own anchored file has head text
+    (an unread head is no evidence either way), and it names at least one
+    code-shaped identifier. It is demoted when at least one of those names
+    resolves in none of the sources and no named identifier appears in the
+    anchored file itself.
+
+    Scoping the keep to the anchored file is deliberate: the live finding
+    named the real, resolving `scale_spec(c, paces)` as context while the
+    `paces_by_engine` function it claimed was the defect appeared nowhere.
+    A whole-tree check let that real context symbol keep the fabricated
+    claim blocking. A finding with any named identifier in its own file is
+    kept, so a paraphrase beside a real symbol never demotes a real finding.
+    Returns (findings, downgraded); untouched findings are the same objects.
+    Never raises.
+    """
+    from dataclasses import replace
+
+    words: set[str] = set()
+    local: dict[str, set[str]] = {}
+    for source in sources:
+        for path, text in source.items():
+            idents = set(_IDENT_RE.findall(text))
+            words.update(idents)
+            local.setdefault(path, set()).update(idents)
+    head = sources[0] if sources else {}
+    out: list["Finding"] = []
+    downgraded: list[UnresolvedSymbolFinding] = []
+    for f in findings:
+        try:
+            names = _maybe_unresolved(f, head, words, local)
+        except Exception:  # noqa: BLE001 - verification must never abort a review
+            names = None
+        if not names:
+            out.append(f)
+            continue
+        shown = ", ".join(f"`{n}`" for n in names)
+        out.append(
+            replace(
+                f,
+                severity=_DOWNGRADED_SEVERITY,
+                message=f.message + _UNRESOLVED_NOTE.format(names=shown),
+            )
+        )
+        downgraded.append(UnresolvedSymbolFinding(finding=f, names=names))
+    return tuple(out), tuple(downgraded)
+
+
+def _maybe_unresolved(
+    finding: "Finding", head: dict[str, str], words: set[str],
+    local: dict[str, set[str]],
+) -> tuple[str, ...] | None:
+    if finding.severity not in _BLOCKING:
+        return None
+    if _is_prose_file(finding.file):
+        return None
+    if finding.file not in head:
+        return None
+    names = _named_symbols(finding.message)
+    if not names:
+        return None
+    if any(name in local.get(finding.file, ()) for name in names):
+        return None
+    unresolved = tuple(name for name in names if name not in words)
+    return unresolved or None

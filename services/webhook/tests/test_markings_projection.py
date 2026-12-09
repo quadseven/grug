@@ -9,6 +9,11 @@ PR-timeline stack comment, on tier-1, on the deep append, and on the
 ADR-0025 redelivery of a queued deep publish.
 
 A digest mismatch prints the rendered body so the drift is readable.
+
+The review surfaces were re-recorded for the compact render (grug#2045):
+the review body is a verdict line over a findings table and per-finding
+folds, and each inline comment is a one-liner over a fold. The check-run
+and board digests did not change.
 """
 from __future__ import annotations
 
@@ -180,9 +185,9 @@ _TIER1_ADVISORY = {
     "check_conclusion": "7e2372f4115c43bac7248772d891df3dbc830a85aa27eeed933688f61c44226c",
     "check_summary": "42435c557aaf5a74a9b8ccf7179a519d3f0407f9a7b682a97fcf97fba20028c2",
     "check_title": "7cf6a676e13d159f078db78bff68d4e5f006fcfae772ead6dddafbc718e9eda9",
-    "inline_0": "d1aa28ae7d264990e93ad5edcc8801d76409f4cb346662cb1190db05f38902d1",
-    "inline_1": "0073265db3a9dccffe42e905144bf6d66ac1741ef3c644ab19be074c87a49126",
-    "review_body": "b8e451594c5c87911b0a1dec765b48c90e66355e82c83bfd2118dec0e94fc5fa",
+    "inline_0": "d75fa7bd23c3d1538a3cefb6f2013e2a257ac21d819b7538afaf83e532e8af54",
+    "inline_1": "08e04aef8a1b3f7a566b8105191e8d08e412352ee496b3527905ddd7d6b447d0",
+    "review_body": "ca95825b13d9dfb3aad248882045f8d64d557f0c910047b80653d105643668de",
     # #1758: the review state is the verdict in advisory mode too, so a
     # standing high finding posts REQUEST_CHANGES here (same as blocking).
     "review_event": "fded070eb4e135b74ab7cde2e12cfb321cf73c032f0132c03403b9d41982cae5",
@@ -194,9 +199,9 @@ _TIER1_BLOCKING = {
     "check_conclusion": "16d34b5e7bcb341ee6cb3d16495d90e93fbe57c46d3827432613210a24ebca30",
     "check_summary": "22b59a062418c4cadae14e5002ec69e5f2b3504262ffb4dd54e839565882f888",
     "check_title": "bad94850bce26b970a0876c55916601c869ead8d195cd0c7277ac576cc318157",
-    "inline_0": "d1aa28ae7d264990e93ad5edcc8801d76409f4cb346662cb1190db05f38902d1",
-    "inline_1": "0073265db3a9dccffe42e905144bf6d66ac1741ef3c644ab19be074c87a49126",
-    "review_body": "b8e451594c5c87911b0a1dec765b48c90e66355e82c83bfd2118dec0e94fc5fa",
+    "inline_0": "d75fa7bd23c3d1538a3cefb6f2013e2a257ac21d819b7538afaf83e532e8af54",
+    "inline_1": "08e04aef8a1b3f7a566b8105191e8d08e412352ee496b3527905ddd7d6b447d0",
+    "review_body": "ca95825b13d9dfb3aad248882045f8d64d557f0c910047b80653d105643668de",
     "review_event": "fded070eb4e135b74ab7cde2e12cfb321cf73c032f0132c03403b9d41982cae5",
     "stack_body": "c17d54f7be4cae427ae108f28488f546b91f2225a362d6920022984514582f33",
     "stack_create_if_absent": "3cbc87c7681f34db4617feaa2c8801931bc5e42d8d0f560e756dd4cd92885f18",
@@ -283,9 +288,9 @@ def _publish_deep(*, anchor: str = "new3 = read_value()") -> None:
 
 
 _DEEP = {
-    "inline_0": "79c7054617bb5086284117f321b64bd72b78774fd15dd4ee5551b3c9769dca70",
-    "inline_1": "ca3c7a1ddc9026ab62bff9344885b5ce08f9443eb57c30616b626b2b116e564a",
-    "review_body": "29fe6206d384fdc5f5a587c5d8357041124c67f5a0f76ac0e1442abd94f6de24",
+    "inline_0": "1e2e0a2e6409f1d33813cb45136c991fb6c98314cdaafabf39023c3b6ee342b1",
+    "inline_1": "dfce19e83b0eb20085b182f80f56639da4d07ec9a8bd180bd269a4cd37463fe5",
+    "review_body": "7156335731eb19dce127bb924f6970024cbb40234eb643ac91fd5bf6c924d119",
     "review_event": "fded070eb4e135b74ab7cde2e12cfb321cf73c032f0132c03403b9d41982cae5",
     "stack_body": "5558a492e4712811d683a1784fb2a1501da947d154445f2e4df23fac49460dfd",
     "stack_create_if_absent": "3cbc87c7681f34db4617feaa2c8801931bc5e42d8d0f560e756dd4cd92885f18",
@@ -376,9 +381,29 @@ def test_projection_renders_every_surface_without_github(monkeypatch):
     assert out.review is not None
     assert out.review.event == "REQUEST_CHANGES"
     assert [f.rule_name for f in out.posted_findings] == ["null-deref"]
-    # The markers other code reads back are intact (#1581, #791, #189).
+    # grug#2045: the review body is one verdict line (persona, verdict,
+    # head, count) over the findings table and one fold per finding.
+    body_lines = out.review.body.splitlines()
+    assert (
+        "**Grug Elder** · changes requested · head `abcd1234efgh` · 1 finding(s)"
+        in body_lines
+    )
+    assert "| Severity | File:Line | Finding | Title |" in body_lines
+    assert "| 🔥 high | `src/x.py:2` | `null-deref` | deep finding null-deref |" in body_lines
+    assert "<details>" in out.review.body and "</details>" in out.review.body
+    assert "deep finding null-deref" in out.review.body
+    # The markers other code reads back are intact (#1581, #791, #189):
+    # the persona tag, the head-sha pin line, and the inline rule marker.
     assert "<!-- grug:review persona=elder -->" in out.review.body
-    assert "<!-- grug-rule:null-deref -->" in out.review.comments[0].body
+    assert "Reviewed head `abcd1234efgh`." in out.review.body
+    inline = out.review.comments[0].body
+    # grug#2045: the inline comment is a one-liner over a fold; severity
+    # stays the last word before the first pipe (carry-forward parses it).
+    first = inline.splitlines()[0]
+    assert first.split("|", 1)[0].strip().split()[-1] == "high"
+    assert "`src/x.py:2`" in first
+    assert "<details>" in inline
+    assert "<!-- grug-rule:null-deref -->" in inline.splitlines()[-1]
     assert out.stack_body is not None
     assert out.stack_body.startswith(markings._STACK_MARKER)
     assert "grug-sec:elder" in out.stack_body
