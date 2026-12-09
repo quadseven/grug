@@ -4845,6 +4845,17 @@ def put_verifier_verdicts(rows: list[dict]) -> None:
             log.warning("elder_verifier_ledger_failed", extra={"kind": type(e).__name__})
 
 
+def _verifier_candidates(findings) -> tuple:
+    """The findings the refute gate checks: every high and critical one, and
+    (#2077) a medium direction claim (logic said to read backwards), the
+    class models most often get backwards themselves."""
+    return tuple(
+        f for f in findings
+        if f.severity in ("high", "critical")
+        or (f.severity == "medium" and is_direction_claim(f.rule_name, f.message))
+    )
+
+
 def _apply_refute_gate(
     findings, evidence, installation_id, *, owner, repo_name, pull_number, arm,
     plain_findings=(), plain_verdicts=(),
@@ -4862,13 +4873,7 @@ def _apply_refute_gate(
     real at the refute floor. A critical never softens. One
     `code_review_refute_unverified_downgraded` row per downgrade, plus the
     `grug.elder.refute_unverified_downgraded` gauge for the #707 scoreboard."""
-    # #2077: a medium direction claim (logic said to read backwards) meets
-    # the verifier too; models most often get that class backwards themselves.
-    high = tuple(
-        f for f in findings
-        if f.severity in ("high", "critical")
-        or (f.severity == "medium" and is_direction_claim(f.rule_name, f.message))
-    )
+    high = _verifier_candidates(findings)
     if not high:
         return findings
     cost = None
