@@ -54,6 +54,7 @@ from typing import (
 import httpx
 
 from code_review_prompt import _RULE_NAME_RE, PromptVariant, build_system_prompt
+from direction_claims import DIRECTION_GUIDANCE, is_direction_claim
 from openrouter_free_limiter import is_free_tier_model
 from operator_alert import alert_backend_unusable
 from llm_backend import Backend as Backend, BackendConfig as BackendConfig
@@ -7113,6 +7114,13 @@ def _judge_finding_guidance(
         system = f"{system}\n\n{_JUDGE_INTENT_REACHABILITY_GUIDANCE}"
     if _needs_incremental_claim_guidance(findings_repr, evidence):
         system = f"{system}\n\n{_INCREMENTAL_CLAIM_GUIDANCE}"
+    # #2077: refute and plain alike, a reversed-logic claim is traced from its
+    # condition to its consequence before it is confirmed.
+    if any(
+        is_direction_claim(str(f.get("rule_name", "")), str(f.get("message", "")))
+        for f in findings_repr
+    ):
+        system = f"{system}\n\n{DIRECTION_GUIDANCE}"
     return system
 
 
