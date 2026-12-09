@@ -3972,6 +3972,27 @@ def _render_tier1_summary(
     return conclusion, title, summary
 
 
+def _gate_tier1_approval(
+    run: _ReviewRun, event: ReviewEvent,
+) -> tuple[ReviewEvent, tuple[str, ...]]:
+    """(event, red required checks) once an APPROVE has met its last gates;
+    any other event passes through untouched."""
+    if event != "APPROVE":
+        return event, ()
+    if _pr_head_state(
+        run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
+    ) != "current":
+        # #1781: a push landed after this run read the head (or the head
+        # could not be confirmed). Never approve a head that is not current.
+        return "COMMENT", ()
+    # grug#2075: a merge gate trusts this approval, so it never lands over a
+    # required check that is already red on the head.
+    red_checks = _red_required_on_head(
+        run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
+    )
+    return ("COMMENT" if red_checks else "APPROVE"), red_checks
+
+
 def _plan_tier1_publication(
     run: _ReviewRun, diff: _PreparedDiff, assessment: _ReviewAssessment,
     comments: _ReviewComments,
@@ -4039,22 +4060,9 @@ def _plan_tier1_publication(
     # defers its approval to the deep append, which approves only if it
     # finishes clean; if it fails or degrades the head stays unapproved.
     deferred_approval = verdict == "APPROVE" and deep_plan is not None
-    event = "COMMENT" if deferred_approval else verdict
-    if event == "APPROVE" and _pr_head_state(
-        run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
-    ) != "current":
-        # #1781: a push landed after this run read the head (or the head
-        # could not be confirmed). Never approve a head that is not current.
-        event = "COMMENT"
-    red_checks: tuple[str, ...] = ()
-    if event == "APPROVE":
-        # grug#2075: a merge gate trusts this approval, so it never lands
-        # over a required check that is already red on the head.
-        red_checks = _red_required_on_head(
-            run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
-        )
-        if red_checks:
-            event = "COMMENT"
+    event, red_checks = _gate_tier1_approval(
+        run, "COMMENT" if deferred_approval else verdict,
+    )
     # grug#1429 pin + closure, then grug#1212's degraded lead: a degraded
     # pass still says so before anything else, the pin line right after.
     pinned_issues = _pinned_issues(run.pr_context, run.owner, run.repo_name)
