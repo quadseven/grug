@@ -726,7 +726,7 @@ def _kills_as_redaction_artifact(finding: "Finding", source: str) -> bool:
 # when it has code shape: a call, a string or f-string, an assignment, braces
 # or brackets, or a dotted name. A bare word, a path or a file name is not
 # evidence either way, so a finding quoting only those is kept.
-_CODE_SPAN_RE = re.compile(r"`([^`\n]{4,200})`")
+_CODE_SPAN_RE = re.compile(r"`([^`\n]+)`")
 _CODE_SHAPE_RE = re.compile(r"""[()=\[\]{}'"]|[A-Za-z_]\w*\.[A-Za-z_]\w*""")
 # Removal or absence language: the quote may be code the diff took out, code
 # the finding says is missing, or a suggested fix, all of which the head file
@@ -752,8 +752,13 @@ _PATHISH_RE = re.compile(r"^[\w./-]+\.(?:py|pyi|js|ts|tsx|go|rs|ya?ml|json|toml|
 def _quoted_code_spans(message: str) -> tuple[str, ...]:
     """The code-shaped backticked spans of a finding's message."""
     spans = []
+    # Pair every backtick first, then filter by length: a length-bounded
+    # pattern skips a short span such as `why` and pairs its closing
+    # backtick with the next opening one, capturing the prose between (#2068).
     for span in _CODE_SPAN_RE.findall(message):
         span = span.strip()
+        if not 4 <= len(span) <= 200:
+            continue
         # Elder reads the redacted diff, so a placeholder span is not in the
         # raw head by construction: no evidence either way.
         if "/" in span or "[REDACTED" in span or _PATHISH_RE.match(span):
@@ -1449,6 +1454,115 @@ _UNANCHORED_NOTE = (
 class UnanchoredFinding:
     finding: "Finding"  # the finding as the model produced it
     spans: tuple[str, ...]  # the quoted code, none of it found at the anchor
+    # "downgraded" (published as a note), "reanchored" (moved to the line
+    # that holds the cited code) or "held" (not published).
+    action: str = "downgraded"
+
+
+# --- cited-snippet grounding (#2068) ---------------------------------------
+#
+# Live instances 2026-12-09. A high finding quoted `allOutside =
+# !reading.members.empty()` at a line of one file when the code lives only in
+# another; it kept blocking, because the words of a shorter quote sat near the
+# anchor. A finding quoted asyncio code at line 1 of a file with no asyncio in
+# it. A finding quoted an added line seven lines below its anchor. The
+# identifier test above tolerates paraphrase, so it cannot tell these apart.
+# This looks up the one snippet a finding cites, its longest code span that
+# is not its own suggested fix, as text (whitespace removed, `...` and `()`
+# as gaps) in the anchored head file.
+
+_MIN_SNIPPET_CHARS = 16
+_SNIPPET_GAP_RE = re.compile(r"(\.\.\.|…|\(\))")
+_GAP = ".{0,200}?"
+_SITE_SHAPE_RE = re.compile(r"[\w)\]]\.[A-Za-z_]|=")
+
+
+def _squash(text: str) -> str:
+    return "".join(text.split())
+
+
+def _cited_snippet(finding: "Finding") -> str | None:
+    """The longest code span the message quotes that is not part of the
+    suggested fix and is long enough to be specific; None if there is none."""
+    fix = _squash(finding.suggestion or "")
+    best = ""
+    for span in _quoted_code_spans(finding.message):
+        squashed = _squash(span)
+        if len(squashed) < _MIN_SNIPPET_CHARS or (fix and squashed in fix):
+            continue
+        # Code at a site reads as an assignment or a member access. A bare
+        # call such as `KeyError(argv[9])` is as often a hypothetical value
+        # the finding imagines as code it cites, so it is no evidence.
+        if not _SITE_SHAPE_RE.search(squashed):
+            continue
+        if len(squashed) > len(_squash(best)):
+            best = span
+    return best or None
+
+
+def _snippet_pattern(snippet: str) -> re.Pattern[str]:
+    parts = []
+    for piece in _SNIPPET_GAP_RE.split(_squash(snippet)):
+        if piece in ("...", "…"):
+            parts.append(_GAP)
+        elif piece == "()":
+            parts.append(r"\(" + _GAP + r"\)")
+        else:
+            parts.append(re.escape(piece))
+    return re.compile("".join(parts))
+
+
+def _snippet_lines(source: str, pattern: re.Pattern[str]) -> list[int]:
+    """Each 1-based line of `source` where a match of `pattern` starts,
+    matched with all whitespace removed so a quote may span lines."""
+    from bisect import bisect_right
+
+    starts: list[int] = []
+    rows: list[str] = []
+    offset = 0
+    for row in source.splitlines():
+        starts.append(offset)
+        squashed = _squash(row)
+        rows.append(squashed)
+        offset += len(squashed)
+    flat = "".join(rows)
+    return [bisect_right(starts, m.start()) for m in pattern.finditer(flat)]
+
+
+def _removed_text(path: str, hunks: tuple["DiffHunk", ...]) -> str:
+    return "\n".join(
+        row[1:] for h in hunks if h.file_path == path
+        for row in h.body.splitlines() if row.startswith("-")
+    )
+
+
+def _grounded_action(
+    finding: "Finding", source: str, hunks: tuple["DiffHunk", ...],
+) -> tuple[str, int] | None:
+    """("keep", line), ("reanchored", line) or ("held", 0) for a blocking
+    finding's cited snippet; None leaves it to the identifier test."""
+    snippet = _cited_snippet(finding)
+    if snippet is None:
+        return None
+    pattern = _snippet_pattern(snippet)
+    window = _quote_window(source, finding.line)
+    if window is not None and pattern.search(_squash(window)):
+        return "keep", finding.line
+    anchorable = {
+        n for h in hunks if h.file_path == finding.file for n in h.new_lines
+    }
+    found = [n for n in _snippet_lines(source, pattern) if n in anchorable]
+    if found:
+        return "reanchored", min(found, key=lambda n: abs(n - finding.line))
+    # Held only when the snippet names something the file never uses, and
+    # the diff did not remove it: a finding about removed code rightly
+    # quotes text the head lacks.
+    words = set(_IDENT_RE.findall(source))
+    if all(name in words for name in _IDENT_RE.findall(snippet)):
+        return None
+    if pattern.search(_squash(_removed_text(finding.file, hunks))):
+        return None
+    return "held", 0
 
 
 def _quote_window(source: str, line: int) -> str | None:
@@ -1465,15 +1579,10 @@ def _quote_window(source: str, line: int) -> str | None:
 
 
 def _unanchored_spans(
-    finding: "Finding", file_contents: dict[str, str],
+    finding: "Finding", source: str,
 ) -> tuple[str, ...] | None:
     """The quoted spans of a blocking finding when not one of them is at its
     anchor in the reviewed head; None keeps the finding as it is."""
-    if finding.severity not in _BLOCKING or _is_prose_file(finding.file):
-        return None
-    source = file_contents.get(finding.file)
-    if source is None:
-        return None  # no evidence either way
     spans = _quoted_code_spans(finding.message)
     if not spans:
         return None
@@ -1490,29 +1599,59 @@ def _unanchored_spans(
     return spans
 
 
+def _anchor_outcome(
+    finding: "Finding", file_contents: dict[str, str],
+    hunks: tuple["DiffHunk", ...],
+) -> tuple[str, int, tuple[str, ...]] | None:
+    """(action, line, spans) for a blocking finding whose quote is not at
+    its anchor; None keeps the finding as it is."""
+    if finding.severity not in _BLOCKING or _is_prose_file(finding.file):
+        return None
+    source = file_contents.get(finding.file)
+    if source is None:
+        return None  # no evidence either way
+    grounded = _grounded_action(finding, source, hunks)
+    if grounded is not None:
+        action, line = grounded
+        if action == "keep":
+            return None
+        return action, line, (_cited_snippet(finding) or "",)
+    spans = _unanchored_spans(finding, source)
+    return ("downgraded", finding.line, spans) if spans else None
+
+
 def downgrade_unanchored_quotes(
     findings: tuple["Finding", ...], file_contents: dict[str, str],
+    *, hunks: tuple["DiffHunk", ...] = (),
 ) -> tuple[tuple["Finding", ...], tuple[UnanchoredFinding, ...]]:
-    """Downgrade a blocking finding none of whose quoted code is at its
-    anchor in the reviewed head to an unverified, non-blocking note. Returns
-    (findings, downgraded); order is preserved and untouched findings are the
-    same objects. Never raises: any per-finding error keeps the finding."""
+    """Check a blocking finding's quoted code against its anchor in the
+    reviewed head. The code it cites found elsewhere in the same file, on a
+    line of the diff (`hunks`), re-anchors it there; cited code naming
+    something the file never uses holds it back (not returned); otherwise a
+    finding none of whose quoted code is at its anchor becomes an unverified,
+    non-blocking note. Returns (findings, rows); order is preserved and
+    untouched findings are the same objects. Never raises: any per-finding
+    error keeps the finding."""
     from dataclasses import replace
 
     out: list["Finding"] = []
-    downgraded: list[UnanchoredFinding] = []
+    rows: list[UnanchoredFinding] = []
     for f in findings:
         try:
-            spans = _unanchored_spans(f, file_contents)
+            outcome = _anchor_outcome(f, file_contents, hunks)
         except Exception:  # noqa: BLE001 - verification must never abort a review
-            spans = None
-        if not spans:
+            outcome = None
+        if outcome is None:
             out.append(f)
             continue
-        note = _UNANCHORED_NOTE.format(line=f.line)
-        out.append(replace(f, severity=_DOWNGRADED_SEVERITY, message=f.message + note))
-        downgraded.append(UnanchoredFinding(finding=f, spans=spans))
-    return tuple(out), tuple(downgraded)
+        action, line, spans = outcome
+        rows.append(UnanchoredFinding(finding=f, spans=spans, action=action))
+        if action == "reanchored":
+            out.append(replace(f, line=line))
+        elif action == "downgraded":
+            note = _UNANCHORED_NOTE.format(line=f.line)
+            out.append(replace(f, severity=_DOWNGRADED_SEVERITY, message=f.message + note))
+    return tuple(out), tuple(rows)
 
 
 # --- unresolved-symbol downgrade (grug#2040) ------------------------------
