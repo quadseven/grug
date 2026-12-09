@@ -459,12 +459,17 @@ def test_real_fixture_loads_multiline_file_contents_from_sidecar(monkeypatch, tm
 def test_real_fixture_sidecar_cannot_escape_fixture_directory(monkeypatch, tmp_path):
     from review_latency import fixtures as fx
 
+    # The escape target exists and is readable, so only the containment check
+    # can refuse it.
+    (tmp_path / "outside.py").write_text("leaked = True\n", encoding="utf-8")
+    fixtures_dir = tmp_path / "fixtures"
+    fixtures_dir.mkdir()
     spec = {
         "name": "outside",
         "file_contents": {"source.py": {"sidecar": "../outside.py"}},
     }
-    (tmp_path / "fixture.json").write_text(json.dumps(spec), encoding="utf-8")
-    monkeypatch.setattr(fx, "_REAL_FIXTURES_DIR", tmp_path)
+    (fixtures_dir / "fixture.json").write_text(json.dumps(spec), encoding="utf-8")
+    monkeypatch.setattr(fx, "_REAL_FIXTURES_DIR", fixtures_dir)
 
     with pytest.raises(ValueError, match="invalid file_contents sidecar"):
         fx.real_fixtures()
