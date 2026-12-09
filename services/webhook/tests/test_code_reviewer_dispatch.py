@@ -242,7 +242,6 @@ def test_dispatch_synchronize_dedups_already_commented_finding(monkeypatch):
         cr_dispatch, "post_review",
         lambda *a, **kw: posted_review.append(kw["result"]) or {},
     )
-
     # The diff GET and the prior-comments GET both go through httpx.get;
     # route by URL.
     prior_comment = {
@@ -262,8 +261,11 @@ def test_dispatch_synchronize_dedups_already_commented_finding(monkeypatch):
     with patch("httpx.get", side_effect=staged_get):
         out = cr_dispatch.dispatch_code_review(_payload(action="synchronize"), blocking=False)
 
-    # The single finding was already commented → no inline review posted.
-    assert posted_review == []
+    # The single finding was already commented → no inline comment posted.
+    # (Earlier threads cannot be listed here, so the only review is the
+    # body-only COMMENT saying why the head is not approved.)
+    assert [r.comments for r in posted_review] == [()]
+    assert all(r.event == "COMMENT" for r in posted_review)
     # Check-run still ran (the bug is still there) — result reflects it.
     assert out["result"] == "pass"
 

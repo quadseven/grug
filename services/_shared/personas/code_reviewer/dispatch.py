@@ -2079,6 +2079,51 @@ def _unreviewed_note(paths: tuple[str, ...]) -> str:
     )
 
 
+def _named_paths(paths: tuple[str, ...]) -> str:
+    named = ", ".join(f"`{p}`" for p in paths[:_UNREVIEWED_NAMED])
+    more = len(paths) - _UNREVIEWED_NAMED
+    return named + (f", and {more} more" if more > 0 else "")
+
+
+# The deep append knows only that Tier-1 could not vouch; Tier-1's own
+# check and review name the paths.
+_DEEP_WITHHELD = (
+    "Elder did not review every changed path or finish every pass on it; "
+    "the first-pass review names what was left out"
+)
+
+
+def _withheld_reason(
+    diff: _PreparedDiff, assessment: _ReviewAssessment, *, threads_listed: bool,
+) -> str:
+    """Why a head with nothing blocking in what Elder read is not approved:
+    the same causes that leave it unvouched, in words the author can act on.
+    Live 2026-12-09: a file rewritten whole by a line-ending change was one
+    hunk too big to read, the check passed, and the head sat unapproved with
+    a closing line saying nothing blocked it."""
+    reasons: list[str] = []
+    oversized = tuple(p for p in diff.unreviewed_paths if p in diff.oversized_paths)
+    other = tuple(p for p in diff.unreviewed_paths if p not in oversized)
+    if oversized:
+        reasons.append(
+            f"Elder skipped {_named_paths(oversized)} as too large to read in one "
+            "look (a whole-file rewrite, such as a line-ending change, lands as "
+            "one hunk); split the change or keep the file's line endings, then "
+            "comment `/grug improve`"
+        )
+    if other:
+        reasons.append(f"changed path(s) not reviewed: {_named_paths(other)}")
+    if assessment.lock_check.unreviewed:
+        reasons.append(
+            f"lock file(s) not read: {_named_paths(assessment.lock_check.unreviewed)}"
+        )
+    if assessment.quarantine_gap:
+        reasons.append("the security pass on sensitive paths did not finish")
+    if not threads_listed:
+        reasons.append("Elder could not list its earlier findings on this pull request")
+    return "; ".join(reasons) or "this pass could not vouch for the whole head"
+
+
 def _unreviewed_prompt_context(
     repo_docs_context: str | None, paths: tuple[str, ...],
 ) -> str | None:
@@ -2671,6 +2716,8 @@ class _Tier1Publication:
     listed_threads: list[dict[str, Any]] | None
     deep_plan: DeepEscalationDecision | None
     deferred_approval: bool
+    # Why a head with nothing blocking is still not approved, or "".
+    withheld: str = ""
 
 
 @dataclass(frozen=True)
@@ -3941,15 +3988,26 @@ def _plan_tier1_publication(
     # pass vouches for the head only when the carry-forward fold ran (or
     # there was nothing earlier to fold), every lock file was read, and the
     # sensitive-path security pass finished.
+    threads_listed = run.action not in _RE_REVIEW_ACTIONS or listed_threads is not None
+    vouched = (
+        not assessment.lock_check.unreviewed
+        and not assessment.quarantine_gap
+        and not diff.unreviewed_paths
+        and threads_listed
+    )
     verdict = _own_pr_event(run.author_login, verdict_event(
         evaluation, conclusion=conclusion, carried_blocking=carried_blocking,
-        vouched=(
-            not assessment.lock_check.unreviewed
-            and not assessment.quarantine_gap
-            and not diff.unreviewed_paths
-            and (run.action not in _RE_REVIEW_ACTIONS or listed_threads is not None)
-        ),
+        vouched=vouched,
     ))
+    # A clean head left unvouched says why it is not approved, in the
+    # closure and in a review, so a passing check never reads as a go.
+    withheld = (
+        _withheld_reason(diff, assessment, threads_listed=threads_listed)
+        if not vouched and verdict_event(
+            evaluation, conclusion=conclusion, carried_blocking=carried_blocking,
+        ) == "APPROVE"
+        else ""
+    )
     # Decided once, before anything is posted (the escalation may sample):
     # Tier-1 must know whether a deep pass will follow on this head.
     deep_plan = _async_deep_decision(
@@ -3979,6 +4037,7 @@ def _plan_tier1_publication(
     pinned_issues = _pinned_issues(run.pr_context, run.owner, run.repo_name)
     summary = pin_review(
         summary, evaluation, head_sha=run.head_sha, linked_issues=pinned_issues,
+        withheld=withheld,
     )
     summary = _lead_if_degraded(summary, evaluation)
     if outage.advisory:
@@ -3999,7 +4058,7 @@ def _plan_tier1_publication(
     return _Tier1Publication(
         conclusion=conclusion, title=title, summary=summary, outcome=outcome,
         event=event, phase=tier1_phase, pinned_issues=pinned_issues, listed_threads=listed_threads,
-        deep_plan=deep_plan, deferred_approval=deferred_approval,
+        deep_plan=deep_plan, deferred_approval=deferred_approval, withheld=withheld,
     )
 
 
@@ -4082,6 +4141,7 @@ def _project_tier1(
         repo_config=diff.repo_config,
         posts_verdict=True,
         run_started_at=run.run_started_at,
+        withheld=plan.withheld,
     ))
 
 
@@ -5868,6 +5928,7 @@ def _publish_deep_review(
         repo_config=repo_config,
         posts_verdict=False,
         run_started_at=run_started_at,
+        withheld="",
     ))
     review_result = markings.review
     if review_result is None:
@@ -6304,6 +6365,7 @@ def _async_deep_append_if_needed(
     pinned_issues = _pinned_issues(pr_context, owner, repo_name)
     summary = pin_review(
         summary, combined, head_sha=head_sha, linked_issues=pinned_issues,
+        withheld="" if vouched else _DEEP_WITHHELD,
     )
     summary = _lead_if_degraded(summary, combined)
     if outage.advisory:

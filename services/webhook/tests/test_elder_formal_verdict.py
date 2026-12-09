@@ -21,6 +21,7 @@ from llm_client import Backend, Finding as LlmFinding, LlmReviewResponse, _build
 from personas import review_publish
 from personas.code_reviewer import dispatch as cr_dispatch
 from personas.code_reviewer.carry_forward import CarriedFinding
+from personas.code_reviewer import pinned_review
 from personas.code_reviewer.markings import run_marker
 from personas.code_reviewer.persona import CodeReviewEvaluation
 from personas.review_publish import verdict_event
@@ -210,17 +211,19 @@ def test_degraded_review_never_approves(monkeypatch, blocking, llm):
 
 @pytest.mark.parametrize(
     ("llm", "expected"),
-    [(_clean(), []), (_with("medium"), ["COMMENT"])],
+    [(_clean(), ["COMMENT"]), (_with("medium"), ["COMMENT"])],
     ids=["clean", "medium_finding"],
 )
 def test_unknown_carry_forward_never_approves(monkeypatch, llm, expected):
     """No thread listing: the clean pass cannot vouch for earlier findings.
-    It posts its inline findings, if any, as exactly one COMMENT review."""
+    It posts exactly one COMMENT review, its inline findings if any, and
+    says why the head is not approved."""
     posted, _ = _run(
         monkeypatch, llm, blocking=False, action="synchronize", threads=None,
     )
     assert [r.event for r in posted] == expected
     assert "APPROVE" not in [r.event for r in posted]
+    assert "could not list its earlier findings" in posted[0].body
 
 
 @pytest.mark.parametrize(
@@ -561,6 +564,56 @@ def test_hunk_that_splits_into_a_few_pieces_is_read_and_the_note_says_so(monkeyp
     summary = checks[-1].summary
     assert "Compressed: the change to `src/huge.py`" in summary
     assert "Elder does not approve this head" not in summary
+
+
+def _oversized(monkeypatch) -> str:
+    """A whole-file rewrite (line endings, say) too big for any cohort."""
+    monkeypatch.setattr(cr_dispatch, "review_cohort_char_budget", lambda: 2000)
+    return _with_file(
+        "src/huge.py", "".join(f"+v{i} = {i}\n" for i in range(2000)),
+    )
+
+
+@pytest.mark.parametrize("llm", ["clean", "advisory"])
+def test_unread_path_closure_never_says_nothing_blocks(monkeypatch, llm):
+    """A head Elder will not approve never closes on "Nothing needs to
+    change" or "Nothing here blocks": the last line says it is not approved
+    and why, and names the file it did not read."""
+    checks: list = []
+    _run(
+        monkeypatch, _clean() if llm == "clean" else _with("low"), blocking=True,
+        diff=_oversized(monkeypatch), checks=checks,
+    )
+    last = checks[-1].summary.rstrip().splitlines()[-1]
+    assert "Nothing" not in last.split(" but ")[-1]
+    assert "does not approve" in last
+    assert last not in (
+        pinned_review.CLOSURE_NOTHING,
+        pinned_review.CLOSURE_ADVISORY_ONLY,
+    )
+
+
+@pytest.mark.parametrize("llm", ["clean", "advisory"])
+def test_unread_path_review_says_why_it_is_not_an_approval(monkeypatch, llm):
+    """The formal review is what a merge gate and the author read. When a
+    passing check comes without an approval, Elder posts a review that says
+    so and names the file it skipped as too large, with or without findings."""
+    posted, _ = _run(
+        monkeypatch, _clean() if llm == "clean" else _with("low"), blocking=True,
+        diff=_oversized(monkeypatch),
+    )
+    assert [r.event for r in posted] == ["COMMENT"]
+    body = posted[0].body
+    assert "Elder does not approve this head" in body
+    assert "`src/huge.py`" in body
+    assert "too large" in body
+
+
+def test_deferred_approval_comment_carries_no_withheld_note(monkeypatch):
+    """A clean head whose approval is only deferred is not a withheld one:
+    no not-approved note is posted for it."""
+    posted, _ = _run(monkeypatch, _clean(), blocking=True)
+    assert all("does not approve" not in r.body for r in posted)
 
 
 def test_unreviewed_path_still_requests_changes_on_a_block(monkeypatch):
