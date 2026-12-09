@@ -406,7 +406,7 @@ def _wake_elder(
 def _run_persona_rerun(
     verb: str, *, install_id: int, owner: str, repo: str, pr_number: int,
     comment_id: int, token_fn, enqueue, claim, head_sha: str = "",
-    defer_until: float = 0.0,
+    defer_until: float = 0.0, acknowledge: bool = True,
 ) -> dict[str, str]:
     """`/grug improve` (Elder) and `/grug test-gaps` (Smasher): enqueue the
     persona's re-run, label it (Elder only), and answer.
@@ -473,8 +473,9 @@ def _run_persona_rerun(
             extra={"verb": verb, "repo": repo_full, "pr": pr_number,
                    "head_sha": head_sha[:8], "state": elder_state},
         )
-    # Post a reaction to the command comment as acknowledgement (no reply comment)
-    _react(token_fn, owner, repo, comment_id, "eyes")
+    # Comment commands get a reaction; label commands have no comment to react to.
+    if acknowledge:
+        _react(token_fn, owner, repo, comment_id, "eyes")
     if queued:
         return {"status": "queued", "reason": "queued_behind_review",
                 "verb": verb, "persona": persona}
@@ -576,6 +577,7 @@ def run_command(
     claim=None, resume=None, is_paused=None, head_sha: str = "",
     defer_until: float = 0.0, actor: str = "",
     reveal_learning_authors: bool = True,
+    acknowledge: bool = True,
 ) -> dict[str, str]:
     """Execute a gated command. All heavy work is ASYNC via the rerun lane -
     the webhook only enqueues (fast) so the delivery ACK never blocks on an
@@ -620,7 +622,7 @@ def run_command(
             verb, install_id=install_id, owner=owner, repo=repo,
             pr_number=pr_number, comment_id=comment_id, token_fn=token_fn,
             enqueue=enqueue, claim=claim, head_sha=head_sha,
-            defer_until=defer_until,
+            defer_until=defer_until, acknowledge=acknowledge,
         )
 
     if verb == "fix":
