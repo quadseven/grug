@@ -367,7 +367,7 @@ def _normalize_check_status(status: str) -> str:
     s = (status or "").lower()
     if s in ("success", "pass", "passed", "neutral", "skipped"):
         return "passed"
-    if s in ("failure", "failed", "error", "cancelled", "timed_out", "action_required"):
+    if s in ("failure", "failed", "error", "cancelled", "timed_out", "action_required", "startup_failure", "stale"):
         return "failed"
     return "pending"
 
