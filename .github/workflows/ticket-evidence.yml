@@ -1,0 +1,31 @@
+name: ticket evidence
+
+# Thin caller of the shared reusable in quadseven/infra-public
+# (ticket-evidence.yml). A merged pull request's `## Ticket evidence` section,
+# or an evidence comment from a member or a fleet App bot, ticks the quoted
+# boxes of the ticket and closes it when none is left. `Part of` only ticks;
+# open sub-issues and hold labels keep a ticket open; the close-completeness
+# guard, where a repository has one, stays as the backstop.
+#
+# The job-level `if` keeps ordinary comments from starting a runner.
+
+on:
+  pull_request:
+    types: [closed]
+  issue_comment:
+    types: [created]
+
+permissions:
+  issues: write
+  contents: read
+  pull-requests: read
+
+jobs:
+  evidence:
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.merged) ||
+      (github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
+       startsWith(github.event.comment.body, '## Ticket evidence'))
+    uses: quadseven/infra-public/.github/workflows/ticket-evidence.yml@233766bd029afa024396b2245b36dcdc7eedaf36
+    with:
+      allowed-authors: agent-anthropic-claude-code,agent-nvidia-spark,agent-free-models,agent-zai-glm,agent-openai-codex
