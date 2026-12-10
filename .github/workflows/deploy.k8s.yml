@@ -33,6 +33,7 @@ on:
       - 'scripts/promotion.py'
       - 'scripts/rollout_gate.sh'
       - 'scripts/kube-shim/**'
+      - 'scripts/push_retry.sh'
       - 'scripts/edge_probe.sh'
       - '.github/workflows/deploy.k8s.yml'
   workflow_dispatch: {}
@@ -253,7 +254,8 @@ jobs:
               -t "$REGISTRY_HOST/grug-$svc:${GITHUB_SHA}" \
               --build-arg DD_GIT_REPOSITORY_URL="github.com/${GITHUB_REPOSITORY}" \
               --build-arg DD_GIT_COMMIT_SHA="${GITHUB_SHA}"
-            docker push "$REGISTRY_HOST/grug-$svc:${GITHUB_SHA}"
+            # One retry on a registry 5xx (#2076); any other failure stops here.
+            bash scripts/push_retry.sh "$REGISTRY_HOST/grug-$svc:${GITHUB_SHA}"
             # Capture the IMMUTABLE digest the registry assigned and deploy
             # by @sha256, not the mutable tag (audit #7: a tag can be
             # overwritten in the registry to serve a different image; a
