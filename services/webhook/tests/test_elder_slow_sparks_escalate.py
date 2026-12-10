@@ -1,4 +1,4 @@
-"""A slow but healthy Spark must not starve the chunks behind it (infra#9944).
+"""A slow but healthy Spark must not starve the chunks behind it.
 
 Live 2026-12-10: a nine-file private-repo diff reviewed chunk by chunk on the
 Sparks. They answered every chunk, but at 100-350s each, so the staged budget
