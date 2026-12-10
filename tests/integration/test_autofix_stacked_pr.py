@@ -46,12 +46,12 @@ def test_autofix_builds_stacked_pr_from_elder_and_guard_findings():
 
     def generate(finding, source):
         generated.append(finding.path)
-        if finding.path == "src/uncertain.py":
-            return {"decision": "skip", "reason_code": "ambiguous", "confidence": 0.4}
-        return {
+        skip = {"decision": "skip", "reason_code": "ambiguous", "confidence": 0.4}
+        fix = {
             "decision": "fix", "confidence": 0.96,
             "content": source.replace("unsafe", "safe"),
         }
+        return {"src/uncertain.py": skip}.get(finding.path, fix)
 
     def create_stacked_pr(*args):
         submitted["args"] = args
