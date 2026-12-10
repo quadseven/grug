@@ -886,6 +886,46 @@ def test_review_redelivery_ignores_a_timed_out_retry_check(monkeypatch):
     ) is None
 
 
+@pytest.mark.parametrize(
+    ("status", "slug", "patched"),
+    [
+        ("in_progress", "grug-tribe", True),
+        ("completed", "grug-tribe", False),
+        ("in_progress", "other-app", False),
+    ],
+)
+def test_close_timed_out_elder_check_closes_only_a_pending_grug_check(
+    monkeypatch, status, slug, patched,
+):
+    job = rerun_queue.decode_job(_job(kind="review", requested_head_sha="head-1"))
+    run = {
+        "id": 17,
+        "name": "Grug - Elder",
+        "status": status,
+        "app": {"slug": slug},
+        "external_id": "grug-cr-pending:myorg/myrepo#7:head-1",  # leak-guard-allow: test fixture
+    }
+    monkeypatch.setattr(rerun, "with_install_token_retry", lambda iid, fn: fn("test"))
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [run])
+    monkeypatch.setattr(rerun, "elder_blocking_for", lambda *args: True)
+    writes: list[tuple] = []
+    monkeypatch.setattr(rerun, "patch_check_run", lambda *args: writes.append(args))
+
+    rerun.close_timed_out_elder_check(job)
+
+    if not patched:
+        assert writes == []
+        return
+    assert len(writes) == 1
+    _, owner, repo, run_id, result = writes[0]
+    assert (owner, repo, run_id) == ("myorg", "myrepo", 17)
+    assert (result.head_sha, result.status, result.conclusion) == (
+        "head-1", "completed", "failure",
+    )
+    assert "timed out" in result.title.lower()
+    assert "review_timeout" in result.summary
+
+
 def test_hot_review_retires_at_entry_when_already_superseded(monkeypatch):
     """grug#892: a job whose requested_head_sha no longer matches the live
     current head retires BEFORE any claim/settle/dispatch work - the exact

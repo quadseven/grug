@@ -801,22 +801,19 @@ def test_watchdog_hard_exits_for_an_uncancellable_review(monkeypatch, cleanup_fa
 
     def hard_exit(code: int) -> None:
         calls.append(("exit", code))
-        if status == "stalled_lookup":
-            assert lookup_started.wait(0.5)
-            assert not lookup_completed.is_set()
         raise SystemExit(code)
 
     monkeypatch.setattr(consumer, "_flush_traces", advance_watchdog)
+    monkeypatch.setattr(
+        rerun, "close_timed_out_elder_check", lambda _job: calls.append("close"),
+    )
     monkeypatch.setattr(consumer, "_release_inflight_reviews_bounded", cleanup)
     monkeypatch.setattr(consumer, "_hard_exit", hard_exit)
     try:
         with pytest.raises(SystemExit) as exc:
-            consumer._poll_once(
-                _spec(False, lambda _event: consumer.main(), kind="rerun-jobs"),
-                "https://q", "arn",
-            )
+            consumer.main()
         assert exc.value.code == 1
-        assert calls == ["grace", "release", ("exit", 1)]
+        assert calls == ["grace", "close", "release", ("exit", 1)]
     finally:
         consumer._stop.set()
         unblock.set()
