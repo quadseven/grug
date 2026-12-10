@@ -203,7 +203,8 @@ from personas.code_reviewer.outage_advisory import (
     observe as _observe_outage,
 )
 from personas.code_reviewer.degraded_gate import (
-    alert_operator_could_not_review, could_not_review_sentence,
+    RERUN_SCHEDULED_MARKER, alert_operator_could_not_review,
+    could_not_review_sentence,
     could_not_review_title, degraded_conclusion, gate_sentence,
     lead_with_degraded_line,
 )
@@ -2926,10 +2927,15 @@ def _review_pass(
             run, diff, assessment, comments.budget, plan.conclusion, outcome,
             carry_request, full_pr_diff,
         )
-        _finish_tier1_review(run, diff, assessment, voice, comments, plan, check, review, markings)
+        deep_rerun = _finish_tier1_review(
+            run, diff, assessment, voice, comments, plan, check, review, markings,
+            rerun_pending=rerun_pending,
+        )
     finally:
         run.publish_timing()
 
+    if deep_rerun is not None:
+        return deep_rerun
     response = {"persona": "code_reviewer", "result": outcome.result}
     if evaluation.degraded_reason:
         response["degraded_reason"] = evaluation.degraded_reason
@@ -4525,14 +4531,15 @@ def _note_resolved_threads(
 def _finish_tier1_review(
     run: _ReviewRun, diff: _PreparedDiff, assessment: _ReviewAssessment, voice: VoiceSelection,
     comments: _ReviewComments, plan: _Tier1Publication, check: _PostedCheck, review: _PostedReview,
-    markings: Markings,
-) -> None:
+    markings: Markings, *, rerun_pending: bool = False,
+) -> dict[str, str] | None:
     evaluation = assessment.evaluation
     # Async deep append (#646): Tier-1 (coder) already published the required
     # check. When tiered escalation fires, run the reasoner arm now and append
-    # any new findings. Failures here never change `result` - the required
-    # check already completed.
+    # any new findings. A deep arm that did not run may instead return the
+    # scheduled re-run result (#2120); other failures keep Tier-1's result.
     finished_evaluation = None
+    deep_rerun: dict[str, str] | None = None
     try:
         finished_evaluation = _async_deep_append_if_needed(
             installation_id=run.installation_id,
@@ -4565,7 +4572,10 @@ def _finish_tier1_review(
             vouched=not (assessment.quarantine_gap or diff.unreviewed_paths),
             run_started_at=run.run_started_at,
             timing=run.timing,
+            rerun_pending=rerun_pending,
         )
+        if isinstance(finished_evaluation, dict):
+            deep_rerun, finished_evaluation = finished_evaluation, None
     except Exception as e:  # noqa: BLE001 - deep append is best-effort
         if run.timing.stage == "model":
             run.timing.advance("post", completed=False)
@@ -4615,6 +4625,7 @@ def _finish_tier1_review(
                 "kind": type(e).__name__,
             },
         )
+    return deep_rerun
 
 
 def _run_quarantined_pass(
@@ -6402,7 +6413,8 @@ def _async_deep_append_if_needed(
     vouched: bool,
     run_started_at: datetime,
     timing: ReviewTiming,
-) -> CodeReviewEvaluation | None:
+    rerun_pending: bool = False,
+) -> CodeReviewEvaluation | dict[str, str] | None:
     """Run reasoner after Tier-1 publish when tiered escalation fires (#646).
 
     Posts additional inline comments and a second completed check-run summary
@@ -6646,6 +6658,15 @@ def _async_deep_append_if_needed(
             installation_id, owner, repo_name, pull_number, head_sha,
             run_started_at, state="APPROVED",
         )
+    if _hold_deep_for_rerun(
+        rerun_pending=rerun_pending, arm_ran=arm_ran, kind=deep_llm.kind,
+        evaluation=evaluation, advisory=outage.advisory,
+        superseded=check_superseded, blocks=blocks,
+    ) and _post_rerun_pending(
+        installation_id, owner, repo_name, pull_number, head_sha,
+        deep_llm.kind, blocking=blocking, deep=True,
+    ):
+        return _rerun_scheduled_result(deep_llm.kind)
     deep_check_id: int | None = None
     if blocks or not check_superseded:
         deep_check_id = _publish_deep_check(
@@ -6756,9 +6777,31 @@ def _alert_if_no_review(evaluation: CodeReviewEvaluation, pr: str) -> None:
         )
 
 
-def _rerun_pending_summary(reason: str, *, blocking: bool) -> str:
+def _hold_deep_for_rerun(
+    *, rerun_pending: bool, arm_ran: bool, kind: str,
+    evaluation: CodeReviewEvaluation, advisory: bool,
+    superseded: bool, blocks: bool,
+) -> bool:
+    """#2120: hold only a clean, non-blocking Tier-1 whose escalated deep
+    arm did not run at all. A blocking finding is a real verdict, an
+    ADR-0027 advisory publishes at once, a superseded run never reopens
+    a newer verdict, and a degraded Tier-1 keeps its own existing path."""
+    return bool(
+        rerun_pending and not arm_ran and kind in RETRIED_DEGRADATIONS
+        and not evaluation.degraded_reason
+        and evaluation.conclusion != "failure"
+        and not advisory and not superseded and not blocks
+    )
+
+
+def _rerun_pending_summary(reason: str, *, blocking: bool, deep: bool = False) -> str:
     """What the pending check says about the pass that is being re-run."""
-    if reason == "all_failed":
+    if deep:
+        what = (
+            f"Tier-1 completed, but the deep reasoner arm did not run "
+            f"(`{reason}`), so this is not a full review yet."
+        )
+    elif reason == "all_failed":
         what = f"Every model failed this pass (`{reason}`)."
     elif reason in RETRIED_DEGRADATIONS:
         what = f"This pass did not finish (`{reason}`)."
@@ -6775,12 +6818,14 @@ def _rerun_pending_summary(reason: str, *, blocking: bool) -> str:
     )
     return (
         f"{what} Elder re-runs the review automatically. {merge} "
-        "Comment `/grug improve` to re-run sooner."
+        f"Comment `/grug improve` to re-run sooner.\n\n{RERUN_SCHEDULED_MARKER}"
     )
 
 
-def _rerun_pending_title(reason: str) -> str:
+def _rerun_pending_title(reason: str, *, deep: bool = False) -> str:
     """The pending check's title while a queued re-run retries."""
+    if deep:
+        return "Elder deep arm did not run - re-run scheduled"
     if reason == "all_failed":
         return "Elder waiting on a model - re-run scheduled"
     if reason in RETRIED_DEGRADATIONS:
@@ -6788,19 +6833,18 @@ def _rerun_pending_title(reason: str) -> str:
     return "Elder review degraded - re-run scheduled"
 
 
-def _publish_rerun_pending(
+def _rerun_scheduled_result(reason: str) -> dict[str, str]:
+    return {
+        "persona": "code_reviewer", "result": "skipped", "degraded_reason": reason,
+        "rerun_scheduled": "true",
+    }
+
+
+def _post_rerun_pending(
     installation_id: int, owner: str, repo_name: str, pull_number: int,
-    head_sha: str, reason: str, *, blocking: bool,
-) -> dict[str, str]:
-    """Leave the Elder check pending while a queued re-run retries (grug#1494).
-
-    `in_progress` is not a pass: a required check that has not concluded keeps
-    the merge blocked, exactly as the check the enqueue posted. Best-effort -
-    a failed post leaves that earlier pending check in place.
-
-    The result carries `rerun_scheduled` so the durable lane raises for the
-    queue's re-run even for a reason it would otherwise treat as a completed
-    degraded check (partial or low-confidence review)."""
+    head_sha: str, reason: str, *, blocking: bool, deep: bool = False,
+) -> bool:
+    """Post the pending re-run check; True only when it landed."""
     try:
         with_install_token_retry(
             installation_id,
@@ -6809,8 +6853,8 @@ def _publish_rerun_pending(
                 CheckRunResult(
                     name=_CHECK_NAME, head_sha=head_sha, status="in_progress",
                     conclusion=None,
-                    title=_rerun_pending_title(reason),
-                    summary=_rerun_pending_summary(reason, blocking=blocking),
+                    title=_rerun_pending_title(reason, deep=deep),
+                    summary=_rerun_pending_summary(reason, blocking=blocking, deep=deep),
                 ),
                 external_id=(
                     f"grug-cr:{owner}/{repo_name}#{pull_number}:{head_sha}"
@@ -6826,10 +6870,28 @@ def _publish_rerun_pending(
                 "kind": type(e).__name__,
             },
         )
-    return {
-        "persona": "code_reviewer", "result": "skipped", "degraded_reason": reason,
-        "rerun_scheduled": "true",
-    }
+        return False
+    return True
+
+
+def _publish_rerun_pending(
+    installation_id: int, owner: str, repo_name: str, pull_number: int,
+    head_sha: str, reason: str, *, blocking: bool,
+) -> dict[str, str]:
+    """Leave the Elder check pending while a queued re-run retries (grug#1494).
+
+    `in_progress` is not a pass: a required check that has not concluded keeps
+    the merge blocked, exactly as the check the enqueue posted. Best-effort -
+    a failed post leaves that earlier pending check in place.
+
+    The result carries `rerun_scheduled` so the durable lane raises for the
+    queue's re-run even for a reason it would otherwise treat as a completed
+    degraded check (partial or low-confidence review)."""
+    _post_rerun_pending(
+        installation_id, owner, repo_name, pull_number, head_sha, reason,
+        blocking=blocking,
+    )
+    return _rerun_scheduled_result(reason)
 
 
 def _publish_degraded(
