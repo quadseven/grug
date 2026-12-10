@@ -4623,7 +4623,7 @@ class _SparkPace:
     but healthy answer never fails, so the ladder never reached its next tier
     and the budget ran out with the last chunks "never attempted": a partial
     review that fails the check, and `/grug improve` asked the same Sparks the
-    same way (infra#9944, twice). Once the mean time per Spark chunk says the
+    same way (a private-repo review, failed twice). Once the mean time per Spark chunk says the
     chunks left cannot finish in the time left, the rest skip the Sparks on
     their first attempt and go to the next tier. A retry asks the Sparks again,
     so a chunk the next tier could not serve still gets its chance."""
