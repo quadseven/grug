@@ -1,8 +1,9 @@
 """Every grug container that reads the shared OpenRouter key keeps its paid pool off.
 
 The shared key now carries a small credit limit that belongs to one fleet
-lane outside grug (infra#9904). Grug must stay on the key's `:free` models,
-so every container given the key sets `GRUG_DISABLED_BACKENDS` with
+lane outside grug, tracked in the infrastructure repo. Grug must stay on the
+key's `:free` models, so every container given the key sets
+`GRUG_DISABLED_BACKENDS` with
 `openrouter:paid` (or all of `openrouter`). The API pod had the key and no
 such entry, so its pre-PR review fallback could send the paid default model.
 """
