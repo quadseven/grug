@@ -271,6 +271,7 @@ _CHECK_DISPLAY: dict[str, str] = {
     "in-scope": "in scope",
     "linked-issue-completeness": "ticket done",
     "linked-issue-epic": "which epic",
+    "ticket-evidence": "box proof",
     "operator-hold": "wait for person",
     "plan": "plan first",
     HARD_WRAPPED_BODY: "body wrapping",
