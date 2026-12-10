@@ -35,6 +35,6 @@ jobs:
        startsWith(github.event.comment.body, '## Ticket evidence')) ||
       github.event_name == 'issues' || github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch'
-    uses: quadseven/infra-public/.github/workflows/ticket-evidence.yml@c086887e8dfa87fa89642c8dfc2e5b75ccb93238
+    uses: quadseven/infra-public/.github/workflows/ticket-evidence.yml@769980e855bc885f7e135d8f852f9cd42c735a7e
     with:
       allowed-authors: agent-anthropic-claude-code,agent-nvidia-spark,agent-free-models,agent-zai-glm,agent-openai-codex
