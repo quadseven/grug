@@ -38,10 +38,13 @@ def _review(state: str, *, commit: str = _HEAD, login: str = "grug-app[bot]") ->
     }
 
 
-def _replay(monkeypatch, reviews: list[dict[str, Any]]) -> tuple[str | None, list[dict[str, Any]]]:
+def _replay(
+    monkeypatch, reviews: list[dict[str, Any]],
+    checks: list[dict[str, Any]] | None = None,
+) -> tuple[str | None, list[dict[str, Any]]]:
     completed: list[dict[str, Any]] = []
     monkeypatch.setattr(rerun, "with_install_token_retry", lambda _id, fn: fn("tok"))
-    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *a, **k: [])
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *a, **k: checks or [])
     monkeypatch.setattr(rerun, "list_reviews", lambda *a, **k: reviews)
     monkeypatch.setattr(rerun, "is_grug", lambda login: login == "grug-app[bot]")
 
@@ -99,3 +102,20 @@ def test_newest_elder_review_on_the_head_decides(monkeypatch):
     reviews = [_review("APPROVED"), _review("CHANGES_REQUESTED")]
     _status, completed = _replay(monkeypatch, reviews)
     assert completed[0]["conclusion"] == "failure"
+
+
+def test_scheduled_rerun_check_runs_the_review_again(monkeypatch):
+    """#2120: Tier-1 may post a comment review before the deep arm fails.
+    The pending re-run check is the later word, so the redelivery must
+    review again instead of concluding neutral from that comment."""
+    pending = {
+        "id": 9, "name": "Grug - Elder", "status": "in_progress",
+        "conclusion": None,
+        "external_id": f"grug-cr:acme/widgets#12:{_HEAD}",
+        "app": {"slug": "grug-app[bot]"},
+        "started_at": _AFTER,
+        "output": {"summary": "re-run\n\n<!-- grug:elder-rerun-scheduled -->"},
+    }
+    status, completed = _replay(monkeypatch, [_review("COMMENTED")], [pending])
+    assert status is None
+    assert completed == []
