@@ -4690,7 +4690,10 @@ class _SparkPace:
     so a chunk the next tier could not serve still gets its chance."""
 
     def __init__(
-        self, count: int, budget_seconds: float, rerun: _RerunStart | None = None,
+        self,
+        count: int,
+        budget_seconds: float,
+        rerun: _RerunStart | None = None,
     ) -> None:
         self._rerun = rerun or _RerunStart()
         self._count = count
