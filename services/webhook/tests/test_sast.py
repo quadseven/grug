@@ -202,7 +202,7 @@ def test_scan_opengrep_points_home_beside_the_scanned_tree(monkeypatch):
     with --no-create-home on a readOnlyRootFilesystem, so inheriting the pod
     HOME crashed semgrep with a mkdir PermissionError (exit 1) before it
     scanned anything - every production scan silently degraded to zero
-    findings (2026-07-13, infra#1776 sweep; reproduced locally against real
+    findings (2026-07-13, the private tracker sweep; reproduced locally against real
     semgrep 1.169). The subprocess env must point HOME and XDG_CACHE_HOME
     inside the run's own temp dir."""
     seen = {}

@@ -2278,7 +2278,7 @@ def _run_hot_review(
         # whose change makes the in-flight answer worthless. The freshness id
         # rides along for logging/diagnosis, not as the cancel trigger; it
         # hashes title and body, so using it aborted a running review whenever
-        # the author edited their own PR description (infra#2157).
+        # the author edited their own PR description (the private tracker).
         # #819: the board still shows the previous verdict while the
         # re-review runs. Swap the header to an in-progress note for the
         # duration (sections untouched, never creates); the context

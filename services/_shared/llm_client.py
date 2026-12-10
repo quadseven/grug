@@ -413,7 +413,7 @@ _OPENROUTER_FREE_REVIEW_EXTRA_BODY: dict[str, Any] = {
 # slow pass, not just an average one: a large-diff Elder review on the
 # reasoner arm (qwen3.5:122b) was measured at ~318s live on 2026-07-13 —
 # with the old 150s value BOTH arms timed out and every big-diff review
-# degraded to all_failed (infra#1776 follow-up). The value is bounded above
+# degraded to all_failed (the private tracker follow-up). The value is bounded above
 # by the durable-review deadline hierarchy, worst case both arms exhausting
 # sequentially: 2 x 330s = 660s, inside GRUG_REVIEW_JOB_TIMEOUT_S (720s),
 # itself inside the 900s SQS visibility fallback. The clamp ceiling (350)

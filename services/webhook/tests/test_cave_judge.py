@@ -48,7 +48,7 @@ def test_cave_config_builds_from_env(monkeypatch):
         "reasoning_effort": "none",
         "max_tokens": 4_096,
     }
-    # spark-gateway priority queue (infra#1763-1767): the judge's client
+    # spark-gateway priority queue (private work): the judge's client
     # timeout is short, so it must jump ahead of Hermes's long agentic
     # turns on the same shared Ollama target rather than queue behind them.
     # X-Spark-Caller (2026-07-14 fix): the judge was previously invisible in

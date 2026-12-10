@@ -461,7 +461,7 @@ def test_verdict_path_does_not_assert_high_critical():
     """`findings_count` here is the VERDICT's total - any severity. Claiming
     high/critical made one comment say both "0 blocking, 1 total" (quoted
     from Elder in the same comment) and "still blocking, severity
-    high/critical" about the same review. infra#1998, where the finding was
+    high/critical" about the same review. A private case, where the finding was
     `low | dead-code`."""
     body = sentinel._build_comment(
         merged=True, findings_count=1,

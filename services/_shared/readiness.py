@@ -30,7 +30,7 @@ from botocore.config import Config
 
 log = logging.getLogger("grug.readiness")
 
-# 5.0 -> 60.0 (infra#819). The old value was SHORTER than the kubelet's
+# 5.0 -> 60.0 (the private tracker). The old value was SHORTER than the kubelet's
 # 10s readinessProbe period, so the cache could never hit: every probe on
 # every pod did a fresh SecureString read, and the check decrypted, so each
 # one billed a KMS request. Six pods x 6 probes/min was ~800k KMS decrypts
@@ -42,7 +42,7 @@ log = logging.getLogger("grug.readiness")
 # if that period ever changes.
 #
 # The TTL is no longer what protects the bill: `_check_ssm_auth` stopped
-# decrypting (infra#2431), so probes cost nothing at any TTL. Tuning this
+# decrypting (the private tracker), so probes cost nothing at any TTL. Tuning this
 # number was never able to fit inside the KMS free tier anyway - see that
 # function's docstring for the arithmetic. It stays at 60s purely to keep
 # probe latency and SSM call volume sane.
@@ -91,7 +91,7 @@ def _sandbox_advisory() -> dict:
 def _check_ssm_auth() -> None:
     """Exercises AWS credentials, IAM and SSM reachability - WITHOUT decrypting.
 
-    `WithDecryption=False` is the entire point (infra#2431). Reading a
+    `WithDecryption=False` is the entire point (the private tracker). Reading a
     SecureString with decryption bills a KMS request per call, and this runs on
     every kubelet probe on every pod. The KMS free tier is 20,000 requests a
     MONTH; 13 pods on a 10s probe with a 60s cache is ~19,000 a DAY, so the

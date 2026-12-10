@@ -2412,7 +2412,7 @@ def test_staleness_watch_does_not_cancel_on_an_intent_only_edit(monkeypatch):
 
     assert _run_watch_once(monkeypatch, after, before) is False, (
         "an intent-only edit must not cancel a running review - that is what "
-        "turned infra#2157 into all_failed"
+        "turned a live review into all_failed"
     )
 
 

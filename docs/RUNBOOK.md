@@ -436,7 +436,7 @@ The #389 retirement REMOVED the static key, the reserve Secret, and the
   no loss) until fixed or rolled back.
 - **"Untrusted certificate. Insufficient certificate"** from Roles
   Anywhere = the leaf lost the `digital signature` usage (the
-  infra#1318 gotcha). Check `kubectl -n grug get certificate
+  private-tracker gotcha). Check `kubectl -n grug get certificate
   grug-pki -o yaml` usages; `test_pki_manifests.py` pins them in CI.
 - **Deploy failed AFTER the seed step** (ARN lookup/sed/apply): the
   cluster is in the split-secret half-state - grug-secrets is keyless,
@@ -1097,7 +1097,7 @@ Observed 2026-07-18 (the numbers to beat next time):
   serving.
 - Three pods sat Pending for the whole outage window (the drill's real
   findings): grugthink and owntone are pinned by node-bound local-path
-  PVCs (grug#603, infra#1842), and wispr cascades from owntone via a
+  PVCs (grug#603), and wispr cascades from owntone via a
   required pod-affinity. All three recovered on uncordon without help.
 - kubectl client-side throttling slowed this ~17-pod drain's eviction
   ECHOES (the "Waited before sending request" lines) by a few seconds

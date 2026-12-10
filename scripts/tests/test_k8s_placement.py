@@ -31,7 +31,7 @@ def _required_terms(name: str) -> list[dict]:
 
 @pytest.mark.parametrize("name", _DEPLOYMENTS)
 def test_never_schedules_on_memory_constrained_nodes(name):
-    # infra#5502. Terms are ORed, so EVERY term must carry the exclusion.
+    # Private tracker. Terms are ORed, so EVERY term must carry the exclusion.
     terms = _required_terms(name)
     assert terms
     for term in terms:

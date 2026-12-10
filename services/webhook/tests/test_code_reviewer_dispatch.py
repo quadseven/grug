@@ -3524,7 +3524,7 @@ def test_worth_an_email_is_findings_or_degraded_only():
     The degraded exemplar is a TERMINAL one. It used to be `all_failed`, which
     the durable lane retries - so that assertion was pinning the behaviour
     that mailed a doomed verdict six minutes before the retry produced the
-    real one (infra#2157). The guarantee this test exists for is unchanged:
+    real one (the private tracker). The guarantee this test exists for is unchanged:
     a last-word failure still mails.
     """
     from personas.code_reviewer.persona import CodeReviewEvaluation, Finding
@@ -3736,7 +3736,7 @@ def test_degraded_review_does_not_claim_clear():
     assert "Trail clear" not in body and "could not review" in body
 
 
-# --- infra#2157: do not mail a verdict a retry is about to overwrite --------
+# --- private tracker: do not mail a verdict a retry is about to overwrite --------
 
 
 def test_no_board_for_a_degradation_that_will_be_retried():
