@@ -2980,6 +2980,11 @@ def _start_review_run(
         pr_context["author_family"] = author_family
     labels = _pr_labels(pr)
     pr_context["sensitive_review"] = "class:sensitive" in labels
+    # grug#2119: a queue re-run says how many earlier passes did not settle,
+    # so the walk does not start on the tier that just failed.
+    prior_passes = payload.get("prior_degraded_passes")
+    if isinstance(prior_passes, int) and prior_passes > 0:
+        pr_context["prior_degraded_passes"] = prior_passes
     return _ReviewRun(
         pr=pr, repo=repo, installation_id=installation_id, owner=owner, repo_name=repo_name,
         pull_number=pull_number, head_sha=head_sha, base_sha=base_sha, snapshot_id=snapshot_id,

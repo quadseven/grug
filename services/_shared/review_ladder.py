@@ -527,6 +527,9 @@ class ChunkAttempt:
     # self-hosted arms out, so the walk goes on to the next tier instead of
     # the chunk never being reached.
     skip_self_hosted: bool = False
+    # A re-run after repeated degraded passes asks the strongest allowed tier
+    # (the subscription lane) before the free pool (grug#2119).
+    strongest_first: bool = False
 
 
 _ROUTED_REVIEW_MODELS = frozenset({"spark:warm-any", "free-pool"})

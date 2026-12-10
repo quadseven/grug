@@ -2295,13 +2295,18 @@ def _run_hot_review(
             try:
                 with count_review_calls(repo_full, pr_number):
                     result = dispatch_code_review(
-                        _review_payload(
-                            install_id=install_id,
-                            owner=owner,
-                            repo_name=repo_name,
-                            pr_number=pr_number,
-                            pr=after,
-                        ),
+                        {
+                            **_review_payload(
+                                install_id=install_id,
+                                owner=owner,
+                                repo_name=repo_name,
+                                pr_number=pr_number,
+                                pr=after,
+                            ),
+                            # grug#2119: every delivery after the first follows
+                            # a pass that did not settle.
+                            "prior_degraded_passes": max(receive_count - 1, 0),
+                        },
                         blocking=elder_blocking,
                         cancel_event=watch.cancel,
                         rerun_pending=rerun_pending(receive_count),
