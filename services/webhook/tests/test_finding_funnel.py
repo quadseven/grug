@@ -339,3 +339,10 @@ def test_fixture_data_path_drops_shape_findings():
     assert ("high-complexity", fixture) not in kept
     assert ("dead-code", "services/_shared/personas/code_reviewer/diff_parser.py") in kept
     assert ("missing-timeout", fixture) in kept
+
+
+def test_fixture_data_path_ignores_the_file_name():
+    from personas.code_reviewer.finding_funnel import is_fixture_data_path
+    assert not is_fixture_data_path("services/webhook/tests/fixtures/files")
+    assert not is_fixture_data_path("a/fixtures/b/files")
+    assert is_fixture_data_path("a/fixtures/b/files/c.py")
