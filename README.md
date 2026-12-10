@@ -218,6 +218,7 @@ Grug reviews its own repo, so fill in the Hunt Plan from the
 | `scope-fence` | `## Out of scope` is not empty | yes |
 | `linked-issue-completeness` | Every ticket closed by a closing keyword has its boxes ticked | yes |
 | `linked-issue-epic` | Every ticket the body names is an epic or belongs to one | yes |
+| `ticket-evidence` | Every unticked box of each `Refs` or closing-keyword ticket is quoted under `## Ticket evidence` with an `Evidence:` or `Proof:` line | yes |
 | `operator-hold` | Every step under `## Operator steps before merge` is checked and no unchecked box says to hold the merge | yes |
 | `issue-link` | The body links a ticket, e.g. `Refs #N` or `Part of #N` | advisory |
 | `loom-footer` | A PR naming a Loom ticket carries the Loom audit footer | advisory |
