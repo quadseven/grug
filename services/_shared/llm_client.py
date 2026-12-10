@@ -4616,6 +4616,53 @@ def _splice_file_chunks(
     ), merged
 
 
+class _SparkPace:
+    """Whether the Sparks can still cover the chunks one schedule has left.
+
+    The Sparks answer one chunk at a time and may take minutes each. A slow
+    but healthy answer never fails, so the ladder never reached its next tier
+    and the budget ran out with the last chunks "never attempted": a partial
+    review that fails the check, and `/grug improve` asked the same Sparks the
+    same way (infra#9944, twice). Once the mean time per Spark chunk says the
+    chunks left cannot finish in the time left, the rest skip the Sparks on
+    their first attempt and go to the next tier. A retry asks the Sparks again,
+    so a chunk the next tier could not serve still gets its chance."""
+
+    def __init__(self, count: int, budget_seconds: float) -> None:
+        self._count = count
+        self._budget_seconds = budget_seconds
+        self._started = time.monotonic()
+        self._spent = 0.0
+        self._ran = 0
+        self._asked: set[int] = set()
+        self._demoted = False
+
+    def route(self, index: int, chunk: ChunkAttempt) -> ChunkAttempt:
+        first_attempt = index not in self._asked
+        self._asked.add(index)
+        if first_attempt and not self._demoted and self._ran:
+            mean = self._spent / self._ran
+            left = self._budget_seconds - (time.monotonic() - self._started)
+            if mean * (self._count - index) > left:
+                self._demoted = True
+                log.warning(
+                    "llm_staged_review_sparks_too_slow",
+                    extra={
+                        "first_rerouted_chunk": index + 1,
+                        "chunks": self._count,
+                        "mean_chunk_s": round(mean, 1),
+                        "left_s": round(left, 1),
+                    },
+                )
+        chunk.skip_self_hosted = self._demoted and first_attempt
+        return chunk
+
+    def note(self, chunk: ChunkAttempt, seconds: float) -> None:
+        if not chunk.skip_self_hosted:
+            self._spent += seconds
+            self._ran += 1
+
+
 @dataclass(frozen=True, slots=True)
 class _Tier1Review:
     """The Tier-1 review of one diff: whole, staged, then split by file.
@@ -4703,10 +4750,21 @@ class _Tier1Review:
         budget_seconds: float,
     ) -> list[LlmReviewResponse]:
         ladder = _ChunkLadder(_RETRY_SLEEP)
+        pace = _SparkPace(len(cohorts), budget_seconds)
 
         def run_in_share(index: int) -> LlmReviewResponse:
+            routed: list[ChunkAttempt] = []
+
+            def call(chunk: ChunkAttempt) -> LlmReviewResponse:
+                routed.append(pace.route(index, chunk))
+                return run_chunk(index, chunk)
+
+            started = time.monotonic()
             with _cohort_share(index, len(cohorts)):
-                return ladder.run(index, lambda chunk: run_chunk(index, chunk))
+                response = ladder.run(index, call)
+            if routed:
+                pace.note(routed[-1], time.monotonic() - started)
+            return response
 
         return _run_staged_cohorts(
             cohort_count=len(cohorts),
