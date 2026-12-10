@@ -523,9 +523,14 @@ class ChunkAttempt:
 
     skip: frozenset[tuple[str, str]] = frozenset()
     trail: list[_LadderAttempt] = field(default_factory=list)
+    # The Sparks cannot cover the chunks still to run: this attempt leaves the
+    # self-hosted arms out, so the walk goes on to the next tier instead of
+    # the chunk never being reached.
+    skip_self_hosted: bool = False
 
 
 _ROUTED_REVIEW_MODELS = frozenset({"spark:warm-any", "free-pool"})
+_SELF_HOSTED = frozenset({Backend.CAVE, Backend.CAVE_REASONER})
 
 
 @dataclass(slots=True)
@@ -554,6 +559,8 @@ class ReviewWalk:
             return f"{backend.value}: {model} is gated out by model family"
         if self.chunk is not None and (backend.value, model) in self.chunk.skip:
             return f"{backend.value}: {model} already failed on this chunk"
+        if self.chunk is not None and self.chunk.skip_self_hosted and backend in _SELF_HOSTED:
+            return f"{backend.value}: {model} is too slow for the chunks left"
         return ""
 
     def routed_model_gated(self, requested_model: str, served_model: str | None) -> bool:
