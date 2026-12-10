@@ -1980,6 +1980,8 @@ def select_prompt_variant(installation_id: int) -> PromptVariant:
 _INCREMENTAL_CLAIM_GUIDANCE = (
     "For a PR-wide unsupported-claim, require a contradiction in the supplied evidence. "
     "An implementation absent from this delta may appear in an earlier commit. "
+    "Before calling an asserted string unsupported, check the added line in the diff "
+    "for the exact assertion text: a string that appears on an added line is supported. "
     "Claims added to changed code, docs, or tests still need supporting evidence."
 )
 
