@@ -304,6 +304,9 @@ class PrContext(TypedDict, total=False):
     # judges make no cloud call. Unset (direct callers, canaries) keeps
     # today's arm order.
     engine_private: bool
+    # How many earlier passes of this review message did not settle, from the
+    # queue's delivery count (grug#2119). Unset or 0 is a first pass.
+    prior_degraded_passes: int
 
 
 def _elapsed_ms(start_ns: int) -> int:
@@ -678,6 +681,22 @@ def _staged_review_budget_s() -> float:
         _MAX_STAGED_REVIEW_BUDGET_SECONDS,
         max(_MIN_STAGED_REVIEW_BUDGET_SECONDS, value),
     )
+
+
+_DEFAULT_RERUN_STRONGEST_AFTER = 2
+
+
+def _rerun_strongest_after() -> int:
+    """Earlier degraded passes on one head before a re-run asks the strongest
+    allowed tier first (GRUG_ELDER_RERUN_STRONGEST_AFTER, default 2)."""
+    raw = os.getenv("GRUG_ELDER_RERUN_STRONGEST_AFTER", "")
+    if not raw:
+        return _DEFAULT_RERUN_STRONGEST_AFTER
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        log.warning("elder_rerun_strongest_after_invalid", extra={"value": raw})
+        return _DEFAULT_RERUN_STRONGEST_AFTER
 
 
 def _review_llm_timeout_s() -> float:
@@ -4616,6 +4635,48 @@ def _splice_file_chunks(
     ), merged
 
 
+@dataclass(frozen=True, slots=True)
+class _RerunStart:
+    """Where a re-run's first attempt starts (grug#2119).
+
+    A pass that degraded on the self-hosted tier (a read timeout ran the whole
+    pass out, or its answer was low confidence) is redelivered by the queue,
+    and the re-run walked the same tier first and failed the same way: ten
+    degraded passes on one head in three hours. A re-run now starts at the
+    next tier up; after `_rerun_strongest_after()` earlier passes it also asks
+    the strongest allowed tier before the free pool. A skipped tier is only
+    skipped on a chunk's first attempt, so the retry, a capped lane and a
+    disabled backend fall through exactly as on a first pass."""
+
+    skip_self_hosted: bool = False
+    strongest_first: bool = False
+
+    @classmethod
+    def of(cls, pr_context: PrContext | None) -> _RerunStart:
+        try:
+            prior = int((pr_context or {}).get("prior_degraded_passes") or 0)
+        except (TypeError, ValueError):
+            prior = 0
+        if prior < 1:
+            return cls()
+        start = cls(skip_self_hosted=True, strongest_first=prior >= _rerun_strongest_after())
+        log.warning(
+            "llm_rerun_starts_above_failed_tier",
+            extra={
+                "prior_degraded_passes": prior,
+                "strongest_first": start.strongest_first,
+                "repo": (pr_context or {}).get("repo"),
+                "pr_number": (pr_context or {}).get("pr_number"),
+            },
+        )
+        return start
+
+    def apply(self, chunk: ChunkAttempt) -> ChunkAttempt:
+        chunk.skip_self_hosted = chunk.skip_self_hosted or self.skip_self_hosted
+        chunk.strongest_first = self.strongest_first
+        return chunk
+
+
 class _SparkPace:
     """Whether the Sparks can still cover the chunks one schedule has left.
 
@@ -4628,7 +4689,10 @@ class _SparkPace:
     their first attempt and go to the next tier. A retry asks the Sparks again,
     so a chunk the next tier could not serve still gets its chance."""
 
-    def __init__(self, count: int, budget_seconds: float) -> None:
+    def __init__(
+        self, count: int, budget_seconds: float, rerun: _RerunStart | None = None,
+    ) -> None:
+        self._rerun = rerun or _RerunStart()
         self._count = count
         self._budget_seconds = budget_seconds
         self._started = time.monotonic()
@@ -4655,7 +4719,7 @@ class _SparkPace:
                     },
                 )
         chunk.skip_self_hosted = self._demoted and first_attempt
-        return chunk
+        return self._rerun.apply(chunk) if first_attempt else chunk
 
     def note(self, chunk: ChunkAttempt, seconds: float) -> None:
         if not chunk.skip_self_hosted:
@@ -4750,7 +4814,9 @@ class _Tier1Review:
         budget_seconds: float,
     ) -> list[LlmReviewResponse]:
         ladder = _ChunkLadder(_RETRY_SLEEP)
-        pace = _SparkPace(len(cohorts), budget_seconds)
+        pace = _SparkPace(
+            len(cohorts), budget_seconds, _RerunStart.of(self.evidence.pr_context),
+        )
 
         def run_in_share(index: int) -> LlmReviewResponse:
             routed: list[ChunkAttempt] = []
@@ -4784,8 +4850,14 @@ class _Tier1Review:
 
     def _run_whole_diff(self, plan: ReviewPlan) -> LlmReviewResponse:
         ladder = _ChunkLadder(_RETRY_SLEEP)
+        rerun = _RerunStart.of(self.evidence.pr_context)
+        first_attempt = True
 
         def call(chunk: ChunkAttempt) -> LlmReviewResponse:
+            nonlocal first_attempt
+            if first_attempt:
+                first_attempt = False
+                rerun.apply(chunk)
             return self._dispatch(self.evidence, chunk=chunk)
 
         response = ladder.run(0, call)
@@ -6919,7 +6991,10 @@ def _review_cave_primary(
         # When the Cave spent the rungs' share, the free tier would only be
         # refused on the deadline. It waits for the lane instead and gets the
         # lane's reserve if the lane cannot serve.
-        free_deferred = _rung_deadline_spent()
+        # A re-run after repeated degraded passes asks the lane first too.
+        free_deferred = _rung_deadline_spent() or (
+            walk.chunk is not None and walk.chunk.strongest_first
+        )
         free_tier = partial(
             _run_free_provider_fallback,
             messages=messages,
