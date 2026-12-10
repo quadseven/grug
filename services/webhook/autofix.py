@@ -762,6 +762,30 @@ def run_fix(
     )
 
 
+def _parses_as_python(content: str) -> bool:
+    """True when a generated Python file parses."""
+    try:
+        ast.parse(content)
+    except SyntaxError:
+        return False
+    return True
+
+
+def _load_finding_source(
+    finding: FindingRecord, *, token_fn, owner: str, repo: str,
+    head_sha: str, fetch_file,
+) -> str | None:
+    """Read the file a finding names at the PR head; None when it cannot be read."""
+    try:
+        return fetch_file(token_fn, owner, repo, finding.path, head_sha)
+    except Exception as exc:  # noqa: BLE001 - report the affected finding
+        log.warning(
+            "autofix_agent_file_fetch_failed",
+            extra={"path": finding.path, "kind": type(exc).__name__},
+        )
+        return None
+
+
 def _prepare_agent_changes(
     candidates: list[FindingRecord], *, token_fn, owner: str, repo: str,
     head_sha: str, fetch_file, generate,
@@ -779,14 +803,10 @@ def _prepare_agent_changes(
             skipped.append((finding, "the finding path is not a safe repository path"))
             continue
         if finding.path not in current:
-            try:
-                source = fetch_file(token_fn, owner, repo, finding.path, head_sha)
-            except Exception as exc:  # noqa: BLE001 - report the affected finding
-                log.warning(
-                    "autofix_agent_file_fetch_failed",
-                    extra={"path": finding.path, "kind": type(exc).__name__},
-                )
-                source = None
+            source = _load_finding_source(
+                finding, token_fn=token_fn, owner=owner, repo=repo,
+                head_sha=head_sha, fetch_file=fetch_file,
+            )
             if source is None:
                 skipped.append((finding, "the file could not be read at this PR head"))
                 continue
@@ -814,12 +834,9 @@ def _prepare_agent_changes(
         if reason:
             skipped.append((current_finding, reason))
             continue
-        if finding.path.endswith(".py"):
-            try:
-                ast.parse(content or "")
-            except SyntaxError:
-                skipped.append((current_finding, "the generated Python file did not parse"))
-                continue
+        if finding.path.endswith(".py") and not _parses_as_python(content or ""):
+            skipped.append((current_finding, "the generated Python file did not parse"))
+            continue
         current[finding.path] = content or ""
         applied.append(current_finding)
     changes = {
@@ -939,6 +956,71 @@ def _same_source_head(
     )
 
 
+def _skip_all(findings, reason: str) -> list[tuple[Any, str]]:
+    """Mark every finding skipped with the same reason."""
+    return [(finding, reason) for finding in findings]
+
+
+def _finish_unstacked(
+    reply, applied, skipped, *, status: str, reason: str,
+) -> dict[str, Any]:
+    """Reply with a no-stacked-PR summary and return the run result."""
+    reply(_agent_reply(stacked_pr_url="", applied=applied, skipped=skipped))
+    return {"verb": "autofix", "status": status, "reason": reason}
+
+
+def _source_gate(
+    fetch_pr, token_fn, owner: str, repo: str, pr_number: int, head_sha: str,
+) -> tuple[str, str, str]:
+    """Return (base_ref, reason, problem); an empty reason means the source PR can be stacked on."""
+    try:
+        source_pr = fetch_pr(token_fn, owner, repo, pr_number)
+    except Exception as exc:  # noqa: BLE001 - name why each finding was untouched
+        log.warning("autofix_source_pr_fetch_failed", extra={"kind": type(exc).__name__})
+        return "", "source_pr_unavailable", "the source pull request could not be read"
+    base_ref, problem = _source_branch_problem(
+        source_pr, owner=owner, repo=repo, head_sha=head_sha,
+    )
+    if problem:
+        return "", "source_pr_not_stackable", problem
+    return base_ref, "", ""
+
+
+def _head_still_current(
+    fetch_pr, token_fn, owner: str, repo: str, pr_number: int,
+    base_ref: str, head_sha: str,
+) -> bool:
+    """Re-read the source PR; refuse to create from an unchecked head."""
+    try:
+        current_pr = fetch_pr(token_fn, owner, repo, pr_number)
+    except Exception as exc:  # noqa: BLE001 - refuse to create from an unchecked head
+        log.warning("autofix_source_head_recheck_failed", extra={"kind": type(exc).__name__})
+        return False
+    return _same_source_head(
+        current_pr, owner=owner, repo=repo, branch=base_ref, head_sha=head_sha,
+    )
+
+
+def _stacked_pr_result(
+    stacked_pr: dict[str, Any], applied, skipped,
+) -> dict[str, Any]:
+    """Build the result for a stacked PR that was created."""
+    url = str(stacked_pr["html_url"])
+    return {
+        "verb": "autofix", "status": "dispatched", "stacked_pr_url": url,
+        "stacked_pr_number": int(stacked_pr.get("number") or 0),
+        "applied": [
+            {"path": finding.path, "line": finding.line, "rule": finding.rule}
+            for finding in applied
+        ],
+        "skipped": [
+            {"path": finding.path, "line": finding.line,
+             "rule": finding.rule, "reason": reason}
+            for finding, reason in skipped
+        ],
+    }
+
+
 def run_agent_autofix(
     *, install_id: int, owner: str, repo: str, pr_number: int,
     comment_id: int, head_sha: str, token_fn, get_session=None,
@@ -962,38 +1044,26 @@ def run_agent_autofix(
     if not candidates:
         reply("Grug found no unresolved Elder or Guard findings on this PR.")
         return {"verb": "autofix", "status": "no_op", "reason": "no_open_findings"}
-    try:
-        source_pr = fetch_pr(token_fn, owner, repo, pr_number)
-    except Exception as exc:  # noqa: BLE001 - name why each finding was untouched
-        log.warning("autofix_source_pr_fetch_failed", extra={"kind": type(exc).__name__})
-        skipped = [(finding, "the source pull request could not be read") for finding in candidates]
-        reply(_agent_reply(stacked_pr_url="", applied=[], skipped=skipped))
-        return {"verb": "autofix", "status": "skip", "reason": "source_pr_unavailable"}
-    base_ref, problem = _source_branch_problem(
-        source_pr, owner=owner, repo=repo, head_sha=head_sha,
+    base_ref, reason, problem = _source_gate(
+        fetch_pr, token_fn, owner, repo, pr_number, head_sha,
     )
-    if problem:
-        skipped = [(finding, problem) for finding in candidates]
-        reply(_agent_reply(stacked_pr_url="", applied=[], skipped=skipped))
-        return {"verb": "autofix", "status": "skip", "reason": "source_pr_not_stackable"}
+    if reason:
+        return _finish_unstacked(
+            reply, [], _skip_all(candidates, problem), status="skip", reason=reason,
+        )
     applied, skipped, changes = _prepare_agent_changes(
         candidates, token_fn=token_fn, owner=owner, repo=repo,
         head_sha=head_sha, fetch_file=fetch_file, generate=generate,
     )
     if not changes:
-        reply(_agent_reply(stacked_pr_url="", applied=[], skipped=skipped))
-        return {"verb": "autofix", "status": "no_op", "reason": "no_confident_changes"}
-    try:
-        current_pr = fetch_pr(token_fn, owner, repo, pr_number)
-    except Exception as exc:  # noqa: BLE001 - refuse to create from an unchecked head
-        log.warning("autofix_source_head_recheck_failed", extra={"kind": type(exc).__name__})
-        current_pr = {}
-    if not _same_source_head(
-        current_pr, owner=owner, repo=repo, branch=base_ref, head_sha=head_sha,
+        return _finish_unstacked(
+            reply, [], skipped, status="no_op", reason="no_confident_changes",
+        )
+    if not _head_still_current(
+        fetch_pr, token_fn, owner, repo, pr_number, base_ref, head_sha,
     ):
-        skipped.extend((finding, "the source PR head moved while the agent was working") for finding in applied)
-        reply(_agent_reply(stacked_pr_url="", applied=[], skipped=skipped))
-        return {"verb": "autofix", "status": "skip", "reason": "source_head_moved"}
+        skipped.extend(_skip_all(applied, "the source PR head moved while the agent was working"))
+        return _finish_unstacked(reply, [], skipped, status="skip", reason="source_head_moved")
     branch_ref = f"grug/autofix/pr-{int(pr_number)}-{head_sha[:8].lower()}-{int(comment_id)}"
     body = _agent_pr_body(
         pr_number=pr_number, parent_sha=head_sha, applied=applied, skipped=skipped,
@@ -1007,23 +1077,13 @@ def run_agent_autofix(
         log.warning("autofix_stacked_pr_create_failed", extra={"kind": type(exc).__name__})
         stacked_pr = None
     if not stacked_pr or not stacked_pr.get("html_url"):
-        reply(_agent_reply(stacked_pr_url="", applied=applied, skipped=skipped))
-        return {"verb": "autofix", "status": "skip", "reason": "stacked_pr_create_failed"}
-    url = str(stacked_pr["html_url"])
-    reply(_agent_reply(stacked_pr_url=url, applied=applied, skipped=skipped))
-    return {
-        "verb": "autofix", "status": "dispatched", "stacked_pr_url": url,
-        "stacked_pr_number": int(stacked_pr.get("number") or 0),
-        "applied": [
-            {"path": finding.path, "line": finding.line, "rule": finding.rule}
-            for finding in applied
-        ],
-        "skipped": [
-            {"path": finding.path, "line": finding.line,
-             "rule": finding.rule, "reason": reason}
-            for finding, reason in skipped
-        ],
-    }
+        return _finish_unstacked(
+            reply, applied, skipped, status="skip", reason="stacked_pr_create_failed",
+        )
+    reply(_agent_reply(
+        stacked_pr_url=str(stacked_pr["html_url"]), applied=applied, skipped=skipped,
+    ))
+    return _stacked_pr_result(stacked_pr, applied, skipped)
 
 
 def _valid_stack_branch(head_branch: str, head_sha: str) -> bool:
@@ -1032,6 +1092,19 @@ def _valid_stack_branch(head_branch: str, head_sha: str) -> bool:
         re.fullmatch(r"grug/autofix/pr-[1-9][0-9]*-[0-9a-f]{8}-[0-9]+", head_branch)
         and re.fullmatch(r"[0-9a-f]{40}", head_sha)
     )
+
+
+def _check_run_page(token_fn, url: str) -> list[dict[str, Any]]:
+    """Fetch one page of check runs. The URL is a parameter, so no closure captures a loop variable."""
+    def _fetch(token: str) -> list[dict[str, Any]]:
+        response = _github_request(token, "GET", url)
+        response.raise_for_status()
+        rows = response.json().get("check_runs")
+        if not isinstance(rows, list):
+            raise ValueError("GitHub returned malformed check runs")
+        return [row for row in rows if isinstance(row, dict)]
+
+    return token_fn(_fetch)
 
 
 def _default_check_runs(token_fn, owner: str, repo: str, head_sha: str) -> list[dict[str, Any]]:
@@ -1046,15 +1119,7 @@ def _default_check_runs(token_fn, owner: str, repo: str, head_sha: str) -> list[
             f"/check-runs?filter=latest&per_page=100&page={page}"
         )
 
-        def _fetch(token: str) -> list[dict[str, Any]]:
-            response = _github_request(token, "GET", url)
-            response.raise_for_status()
-            rows = response.json().get("check_runs")
-            if not isinstance(rows, list):
-                raise ValueError("GitHub returned malformed check runs")
-            return [row for row in rows if isinstance(row, dict)]
-
-        batch = token_fn(_fetch)
+        batch = _check_run_page(token_fn, url)
         collected.extend(batch)
         if len(batch) < 100:
             return collected
