@@ -96,6 +96,30 @@ _DOC_CRITERION_RE = re.compile(
 # runtime behavior a docs-only diff can never show (#1711). A named data file
 # (.txt) is exempt for the same reason: changing it is the deliverable.
 _PATH_TOKEN_RE = re.compile(r"[\w./-]+\.[A-Za-z]{2,5}\b")
+# A criterion whose deliverable is stated text, named without a path or a
+# doc word ("both files state the rest of the shape ...", "the briefs say
+# ...") (#2125). Anchored to that subject and verb, never a bare "brief" or
+# "files" anywhere: `_is_doc_only` still checks every other clause, so
+# "the briefs state the limit and the handler rejects requests over it"
+# keeps its runtime clause.
+_STATED_TEXT_RE = re.compile(
+    r"^\s*(?:both|the|each|all|these|two)?\s*(?:files?|briefs?)\s+"
+    r"(?:states?|says?|names?|lists?|carr(?:y|ies))\b",
+    re.IGNORECASE,
+)
+# A test-only criterion in the one shape the test vocabulary cannot see:
+# a fixture pins existing behavior and the criterion itself forbids a
+# runtime hunk ("the fixture still pins the scripted-event skip and its
+# stored reason, with no runtime code change") (#2125). The whole text must
+# be that shape, and what the fixture pins may hold no clause punctuation
+# or runtime trigger, so a bare "fixture" or a trailing no-change scope
+# never exempts a compound runtime requirement.
+_TEST_ONLY_FIXTURE_RE = re.compile(
+    r"^\s*(?:the|a|an|this|that)?\s*fixtures?\s+(?:still\s+)?"
+    r"(?:pins?|covers?)\s+(?P<body>.+?)\s*,\s*with\s+no\s+runtime\s+"
+    r"(?:code\s+)?change\s*\.?\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
 # A criterion that says something is left alone ("the prompt module is not
 # edited", "README.md is left untouched"): a diff meets it by the ABSENCE of a
 # hunk, so no hunk can satisfy it and a docs-only diff meets it trivially. Read
@@ -610,11 +634,26 @@ def _split_clauses(text: str) -> list[str]:
 def _is_doc_only(text: str) -> bool:
     """True when the criterion is about documentation and no non-doc clause
     contains a runtime trigger (#1735)."""
-    if not _DOC_CRITERION_RE.search(text):
+    if not (_DOC_CRITERION_RE.search(text) or _STATED_TEXT_RE.match(text)):
         return False
     return not any(
-        _RUNTIME_TRIGGER_RE.search(clause) and not _DOC_CRITERION_RE.search(clause)
+        _RUNTIME_TRIGGER_RE.search(clause)
+        and not _DOC_CRITERION_RE.search(clause)
+        and not _STATED_TEXT_RE.match(clause)
         for clause in _split_clauses(text)
+    )
+
+
+def _is_test_only_fixture(text: str) -> bool:
+    """True only for a fixture-pins-it criterion that forbids runtime
+    change, with no other clause in it (#2125)."""
+    found = _TEST_ONLY_FIXTURE_RE.match(text)
+    if found is None:
+        return False
+    body = found.group("body")
+    return not (
+        _RUNTIME_TRIGGER_RE.search(body)
+        or any(mark in body for mark in ",;:()")
     )
 
 
@@ -659,6 +698,7 @@ def _is_runtime_criterion(text: str) -> bool:
         _LIVE_RE.match(text)
         or _TEST_CRITERION_RE.search(text)
         or _is_doc_only(text)
+        or _is_test_only_fixture(text)
         or _names_doc_path(text)
         or _is_preservation_only(text)
         or _PROCESS_CRITERION_RE.search(text)

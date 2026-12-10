@@ -790,3 +790,112 @@ def test_a_pair_whose_branches_both_need_runtime_is_still_unmet():
         "If the cache is not enabled, the handler returns 200 on a repeat read.",
     )
     assert _pair_mismatches(both_runtime) == 1
+
+
+# #2125: criteria that prescribe the docs-and-test or test-only diff itself.
+# The wording below is the scrubbed shape from the ticket: no file path is
+# repeated in the first criterion, and the fixture criterion expressly
+# forbids the runtime hunk the old check demanded.
+_DOCS_AND_TEST_CRITERION = (
+    "Both files state the rest of the shape Chief counts: a Why section "
+    "of at least 5 words, a Size line, a non-empty Out of scope, a "
+    "plain-text ticket link, and a closing keyword only when every box "
+    "is already ticked."
+)
+_TEST_ONLY_CRITERION = (
+    "The fixture still pins the scripted-event skip and its stored "
+    "reason, with no runtime code change."
+)
+
+
+def _docs_and_test_diff() -> tuple[tuple[DiffHunk, ...], dict[str, str]]:
+    line = "State a Why section, a Size line, and a non-empty Out of scope."
+    test = [
+        "from pathlib import Path",
+        "",
+        "def test_both_briefs_state_the_shape():",
+        "    for name in ('brief-a.md', 'brief-b.md'):",
+        "        assert 'Size line' in Path(name).read_text()",
+    ]
+    hunks = (
+        _hunk("briefs/brief-a.md", 3, [line]),
+        _hunk("briefs/brief-b.md", 3, [line]),
+        _hunk("tests/test_briefs.py", 1, test),
+    )
+    contents = {
+        "briefs/brief-a.md": line + "\n",
+        "briefs/brief-b.md": line + "\n",
+        "tests/test_briefs.py": "\n".join(test) + "\n",
+    }
+    return hunks, contents
+
+
+def _test_only_diff() -> tuple[tuple[DiffHunk, ...], dict[str, str]]:
+    test = [
+        "def test_scripted_event_is_skipped():",
+        "    assert result.reason == 'scripted event'",
+    ]
+    return (
+        (_hunk("tests/test_events.py", 1, test),),
+        {"tests/test_events.py": "\n".join(test) + "\n"},
+    )
+
+
+def _mismatches(diff, texts):
+    hunks, contents = diff
+    criteria = tuple(
+        LinkedCriterion(2125, n, t) for n, t in enumerate(texts, 1)
+    )
+    findings = scan_criteria_coverage(
+        hunks, contents, criteria=criteria, pr_title=_TITLE, pr_body=_BODY,
+    )
+    return _by_rule(findings, "intent-mismatch")
+
+
+def test_both_files_state_criterion_is_met_by_two_markdown_hunks_and_a_test():
+    assert not _mismatches(_docs_and_test_diff(), (_DOCS_AND_TEST_CRITERION,))
+
+
+def test_fixture_pins_criterion_with_no_runtime_change_is_met_by_one_test_file():
+    assert not _mismatches(_test_only_diff(), (_TEST_ONLY_CRITERION,))
+
+
+def test_plain_runtime_criterion_met_only_by_docs_or_tests_still_mismatches():
+    text = "The handler rejects requests over the limit."
+    for diff in (_docs_and_test_diff(), _test_only_diff()):
+        mismatch = _mismatches(diff, (text,))
+        assert len(mismatch) == 1 and mismatch[0].severity == "high", text
+
+
+def test_stated_text_does_not_exempt_a_compound_runtime_criterion():
+    # A bare brief or files-state subject excuses only the stated text:
+    # a rejection or a return in another clause still needs code.
+    for text in (
+        "The briefs state the limit and the handler rejects requests over it.",
+        "Both files state the flag, and the handler returns 503 when it is unset.",
+        "The handler reads the brief and rejects requests over the limit.",
+    ):
+        mismatch = _mismatches(_docs_and_test_diff(), (text,))
+        assert len(mismatch) == 1 and mismatch[0].severity == "high", text
+
+
+def test_fixture_word_and_no_change_scope_do_not_exempt_runtime_work():
+    for text in (
+        ("The fixture still pins the skip and the handler rejects "
+         "oversized requests, with no runtime code change."),
+        "The handler rejects oversized requests, with no runtime code change.",
+        ("The fixture pins the skip; the handler returns the stored "
+         "reason, with no runtime code change."),
+    ):
+        mismatch = _mismatches(_test_only_diff(), (text,))
+        assert len(mismatch) == 1 and mismatch[0].severity == "high", text
+
+
+def test_test_only_criterion_does_not_exempt_a_separate_runtime_criterion():
+    mismatch = _mismatches(
+        _test_only_diff(),
+        (_TEST_ONLY_CRITERION, "The handler rejects requests over the limit."),
+    )
+    assert len(mismatch) == 1 and mismatch[0].severity == "high"
+    assert "criterion 2" in mismatch[0].message
+    assert "criterion 1" not in mismatch[0].message
