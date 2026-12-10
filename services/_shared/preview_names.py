@@ -19,7 +19,7 @@ import re
 _NS_PREFIX = "grug-pr-"
 _SCHEMA_PREFIX = "grug_pr_"
 DEFAULT_TTL_HOURS = 48
-_NS_RE = re.compile(rf"^{_NS_PREFIX}(\d+)$")
+_NS_RE = re.compile(rf"^{_NS_PREFIX}([0-9]+)\Z")
 
 
 def _require_pr(pr: int) -> int:
