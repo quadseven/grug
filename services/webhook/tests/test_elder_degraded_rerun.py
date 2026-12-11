@@ -34,6 +34,7 @@ from personas.code_reviewer import dispatch as cr_dispatch
 from personas.code_reviewer.persona import CodeReviewEvaluation
 from review_pipeline import ReviewCoverage
 
+from tests.test_elder_429_retry import _run_review_job
 from tests.test_elder_degraded_fail_closed import (
     _diff_response,
     _job,
@@ -415,3 +416,44 @@ def test_a_partial_review_does_not_page(elder, caplog) -> None:
         elder(_PARTIAL, blocking=False, rerun_pending=False)
 
     assert "elder_could_not_review" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "receive_count, earlier", [(0, 0), (1, 0), (2, 1), (3, 2)],
+)
+def test_the_delivery_count_reaches_dispatch_as_earlier_passes(
+    monkeypatch, receive_count, earlier,
+) -> None:
+    """grug#2119: every delivery after the first follows a pass that did not
+    settle, so the re-run can start above the tier that failed."""
+    dispatch = _run_review_job(monkeypatch, receive_count=receive_count)
+
+    assert dispatch.call_args.args[0]["prior_degraded_passes"] == earlier
+
+
+@pytest.mark.parametrize("earlier, carried", [(0, None), (1, 1), (2, 2)])
+def test_earlier_passes_reach_the_review_context(monkeypatch, earlier, carried) -> None:
+    contexts: list = []
+    monkeypatch.setattr(cr_dispatch, "with_install_token_retry", lambda iid, fn: fn("tok"))
+    monkeypatch.setenv("GRUG_DEEP_ASYNC", "0")
+    monkeypatch.setattr(
+        cr_dispatch, "post_check_run",
+        lambda token, owner, repo, result, external_id=None: {"id": 1},
+    )
+    monkeypatch.setattr(cr_dispatch, "post_review", lambda *a, **kw: {"id": 2})
+    monkeypatch.setattr(cr_dispatch, "grade_findings", lambda *a, **kw: ())
+
+    def fake_review(evidence, *a, **kw):
+        contexts.append(evidence.pr_context)
+        return _LOW_CONFIDENCE
+
+    monkeypatch.setattr(cr_dispatch, "review_diff", fake_review)
+    payload = {**_payload(), "prior_degraded_passes": earlier}
+    with (
+        patch("httpx.get", return_value=_diff_response()),
+        patch.object(httpx, "post", side_effect=httpx.ConnectError("offline")),
+    ):
+        cr_dispatch.dispatch_code_review(payload, blocking=True, rerun_pending=True)
+
+    assert contexts
+    assert contexts[0].get("prior_degraded_passes") == carried

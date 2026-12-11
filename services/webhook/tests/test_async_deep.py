@@ -11,6 +11,7 @@ import pytest
 from llm_client import Backend, Finding as LlmFinding, LlmReviewResponse
 from personas.code_reviewer import dispatch as cr_dispatch
 from personas.code_reviewer.markings import review_run_started, run_marker
+from personas.code_reviewer.outage_advisory import OutageVerdict
 from review_pipeline import ReviewCoverage
 
 
@@ -305,6 +306,9 @@ def _run_escalated_review(
     on_reasoner=None,
     tier1=None,
     diff: str = _DIFF,
+    rerun_pending: bool = False,
+    dispatch_out: list | None = None,
+    fail_pending_post: bool = False,
 ) -> list[dict]:
     """Drive one escalated tiered review (clean Tier-1, `deep` from the
     reasoner) in blocking mode (unless told otherwise) and return every
@@ -315,8 +319,11 @@ def _run_escalated_review(
     posted_checks: list[dict] = []
 
     def _fake_post_check(token, owner, repo, result, external_id=None):
+        if fail_pending_post and result.status == "in_progress":
+            raise httpx.ConnectError("down")
         posted_checks.append({
             "external_id": external_id,
+            "status": result.status,
             "conclusion": result.conclusion,
             "title": result.title,
             "summary": result.summary,
@@ -353,7 +360,11 @@ def _run_escalated_review(
     with patch("adapters.install_store.put_elder_last_reviewed", lambda **k: None), \
          patch("adapters.install_store.get_elder_last_reviewed", return_value=None), \
          patch("httpx.get", return_value=_diff_response(diff)):
-        cr_dispatch.dispatch_code_review(_payload(), blocking=blocking)
+        out = cr_dispatch.dispatch_code_review(
+            _payload(), blocking=blocking, rerun_pending=rerun_pending,
+        )
+        if dispatch_out is not None:
+            dispatch_out.append(out)
     return posted_checks
 
 
@@ -421,6 +432,85 @@ def test_async_deep_arm_failure_never_leaves_tier1_success_unqualified(
     # Raw backend/parse error text never reaches the author-facing surface
     # (a parse failure's text can be model prose) - the log carries it.
     assert failed_deep.error not in deep[-1]["summary"]
+
+
+@pytest.mark.parametrize("kind", ["all_failed", "parse_failed"])
+def test_deep_arm_that_did_not_run_waits_for_the_scheduled_rerun(monkeypatch, kind):
+    """#2120: the queue still owes this job a re-run, so a deep arm that
+    never ran holds the required check pending instead of failing it on
+    the first delivery. Pending is not a pass (ADR-0023)."""
+    out: list = []
+    posted = _run_escalated_review(
+        monkeypatch,
+        deep=LlmReviewResponse(kind=kind, error="backend down"),
+        rerun_pending=True,
+        dispatch_out=out,
+    )
+    assert out == [{
+        "persona": "code_reviewer", "result": "skipped",
+        "degraded_reason": kind, "rerun_scheduled": "true",
+    }]
+    assert _deep_checks(posted) == []
+    assert posted[-1]["status"] == "in_progress"
+    assert posted[-1]["conclusion"] is None
+    assert "re-run scheduled" in posted[-1]["title"]
+    assert "deep" in posted[-1]["summary"].lower()
+    assert "Merge stays blocked" in posted[-1]["summary"]
+
+
+def test_deep_rerun_pending_post_failure_publishes_the_degraded_check(monkeypatch):
+    """#2120: if the pending check cannot land, Tier-1 success must not
+    stand over a deep arm that did not run."""
+    out: list = []
+    posted = _run_escalated_review(
+        monkeypatch,
+        deep=LlmReviewResponse(kind="all_failed", error="backend down"),
+        rerun_pending=True,
+        dispatch_out=out,
+        fail_pending_post=True,
+    )
+    assert _deep_checks(posted)[-1]["conclusion"] == "failure"
+    assert out[0].get("rerun_scheduled") is None
+
+
+def test_blocking_tier1_is_not_held_when_the_deep_arm_fails(monkeypatch):
+    """#2120: a blocking finding is a real verdict, so it fails at once."""
+    tier1 = LlmReviewResponse(
+        kind="reviewed",
+        findings=(LlmFinding(
+            path="src/auth.py", line=2, rule="null-deref",
+            severity="high", message="blocking",  # type: ignore[arg-type]
+        ),),
+        backend_used=Backend.CAVE, model_name="coder",
+        backends_used=(Backend.CAVE,), models_used=("coder",),
+    )
+    out: list = []
+    posted = _run_escalated_review(
+        monkeypatch,
+        deep=LlmReviewResponse(kind="all_failed", error="backend down"),
+        tier1=lambda *a, **kw: tier1,
+        rerun_pending=True,
+        dispatch_out=out,
+    )
+    assert _deep_checks(posted)[-1]["conclusion"] == "failure"
+    assert out[0].get("rerun_scheduled") is None
+
+
+def test_sustained_outage_advisory_is_not_held_for_a_deep_rerun(monkeypatch):
+    """#2120: ADR-0027's advisory publishes at once, re-run or not."""
+    monkeypatch.setattr(
+        cr_dispatch, "observe_outage",
+        lambda *a, record=True, **kw: OutageVerdict(not record, 1.0),
+    )
+    out: list = []
+    posted = _run_escalated_review(
+        monkeypatch,
+        deep=LlmReviewResponse(kind="all_failed", error="backend down"),
+        rerun_pending=True,
+        dispatch_out=out,
+    )
+    assert _deep_checks(posted)[-1]["conclusion"] == "neutral"
+    assert out[0].get("rerun_scheduled") is None
 
 
 def test_async_deep_arm_failure_stays_neutral_in_warn_mode(monkeypatch):
