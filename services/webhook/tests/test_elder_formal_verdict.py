@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
+import llm_client
 from github_reviews_client import ReviewResult
 from llm_client import Backend, Finding as LlmFinding, LlmReviewResponse, _build_messages
 from personas import review_publish
@@ -345,11 +346,14 @@ def _same_head_approval() -> list[dict]:
 
 
 def _low_confidence() -> LlmReviewResponse:
-    return LlmReviewResponse(
-        kind="reviewed", findings=(), backend_used=Backend.POOLSIDE,
-        error="low confidence: cave m answered no findings in under 50 output "
-        "tokens and no later model answered",
+    """Built by the ladder's own constructor for a short empty answer no
+    later model replaced, the response infra#10063's re-reviews ended on."""
+    response = llm_client._untrusted_empty_review(
+        Backend.CAVE, "nemotron-3.5-super-vl", ("nemotron-3.5-super-vl",), None,
+        "self-hosted",
     )
+    assert llm_client._is_low_confidence_review(response)
+    return response
 
 
 @pytest.mark.parametrize("blocking", [False, True], ids=["advisory", "blocking"])
