@@ -1010,9 +1010,12 @@ def _inline_comment_body(
     # blank-line commit (FLINT finding on #558).
     stripped_suggestion = f.suggestion.strip("\n\r") if f.suggestion else ""
     if span is not None and committable:
+        where = (
+            f"line {span.start_line}" if span.start_line == span.end_line
+            else f"lines {span.start_line}-{span.end_line}"
+        )
         body = (
-            f"{head}\n\n{fold}\n\n**Fix** (one-click, lines "
-            f"{span.start_line}-{span.end_line}):\n"
+            f"{head}\n\n{fold}\n\n**Fix** (one-click, {where}):\n"
             f"```suggestion\n{span.text}\n```"
         )
     elif (
@@ -1531,6 +1534,13 @@ def _checked_inline_comment(
         return InlineComment(
             path=f.file, line=f.line,
             body=_checked_comment_body(f, file_text, precedent_note, hunks),
+        )
+    if span.start_line == span.end_line:
+        # A one-line statement: SpanComment needs start_line < line, so the
+        # block that replaces it anchors that one line (#2132).
+        return InlineComment(
+            path=f.file, line=span.end_line,
+            body=_inline_comment_body(f, precedent_note, span=span),
         )
     return SpanComment(
         path=f.file, line=span.end_line, start_line=span.start_line,
