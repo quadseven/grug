@@ -4534,7 +4534,9 @@ def test_carried_open_finding_keeps_the_block(monkeypatch):
     listed, dismissed = _run_dismiss(
         monkeypatch, llm, reviews=[_review(1)], carried_conclusion="failure",
     )
-    assert listed == [7, 7]  # #1781: only the approval withdrawals, start and end
+    # #1781, #2130: only the approval withdrawals, at the start, on the block
+    # and at the end; the block itself is never withdrawn.
+    assert listed == [7, 7, 7]
     assert dismissed == []
 
 
@@ -4557,7 +4559,9 @@ def test_failing_review_keeps_the_block(monkeypatch):
         backend_used=Backend.POOLSIDE,
     )
     listed, dismissed = _run_dismiss(monkeypatch, llm, reviews=[_review(1)])
-    assert listed == [7, 7]  # #1781: only the approval withdrawals, start and end
+    # #1781, #2130: only the approval withdrawals, at the start, on the block
+    # and at the end; the block itself is never withdrawn.
+    assert listed == [7, 7, 7]
     assert dismissed == []
 
 
@@ -4628,7 +4632,9 @@ def test_failing_improve_rerun_keeps_the_block(monkeypatch):
     listed, dismissed = _run_dismiss(
         monkeypatch, llm, reviews=reviews, action="rerun",
     )
-    assert listed == [7, 7]  # #1781: only the approval withdrawals, start and end
+    # #1781, #2130: only the approval withdrawals, at the start, on the block
+    # and at the end; the block itself is never withdrawn.
+    assert listed == [7, 7, 7]
     assert dismissed == []
 
 

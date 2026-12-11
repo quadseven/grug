@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
+import llm_client
 from github_reviews_client import ReviewResult
 from llm_client import Backend, Finding as LlmFinding, LlmReviewResponse, _build_messages
 from personas import review_publish
@@ -323,6 +324,80 @@ def test_stale_rereview_withdraws_elders_older_approval(monkeypatch):
         monkeypatch, _clean(), blocking=True, action="review", reviews=reviews,
     )
     assert posted == []
+    assert dismissed == [1]
+
+
+# --- grug#2130: a same-head approval survives a re-review with no case ------
+
+
+@pytest.fixture
+def _fresh(monkeypatch):
+    """The queued `/grug improve` input is still current."""
+    monkeypatch.setattr(
+        cr_dispatch, "_review_snapshot_freshness_failure", lambda **kw: None,
+    )
+
+
+def _same_head_approval() -> list[dict]:
+    """Elder's approval of this exact head, from a run that started earlier."""
+    approval = _review(1, state="APPROVED", commit=_HEAD, submitted_at=_BEFORE_RUN)
+    approval["body"] += "\n" + run_marker(datetime(2000, 1, 1, tzinfo=timezone.utc))
+    return [approval]
+
+
+def _low_confidence() -> LlmReviewResponse:
+    """Built by the ladder's own constructor for a short empty answer no
+    later model replaced, the response infra#10063's re-reviews ended on."""
+    response = llm_client._untrusted_empty_review(
+        Backend.CAVE, "nemotron-3.5-super-vl", ("nemotron-3.5-super-vl",), None,
+        "self-hosted",
+    )
+    assert llm_client._is_low_confidence_review(response)
+    return response
+
+
+@pytest.mark.parametrize("blocking", [False, True], ids=["advisory", "blocking"])
+@pytest.mark.parametrize("rerun_pending", [True, False], ids=["held", "published"])
+@pytest.mark.usefixtures("_fresh")
+def test_low_confidence_rereview_keeps_the_same_head_approval(
+    monkeypatch, blocking, rerun_pending,
+):
+    """infra#10063: a `/grug improve` held behind the approving run started
+    right after it, withdrew the approval before any model call, then ended
+    low-confidence with nothing blocking. It read the same head and found
+    nothing against it, so the approval stands."""
+    reviews = _same_head_approval()
+    posted, dismissed = _run(
+        monkeypatch, _low_confidence(), blocking=blocking, action="review",
+        reviews=reviews, rerun_pending=rerun_pending,
+    )
+    assert dismissed == []
+    assert reviews[0]["state"] == "APPROVED"
+    assert "APPROVE" not in [r.event for r in posted]
+
+
+@pytest.mark.parametrize("blocking", [False, True], ids=["advisory", "blocking"])
+@pytest.mark.usefixtures("_fresh")
+def test_blocking_rereview_withdraws_the_same_head_approval(monkeypatch, blocking):
+    """Fail closed: a re-review that finds a block on the same head
+    withdraws the approval an earlier run gave it."""
+    posted, dismissed = _run(
+        monkeypatch, _with("high"), blocking=blocking, action="review",
+        reviews=_same_head_approval(),
+    )
+    assert [r.event for r in posted] == ["REQUEST_CHANGES"]
+    assert dismissed == [1]
+
+
+@pytest.mark.usefixtures("_fresh")
+def test_unvouched_rereview_withdraws_the_same_head_approval(monkeypatch):
+    """A non-degraded COMMENT that cannot vouch (earlier findings unlisted)
+    still withdraws the same-head approval."""
+    posted, dismissed = _run(
+        monkeypatch, _clean(), blocking=True, action="review", threads=None,
+        reviews=_same_head_approval(),
+    )
+    assert [r.event for r in posted] == ["COMMENT"]
     assert dismissed == [1]
 
 

@@ -2729,6 +2729,10 @@ class _Tier1Publication:
     # grug#2075: required checks red on the head that turned an APPROVE
     # into a COMMENT; the review body names them.
     red_checks: tuple[str, ...] = ()
+    # grug#2130: this run found nothing against the head (it degraded with
+    # nothing blocking, or deferred a clean verdict to the deep pass), so an
+    # approval an earlier run gave this same head still stands.
+    keeps_same_head_approval: bool = False
 
 
 @dataclass(frozen=True)
@@ -2822,12 +2826,16 @@ def _review_pass(
 
     # #1781, fail closed: a re-review may still exit early (stale, skipped,
     # carried, degraded, re-run pending) without vouching for this head, so
-    # Elder's earlier approvals are withdrawn before any exit. A clean
-    # finish approves again.
+    # Elder's approvals on other commits are withdrawn before any exit. A
+    # clean finish approves again. An earlier run's approval of this same
+    # head read this exact code, so it stands until this run finds something
+    # against it (grug#2130): infra#10063 lost one to a `/grug improve` that
+    # then degraded with nothing blocking.
     if run.action in _RE_REVIEW_ACTIONS:
         _dismiss_superseded_reviews(
             run.installation_id, run.owner, run.repo_name, run.pull_number,
             run.head_sha, run.run_started_at, state="APPROVED",
+            other_commits_only=True,
         )
 
     # Queued work can already be stale before spending model tokens.
@@ -4035,12 +4043,12 @@ def _plan_tier1_publication(
     # there was nothing earlier to fold), every lock file was read, and the
     # sensitive-path security pass finished.
     threads_listed = run.action not in _RE_REVIEW_ACTIONS or listed_threads is not None
-    vouched = (
+    read_whole_head = (
         not assessment.lock_check.unreviewed
         and not assessment.quarantine_gap
         and not diff.unreviewed_paths
-        and threads_listed
     )
+    vouched = read_whole_head and threads_listed
     verdict = _own_pr_event(run.author_login, verdict_event(
         evaluation, conclusion=conclusion, carried_blocking=carried_blocking,
         vouched=vouched,
@@ -4104,6 +4112,13 @@ def _plan_tier1_publication(
         event=event, phase=tier1_phase, pinned_issues=pinned_issues, listed_threads=listed_threads,
         deep_plan=deep_plan, deferred_approval=deferred_approval, withheld=withheld,
         red_checks=red_checks,
+        # A degraded pass skips the carry-forward fold, so only what it read
+        # can count against the head here.
+        keeps_same_head_approval=deferred_approval or (
+            bool(evaluation.degraded_reason)
+            and evaluation.conclusion != "failure"
+            and read_whole_head
+        ),
     )
 
 
@@ -4264,13 +4279,24 @@ def _dismiss_tier1_superseded_reviews(
             run.run_started_at, state="CHANGES_REQUESTED",
             clean_url=check.url or str((review.response or {}).get("html_url") or ""),
         )
-    elif plan.event == "COMMENT" and run.action in _RE_REVIEW_ACTIONS:
-        # #1758, fail closed: this run cannot vouch for the head (or has
-        # deferred its verdict to the deep pass), so an approval Elder gave
-        # earlier no longer stands.
+    elif plan.event == "REQUEST_CHANGES":
+        # grug#2130: a block withdraws an earlier run's approval of this
+        # head too; the start of the run no longer does that up front.
         _dismiss_superseded_reviews(
             run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
             run.run_started_at, state="APPROVED",
+        )
+    elif plan.event == "COMMENT" and run.action in _RE_REVIEW_ACTIONS:
+        # #1758, fail closed: this run cannot vouch for the head (or has
+        # deferred its verdict to the deep pass), so an approval Elder gave
+        # another commit no longer stands. One an earlier run gave this same
+        # head stands unless this run found something against it (grug#2130):
+        # a degraded pass with nothing blocking is no evidence, and the deep
+        # pass still withdraws it if it blocks.
+        _dismiss_superseded_reviews(
+            run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
+            run.run_started_at, state="APPROVED",
+            other_commits_only=plan.keeps_same_head_approval,
         )
 
 
