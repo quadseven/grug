@@ -1631,10 +1631,7 @@ def _fetch_pr_if_changed(
     """Read the PR only if it moved since `etag`: the PR and its new ETag, or
     None and the same ETag on a 304. GitHub does not charge a 304 against the
     rate limit, so a poll on an unchanged PR is free (grug#1537)."""
-    url = (
-        f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo_name, safe='')}"
-        f"/pulls/{pr_number}"
-    )
+    url = _current_pr_url(owner, repo_name, pr_number)
 
     def _do(token: str) -> tuple[dict[str, Any] | None, str]:
         headers = {
@@ -1649,7 +1646,12 @@ def _fetch_pr_if_changed(
         resp.raise_for_status()
         return resp.json(), resp.headers.get("ETag", "")
 
-    return with_install_token_retry(install_id, _do)
+    fetched = with_install_token_retry(install_id, _do)
+    # A bare PR object carries no ETag, so the next read is unconditional:
+    # reuse only ever follows a real 304, never a missing validator.
+    if isinstance(fetched, dict):
+        return fetched, ""
+    return fetched
 
 
 def _elder_blocking_from_pr(install_id: int, pr: dict[str, Any]) -> bool | None:
@@ -2108,7 +2110,15 @@ def _run_hot_review(
 
     check_review_job_cancelled()
     try:
-        before = _fetch_current_pr(install_id, owner, repo_name, pr_number)
+        # One charged entry read, ETag included (#2022): the settle check
+        # and the staleness watch below are conditional on it, so an
+        # unchanged PR costs no further charged read in this lane.
+        fetched, before_etag = _fetch_pr_if_changed(
+            install_id, owner, repo_name, pr_number, "",
+        )
+        if fetched is None:
+            raise ValueError("current PR read answered 304 with no ETag sent")
+        before = fetched
     except httpx.HTTPStatusError as error:
         check_review_job_cancelled()
         _hold_until_budget_reset(error)
@@ -2227,7 +2237,10 @@ def _run_hot_review(
                 cancellation.deadline.wait(settle_seconds)
             check_review_job_cancelled()
 
-        after = _fetch_current_pr(install_id, owner, repo_name, pr_number)
+        changed, after_etag = _fetch_pr_if_changed(
+            install_id, owner, repo_name, pr_number, before_etag,
+        )
+        after = before if changed is None else changed
         check_review_job_cancelled()
         current_head = str((after.get("head") or {}).get("sha") or "")
         current_snapshot_id = review_snapshot_id_from_pr(after)
@@ -2323,6 +2336,7 @@ def _run_hot_review(
                 str((after.get("head") or {}).get("sha") or ""),
                 fetch_pr_if_changed=_fetch_pr_if_changed,
                 cancel=cancellation.inference if cancellation is not None else None,
+                etag=after_etag,
             )
             try:
                 with count_review_calls(repo_full, pr_number):
