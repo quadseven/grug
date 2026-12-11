@@ -985,8 +985,20 @@ def test_a_crlf_diff_still_parses_with_the_carriage_returns_removed() -> None:
     assert added_lines(hunk) == [(2, "y = 2"), (3, "def f():"), (4, "    return 2")]
 
 
-@pytest.mark.parametrize("text", [
-    "", "a", "a\n", "a\nb", "a\n\nb\n", "a\r\nb\r\n", "a\r", "\n", "\r\n",
+@pytest.mark.parametrize(("text", "expected"), [
+    ("", []),
+    ("a", ["a"]),
+    ("a\n", ["a"]),
+    ("a\nb", ["a", "b"]),
+    ("a\n\nb\n", ["a", "", "b"]),
+    ("a\r\nb\r\n", ["a", "b"]),
+    ("a\r", ["a"]),
+    ("\n", [""]),
+    ("\r\n", [""]),
+    ("a\rb\n", ["a\rb"]),
+    ("a\x0cb\u2028c\n", ["a\x0cb\u2028c"]),
 ])
-def test_diff_lines_matches_splitlines_on_newline_and_crlf_text(text: str) -> None:
-    assert diff_lines(text) == text.splitlines()
+def test_diff_lines_breaks_only_at_newlines(text: str, expected: list[str]) -> None:
+    """Newline and CRLF text split as `splitlines` split it, one carriage
+    return before a line end is removed, and nothing else ends a line."""
+    assert diff_lines(text) == expected

@@ -54,8 +54,11 @@ ALLOWED_PARAM_METHODS_PARSE_DIFF: frozenset[tuple[str, str]] = frozenset()
 
 ALLOWED_PARAM_METHODS_EVALUATE_DIFF: frozenset[tuple[str, str]] = frozenset()
 
-# `diff_lines`, the splitter `parse_diff` calls, may call nothing but
-# `str.split` on its own `text` parameter and methods of its own locals.
+# `diff_lines`, the splitter `parse_diff` calls. No module-level call is
+# allowed (the set is empty) and the only parameter method allowed is
+# `text.split`. As for `parse_diff`, `_violations_in_function` does not
+# check method calls on a function's own locals, so this pins only those
+# two things.
 ALLOWED_IN_DIFF_LINES: frozenset[str] = frozenset()
 ALLOWED_PARAM_METHODS_DIFF_LINES: frozenset[tuple[str, str]] = frozenset({
     ("text", "split"),
