@@ -345,10 +345,25 @@ _REVIEW_TIMEOUT_REASON = "review_timeout"
 
 def close_timed_out_elder_check(job: QueueJob) -> None:
     """Close this job's pending check without replacing a completed verdict."""
-    head_sha = str(job.payload.get("requested_head_sha") or "")
-    if not head_sha:
+    if not isinstance(job, QueueJob):
         return
-    owner, _, repo_name = job.repo.partition("/")
+    if (
+        isinstance(job.install_id, bool)
+        or not isinstance(job.install_id, int)
+        or job.install_id <= 0
+        or not isinstance(job.repo, str)
+        or not isinstance(job.pr_number, int)
+        or isinstance(job.pr_number, bool)
+        or job.pr_number <= 0
+        or not isinstance(job.payload, dict)
+    ):
+        return
+    head_sha = job.payload.get("requested_head_sha")
+    if not isinstance(head_sha, str) or not head_sha:
+        return
+    owner, separator, repo_name = job.repo.partition("/")
+    if not owner or not separator or not repo_name or "/" in repo_name:
+        return
     check_key = f"{job.repo}#{job.pr_number}:{head_sha}"
     pending_ids = {f"grug-cr-pending:{check_key}", f"grug-cr:{check_key}"}
 
@@ -357,6 +372,7 @@ def close_timed_out_elder_check(job: QueueJob) -> None:
             if (
                 run.get("name") in _ELDER_CHECK_NAMES
                 and run.get("status") == "in_progress"
+                and not run.get("conclusion")
                 and run.get("external_id") in pending_ids
                 and is_grug((run.get("app") or {}).get("slug"))
                 and isinstance(run.get("id"), int)

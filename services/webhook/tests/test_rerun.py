@@ -887,21 +887,48 @@ def test_review_redelivery_ignores_a_timed_out_retry_check(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("status", "slug", "patched"),
+    ("install_id", "repo", "pr_number", "payload"),
     [
-        ("in_progress", "grug-tribe", True),
-        ("completed", "grug-tribe", False),
-        ("in_progress", "other-app", False),
+        (0, "myorg/myrepo", 7, {"requested_head_sha": "head-1"}),
+        (11, "myorg/myrepo", 0, {"requested_head_sha": "head-1"}),
+        (11, "not-a-repo", 7, {"requested_head_sha": "head-1"}),
+        (11, "myorg/myrepo", 7, None),
+        (11, "myorg/myrepo", 7, {"requested_head_sha": 17}),
+    ],
+)
+def test_close_timed_out_elder_check_ignores_malformed_job(
+    monkeypatch, install_id, repo, pr_number, payload,
+):
+    job = rerun_queue.QueueJob(
+        kind="review", install_id=install_id, repo=repo, pr_number=pr_number,
+        persona="elder", payload=payload,
+    )
+    monkeypatch.setattr(
+        rerun, "list_check_runs_for_ref",
+        lambda *args: pytest.fail("malformed job must not query GitHub"),
+    )
+
+    rerun.close_timed_out_elder_check(job)
+
+
+@pytest.mark.parametrize(
+    ("status", "conclusion", "slug", "patched"),
+    [
+        ("in_progress", None, "grug-tribe", True),
+        ("completed", None, "grug-tribe", False),
+        ("in_progress", "failure", "grug-tribe", False),
+        ("in_progress", None, "other-app", False),
     ],
 )
 def test_close_timed_out_elder_check_closes_only_a_pending_grug_check(
-    monkeypatch, status, slug, patched,
+    monkeypatch, status, conclusion, slug, patched,
 ):
     job = rerun_queue.decode_job(_job(kind="review", requested_head_sha="head-1"))
     run = {
         "id": 17,
         "name": "Grug - Elder",
         "status": status,
+        "conclusion": conclusion,
         "app": {"slug": slug},
         "external_id": "grug-cr-pending:myorg/myrepo#7:head-1",  # leak-guard-allow: test fixture
     }
