@@ -416,6 +416,59 @@ def test_merge_cohort_responses_flags_a_truncated_cohort_as_partial() -> None:
     assert merged.coverage.complete is True  # both cohorts RAN and parsed
 
 
+def test_split_large_cohorts_breaks_multi_file_cohort_into_file_chunks() -> None:
+    """A cohort over the 40k-char threshold spanning multiple files splits
+    into one chunk per file, so each call completes within the per-call
+    timeout instead of being deadline-cut (grug#1974)."""
+    big = "x" * 20_000
+    hunks = [
+        Hunk(path="src/a.py", body="@@ -1 +1 @@\n+" + big),
+        Hunk(path="src/b.py", body="@@ -1 +1 @@\n+" + big),
+    ]
+    cohort = ReviewCohort(
+        label="big", hunk_indexes=(0, 1), paths=("src/a.py", "src/b.py"),
+        diff_chars=sum(len(h.body) for h in hunks), oversized=False,
+        layers=("implementation",),
+    )
+    plan = ReviewPlan(cohorts=(cohort,), total_diff_chars=cohort.diff_chars)
+
+    split = lc._split_large_cohorts(plan, hunks)
+
+    assert split is not plan
+    assert len(split.cohorts) == 2
+    assert all(len(c.paths) == 1 for c in split.cohorts)
+    assert {c.paths[0] for c in split.cohorts} == {"src/a.py", "src/b.py"}
+    assert split.total_cohorts_planned == 2
+
+
+def test_split_large_cohorts_leaves_small_cohort_alone() -> None:
+    """A cohort under the threshold is returned unchanged (same object)."""
+    hunks = [Hunk(path="src/a.py", body="@@ -1 +1 @@\n+small")]
+    cohort = ReviewCohort(
+        label="small", hunk_indexes=(0,), paths=("src/a.py",),
+        diff_chars=len(hunks[0].body), oversized=False,
+        layers=("implementation",),
+    )
+    plan = ReviewPlan(cohorts=(cohort,), total_diff_chars=cohort.diff_chars)
+
+    assert lc._split_large_cohorts(plan, hunks) is plan
+
+
+def test_split_large_cohorts_leaves_single_file_large_cohort_alone() -> None:
+    """A large cohort that is a single file is not re-packed: one file is
+    already the smallest useful review unit."""
+    big = "x" * 45_000
+    hunks = [Hunk(path="src/a.py", body="@@ -1 +1 @@\n+" + big)]
+    cohort = ReviewCohort(
+        label="big-file", hunk_indexes=(0,), paths=("src/a.py",),
+        diff_chars=len(hunks[0].body), oversized=False,
+        layers=("implementation",),
+    )
+    plan = ReviewPlan(cohorts=(cohort,), total_diff_chars=cohort.diff_chars)
+
+    assert lc._split_large_cohorts(plan, hunks) is plan
+
+
 # --- cohort retry -----------------------------------------------------------
 #
 # A cohort used to get exactly one attempt: `responses.append(run_cohort(i))`.
