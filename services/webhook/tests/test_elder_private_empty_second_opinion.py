@@ -14,6 +14,7 @@ walk: the cloud is asked, and a real cloud review wins.
 from __future__ import annotations
 
 import llm_client as lc
+import pytest
 import review_ladder
 from llm_backend import Backend
 from llm_client import LlmReviewResponse
@@ -102,9 +103,12 @@ def test_a_chunk_the_sparks_are_too_slow_for_stays_off_them() -> None:
     assert out.error.startswith(lc._LOW_CONFIDENCE_PREFIX)
 
 
-def test_two_short_empties_from_different_paths_stay_low_confidence() -> None:
-    """No cross-path agreement: a Cave short empty never confirms the cloud's."""
-    out = _walk(_Cave(_low_confidence(Backend.CAVE, _CAVE_MODEL)), repo_private=False)
+@pytest.mark.parametrize("repo_private", [False, True])
+def test_two_short_empties_from_different_paths_stay_low_confidence(monkeypatch, repo_private) -> None:
+    """No cross-path agreement: a Cave short empty never confirms the cloud's,
+    even from a model on the trusted-empty list."""
+    monkeypatch.setenv("GRUG_CAVE_TRUSTED_EMPTY_MODELS", _CAVE_MODEL)
+    out = _walk(_Cave(_low_confidence(Backend.CAVE, _CAVE_MODEL)), repo_private=repo_private)
     assert out.error.startswith(lc._LOW_CONFIDENCE_PREFIX)
 
 
