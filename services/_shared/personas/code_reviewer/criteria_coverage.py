@@ -50,6 +50,13 @@ util.slug did"). A pure rename has no hunk that runs, so without this the
 check read such a refactor as docs and imports. A criterion asking for
 anything else stays unmet.
 
+A criterion that asks for a citation ("the rule cites #4242 and the
+follow-up PR") is met by a doc hunk that adds every reference it names
+(#2156). The citation is the deliverable, and a docs-only diff that added
+it was read as missing runtime behavior. Fail-safe: the criterion needs a
+citation verb, at least one `#N` reference, every reference on an added
+doc line, and no runtime trigger in any clause.
+
 Pure: hunks, head file contents, criteria and PR text in; findings out.
 Fail-open: a production file whose head text is missing or does not
 parse counts as able to change runtime behavior, so it can never cause
@@ -192,6 +199,14 @@ _CI_RESULT_RE = re.compile(
     r"\b(?:succe(?:ss|eds?|ssful(?:ly)?)|pass(?:es|ed)?|green|conclu(?:des?|sion))\b",
     re.IGNORECASE,
 )
+# A criterion that asks for references in prose (#2156): a citation verb,
+# and the `#N` references it names, bare or `repo#N` / `owner/repo#N`.
+_CITE_VERB_RE = re.compile(
+    r"\b(?:cit(?:e|es|ed|ing)|links?\s+to|linked\s+to|references?|referenced"
+    r"|referencing|mentions?|mentioned|mentioning)\b",
+    re.IGNORECASE,
+)
+_ISSUE_REF_RE = re.compile(r"(?<![\w/#.-])(?:[\w.-]+/)?[\w.-]*#\d+\b")
 _ENTRY_POINT_RE = re.compile(
     r"\bentry[ -]?points?\b|\bcli\b|\bcommands?\b|\broutes?\b|"
     r"\bendpoints?\b|\b(?:exported|public)\s+api\b",
@@ -672,6 +687,23 @@ def _is_runtime_criterion(text: str) -> bool:
     )
 
 
+def _cited_by_doc_hunk(text: str, hunks: tuple[DiffHunk, ...]) -> bool:
+    """A citation criterion whose every `#N` reference an added doc line
+    carries (#2156). A clause with a runtime trigger keeps it checked."""
+    refs = {m.group(0).lower() for m in _ISSUE_REF_RE.finditer(text)}
+    if not refs or not _CITE_VERB_RE.search(text) or any(
+        _RUNTIME_TRIGGER_RE.search(clause) for clause in _split_clauses(text)
+    ):
+        return False
+    added = "\n".join(
+        line for h in hunks if _is_doc_path(h.file_path)
+        for _, line in added_lines(h)
+    ).lower()
+    return all(
+        re.search(rf"(?<![\w/#.-]){re.escape(ref)}(?!\d)", added) for ref in refs
+    )
+
+
 def _module_name(path: str) -> str:
     name = path.rsplit("/", 1)[-1]
     return name.rsplit(".", 1)[0] if "." in name else name
@@ -941,16 +973,19 @@ def _exempt_by_sibling(
 
 def _state_criteria(
     criteria: tuple[LinkedCriterion, ...], renamed: tuple[tuple[str, str], ...],
+    hunks: tuple[DiffHunk, ...] = (),
 ) -> list[LinkedCriterion]:
     """The runtime and `Live:` criteria a change must make true, less those
     a production rename in the diff meets (#1379), less a CI run that
-    happens only after the merge (#1509), and less the untaken branch of an
-    if/else pair whose other branch needs no runtime change (#1752)."""
+    happens only after the merge (#1509), less a citation a doc hunk adds
+    (#2156), and less the untaken branch of an if/else pair whose other
+    branch needs no runtime change (#1752)."""
     state = [
         c for c in criteria
         if (_is_runtime_criterion(c.text) or _is_live_criterion(c.text))
         and not _met_by_rename(c.text, renamed)
         and not is_future_post_merge_observation(c.text)
+        and not _cited_by_doc_hunk(c.text, hunks)
     ]
     exempt = _exempt_by_sibling(criteria, state)
     return [c for c in state if (c.issue, c.number) not in exempt]
@@ -976,7 +1011,7 @@ def _unmet_criteria_finding(
     if any(is_production_path(p) for p in removed_files) or _names_changed_doc(hunks, pr_title):
         return None
     anchor = _anchor(hunks, dead)
-    state = _state_criteria(criteria, renamed)
+    state = _state_criteria(criteria, renamed, hunks)
     if not (state and anchor):
         return None
     if not _diff_changes_runtime(production, parsed, dead, inert):
