@@ -122,20 +122,24 @@ def _open_only(
 CRITERIA_COVERAGE = "criteria-coverage"
 UNBACKED_CLAIMS = "unbacked-claims"
 _REMEASURED = frozenset({CRITERIA_COVERAGE, UNBACKED_CLAIMS})
+# Each check's own sentence, in the exact shape it writes it: the fixed
+# opening, then the count or the `#N criterion K "` reference it renders.
+_UNBACKED_WORDING_RE = re.compile(
+    re.escape(UNBACKED_PREFIX) + r" \d+ box(?:es)? " + re.escape(UNBACKED_MARK) + ": ",
+)
+_UNMET_WORDING_RE = re.compile(re.escape(UNMET_PREFIX) + r' #\d+ criterion \d+ "')
 
 
 def remeasured_by(rule_name: str, message: str) -> str | None:
     """The lane-work rule that wrote a finding with this rule and message,
     when every review measures it again; else None. A finding is matched by
-    its check's own wording, never by rule name alone: the model writes
-    `intent-mismatch`, and any other producer may reuse a rule name, so a
-    thread without that wording stays carried (fail closed)."""
-    if (
-        rule_name == UNBACKED_RULE
-        and UNBACKED_PREFIX in message and UNBACKED_MARK in message
-    ):
+    its check's own sentence, in the exact shape that check renders it,
+    never by rule name alone: the model writes `intent-mismatch`, and any
+    other producer may reuse a rule name, so a thread without that sentence
+    stays carried (fail closed)."""
+    if rule_name == UNBACKED_RULE and _UNBACKED_WORDING_RE.search(message):
         return UNBACKED_CLAIMS
-    if rule_name == "intent-mismatch" and UNMET_PREFIX in message:
+    if rule_name == "intent-mismatch" and _UNMET_WORDING_RE.search(message):
         return CRITERIA_COVERAGE
     return None
 

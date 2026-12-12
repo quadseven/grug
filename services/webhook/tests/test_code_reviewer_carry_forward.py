@@ -824,10 +824,17 @@ def test_a_model_intent_mismatch_is_carried_after_a_remeasure():
     # The model writes intent-mismatch too, about lines a delta may not
     # show again; only the criteria check's own wording is re-measured.
     model = _lane_thread("intent-mismatch", "The diff adds the forbidden retry")
-    out = cf.select_carried(
-        [model], (), remeasured=frozenset({"criteria-coverage", "unbacked-claims"}),
+    # The bare opening words, without the `#N criterion K "` reference the
+    # check renders, are not the check's sentence either.
+    prefix_only = _lane_thread(
+        "intent-mismatch", "No hunk in this diff can satisfy the retry criterion",
+        tid="T13",
     )
-    assert [c.rule for c in out] == ["intent-mismatch"]
+    out = cf.select_carried(
+        [model, prefix_only], (),
+        remeasured=frozenset({"criteria-coverage", "unbacked-claims"}),
+    )
+    assert [c.rule for c in out] == ["intent-mismatch", "intent-mismatch"]
 
 
 def test_review_note_names_only_the_blocking_carried_findings():

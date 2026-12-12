@@ -180,7 +180,8 @@ def _unmet_thread():
 
     body = (
         "🔥 high | _general_ | `intent-mismatch` | 🪨 heavy lift | `SKILL.md:3` | "
-        "No hunk in this diff can satisfy #5 criterion 1.\n\n" + rule_marker("intent-mismatch")
+        'No hunk in this diff can satisfy #5 criterion 1 "The rule cites #4242 '
+        'as the measured example.".\n\n' + rule_marker("intent-mismatch")
     )
     thread = {
         "id": "T1", "isResolved": False, "isOutdated": False,
