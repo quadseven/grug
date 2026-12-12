@@ -158,3 +158,87 @@ def test_the_scan_is_linear_and_past_its_bounds_is_not_evaluated():
     assert time.perf_counter() - start < 1.0
     assert _scan(_body(_C1) + " " * MAX_BODY_CHARS) == ()
     assert _scan(_body(*([_C1] * 201))) == ()
+
+
+# Chief's ticket-evidence format puts a box's evidence on the indented line
+# under it, not after " -- " on the same line (#2151). Recorded shape: a
+# skill-rule PR ticked a box whose criterion says "measured" and backed it on
+# the next line; Elder flagged it on two heads in a row.
+_MEASURED = (
+    "standard-testing gains a rule: it covers three patterns, each with its fix "
+    "and the time measured on CI before and after"
+)
+
+
+def test_an_evidence_line_under_the_box_backs_it():
+    body = _body(
+        _MEASURED,
+        extra="",
+    ).replace(
+        f"- [x] {_MEASURED}\n",
+        f"- [x] {_MEASURED}\n  Evidence: money 160.2s to 23.5s, permission-gateway 77.6s to 6.6s.\n",
+    )
+    assert _scan(body, criteria=()) == ()
+
+
+def test_an_evidence_line_without_a_number_or_link_does_not_back_it():
+    body = _body(_MEASURED).replace(
+        f"- [x] {_MEASURED}\n",
+        f"- [x] {_MEASURED}\n  Evidence: see the PR description.\n",
+    )
+    assert len(_scan(body, criteria=())) == 1
+
+
+def test_evidence_belongs_to_its_own_box_only():
+    other = "the old budget was measured on CI over a week"
+    body = _body(_MEASURED, other).replace(
+        f"- [x] {_MEASURED}\n",
+        f"- [x] {_MEASURED}\n  Evidence: 160.2s to 23.5s.\n",
+    )
+    findings = _scan(body, criteria=())
+    assert len(findings) == 1
+    assert "old budget" in findings[0].message
+    assert "standard-testing" not in findings[0].message
+
+
+_RACE = "the duplicate claim race is measured on the running service and gone"
+
+
+def test_a_replay_token_with_its_before_and_after_runs_backs_a_race_box():
+    body = _body(_RACE).replace(
+        f"- [x] {_RACE}\n",
+        f"- [x] {_RACE}\n"
+        "  Evidence: on the base, replay `tpbt1_q2xRk` fails at step 3 (double claim); "
+        "on the head, the same replay passes and the fixed runs pass 200 of 200.\n",
+    )
+    assert _scan(body, criteria=()) == ()
+
+
+def test_a_replay_token_alone_is_not_evidence():
+    body = _body(_RACE).replace(
+        f"- [x] {_RACE}\n",
+        f"- [x] {_RACE}\n  Evidence: replay `tpbt1_q2xRk`.\n",
+    )
+    assert len(_scan(body, criteria=())) == 1
+
+
+def test_a_measured_quantity_with_its_unit_backs_a_box():
+    for evidence in (
+        "160.2s to 23.5s",
+        "p95 40ms",
+        "3x faster",
+        "95% of runs",
+        "2GiB peak",
+    ):
+        body = _body(_MEASURED).replace(
+            f"- [x] {_MEASURED}\n", f"- [x] {_MEASURED}\n  Evidence: {evidence}.\n"
+        )
+        assert _scan(body, criteria=()) == (), evidence
+
+
+def test_a_version_or_name_with_a_digit_is_still_not_a_measurement():
+    for evidence in ("bumped to v2", "uses sha256", "see step3s output"):
+        body = _body(_MEASURED).replace(
+            f"- [x] {_MEASURED}\n", f"- [x] {_MEASURED}\n  Evidence: {evidence}.\n"
+        )
+        assert len(_scan(body, criteria=())) == 1, evidence
