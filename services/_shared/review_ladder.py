@@ -520,44 +520,6 @@ def _is_low_confidence_empty(response: LlmReviewResponse | None) -> bool:
     )
 
 
-def _empties_agree_across_paths(
-    cloud_empty: LlmReviewResponse | None,
-    cave_empty: LlmReviewResponse,
-    pr_context: PrContext | None,
-) -> LlmReviewResponse | None:
-    """A cloud model and a listed self-hosted model both gave a short empty
-    answer on the same chunk: the two-model agreement the cloud chain already
-    trusts (`_empty_answers_agree`), checked across the two paths.
-
-    On a private repo the only cloud model allowed to read the code is one
-    paid Go model, so no second cloud model can confirm its empty answer, and
-    the Cave's empty answer was never compared with it. Every such chunk ended
-    `low_confidence_review`, and each re-run degraded the same way. The Cave
-    model must be on the trusted-empty list, so a spill model behind the
-    route never counts."""
-    if cloud_empty is None or not _is_low_confidence_empty(cloud_empty):
-        return None
-    if not _is_low_confidence_empty(cave_empty):
-        return None
-    if cloud_empty.backend_used is None or cave_empty.backend_used is None:
-        return None
-    cave_model = cave_empty.model_name or ""
-    if cave_model not in _trusted_empty_cave_models() or cave_model == cloud_empty.model_name:
-        return None
-    if not _empty_answers_agree(
-        (cloud_empty.backend_used, cloud_empty.model_name or ""),
-        (cave_empty.backend_used, cave_model),
-        pr_context,
-    ):
-        return None
-    return replace(
-        cave_empty,
-        error="",
-        backends_used=tuple(dict.fromkeys(cloud_empty.backends_used + cave_empty.backends_used)),
-        models_used=tuple(dict.fromkeys(cloud_empty.models_used + cave_empty.models_used)),
-    )
-
-
 def _cave_empty_is_trusted(outcome: "_ArmOutcome") -> bool:
     """A named, listed model that took a real look. A reply naming no model
     fails closed."""
@@ -701,9 +663,6 @@ def walk_review(
         low_confidence = result.low_confidence
         if ask_sparks_again(low_confidence):
             response = cave(walk)
-        agreed = _empties_agree_across_paths(low_confidence, response, pr_context)
-        if agreed is not None:
-            return agreed
         if low_confidence is not None and response.kind in ("all_failed", "parse_failed"):
             return low_confidence
         return response
@@ -725,9 +684,6 @@ def walk_review(
         low_confidence = result.low_confidence
         ask_sparks_again(low_confidence)
         response = cave(walk)
-        agreed = _empties_agree_across_paths(low_confidence, response, pr_context)
-        if agreed is not None:
-            return agreed
         if low_confidence is None or response.kind not in ("all_failed", "parse_failed"):
             return response
         log.warning(
