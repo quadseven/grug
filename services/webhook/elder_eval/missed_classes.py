@@ -150,6 +150,27 @@ _FIXTURES: tuple[MissedClassFixture, ...] = (
         reachability=PROMPT_RULE,
     ),
     MissedClassFixture(
+        name="weak_assertion_fixed_attester_negative",
+        finding_class="weak-assertion",
+        path=ATTESTER_PATH,
+        # The fixed attester (PR #751 as merged) validates each forwarded
+        # value against its flag name (`elif forwarded[flag] != flag`),
+        # so a constant or the wrong field is rejected and no counterexample
+        # can be written. The rule must emit nothing here. defect_lines point
+        # at the shipped file's forwarding-validation block, which is not part
+        # of the reviewed-head evidence the replay scores, so a recorded run
+        # flags nothing on it.
+        defect_lines=((197, 204),),
+        signal_terms=("keyword", "body.", "constant"),
+        reference_finding=(
+            "Clean forwarding check: each keyword's source is body.<flag>, "
+            "so a constant or the wrong field is rejected. Must emit nothing."
+        ),
+        counterexample="",
+        reachability=PROMPT_RULE,
+        is_negative=True,
+    ),
+    MissedClassFixture(
         name="reverse_direction_stale_ui_mapping",
         finding_class="reverse-direction-completeness",
         path=ATTESTER_PATH,
