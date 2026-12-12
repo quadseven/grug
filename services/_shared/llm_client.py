@@ -4682,6 +4682,17 @@ class _RerunStart:
         return chunk
 
 
+@dataclass(slots=True)
+class _SparkTimes:
+    """Seconds the Sparks spent on the chunks of one review.
+
+    Every schedule in the review shares it, so a file split starts from what
+    the cohort pass measured (grug#1974)."""
+
+    spent: float = 0.0
+    ran: int = 0
+
+
 class _SparkPace:
     """Whether the Sparks can still cover the chunks one schedule has left.
 
@@ -4692,28 +4703,33 @@ class _SparkPace:
     same way (a private-repo review, failed twice). Once the mean time per Spark chunk says the
     chunks left cannot finish in the time left, the rest skip the Sparks on
     their first attempt and go to the next tier. A retry asks the Sparks again,
-    so a chunk the next tier could not serve still gets its chance."""
+    so a chunk the next tier could not serve still gets its chance.
+
+    `times` carries the measurement from one schedule of a review to the next.
+    A file split used to start with none, so its first file chunk asked the
+    Sparks the cohort pass had already found too slow, ran to the deadline,
+    and left the other file chunks never attempted (grug#1974)."""
 
     def __init__(
         self,
         count: int,
         budget_seconds: float,
         rerun: _RerunStart | None = None,
+        times: _SparkTimes | None = None,
     ) -> None:
         self._rerun = rerun or _RerunStart()
         self._count = count
         self._budget_seconds = budget_seconds
         self._started = time.monotonic()
-        self._spent = 0.0
-        self._ran = 0
+        self._times = times if times is not None else _SparkTimes()
         self._asked: set[int] = set()
         self._demoted = False
 
     def route(self, index: int, chunk: ChunkAttempt) -> ChunkAttempt:
         first_attempt = index not in self._asked
         self._asked.add(index)
-        if first_attempt and not self._demoted and self._ran:
-            mean = self._spent / self._ran
+        if first_attempt and not self._demoted and self._times.ran:
+            mean = self._times.spent / self._times.ran
             left = self._budget_seconds - (time.monotonic() - self._started)
             if mean * (self._count - index) > left:
                 self._demoted = True
@@ -4731,8 +4747,8 @@ class _SparkPace:
 
     def note(self, chunk: ChunkAttempt, seconds: float) -> None:
         if not chunk.skip_self_hosted:
-            self._spent += seconds
-            self._ran += 1
+            self._times.spent += seconds
+            self._times.ran += 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -4759,6 +4775,7 @@ class _Tier1Review:
     voice: VoiceSelection
     cancel_event: threading.Event | None
     started_at: float = field(default_factory=time.monotonic)
+    spark_times: _SparkTimes = field(default_factory=_SparkTimes)
 
     @staticmethod
     def reserve_s() -> float:
@@ -4824,6 +4841,7 @@ class _Tier1Review:
         ladder = _ChunkLadder(_RETRY_SLEEP)
         pace = _SparkPace(
             len(cohorts), budget_seconds, _RerunStart.of(self.evidence.pr_context),
+            self.spark_times,
         )
 
         def run_in_share(index: int) -> LlmReviewResponse:
