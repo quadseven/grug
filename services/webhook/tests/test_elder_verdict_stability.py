@@ -173,7 +173,7 @@ def test_the_weakened_test_verdict_holds_when_the_claimed_box_is_ticked():
     open_box = _weakened("open")
     assert open_box == _weakened("ticked")
     assert open_box == _weakened("open")  # and twice on the same input
-    assert all(severity != "high" for _, severity in open_box)
+    assert open_box == [("weakened-test", "medium")]  # main gave high once ticked
 
 
 def test_a_box_another_pr_delivered_still_does_not_excuse():

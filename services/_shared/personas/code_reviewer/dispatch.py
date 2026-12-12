@@ -3154,7 +3154,7 @@ def _closed_rerun(run: _ReviewRun) -> dict[str, str] | None:
                 token, run.owner, run.repo_name, run.pull_number,
             ),
         )
-    except Exception as e:  # noqa: BLE001 - no proof of a closed PR; go on
+    except (httpx.HTTPError, ValueError) as e:  # no proof of a closed PR; go on
         log.warning(
             "elder_rerun_state_check_failed",
             extra={"pr": pr, "kind": type(e).__name__},
@@ -3194,7 +3194,7 @@ def _later_run_owns_verdict(run: _ReviewRun) -> dict[str, str] | None:
             repo_name=run.repo_name, pull_number=run.pull_number,
             head_sha=run.head_sha, run_started_at=run.run_started_at,
         )
-    except Exception as e:  # noqa: BLE001 - no proof of a newer verdict; go on
+    except (httpx.HTTPError, ValueError) as e:  # no proof of a newer verdict; go on
         log.warning(
             "elder_later_run_check_failed",
             extra={"pr": run.pr_name, "kind": type(e).__name__},
