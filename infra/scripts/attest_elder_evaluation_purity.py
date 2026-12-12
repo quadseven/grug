@@ -34,6 +34,9 @@ EVALUATE_DIFF_PATHS: tuple[Path, ...] = (
 ALLOWED_IN_PARSE_DIFF: frozenset[str] = frozenset({
     # The module-level compiled patterns we walk
     "_NEW_FILE_RE", "_DIFF_GIT_RE", "_HUNK_HEADER_RE", "_BINARY_RE",
+    # The module's own line splitter, itself checked below with
+    # ALLOWED_IN_DIFF_LINES.
+    "diff_lines",
     # Pure dataclass constructors + the parse error we raise on
     # malformed input (refusal-to-silently-swallow guard).
     "DiffHunk", "DiffParseError",
@@ -47,12 +50,19 @@ ALLOWED_IN_PARSE_DIFF: frozenset[str] = frozenset({
 # as a safe call root — meaning `llm_response.some_io_call()` inside
 # evaluate_diff would silently pass the purity attester despite the ElderEvaluation contract's
 # no-IO claim. Caught by codex peer-review.
-ALLOWED_PARAM_METHODS_PARSE_DIFF: frozenset[tuple[str, str]] = frozenset({
-    # `unified_diff` is typed `str`; `.splitlines()` is pure.
-    ("unified_diff", "splitlines"),
-})
+ALLOWED_PARAM_METHODS_PARSE_DIFF: frozenset[tuple[str, str]] = frozenset()
 
 ALLOWED_PARAM_METHODS_EVALUATE_DIFF: frozenset[tuple[str, str]] = frozenset()
+
+# `diff_lines`, the splitter `parse_diff` calls. No module-level call is
+# allowed (the set is empty) and the only parameter method allowed is
+# `text.split`. As for `parse_diff`, `_violations_in_function` does not
+# check method calls on a function's own locals, so this pins only those
+# two things.
+ALLOWED_IN_DIFF_LINES: frozenset[str] = frozenset()
+ALLOWED_PARAM_METHODS_DIFF_LINES: frozenset[tuple[str, str]] = frozenset({
+    ("text", "split"),
+})
 
 # Allowlist for `evaluate_diff` body.
 ALLOWED_IN_EVALUATE_DIFF: frozenset[str] = frozenset({
@@ -247,6 +257,12 @@ def main() -> int:
         _check_function(
             PARSE_DIFF_PATHS, "parse_diff",
             ALLOWED_IN_PARSE_DIFF, ALLOWED_PARAM_METHODS_PARSE_DIFF,
+        )
+    )
+    failures.extend(
+        _check_function(
+            PARSE_DIFF_PATHS, "diff_lines",
+            ALLOWED_IN_DIFF_LINES, ALLOWED_PARAM_METHODS_DIFF_LINES,
         )
     )
     failures.extend(
