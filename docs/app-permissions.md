@@ -32,8 +32,10 @@ permissions that purpose needs:
 - review (the default): no `administration`, `contents: read`, no `workflows`.
 - ruleset: adds `administration: write`. Enforcement create, heal, remove and
   detection use it.
-- commit: adds `contents: write`. `/grug fix`, `/grug docstrings` and thread
-  resolution use it.
+- commit: adds `contents: write`. `/grug fix`, `/grug docstrings`,
+  `/grug autofix` branch creation, and thread resolution use it. The purpose
+  also carries the shared `pull_requests: write` grant so autofix can open
+  its stacked pull request.
 
 Writes are an allowlist. Every purpose may write `checks`, `issues`,
 `pull_requests` and `statuses`; any other granted permission is capped at

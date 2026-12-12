@@ -1472,7 +1472,24 @@ def test_check_run_dispatches_one_rerequest_per_linked_pr():
 
 def test_check_suite_unhandled_action_no_ops():
     out = dispatch("check_suite", _check_suite_payload(action="completed"))
-    assert out["status"] == "no_op" and "completed" in out["reason"]
+    assert out["status"] == "no_op" and "autofix branch" in out["reason"]
+
+
+def test_check_suite_completion_records_autofix_verification():
+    payload = _check_suite_payload(action="completed", check_suite={
+        "head_branch": "grug/autofix/pr-42-01234567-77",
+        "head_sha": "0123456789abcdef0123456789abcdef01234567",
+    })
+    with patch("dispatcher.is_install_allowlisted", return_value=True), \
+         patch("github_app_auth.with_install_token_retry",
+               side_effect=lambda _iid, fn, **_: "review-token"), \
+         patch("autofix.update_autofix_verification",
+               return_value={"status": "recorded", "result": "FAILED"}) as update:
+        out = dispatch("check_suite", payload)
+
+    assert out == {"status": "recorded", "result": "FAILED"}
+    assert update.call_args.kwargs["head_branch"] == "grug/autofix/pr-42-01234567-77"
+    assert update.call_args.kwargs["head_sha"].startswith("01234567")
 
 
 def test_check_suite_incomplete_payload_skips():
@@ -1690,7 +1707,10 @@ def _slash_payload(body: str, *, sender_type: str = "User") -> dict:
     }
 
 
-def _run_slash(body: str, enabled: set[str], *, sender_type: str = "User"):
+def _run_slash(
+    body: str, enabled: set[str], *, sender_type: str = "User",
+    autofix_enabled: bool = False,
+):
     """Dispatch one /grug comment with only `enabled` personas on. Returns
     (result, run_command mock, posted reply bodies)."""
     fake_pr = MagicMock()
@@ -1700,6 +1720,8 @@ def _run_slash(body: str, enabled: set[str], *, sender_type: str = "User"):
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
          patch("dispatcher.is_persona_enabled",
                side_effect=lambda *a: a[2] in enabled), \
+         patch("dispatcher.get_repo_config",
+               return_value={"autofix_enabled": autofix_enabled}), \
          patch("dispatcher._actor_has_write", return_value=True), \
          patch("dispatcher._defer_if_budget_spent", return_value=None), \
          patch("github_app_auth.with_install_token_retry",
@@ -1736,6 +1758,20 @@ def test_elder_off_refuses_improve_with_a_reply():
     assert out["status"] == "no_op" and "code_reviewer disabled" in out["reason"]
     assert not run_cmd.called
     assert len(replies) == 1 and "Elder" in replies[0] and "/grug improve" in replies[0]
+
+
+def test_autofix_is_off_by_default_and_requires_its_repo_flag():
+    out, run_cmd, replies = _run_slash("/grug autofix", {"code_reviewer"})
+    assert out["status"] == "no_op" and "autofix disabled" in out["reason"]
+    assert not run_cmd.called
+    assert replies and "Enable Autofix" in replies[0]
+
+    out, run_cmd, replies = _run_slash(
+        "/grug autofix", {"code_reviewer"}, autofix_enabled=True,
+    )
+    assert out == {"status": "dispatched"}
+    assert run_cmd.call_args.args[0] == "autofix"
+    assert replies == []
 
 
 def test_persona_off_refusal_does_not_answer_a_bot():

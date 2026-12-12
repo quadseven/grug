@@ -38,6 +38,7 @@ the bot is `grug-tribe[bot]`, and the at-sign handle belongs to someone else.
 | `/grug recheck` | Chief re-runs the Hunt Plan checks. |
 | `/grug ask <question>` | Answers a question about the diff as a reply. A placeholder reply goes up first and turns into the answer in place; the eyes reaction on the question flips to +1 (answered) or -1 (no answer). |
 | `/grug fix` | Applies every unresolved suggested fix as one commit. |
+| `/grug autofix` | Opt-in: asks an agent to address open Elder and Guard findings in a stacked pull request. Repository Actions checks report the verification result there. |
 | `/grug review` | One Elder review now, even while Elder is paused. |
 | `/grug resume` | Lifts the auto-pause (five pushes in ten minutes) and reviews what changed. |
 
@@ -178,7 +179,8 @@ min_inline_severity: medium
 
 [`docs/REPO_CONFIG.md`](docs/REPO_CONFIG.md) has the details. Which
 personas run, and whether Elder and Guard block, is set per repo in the
-dashboard.
+dashboard. `/grug autofix` has a separate per-repo switch there and is off by
+default.
 
 **Self-hosting**, you supply:
 
