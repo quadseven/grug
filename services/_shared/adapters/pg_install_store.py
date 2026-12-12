@@ -836,11 +836,13 @@ def put_elder_last_reviewed(
     head_sha: str,
     patch_id: str = "",
     context_id: str = "",
+    change_id: str = "",
 ) -> None:
     """Record the head Elder just finished reviewing for this PR.
 
     `patch_id` and `context_id` (#1648) let a later head whose PR diff and
-    review context are unchanged carry this head's verdict."""
+    review context are unchanged carry this head's verdict; `change_id`
+    (#2146) lets a base merge that only moved context lines carry it."""
     if not head_sha:
         return
     ttl = int(datetime.now(timezone.utc).timestamp() + _ELDER_LAST_TTL_DAYS * 86400)
@@ -853,6 +855,8 @@ def put_elder_last_reviewed(
     if patch_id:
         attrs["patch_id"] = patch_id
         attrs["context_id"] = context_id
+        if change_id:
+            attrs["change_id"] = change_id
     with get_pool().connection() as conn:
         conn.execute(
             """
@@ -890,13 +894,14 @@ def get_elder_carry_record(
     repo: str,
     pr_number: int,
 ) -> dict[str, str] | None:
-    """The last Elder-reviewed head with its patch and context ids (#1648)."""
+    """The last Elder-reviewed head with its patch, context and change ids
+    (#1648, #2146); a record written before #2146 has no change id."""
     item = _get_item(_inst_pk(install_id), _elder_last_sk(repo, pr_number))
     if not item or not item.get("head_sha"):
         return None
     return {
         key: str(item.get(key) or "")
-        for key in ("head_sha", "patch_id", "context_id")
+        for key in ("head_sha", "patch_id", "context_id", "change_id")
     }
 
 

@@ -2900,6 +2900,7 @@ def _review_pass(
                 head_sha=run.head_sha, run_started_at=run.run_started_at,
                 own_check_ids=frozenset({int(check_id)}) if check_id is not None else frozenset(),
                 vouched=True,
+                note=carry_verdict.carried_note(str(carried["carried_from"])),
             )
         run.publish_timing()
         return carried
@@ -3103,7 +3104,7 @@ def _carry_request(run: _ReviewRun, base_repo_config: RepoConfig) -> carry_verdi
         repo_name=run.repo_name, pull_number=run.pull_number, head_sha=run.head_sha,
         blocking=run.blocking, title=run.pr_context["title"], body=run.pr_context["body"],
         labels=run.labels, author_family=run.pr_context.get("author_family") or "",
-        config=repr(base_repo_config),
+        config=repr(base_repo_config), base_sha=run.base_sha,
     )
 
 
@@ -4507,7 +4508,7 @@ def _remember_review_baseline(
                 ),
             )
             if current_head_sha == run.head_sha:
-                carry_verdict.store_record(carry_request, diff_id=carry_verdict.passed_diff_id(
+                carry_verdict.store_record(carry_request, ids=carry_verdict.passed_diff_id(
                     conclusion, full_diff=None if diff.living.prior_sha else diff.text,
                     fetch_pr_diff=full_pr_diff,
                     vouched=not assessment.quarantine_gap,
@@ -5949,10 +5950,12 @@ def _newer_run_started(
 def _post_deferred_approval(
     *, installation_id: int, owner: str, repo_name: str, pull_number: int,
     head_sha: str, run_started_at: datetime, own_check_ids: frozenset[int],
-    vouched: bool,
+    vouched: bool, note: str = "",
 ) -> None:
     """Post the APPROVE Tier-1 deferred to the deep pass (#1758), then
-    withdraw Elder's own older blocks, as a clean Tier-1 would.
+    withdraw Elder's own older blocks, as a clean Tier-1 would. `note`
+    (#2146) is a line the approval adds, such as the head a carried
+    verdict came from.
 
     Right before posting, re-checks that the PR head is still `head_sha`
     (#1781), that no other run has started on the head
@@ -5994,6 +5997,8 @@ def _post_deferred_approval(
     )[0]
     if review is None:
         return
+    if note and not red_checks:
+        review = replace(review, body=f"{review.body}\n\n{note}")
     try:
         response = with_install_token_retry(
             installation_id,
