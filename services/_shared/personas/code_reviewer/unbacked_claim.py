@@ -41,6 +41,12 @@ from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.test_paths import is_test_file
 
 RULE = "unbacked-claim"
+# How this check's finding begins, and the phrase that follows the count.
+# Carry-forward reads both to tell this check's thread from any other with
+# the same rule name (grug#2156): only this one is measured again on every
+# review.
+MESSAGE_PREFIX = "The PR body ticks"
+MESSAGE_MARK = "for a check of a live system, host or measurement"
 MAX_BODY_CHARS = 200_000
 # Ticked boxes and linked criteria compared; past either, not evaluated.
 MAX_BOXES = 200
@@ -215,8 +221,8 @@ def _unbacked_finding(anchor: tuple[str, int], unbacked: list[str]) -> Finding:
         severity="medium",
         rule_name=RULE,
         message=(
-            f"The PR body ticks {len(unbacked)} {noun} for a check of a live "
-            f"system, host or measurement: {'; '.join(unbacked)}. A diff cannot "
+            f"{MESSAGE_PREFIX} {len(unbacked)} {noun} {MESSAGE_MARK}: "
+            f"{'; '.join(unbacked)}. A diff cannot "
             "show that such a check passed, and the body cites no output, run "
             "link or number for it, or the check is a CI run after the merge, "
             "which cannot have happened yet. Paste the command and its output, "

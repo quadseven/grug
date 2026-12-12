@@ -242,3 +242,14 @@ def test_a_version_or_name_with_a_digit_is_still_not_a_measurement():
             f"- [x] {_MEASURED}\n", f"- [x] {_MEASURED}\n  Evidence: {evidence}.\n"
         )
         assert len(_scan(body, criteria=())) == 1, evidence
+
+
+def test_the_finding_carries_the_wording_carry_forward_matches():
+    # grug#2156: carry-forward clears an earlier unbacked-claim thread only
+    # when its body carries this check's own wording, never by rule name.
+    from personas.code_reviewer.lane_work import remeasured_by
+
+    claim = "Measure request latency on the dashboard after deployment."
+    (finding,) = _scan(_body(claim), ())
+    assert remeasured_by(finding.rule_name, finding.message) == "unbacked-claims"
+    assert remeasured_by(RULE, "A box claims a deploy that never ran") is None

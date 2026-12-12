@@ -139,7 +139,12 @@ from personas.code_reviewer.deferred_ruff import (
     unmet_findings,
 )
 from personas.code_reviewer.lint import ruff_hits
-from personas.code_reviewer.lane_work import is_lane_pr, lane_work_findings
+from personas.code_reviewer.lane_work import (
+    criteria_in_scope,
+    is_lane_pr,
+    lane_work_findings,
+    measured_cleanly,
+)
 from personas.code_reviewer.merge_hold import (
     MAX_HOLDS, MAX_ISSUE_READS, find_holds, hold_findings,
 )
@@ -1119,25 +1124,31 @@ def _carry_into_check(
     installation_id: int, owner: str, repo_name: str, pull_number: int,
     head_sha: str, conclusion: CheckConclusion, title: str, summary: str,
     threads: list[dict] | None = None,
-) -> tuple[CheckConclusion, str, str, list[dict] | None, bool]:
+    remeasured: frozenset[str] = frozenset(),
+) -> tuple[CheckConclusion, str, str, list[dict] | None, tuple[carry_forward.CarriedFinding, ...]]:
     """Fold Elder's earlier findings into the check verdict: still-open ones
     via carry-forward, and ones this push addressed as a title note (#1187),
     which the Activity feed records as the review's summary.
 
     One thread listing per re-review, returned so the thread resolver and
     living review reuse it. A listing failure leaves the check as it was.
-    The last value says a carried high/critical finding still stands, in
-    either mode, for the review verdict (#1758). Never raises.
+    The last value is the carried findings; a high/critical one still
+    stands, in either mode, for the review verdict (#1758), and the review
+    body names it (#2156). `remeasured`: the whole-PR lane-work rules this
+    pass ran cleanly, whose earlier threads are not carried (#2156).
+    Never raises.
     """
     if action not in _RE_REVIEW_ACTIONS or evaluation.degraded_reason:
-        return conclusion, title, summary, None, False
+        return conclusion, title, summary, None, ()
     if threads is None:
         threads = carry_forward.list_threads(
             installation_id, owner, repo_name, pull_number,
         )
     if threads is None:
-        return conclusion, title, summary, None, False
-    carried = carry_forward.select_carried(threads, evaluation.findings)
+        return conclusion, title, summary, None, ()
+    carried = carry_forward.select_carried(
+        threads, evaluation.findings, remeasured=remeasured,
+    )
     new_conclusion, title, summary = carry_forward.apply_to_check(
         carried, conclusion=conclusion, title=title, summary=summary,
         blocking_mode=mode == "blocking",
@@ -1146,8 +1157,7 @@ def _carry_into_check(
         threads, living_review.ReviewEvidence(head_sha, evaluation.findings),
     )
     title = living_review.note_on_title(title, addressed, head_sha)
-    carried_blocking = any(c.blocking for c in carried)
-    return new_conclusion, title, summary, threads, carried_blocking  # type: ignore[return-value]
+    return new_conclusion, title, summary, threads, carried  # type: ignore[return-value]
 
 
 def _head_is_same_repo(pr: dict, repo: dict) -> bool:
@@ -1872,11 +1882,15 @@ def _note_engine_private(
 
 def _attach_linked_issue_context(
     pr_context: PrContext, *, installation_id: int, owner: str, repo_name: str,
-) -> None:
+) -> bool:
     """Put the linked-issue criteria block on `pr_context` (#904) so every
     cohort and the deep pass see it. Any failure leaves the block off =
     today's review. The tickets this PR settles are read first, under their
-    own bound, and the block reuses those reads (#1477)."""
+    own bound, and the block reuses those reads (#1477).
+
+    True only when every linked ticket was read (grug#2156): a partial
+    block must not let carry-forward drop a thread it could not judge."""
+    failed_fetches: list[int] = []
     try:
         fetch_issue = functools.lru_cache(maxsize=None)(build_issue_details_fetcher(
             installation_id=installation_id, owner=owner, repo=repo_name,
@@ -1894,6 +1908,7 @@ def _attach_linked_issue_context(
                 pr_number=int(pr_context.get("pr_number") or 0),
             ),
             live_criteria_count=live_criteria_count,
+            failed_fetches=failed_fetches,
         )
         if sum(live_criteria_count):
             pr_context["linked_issue_live_criteria_count"] = sum(live_criteria_count)
@@ -1902,6 +1917,7 @@ def _attach_linked_issue_context(
             )
         if linked:
             pr_context["linked_issue_context"] = linked
+        return not failed_fetches
     except Exception as e:  # noqa: BLE001 - additive; never break the review
         log.info(
             "linked_issue_context_degraded",
@@ -1917,6 +1933,7 @@ def _attach_linked_issue_context(
             str(pr_context.get("body") or ""), owner=owner, repo_name=repo_name,
         ):
             pr_context["deferred_lint_unfinished"] = ("ticket_unread",)
+        return False
 
 
 def _pinned_issues(
@@ -2303,8 +2320,12 @@ def _merge_lane_work(
     diff_text: str, file_contents: dict[str, str],
     base_contents: dict[str, str], pr_context: PrContext, *,
     correctness_only: bool, skipped: list[tuple[str, str]] | None = None,
+    inputs_complete: bool = False,
 ) -> CodeReviewEvaluation:
     """Merge the deterministic lane-work findings (#1179, #1363).
+
+    `inputs_complete`: this pass read the current PR body and every linked
+    ticket; without it no whole-PR rule counts as re-measured (#2156).
 
     A rule that raised is appended to `skipped` as ("lane-work:<rule>",
     exception kind), so the summary names it like a skipped analyzer (#1834).
@@ -2323,6 +2344,7 @@ def _merge_lane_work(
         linked_context = linked_context()
     linked_context = str(linked_context or "")
     failed: list[tuple[str, str]] = []
+    boxes = rendered_criteria_with_state(linked_context)
     found = lane_work_findings(
         diff_text=diff_text,
         hunks=hunks,
@@ -2330,7 +2352,7 @@ def _merge_lane_work(
         base_line_counts={
             path: len(text.splitlines()) for path, text in base_contents.items()
         },
-        boxes=rendered_criteria_with_state(linked_context),
+        boxes=boxes,
         pr_title=pr_title,
         pr_body=body,
         health_issues=rendered_health_issues(linked_context),
@@ -2341,6 +2363,13 @@ def _merge_lane_work(
     )
     if skipped is not None:
         skipped.extend((f"lane-work:{rule}", kind) for rule, kind in failed)
+    # grug#2156: carry-forward drops an earlier thread of a whole-PR rule
+    # only when this pass ran that rule cleanly, on a complete read, with a
+    # criterion in scope to judge it against.
+    pr_context["lane_work_measured"] = measured_cleanly(
+        failed, inputs_complete=inputs_complete,
+        has_criteria=bool(criteria_in_scope(boxes, body)),
+    )
     if correctness_only:
         found = tuple(f for f in found if f.rule_name != "dead-code")
     return with_extra_findings(
@@ -2544,6 +2573,9 @@ def _merge_lane_work_for_pass(
     owner, _, repo_name = str(pr_context.get("repo") or "").partition("/")
     pull_number = int(pr_context.get("pr_number") or 0)
     installation_id = int(pr_context.get("installation_id") or 0)
+    # Set again only by a lane-work run that finishes on this pass (#2156).
+    pr_context.pop("lane_work_measured", None)
+    inputs_complete = False
     try:
         inputs: _LaneWorkInputs | None = this_pass
         if living_range:
@@ -2566,9 +2598,12 @@ def _merge_lane_work_for_pass(
                     pr_context["title"] = cur_title
                 if cur_body:
                     pr_context["body"] = cur_body
-            _attach_linked_issue_context(
+            attached = _attach_linked_issue_context(
                 pr_context, installation_id=installation_id, owner=owner, repo_name=repo_name,
             )
+            # grug#2156: only a pass that read the current body and every
+            # linked ticket may clear an earlier whole-PR thread.
+            inputs_complete = pr_details is not None and bool(pr_details[1]) and attached
             _note_engine_private(
                 pr_context, installation_id=installation_id, owner=owner, repo_name=repo_name,
                 pr_labels=fetched_labels,
@@ -2578,7 +2613,7 @@ def _merge_lane_work_for_pass(
             evaluation = _merge_lane_work(
                 evaluation, inputs.hunks, inputs.diff_text, inputs.file_contents,
                 inputs.base_contents, pr_context, correctness_only=correctness_only,
-                skipped=skipped,
+                skipped=skipped, inputs_complete=inputs_complete,
             )
     except Exception as e:  # noqa: BLE001 - enrichment must never abort a review
         log.info(
@@ -2743,6 +2778,9 @@ class _Tier1Publication:
     # grug#2075: required checks red on the head that turned an APPROVE
     # into a COMMENT; the review body names them.
     red_checks: tuple[str, ...] = ()
+    # grug#2156: the carried high/critical findings a REQUEST_CHANGES rests
+    # on, named in the review body; "" when none.
+    carried_note: str = ""
     # grug#2130: this run found nothing against the head (it degraded with
     # nothing blocking, or deferred a clean verdict to the deep pass), so an
     # approval an earlier run gave this same head still stands.
@@ -2939,10 +2977,10 @@ def _review_pass(
     try:
         comments = _read_prior_comments(run, comments)
         markings = _project_tier1(run, diff, assessment, comments, plan)
-        review = _post_tier1_review(run, _with_red_ci_note(
+        review = _post_tier1_review(run, _with_body_note(_with_red_ci_note(
             markings.review, plan.red_checks,
             head_sha=run.head_sha, run_started_at=run.run_started_at,
-        ))
+        ), plan.carried_note))
         plan = _recheck_tier1_approval(run, plan, review)
         _record_tier1_publication(run, diff, assessment, plan, check, review, markings)
         outcome = _record_dispatch_outcome(run, assessment, plan, check, review, comments)
@@ -4048,13 +4086,15 @@ def _plan_tier1_publication(
         conclusion=outcome.conclusion, tier1_phase=tier1_phase,
         outage_advisory=outage.advisory,
     )
-    conclusion, title, summary, listed_threads, carried_blocking = _carry_into_check(
+    conclusion, title, summary, listed_threads, carried = _carry_into_check(
         action=run.action, evaluation=evaluation, mode=run.mode,
         installation_id=run.installation_id, owner=run.owner, repo_name=run.repo_name,
         pull_number=run.pull_number, head_sha=run.head_sha, conclusion=conclusion,
         title=title, summary=summary,
         threads=assessment.review_threads,
+        remeasured=run.pr_context.get("lane_work_measured", frozenset()),
     )
+    carried_blocking = any(c.blocking for c in carried)
     # #1758: the review state is the verdict, whatever the mode. A clean
     # pass vouches for the head only when the carry-forward fold ran (or
     # there was nothing earlier to fold), every lock file was read, and the
@@ -4129,6 +4169,7 @@ def _plan_tier1_publication(
         event=event, phase=tier1_phase, pinned_issues=pinned_issues, listed_threads=listed_threads,
         deep_plan=deep_plan, deferred_approval=deferred_approval, withheld=withheld,
         red_checks=red_checks,
+        carried_note=carry_forward.review_note(carried) if event == "REQUEST_CHANGES" else "",
         # A degraded pass skips the carry-forward fold, so only what it read
         # can count against the head here.
         keeps_same_head_approval=deferred_approval or (
@@ -4151,11 +4192,20 @@ def _with_red_ci_note(
         return review
     if review is None:
         review = _verdict_only_review(head_sha, "COMMENT", "elder", run_started_at)
+    return _with_body_note(review, red_ci_note(red_checks))
+
+
+def _with_body_note(review: ReviewResult | None, note: str) -> ReviewResult | None:
+    """The review with `note` as a paragraph above its machine-read tags.
+    No review or no note leaves it as it was; grug#2156 names the carried
+    findings a REQUEST_CHANGES rests on this way."""
+    if review is None or not note:
+        return review
     tag = "\n\n<!-- grug:review persona="
     body = review.body
     at = body.find(tag)
-    note = f"\n\n{red_ci_note(red_checks)}"
-    body = body + note if at < 0 else body[:at] + note + body[at:]
+    para = f"\n\n{note}"
+    body = body + para if at < 0 else body[:at] + para + body[at:]
     return replace(review, body=body)
 
 

@@ -285,6 +285,8 @@ class PrContext(TypedDict, total=False):
     merge_hold_open_refs: frozenset[int]
     # Cited issues past the per-review read cap; any fails the check closed.
     merge_hold_unchecked: int
+    # The whole-PR lane-work rules this pass ran cleanly (grug#2156).
+    lane_work_measured: frozenset[str]
     # The fetched diff is relative to a previous Elder-reviewed head.
     incremental_diff: bool
     review_scope: str

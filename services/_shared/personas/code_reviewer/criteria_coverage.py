@@ -74,6 +74,10 @@ from personas.code_reviewer.diff_parser import DiffHunk, added_lines, diff_lines
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.test_paths import is_test_file
 
+# How every unmet-criteria `intent-mismatch` this check writes begins.
+# Carry-forward reads it to tell this check's finding from a model's
+# (#2156): this one is measured again on every review.
+UNMET_PREFIX = "No hunk in this diff can satisfy"
 _DOC_SUFFIXES = (".md", ".rst", ".txt", ".adoc")
 # Repository housekeeping files: they change what git or an editor sees,
 # never what runs (#1364).
@@ -786,7 +790,7 @@ def _live_state_finding(
         severity="high",
         rule_name="intent-mismatch",
         message=(
-            f"No hunk in this diff can satisfy {named}. Each is a check of "
+            f"{UNMET_PREFIX} {named}. Each is a check of "
             f"live host, network or deploy state. {claim} diff changes no "
             f"config or code that manages that state: {only}. Make the change "
             "where that state is managed, or move these criteria to an "
@@ -851,7 +855,7 @@ def _mismatch_finding(
         severity="high",
         rule_name="intent-mismatch",
         message=(
-            f"No hunk in this diff can satisfy {named}. {claim} non-test "
+            f"{UNMET_PREFIX} {named}. {claim} non-test "
             f"change {cause}, so the runtime behavior these criteria "
             "describe cannot happen. Wire the change into the code path "
             "that runs, or narrow the linked criteria."
