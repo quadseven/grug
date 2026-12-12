@@ -1,0 +1,13 @@
+@@ -0,0 +1,12 @@
++package app.worker
++
++class TaskWorker(
++    private val dao: TaskDao,
++    private val workerId: String,
++) {
++    suspend fun pollOnce(): Task? {
++        val task = dao.nextPending() ?: return null
++        dao.markRunning(task.id, workerId)
++        return task
++    }
++}

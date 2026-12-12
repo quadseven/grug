@@ -22,7 +22,7 @@ _BASIC_CONFIG_RE = re.compile(r"\blogging\.basicConfig\(")
 
 # Files allowed to call basicConfig() directly, with the reason each is safe:
 # - one-off developer CLI tools (sast_benchmark, elder_eval, review_latency
-#   __main__.py entrypoints, and elder_eval/missed_classes.py) are run locally/in CI for ad hoc analysis, never
+#   __main__.py entrypoints, elder_eval/missed_classes.py and races.py) are run locally/in CI for ad hoc analysis, never
 #   deployed as a long-running k8s workload DD scrapes for status-based
 #   alerting.
 # - smasher's trial_worker/trial_deps/trial_fetch run INSIDE the locked-down,
@@ -35,6 +35,7 @@ _ALLOWLIST_RELATIVE = (
     "elder_eval/__main__.py",
     "elder_eval/missed_classes.py",
     "elder_eval/column_type_mismatch.py",
+    "elder_eval/races.py",
     "review_latency/__main__.py",
     "personas/smasher/trial_worker.py",
     "personas/smasher/trial_deps.py",

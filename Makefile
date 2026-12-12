@@ -17,7 +17,7 @@
 
 .PHONY: test webhook-test api-test pg-test pulumi-preview pulumi-up \
         tear-down rebuild smoke docker-build-webhook sast-benchmark \
-        sast-candidate-counts review-latency elder-eval elder-eval-column \
+        sast-candidate-counts review-latency elder-eval elder-eval-column elder-eval-races \
         scripts-test chief-check lane-review-metrics
 
 # Admin seed values — the row (re)installed after a tear-down so the
@@ -214,6 +214,18 @@ elder-eval-column:
 	cd services/webhook && PYTHONPATH=../_shared uv run --python 3.13 --with httpx --with pyjwt --with cryptography \
 		--with boto3 --with 'psycopg[binary,pool]' --with 'ddtrace>=3.5,<4' \
 		--with 'datadog-lambda>=6.107,<7' python -m elder_eval.column_type_mismatch $(ARGS)
+
+# Elder state-and-concurrency race cases (#2149). Replays each race case and
+# control through Elder's shipped prompt on demand; the pure core is covered
+# by `make webhook-test` (no LLM). Makes REAL backend calls - set
+# GRUG_BENCH_{OPENROUTER,POOLSIDE}_KEY and/or GRUG_BENCH_CAVE_URL+MODEL.
+#   make elder-eval-races                # print the per-case result
+#   make elder-eval-races ARGS=--record  # write races_baseline.json
+#   make elder-eval-races ARGS=--check   # exit 1 on regression vs baseline
+elder-eval-races:
+	cd services/webhook && PYTHONPATH=../_shared uv run --python 3.13 --with httpx --with pyjwt --with cryptography \
+		--with boto3 --with pyyaml --with 'psycopg[binary,pool]' --with 'ddtrace>=3.5,<4' \
+		--with 'datadog-lambda>=6.107,<7' python -m elder_eval.races $(ARGS)
 
 # Elder repo-guideline effect fixture (#1481). Uses the bench backend twice,
 # once without the guideline and once with it. Live results are recorded only
