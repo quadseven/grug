@@ -2956,8 +2956,9 @@ def _review_pass(
     run.timing.advance("post")
 
     # A durable review can spend minutes in inference. Share this gate
-    # between direct publication and enqueuing fallback work.
-    stale = _stale_queued_review(run)
+    # between direct publication and enqueuing fallback work. A later-started
+    # run's verdict on this head outranks this one's (grug#2160).
+    stale = _stale_queued_review(run) or _later_run_owns_verdict(run)
     if stale is not None:
         return stale
     if assessment.model_response.kind == "all_failed":
@@ -3121,6 +3122,8 @@ def _resolve_review_voice(run: _ReviewRun) -> VoiceSelection:
 
 
 def _stale_queued_review(run: _ReviewRun) -> dict[str, str] | None:
+    if run.action == "rerun":
+        return _closed_rerun(run)
     if run.action != "review":
         return None
     stale = _review_snapshot_freshness_failure(
@@ -3133,6 +3136,81 @@ def _stale_queued_review(run: _ReviewRun) -> dict[str, str] | None:
     )
     check_review_job_cancelled()
     return stale
+
+
+def _closed_rerun(run: _ReviewRun) -> dict[str, str] | None:
+    """A skip result when a `/grug improve` re-review's PR closed, merged or
+    moved to another head, or None to go on (grug#2160).
+
+    The durable `review` gate above refuses a draft too; a command may still
+    review a draft, so only state and head count here. A failed lookup goes
+    on: a command run that cannot confirm the PR state keeps its old
+    behavior rather than drop the command."""
+    pr = f"{run.owner}/{run.repo_name}#{run.pull_number}"
+    try:
+        _, head_sha, state, _ = with_install_token_retry(
+            run.installation_id,
+            lambda token: _fetch_current_review_snapshot(
+                token, run.owner, run.repo_name, run.pull_number,
+            ),
+        )
+    except Exception as e:  # noqa: BLE001 - no proof of a closed PR; go on
+        log.warning(
+            "elder_rerun_state_check_failed",
+            extra={"pr": pr, "kind": type(e).__name__},
+        )
+        return None
+    check_review_job_cancelled()
+    if state == "open" and head_sha == run.head_sha:
+        return None
+    log.info(
+        "elder_rerun_skipped_ineligible",
+        extra={"pr": pr, "state": state, "head_sha": run.head_sha[:8],
+               "current_head_sha": head_sha[:8]},
+    )
+    return {
+        "persona": "code_reviewer",
+        "result": "skipped",
+        "degraded_reason": "pr_ineligible" if state != "open" else "stale_snapshot",
+    }
+
+
+# grug#2160: the skip reason of a run that stood down because a later-started
+# run already posted the head's verdict.
+SUPERSEDED_BY_LATER_RUN = "superseded_by_later_run"
+
+
+def _later_run_owns_verdict(run: _ReviewRun) -> dict[str, str] | None:
+    """A skip result when an Elder run that started after this one has
+    already posted a verdict review on this head, or None (grug#2160).
+
+    Verdicts on one head are ordered by run start (#1764). A slow run that
+    read older inputs (the ticket before an edit) used to publish after a
+    newer run's approval and flip it to a block. A failed listing goes on
+    (fails open, as the deep pass does before a block)."""
+    try:
+        newer = _newer_elder_verdict_review(
+            installation_id=run.installation_id, owner=run.owner,
+            repo_name=run.repo_name, pull_number=run.pull_number,
+            head_sha=run.head_sha, run_started_at=run.run_started_at,
+        )
+    except Exception as e:  # noqa: BLE001 - no proof of a newer verdict; go on
+        log.warning(
+            "elder_later_run_check_failed",
+            extra={"pr": run.pr_name, "kind": type(e).__name__},
+        )
+        return None
+    if not newer:
+        return None
+    log.info(
+        "elder_review_stood_down_for_later_run",
+        extra={"pr": run.pr_name, "head_sha": run.head_sha[:8]},
+    )
+    return {
+        "persona": "code_reviewer",
+        "result": "skipped",
+        "degraded_reason": SUPERSEDED_BY_LATER_RUN,
+    }
 
 
 def _carry_request(run: _ReviewRun, base_repo_config: RepoConfig) -> carry_verdict.CarryRequest:

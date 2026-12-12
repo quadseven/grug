@@ -279,6 +279,7 @@ Traps:
 - `make pulumi-preview` and `make pulumi-up` target stack `dev`; CI deploys `prod`. `make tear-down` and `make rebuild` destroy infrastructure and are for people only.
 - A new issue needs an epic link and the shape in `docs/agents/issue-tracker.md`.
 - Edit `AGENTS.md` and `CLAUDE.md` only below the repo-specific marker. `sync.public-repo-docs.yml` replaces the text above it from `quadseven/infra-public`.
+- Elder runs as action `review` from the durable queue and as `rerun` from `/grug improve`. A gate keyed on `run.action == "review"` misses every command run: that is how command runs reviewed merged pull requests (#2160).
 
 Deploy runs from pushes to main:
 
