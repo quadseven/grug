@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# kubectl shim: retry a call ONCE on a transient API-server error (#2076).
+#
+# deploy.k8s puts this directory first on PATH right after it writes the
+# kubeconfig, so every later `kubectl` in the job runs through here. Run
+# 48404572168 stopped at 21:05Z on 2026-12-09 because one `kubectl apply -f -`
+# could not download the API server's openapi document (Client.Timeout); a
+# re-run passed. A stall like that now costs one short wait, not a deploy.
+#
+# Only stderr that names a transient API-server or network failure is
+# retried, and only once. Any other failure (a bad manifest, Forbidden,
+# NotFound, a rollout that timed out waiting for its condition) returns at
+# once with kubectl's own exit code and stderr. A stdin-fed call (`-f -`)
+# is buffered so the retry replays the same input.
+#
+# KUBECTL_REAL names the real binary (tests); otherwise the first `kubectl`
+# on PATH that is not this file. KUBE_RETRY_DELAY is the wait in seconds.
+set -uo pipefail
+
+self_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+real=${KUBECTL_REAL:-}
+if [ -z "$real" ]; then
+  IFS=: read -r -a dirs <<< "$PATH"
+  for d in "${dirs[@]}"; do
+    [ -n "$d" ] && [ -x "$d/kubectl" ] || continue
+    [ "$(cd "$d" && pwd -P)" = "$self_dir" ] && continue
+    real="$d/kubectl"
+    break
+  done
+fi
+if [ -z "$real" ]; then
+  echo "kube-shim: no real kubectl on PATH" >&2
+  exit 127
+fi
+
+delay=${KUBE_RETRY_DELAY:-20}
+# The same connect and timeout markers as the infra repo's kubectl retry
+# helper, deliberately narrow: a validation or permission error surfaces on
+# the first try. The 21:05Z openapi failure matches `Client.Timeout`.
+transient='Unable to connect to the server|context deadline exceeded|TLS handshake timeout|i/o timeout|connection refused|Client\.Timeout|Error from server \(Timeout\)|request canceled while waiting for connection'
+# kubectl's own word that a rollout failed. A lost-connection warning can
+# share the stderr, so a verdict always outranks it (also as the helper).
+verdict='timed out waiting for the condition|exceeded its progress deadline'
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+stdin_fed=false
+prev=""
+for a in "$@"; do
+  case "$a" in
+    --filename=-|-f=-) stdin_fed=true ;;
+    -) case "$prev" in -f|--filename) stdin_fed=true ;; esac ;;
+  esac
+  prev=$a
+done
+if $stdin_fed; then
+  cat > "$work/stdin"
+else
+  : > "$work/stdin"
+fi
+
+attempt() {
+  if $stdin_fed; then
+    "$real" "$@" < "$work/stdin" 2> "$work/err"
+  else
+    "$real" "$@" 2> "$work/err"
+  fi
+}
+
+attempt "$@"
+rc=$?
+cat "$work/err" >&2
+if [ "$rc" -eq 0 ] || grep -Eiq "$verdict" "$work/err" || ! grep -Eiq "$transient" "$work/err"; then
+  exit "$rc"
+fi
+# The arguments are never echoed: some calls carry a credential in argv
+# (`create secret docker-registry --docker-password=...`).
+echo "kube-shim: transient API-server error (exit $rc), retrying once in ${delay}s" >&2
+sleep "$delay"
+attempt "$@"
+rc=$?
+cat "$work/err" >&2
+exit "$rc"

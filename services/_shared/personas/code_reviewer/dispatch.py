@@ -56,6 +56,7 @@ from github_checks_client import (
     list_check_runs_for_ref,
     post_check_run,
 )
+from direction_claims import is_direction_claim
 from github_reviews_client import (  # noqa: F401 - InlineComment, ReviewResult re-exported
     InlineComment, ReviewEvent, ReviewResult, dismiss_review, get_review_comments,
     list_reviews, post_review, update_review_body,
@@ -202,7 +203,8 @@ from personas.code_reviewer.outage_advisory import (
     observe as _observe_outage,
 )
 from personas.code_reviewer.degraded_gate import (
-    alert_operator_could_not_review, could_not_review_sentence,
+    RERUN_SCHEDULED_MARKER, alert_operator_could_not_review,
+    could_not_review_sentence,
     could_not_review_title, degraded_conclusion, gate_sentence,
     lead_with_degraded_line,
 )
@@ -213,6 +215,7 @@ from personas.code_reviewer.publish_retry import (
 from personas.code_reviewer.thread_resolver import is_grug, resolve_fixed_threads
 from personas.code_reviewer.verify import (
     CheckEvidence,
+    check_direction_claims,
     downgrade_bound_names,
     downgrade_unanchored_quotes,
     downgrade_unresolved_symbols,
@@ -224,6 +227,11 @@ from adapters.install_store import (  # type: ignore
     put_comment_record,
 )
 from personas.code_reviewer.markings import FinishedPass, Markings, project, review_run_started
+from personas.code_reviewer.markings import _verdict_only_review
+from personas.code_reviewer.red_ci import (
+    pull_base_branch, red_ci_note, red_required_checks, required_check_names,
+    withdrawal_message,
+)
 from personas.code_reviewer.markings import (  # noqa: F401 - re-exported: callers and tests import these from dispatch
     _activity_families,
     _AGENT_META_PREAMBLE,
@@ -767,6 +775,19 @@ def steering_base_ref(
         "default_branch": default,
     })
     return sha
+
+
+def _is_stacked(pr: dict[str, Any], repository: dict[str, Any] | None) -> bool:
+    """The PR targets a branch other than the default branch, read from the
+    payload alone (grug#2142). Unknown either way is not stacked."""
+    base = pr.get("base") or {}
+    base_ref = str(base.get("ref") or "")
+    default = str(
+        (repository or {}).get("default_branch")
+        or (base.get("repo") or {}).get("default_branch")
+        or ""
+    )
+    return bool(base_ref and default and base_ref != default)
 
 
 def _repo_default_branch(token: str, owner: str, repo_name: str) -> str:
@@ -2079,6 +2100,51 @@ def _unreviewed_note(paths: tuple[str, ...]) -> str:
     )
 
 
+def _named_paths(paths: tuple[str, ...]) -> str:
+    named = ", ".join(f"`{p}`" for p in paths[:_UNREVIEWED_NAMED])
+    more = len(paths) - _UNREVIEWED_NAMED
+    return named + (f", and {more} more" if more > 0 else "")
+
+
+# The deep append knows only that Tier-1 could not vouch; Tier-1's own
+# check and review name the paths.
+_DEEP_WITHHELD = (
+    "Elder did not review every changed path or finish every pass on it; "
+    "the first-pass review names what was left out"
+)
+
+
+def _withheld_reason(
+    diff: _PreparedDiff, assessment: _ReviewAssessment, *, threads_listed: bool,
+) -> str:
+    """Why a head with nothing blocking in what Elder read is not approved:
+    the same causes that leave it unvouched, in words the author can act on.
+    Live 2026-12-09: a file rewritten whole by a line-ending change was one
+    hunk too big to read, the check passed, and the head sat unapproved with
+    a closing line saying nothing blocked it."""
+    reasons: list[str] = []
+    oversized = tuple(p for p in diff.unreviewed_paths if p in diff.oversized_paths)
+    other = tuple(p for p in diff.unreviewed_paths if p not in oversized)
+    if oversized:
+        reasons.append(
+            f"Elder skipped {_named_paths(oversized)} as too large to read in one "
+            "look (a whole-file rewrite, such as a line-ending change, lands as "
+            "one hunk); split the change or keep the file's line endings, then "
+            "comment `/grug improve`"
+        )
+    if other:
+        reasons.append(f"changed path(s) not reviewed: {_named_paths(other)}")
+    if assessment.lock_check.unreviewed:
+        reasons.append(
+            f"lock file(s) not read: {_named_paths(assessment.lock_check.unreviewed)}"
+        )
+    if assessment.quarantine_gap:
+        reasons.append("the security pass on sensitive paths did not finish")
+    if not threads_listed:
+        reasons.append("Elder could not list its earlier findings on this pull request")
+    return "; ".join(reasons)
+
+
 def _unreviewed_prompt_context(
     repo_docs_context: str | None, paths: tuple[str, ...],
 ) -> str | None:
@@ -2271,6 +2337,7 @@ def _merge_lane_work(
         criteria_judge=criteria_judge_for(pr_context),
         failed=failed,
         repo=str(pr_context.get("repo") or ""),
+        stacked=bool(pr_context.get("stacked_base")),
     )
     if skipped is not None:
         skipped.extend((f"lane-work:{rule}", kind) for rule, kind in failed)
@@ -2671,6 +2738,15 @@ class _Tier1Publication:
     listed_threads: list[dict[str, Any]] | None
     deep_plan: DeepEscalationDecision | None
     deferred_approval: bool
+    # Why a head with nothing blocking is still not approved, or "".
+    withheld: str = ""
+    # grug#2075: required checks red on the head that turned an APPROVE
+    # into a COMMENT; the review body names them.
+    red_checks: tuple[str, ...] = ()
+    # grug#2130: this run found nothing against the head (it degraded with
+    # nothing blocking, or deferred a clean verdict to the deep pass), so an
+    # approval an earlier run gave this same head still stands.
+    keeps_same_head_approval: bool = False
 
 
 @dataclass(frozen=True)
@@ -2764,12 +2840,16 @@ def _review_pass(
 
     # #1781, fail closed: a re-review may still exit early (stale, skipped,
     # carried, degraded, re-run pending) without vouching for this head, so
-    # Elder's earlier approvals are withdrawn before any exit. A clean
-    # finish approves again.
+    # Elder's approvals on other commits are withdrawn before any exit. A
+    # clean finish approves again. An earlier run's approval of this same
+    # head read this exact code, so it stands until this run finds something
+    # against it (grug#2130): infra#10063 lost one to a `/grug improve` that
+    # then degraded with nothing blocking.
     if run.action in _RE_REVIEW_ACTIONS:
         _dismiss_superseded_reviews(
             run.installation_id, run.owner, run.repo_name, run.pull_number,
             run.head_sha, run.run_started_at, state="APPROVED",
+            other_commits_only=True,
         )
 
     # Queued work can already be stale before spending model tokens.
@@ -2858,17 +2938,26 @@ def _review_pass(
     try:
         comments = _read_prior_comments(run, comments)
         markings = _project_tier1(run, diff, assessment, comments, plan)
-        review = _post_tier1_review(run, markings.review)
+        review = _post_tier1_review(run, _with_red_ci_note(
+            markings.review, plan.red_checks,
+            head_sha=run.head_sha, run_started_at=run.run_started_at,
+        ))
+        plan = _recheck_tier1_approval(run, plan, review)
         _record_tier1_publication(run, diff, assessment, plan, check, review, markings)
         outcome = _record_dispatch_outcome(run, assessment, plan, check, review, comments)
         _remember_review_baseline(
             run, diff, assessment, comments.budget, plan.conclusion, outcome,
             carry_request, full_pr_diff,
         )
-        _finish_tier1_review(run, diff, assessment, voice, comments, plan, check, review, markings)
+        deep_rerun = _finish_tier1_review(
+            run, diff, assessment, voice, comments, plan, check, review, markings,
+            rerun_pending=rerun_pending,
+        )
     finally:
         run.publish_timing()
 
+    if deep_rerun is not None:
+        return deep_rerun
     response = {"persona": "code_reviewer", "result": outcome.result}
     if evaluation.degraded_reason:
         response["degraded_reason"] = evaluation.degraded_reason
@@ -2911,6 +3000,8 @@ def _start_review_run(
         "title": str(pr.get("title") or ""),
         "body": str(pr.get("body") or ""),
     }
+    if _is_stacked(pr, repo):
+        pr_context["stacked_base"] = True
     private = _repo_private(payload)
     if private is not None:
         pr_context["repo_private"] = private
@@ -2919,6 +3010,11 @@ def _start_review_run(
         pr_context["author_family"] = author_family
     labels = _pr_labels(pr)
     pr_context["sensitive_review"] = "class:sensitive" in labels
+    # grug#2119: a queue re-run says how many earlier passes did not settle,
+    # so the walk does not start on the tier that just failed.
+    prior_passes = payload.get("prior_degraded_passes")
+    if isinstance(prior_passes, int) and prior_passes > 0:
+        pr_context["prior_degraded_passes"] = prior_passes
     return _ReviewRun(
         pr=pr, repo=repo, installation_id=installation_id, owner=owner, repo_name=repo_name,
         pull_number=pull_number, head_sha=head_sha, base_sha=base_sha, snapshot_id=snapshot_id,
@@ -3551,6 +3647,7 @@ def _review_and_adjudicate_tier1(
         current = _apply_bound_name_downgrade(
             current, file_contents, installation_id=run.installation_id,
             owner=run.owner, repo_name=run.repo_name, pull_number=run.pull_number, arm="tier1",
+            hunks=diff.hunks,
         )
         return _apply_unresolved_symbol_downgrade(
             current, file_contents, inputs.base_file_contents,
@@ -3910,6 +4007,27 @@ def _render_tier1_summary(
     return conclusion, title, summary
 
 
+def _gate_tier1_approval(
+    run: _ReviewRun, event: ReviewEvent,
+) -> tuple[ReviewEvent, tuple[str, ...]]:
+    """(event, red required checks) once an APPROVE has met its last gates;
+    any other event passes through untouched."""
+    if event != "APPROVE":
+        return event, ()
+    if _pr_head_state(
+        run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
+    ) != "current":
+        # #1781: a push landed after this run read the head (or the head
+        # could not be confirmed). Never approve a head that is not current.
+        return "COMMENT", ()
+    # grug#2075: a merge gate trusts this approval, so it never lands over a
+    # required check that is already red on the head.
+    red_checks = _red_required_on_head(
+        run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
+    )
+    return ("COMMENT" if red_checks else "APPROVE"), red_checks
+
+
 def _plan_tier1_publication(
     run: _ReviewRun, diff: _PreparedDiff, assessment: _ReviewAssessment,
     comments: _ReviewComments,
@@ -3940,15 +4058,26 @@ def _plan_tier1_publication(
     # pass vouches for the head only when the carry-forward fold ran (or
     # there was nothing earlier to fold), every lock file was read, and the
     # sensitive-path security pass finished.
+    threads_listed = run.action not in _RE_REVIEW_ACTIONS or listed_threads is not None
+    read_whole_head = (
+        not assessment.lock_check.unreviewed
+        and not assessment.quarantine_gap
+        and not diff.unreviewed_paths
+    )
+    vouched = read_whole_head and threads_listed
     verdict = _own_pr_event(run.author_login, verdict_event(
         evaluation, conclusion=conclusion, carried_blocking=carried_blocking,
-        vouched=(
-            not assessment.lock_check.unreviewed
-            and not assessment.quarantine_gap
-            and not diff.unreviewed_paths
-            and (run.action not in _RE_REVIEW_ACTIONS or listed_threads is not None)
-        ),
+        vouched=vouched,
     ))
+    # A clean head left unvouched says why it is not approved, in the
+    # closure and in a review, so a passing check never reads as a go.
+    withheld = (
+        _withheld_reason(diff, assessment, threads_listed=threads_listed)
+        if not vouched and verdict_event(
+            evaluation, conclusion=conclusion, carried_blocking=carried_blocking,
+        ) == "APPROVE"
+        else ""
+    )
     # Decided once, before anything is posted (the escalation may sample):
     # Tier-1 must know whether a deep pass will follow on this head.
     deep_plan = _async_deep_decision(
@@ -3966,20 +4095,19 @@ def _plan_tier1_publication(
     # defers its approval to the deep append, which approves only if it
     # finishes clean; if it fails or degrades the head stays unapproved.
     deferred_approval = verdict == "APPROVE" and deep_plan is not None
-    event = "COMMENT" if deferred_approval else verdict
-    if event == "APPROVE" and _pr_head_state(
-        run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
-    ) != "current":
-        # #1781: a push landed after this run read the head (or the head
-        # could not be confirmed). Never approve a head that is not current.
-        event = "COMMENT"
+    event, red_checks = _gate_tier1_approval(
+        run, "COMMENT" if deferred_approval else verdict,
+    )
     # grug#1429 pin + closure, then grug#1212's degraded lead: a degraded
     # pass still says so before anything else, the pin line right after.
     pinned_issues = _pinned_issues(run.pr_context, run.owner, run.repo_name)
     summary = pin_review(
         summary, evaluation, head_sha=run.head_sha, linked_issues=pinned_issues,
+        withheld=withheld,
     )
     summary = _lead_if_degraded(summary, evaluation)
+    if red_checks:
+        summary += f"\n\n{red_ci_note(red_checks)}"
     if outage.advisory:
         title = ADVISORY_TITLE
         summary = advisory_summary(outage, summary)
@@ -3998,8 +4126,36 @@ def _plan_tier1_publication(
     return _Tier1Publication(
         conclusion=conclusion, title=title, summary=summary, outcome=outcome,
         event=event, phase=tier1_phase, pinned_issues=pinned_issues, listed_threads=listed_threads,
-        deep_plan=deep_plan, deferred_approval=deferred_approval,
+        deep_plan=deep_plan, deferred_approval=deferred_approval, withheld=withheld,
+        red_checks=red_checks,
+        # A degraded pass skips the carry-forward fold, so only what it read
+        # can count against the head here.
+        keeps_same_head_approval=deferred_approval or (
+            bool(evaluation.degraded_reason)
+            and evaluation.conclusion != "failure"
+            and read_whole_head
+        ),
     )
+
+
+def _with_red_ci_note(
+    review: ReviewResult | None, red_checks: tuple[str, ...], *,
+    head_sha: str, run_started_at: datetime,
+) -> ReviewResult | None:
+    """The review an approval turned into a COMMENT over red required checks
+    (grug#2075), carrying the sentence that names them. A COMMENT with no new
+    inline comment builds no review, so this one is body-only; the note goes
+    above the machine-read tags."""
+    if not red_checks:
+        return review
+    if review is None:
+        review = _verdict_only_review(head_sha, "COMMENT", "elder", run_started_at)
+    tag = "\n\n<!-- grug:review persona="
+    body = review.body
+    at = body.find(tag)
+    note = f"\n\n{red_ci_note(red_checks)}"
+    body = body + note if at < 0 else body[:at] + note + body[at:]
+    return replace(review, body=body)
 
 
 def _post_tier1_check(run: _ReviewRun, plan: _Tier1Publication) -> _PostedCheck:
@@ -4081,6 +4237,7 @@ def _project_tier1(
         repo_config=diff.repo_config,
         posts_verdict=True,
         run_started_at=run.run_started_at,
+        withheld=plan.withheld,
     ))
 
 
@@ -4138,13 +4295,24 @@ def _dismiss_tier1_superseded_reviews(
             run.run_started_at, state="CHANGES_REQUESTED",
             clean_url=check.url or str((review.response or {}).get("html_url") or ""),
         )
-    elif plan.event == "COMMENT" and run.action in _RE_REVIEW_ACTIONS:
-        # #1758, fail closed: this run cannot vouch for the head (or has
-        # deferred its verdict to the deep pass), so an approval Elder gave
-        # earlier no longer stands.
+    elif plan.event == "REQUEST_CHANGES":
+        # grug#2130: a block withdraws an earlier run's approval of this
+        # head too; the start of the run no longer does that up front.
         _dismiss_superseded_reviews(
             run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
             run.run_started_at, state="APPROVED",
+        )
+    elif plan.event == "COMMENT" and run.action in _RE_REVIEW_ACTIONS:
+        # #1758, fail closed: this run cannot vouch for the head (or has
+        # deferred its verdict to the deep pass), so an approval Elder gave
+        # another commit no longer stands. One an earlier run gave this same
+        # head stands unless this run found something against it (grug#2130):
+        # a degraded pass with nothing blocking is no evidence, and the deep
+        # pass still withdraws it if it blocks.
+        _dismiss_superseded_reviews(
+            run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
+            run.run_started_at, state="APPROVED",
+            other_commits_only=plan.keeps_same_head_approval,
         )
 
 
@@ -4405,14 +4573,15 @@ def _note_resolved_threads(
 def _finish_tier1_review(
     run: _ReviewRun, diff: _PreparedDiff, assessment: _ReviewAssessment, voice: VoiceSelection,
     comments: _ReviewComments, plan: _Tier1Publication, check: _PostedCheck, review: _PostedReview,
-    markings: Markings,
-) -> None:
+    markings: Markings, *, rerun_pending: bool = False,
+) -> dict[str, str] | None:
     evaluation = assessment.evaluation
     # Async deep append (#646): Tier-1 (coder) already published the required
     # check. When tiered escalation fires, run the reasoner arm now and append
-    # any new findings. Failures here never change `result` - the required
-    # check already completed.
+    # any new findings. A deep arm that did not run may instead return the
+    # scheduled re-run result (#2120); other failures keep Tier-1's result.
     finished_evaluation = None
+    deep_rerun: dict[str, str] | None = None
     try:
         finished_evaluation = _async_deep_append_if_needed(
             installation_id=run.installation_id,
@@ -4445,7 +4614,10 @@ def _finish_tier1_review(
             vouched=not (assessment.quarantine_gap or diff.unreviewed_paths),
             run_started_at=run.run_started_at,
             timing=run.timing,
+            rerun_pending=rerun_pending,
         )
+        if isinstance(finished_evaluation, dict):
+            deep_rerun, finished_evaluation = finished_evaluation, None
     except Exception as e:  # noqa: BLE001 - deep append is best-effort
         if run.timing.stage == "model":
             run.timing.advance("post", completed=False)
@@ -4495,6 +4667,7 @@ def _finish_tier1_review(
                 "kind": type(e).__name__,
             },
         )
+    return deep_rerun
 
 
 def _run_quarantined_pass(
@@ -4842,6 +5015,17 @@ def put_verifier_verdicts(rows: list[dict]) -> None:
             log.warning("elder_verifier_ledger_failed", extra={"kind": type(e).__name__})
 
 
+def _verifier_candidates(findings) -> tuple:
+    """The findings the refute gate checks: every high and critical one, and
+    (#2077) a medium direction claim (logic said to read backwards), the
+    class models most often get backwards themselves."""
+    return tuple(
+        f for f in findings
+        if f.severity in ("high", "critical")
+        or (f.severity == "medium" and is_direction_claim(f.rule_name, f.message))
+    )
+
+
 def _apply_refute_gate(
     findings, evidence, installation_id, *, owner, repo_name, pull_number, arm,
     plain_findings=(), plain_verdicts=(),
@@ -4859,7 +5043,7 @@ def _apply_refute_gate(
     real at the refute floor. A critical never softens. One
     `code_review_refute_unverified_downgraded` row per downgrade, plus the
     `grug.elder.refute_unverified_downgraded` gauge for the #707 scoreboard."""
-    high = tuple(f for f in findings if f.severity in ("high", "critical"))
+    high = _verifier_candidates(findings)
     if not high:
         return findings
     cost = None
@@ -4936,6 +5120,7 @@ def _apply_refute_gate(
 def _apply_bound_name_downgrade(
     evaluation: CodeReviewEvaluation, file_contents, *, installation_id: int,
     owner: str, repo_name: str, pull_number: int, arm: str,
+    hunks: tuple[DiffHunk, ...] = (),
 ) -> CodeReviewEvaluation:
     """Bound-name downgrade (#1227): a blocking "is not defined" marking
     whose every named identifier is bound in an enclosing scope of the
@@ -4943,17 +5128,31 @@ def _apply_bound_name_downgrade(
     verification kills and before the refute gate, so a downgraded finding
     no longer spends a refute call. One structured row per downgrade.
 
-    The unanchored-quote downgrade runs here too: a blocking marking none of
-    whose quoted code is at its anchor in the reviewed head becomes an
+    The unanchored-quote step runs here too: a blocking marking whose cited
+    code sits elsewhere in its file on a diff line moves there, one whose
+    cited code names something the file never uses is held back (#2068),
+    and one none of whose quoted code is at its anchor becomes an
     unverified note."""
     findings, downgraded = downgrade_bound_names(
         evaluation.findings, file_contents or {},
     )
-    findings, unanchored = downgrade_unanchored_quotes(findings, file_contents or {})
-    if not downgraded and not unanchored:
+    findings, unanchored = downgrade_unanchored_quotes(
+        findings, file_contents or {}, hunks=hunks,
+    )
+    # #2077: after re-anchoring, so a moved finding is judged at its new line.
+    findings, directions = check_direction_claims(findings, file_contents or {})
+    if not downgraded and not unanchored and not directions:
         return evaluation
+    reasons = {
+        "downgraded": "unanchored_quote",
+        "reanchored": "cited_code_reanchored",
+        "held": "cited_code_not_in_file",
+    }
     rows = [(d.finding, "bound_name", list(d.names)) for d in downgraded]
-    rows += [(u.finding, "unanchored_quote", list(u.spans)) for u in unanchored]
+    rows += [(u.finding, reasons[u.action], list(u.spans)) for u in unanchored]
+    rows += [
+        (d.finding, f"direction_claim_{d.action}", list(d.spans)) for d in directions
+    ]
     for finding, reason, names in rows:
         log.info(
             "code_review_verification_downgraded",
@@ -5206,6 +5405,7 @@ def _grade_deep_response(
         return _apply_bound_name_downgrade(
             current, file_contents, installation_id=installation_id,
             owner=owner, repo_name=repo_name, pull_number=pull_number, arm=arm,
+            hunks=hunks,
         )
 
     funnel = publish_funnel(
@@ -5405,6 +5605,145 @@ def _is_elder_review(review: dict[str, Any]) -> bool:
         is_grug((review.get("user") or {}).get("login"))
         and _REVIEW_PERSONA_TAG.format("elder") in (review.get("body") or "")
     )
+
+
+def _required_checks_for_pr(
+    installation_id: int, owner: str, repo_name: str, pull_number: int,
+    base_ref: str = "",
+) -> frozenset[str] | None:
+    """The status checks the pull request's base branch requires
+    (grug#2075), or None when they cannot be read: the caller then counts
+    every red non-Grug check (fail closed). `base_ref` saves the pull
+    request read when the caller already has it."""
+    def _read(token: str) -> frozenset[str] | None:
+        branch = base_ref or pull_base_branch(token, owner, repo_name, pull_number)
+        return required_check_names(token, owner, repo_name, branch) if branch else None
+
+    try:
+        return with_install_token_retry(installation_id, _read)
+    except Exception as e:  # noqa: BLE001 - unknown rules fail closed
+        log.warning(
+            "elder_required_checks_unreadable",
+            extra={"pr": f"{owner}/{repo_name}#{pull_number}", "kind": type(e).__name__},
+        )
+        return None
+
+
+def _red_required_on_head(
+    installation_id: int, owner: str, repo_name: str, pull_number: int,
+    head_sha: str,
+) -> tuple[str, ...]:
+    """The required checks red on `head_sha` right now (grug#2075).
+
+    Read fresh just before an approval. A failed check-run listing is no
+    evidence of red and returns (): the `check_run.completed` handler still
+    withdraws the approval when the red result lands. The rules are read
+    only when some non-Grug check is red, so a green head costs one call."""
+    try:
+        runs = with_install_token_retry(
+            installation_id,
+            lambda token: list_check_runs_for_ref(token, owner, repo_name, head_sha),
+        )
+    except Exception as e:  # noqa: BLE001 - no evidence of red
+        log.warning(
+            "elder_red_ci_check_runs_unreadable",
+            extra={"pr": f"{owner}/{repo_name}#{pull_number}", "kind": type(e).__name__},
+        )
+        return ()
+    runs = list(runs or ())
+    if not red_required_checks(runs, None):
+        return ()
+    required = _required_checks_for_pr(installation_id, owner, repo_name, pull_number)
+    red = red_required_checks(runs, required)
+    if red:
+        log.info(
+            "elder_approval_withheld_red_ci",
+            extra={"pr": f"{owner}/{repo_name}#{pull_number}", "checks": list(red)},
+        )
+    return red
+
+
+def _withdraw_if_red_after_approval(
+    installation_id: int, owner: str, repo_name: str, pull_number: int,
+    head_sha: str,
+) -> int:
+    """Read the head's checks once more right after Elder posted an APPROVE
+    (grug#2075), and withdraw it if a required check is red by now.
+
+    Closes the window between the pre-approval read and the post: a check
+    that went red there had its `check_run.completed` delivery handled while
+    the approval was not yet listed, so the handler found nothing to
+    dismiss. A completion before this read is seen here; one after it is
+    delivered after the approval exists, and the handler dismisses it."""
+    red = _red_required_on_head(installation_id, owner, repo_name, pull_number, head_sha)
+    if not red:
+        return 0
+    return withdraw_approvals_over_red_check(
+        installation_id, owner, repo_name, pull_number, head_sha, red[0],
+    )
+
+
+def _recheck_tier1_approval(
+    run: _ReviewRun, plan: _Tier1Publication, review: _PostedReview,
+) -> _Tier1Publication:
+    """The plan as published: a Tier-1 APPROVE withdrawn because a required
+    check went red after the pre-approval read reads as a COMMENT, so the
+    withdrawn approval does not dismiss Elder's older blocks."""
+    if (
+        plan.event == "APPROVE" and not plan.red_checks
+        and review.response is not None
+        and _withdraw_if_red_after_approval(
+            run.installation_id, run.owner, run.repo_name, run.pull_number,
+            run.head_sha,
+        )
+    ):
+        return replace(plan, event="COMMENT")
+    return plan
+
+
+def withdraw_approvals_over_red_check(
+    installation_id: int, owner: str, repo_name: str, pull_number: int,
+    head_sha: str, check_name: str,
+) -> int:
+    """Dismiss Elder's approvals of exactly `head_sha` because a required
+    check went red on it after the review (grug#2075). Approvals of other
+    heads and anyone else's reviews are left alone. Best-effort: a failure
+    is logged. Returns how many were dismissed."""
+    pr = f"{owner}/{repo_name}#{pull_number}"
+    message = withdrawal_message(check_name, head_sha)
+    dismissed = 0
+    try:
+        reviews = with_install_token_retry(
+            installation_id,
+            lambda token: list_reviews(token, owner, repo_name, pull_number=pull_number),
+        )
+        for review in reviews:
+            if not (
+                _is_elder_review(review)
+                and review.get("state") == "APPROVED"
+                and review.get("commit_id") == head_sha
+            ):
+                continue
+            review_id = review["id"]
+            with_install_token_retry(
+                installation_id,
+                lambda token, rid=review_id: dismiss_review(
+                    token, owner, repo_name, pull_number=pull_number,
+                    review_id=rid, message=message,
+                ),
+            )
+            dismissed += 1
+    except Exception as e:  # noqa: BLE001 - best-effort, logged
+        log.warning(
+            "elder_red_ci_withdraw_failed",
+            extra={"pr": pr, "kind": type(e).__name__, **_http_error_detail(e)},
+        )
+    if dismissed:
+        log.info(
+            "elder_approval_withdrawn_red_ci",
+            extra={"pr": pr, "check": check_name, "count": dismissed},
+        )
+    return dismissed
 
 
 def _pr_head_state(
@@ -5641,11 +5980,18 @@ def _post_deferred_approval(
     ):
         log.info("elder_deferred_approval_stood_down", extra={"pr": pr})
         return
-    review, _ = build_review_result(
+    red_checks = _red_required_on_head(
+        installation_id, owner, repo_name, pull_number, head_sha,
+    )
+    # grug#2075: over a red required check the approval becomes a
+    # body-only COMMENT that names the check.
+    review = _with_red_ci_note(
+        None, red_checks, head_sha=head_sha, run_started_at=run_started_at,
+    ) if red_checks else build_review_result(
         CodeReviewEvaluation(findings=(), conclusion="success"),
         head_sha=head_sha, event="APPROVE", posts_verdict=True,
         run_started_at=run_started_at,
-    )
+    )[0]
     if review is None:
         return
     try:
@@ -5661,7 +6007,14 @@ def _post_deferred_approval(
             extra={"pr": pr, "kind": type(e).__name__, **_http_error_detail(e)},
         )
         return
+    if red_checks:
+        log.info("elder_deferred_approval_withheld_red_ci", extra={"pr": pr})
+        return
     log.info("elder_deferred_approval_posted", extra={"pr": pr})
+    if _withdraw_if_red_after_approval(
+        installation_id, owner, repo_name, pull_number, head_sha,
+    ):
+        return
     _dismiss_superseded_reviews(
         installation_id, owner, repo_name, pull_number, head_sha,
         run_started_at, state="CHANGES_REQUESTED",
@@ -5856,6 +6209,7 @@ def _publish_deep_review(
         repo_config=repo_config,
         posts_verdict=False,
         run_started_at=run_started_at,
+        withheld="",
     ))
     review_result = markings.review
     if review_result is None:
@@ -6101,7 +6455,8 @@ def _async_deep_append_if_needed(
     vouched: bool,
     run_started_at: datetime,
     timing: ReviewTiming,
-) -> CodeReviewEvaluation | None:
+    rerun_pending: bool = False,
+) -> CodeReviewEvaluation | dict[str, str] | None:
     """Run reasoner after Tier-1 publish when tiered escalation fires (#646).
 
     Posts additional inline comments and a second completed check-run summary
@@ -6292,6 +6647,7 @@ def _async_deep_append_if_needed(
     pinned_issues = _pinned_issues(pr_context, owner, repo_name)
     summary = pin_review(
         summary, combined, head_sha=head_sha, linked_issues=pinned_issues,
+        withheld="" if vouched else _DEEP_WITHHELD,
     )
     summary = _lead_if_degraded(summary, combined)
     if outage.advisory:
@@ -6344,6 +6700,15 @@ def _async_deep_append_if_needed(
             installation_id, owner, repo_name, pull_number, head_sha,
             run_started_at, state="APPROVED",
         )
+    if _hold_deep_for_rerun(
+        rerun_pending=rerun_pending, arm_ran=arm_ran, kind=deep_llm.kind,
+        evaluation=evaluation, advisory=outage.advisory,
+        superseded=check_superseded, blocks=blocks,
+    ) and _post_rerun_pending(
+        installation_id, owner, repo_name, pull_number, head_sha,
+        deep_llm.kind, blocking=blocking, deep=True,
+    ):
+        return _rerun_scheduled_result(deep_llm.kind)
     deep_check_id: int | None = None
     if blocks or not check_superseded:
         deep_check_id = _publish_deep_check(
@@ -6454,9 +6819,31 @@ def _alert_if_no_review(evaluation: CodeReviewEvaluation, pr: str) -> None:
         )
 
 
-def _rerun_pending_summary(reason: str, *, blocking: bool) -> str:
+def _hold_deep_for_rerun(
+    *, rerun_pending: bool, arm_ran: bool, kind: str,
+    evaluation: CodeReviewEvaluation, advisory: bool,
+    superseded: bool, blocks: bool,
+) -> bool:
+    """#2120: hold only a clean, non-blocking Tier-1 whose escalated deep
+    arm did not run at all. A blocking finding is a real verdict, an
+    ADR-0027 advisory publishes at once, a superseded run never reopens
+    a newer verdict, and a degraded Tier-1 keeps its own existing path."""
+    return bool(
+        rerun_pending and not arm_ran and kind in RETRIED_DEGRADATIONS
+        and not evaluation.degraded_reason
+        and evaluation.conclusion != "failure"
+        and not advisory and not superseded and not blocks
+    )
+
+
+def _rerun_pending_summary(reason: str, *, blocking: bool, deep: bool = False) -> str:
     """What the pending check says about the pass that is being re-run."""
-    if reason == "all_failed":
+    if deep:
+        what = (
+            f"Tier-1 completed, but the deep reasoner arm did not run "
+            f"(`{reason}`), so this is not a full review yet."
+        )
+    elif reason == "all_failed":
         what = f"Every model failed this pass (`{reason}`)."
     elif reason in RETRIED_DEGRADATIONS:
         what = f"This pass did not finish (`{reason}`)."
@@ -6473,12 +6860,14 @@ def _rerun_pending_summary(reason: str, *, blocking: bool) -> str:
     )
     return (
         f"{what} Elder re-runs the review automatically. {merge} "
-        "Comment `/grug improve` to re-run sooner."
+        f"Comment `/grug improve` to re-run sooner.\n\n{RERUN_SCHEDULED_MARKER}"
     )
 
 
-def _rerun_pending_title(reason: str) -> str:
+def _rerun_pending_title(reason: str, *, deep: bool = False) -> str:
     """The pending check's title while a queued re-run retries."""
+    if deep:
+        return "Elder deep arm did not run - re-run scheduled"
     if reason == "all_failed":
         return "Elder waiting on a model - re-run scheduled"
     if reason in RETRIED_DEGRADATIONS:
@@ -6486,19 +6875,18 @@ def _rerun_pending_title(reason: str) -> str:
     return "Elder review degraded - re-run scheduled"
 
 
-def _publish_rerun_pending(
+def _rerun_scheduled_result(reason: str) -> dict[str, str]:
+    return {
+        "persona": "code_reviewer", "result": "skipped", "degraded_reason": reason,
+        "rerun_scheduled": "true",
+    }
+
+
+def _post_rerun_pending(
     installation_id: int, owner: str, repo_name: str, pull_number: int,
-    head_sha: str, reason: str, *, blocking: bool,
-) -> dict[str, str]:
-    """Leave the Elder check pending while a queued re-run retries (grug#1494).
-
-    `in_progress` is not a pass: a required check that has not concluded keeps
-    the merge blocked, exactly as the check the enqueue posted. Best-effort -
-    a failed post leaves that earlier pending check in place.
-
-    The result carries `rerun_scheduled` so the durable lane raises for the
-    queue's re-run even for a reason it would otherwise treat as a completed
-    degraded check (partial or low-confidence review)."""
+    head_sha: str, reason: str, *, blocking: bool, deep: bool = False,
+) -> bool:
+    """Post the pending re-run check; True only when it landed."""
     try:
         with_install_token_retry(
             installation_id,
@@ -6507,8 +6895,8 @@ def _publish_rerun_pending(
                 CheckRunResult(
                     name=_CHECK_NAME, head_sha=head_sha, status="in_progress",
                     conclusion=None,
-                    title=_rerun_pending_title(reason),
-                    summary=_rerun_pending_summary(reason, blocking=blocking),
+                    title=_rerun_pending_title(reason, deep=deep),
+                    summary=_rerun_pending_summary(reason, blocking=blocking, deep=deep),
                 ),
                 external_id=(
                     f"grug-cr:{owner}/{repo_name}#{pull_number}:{head_sha}"
@@ -6524,10 +6912,28 @@ def _publish_rerun_pending(
                 "kind": type(e).__name__,
             },
         )
-    return {
-        "persona": "code_reviewer", "result": "skipped", "degraded_reason": reason,
-        "rerun_scheduled": "true",
-    }
+        return False
+    return True
+
+
+def _publish_rerun_pending(
+    installation_id: int, owner: str, repo_name: str, pull_number: int,
+    head_sha: str, reason: str, *, blocking: bool,
+) -> dict[str, str]:
+    """Leave the Elder check pending while a queued re-run retries (grug#1494).
+
+    `in_progress` is not a pass: a required check that has not concluded keeps
+    the merge blocked, exactly as the check the enqueue posted. Best-effort -
+    a failed post leaves that earlier pending check in place.
+
+    The result carries `rerun_scheduled` so the durable lane raises for the
+    queue's re-run even for a reason it would otherwise treat as a completed
+    degraded check (partial or low-confidence review)."""
+    _post_rerun_pending(
+        installation_id, owner, repo_name, pull_number, head_sha, reason,
+        blocking=blocking,
+    )
+    return _rerun_scheduled_result(reason)
 
 
 def _publish_degraded(

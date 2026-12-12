@@ -1,0 +1,26 @@
+{
+  "name": "pr_903581e4",
+  "commit": "903581e41f4217d44b4633d29517d1822f960965",
+  "pr_number": null,
+  "title": "Exclude protobuf, gRPC, GraphQL, OpenAPI and Go codegen output from Elder review (#1748)",
+  "body": "Adapted from the MIT-licensed PR-Agent generated_code_ignore.toml list.\n\n\nClaude-Session: https://claude.ai/code/session_01RtrMdBXpmu5hwq7kkoSFZJ\n\nCo-authored-by: agent-anthropic-claude-code[bot] <350459867+agent-anthropic-claude-code[bot]@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+  "repo": "quadseven/grug",
+  "hunks": [
+    {
+      "path": "services/_shared/personas/code_reviewer/diff_parser.py",
+      "body": "@@ -105,13 +105,29 @@ _HUNK_BOUNDARY_PREFIXES: tuple[str, ...] = (\n # diff was mostly a data file) and slows every review. Conservative,\n # extension/dir-based; excluded paths are NAMED in the check summary so the\n # walkthrough stays honest, and full-file context still covers code files.\n+#\n+# The codegen group (protobuf, gRPC, GraphQL and OpenAPI generators, Go\n+# generators) is adapted from the MIT-licensed PR-Agent's\n+# `pr_agent/settings/generated_code_ignore.toml`. It is narrower on purpose:\n+# `swagger.json`/`swagger.yaml` are left out (a hand-written API spec is\n+# worth reviewing) and the Python gRPC rule is the protoc stub name\n+# `_pb2_grpc.py`, not any `*_grpc.py`, so a hand-written `my_grpc.py` stays\n+# reviewed. A hand edit inside generated output is still a path named in\n+# the check summary, never silently dropped.\n _REVIEW_EXCLUDED_PATH_RE = re.compile(\n     r\"(?:^|/)(\"\n-    r\"node_modules|vendor|__snapshots__|dist\"\n+    r\"node_modules|vendor|__snapshots__|dist|__generated__|\"\n+    r\"openapi_client|openapi_server\"\n     r\")/\"\n     r\"|\\.(?:jsonl|csv|tsv|parquet|min\\.js|min\\.css|svg|map|lock)$\"\n     r\"|(?:^|/)(?:package-lock\\.json|yarn\\.lock|pnpm-lock\\.yaml|uv\\.lock|\"\n     r\"poetry\\.lock|Cargo\\.lock|go\\.sum|Gemfile\\.lock|composer\\.lock)$\"\n+    r\"|\\.pb\\.(?:go|cc|h|swift|rb|php)$\"\n+    r\"|_pb2(?:_grpc)?\\.pyi?$\"\n+    r\"|\\.(?:graphql|generated)\\.(?:ts|js)$\"\n+    r\"|Grpc\\.(?:java|cs)$\"\n+    r\"|_grpc\\.(?:ts|js)$\"\n+    r\"|(?:_gen|[._]generated)\\.go$\"\n )\n \n "
+    },
+    {
+      "path": "services/webhook/tests/test_diff_parser.py",
+      "body": "@@ -372,6 +372,30 @@ class TestReviewExclusionSplit:\n         ):\n             assert not is_review_excluded_path(p), p\n \n+    def test_codegen_output_excluded(self):\n+        # Patterns adapted from the MIT-licensed PR-Agent\n+        # (pr_agent/settings/generated_code_ignore.toml): compiler output\n+        # a person never writes, so it carries no review signal.\n+        for p in (\n+            \"proto/user.pb.go\", \"src/msg.pb.cc\", \"src/msg.pb.h\", \"ios/Msg.pb.swift\",\n+            \"lib/msg.pb.rb\", \"lib/msg.pb.php\", \"api/user_pb2.py\", \"api/user_pb2.pyi\",\n+            \"api/user_pb2_grpc.py\", \"web/src/__generated__/types.ts\",\n+            \"client/openapi_client/api.py\", \"server/openapi_server/models.py\",\n+            \"web/queries.graphql.ts\", \"web/queries.graphql.js\", \"web/types.generated.ts\",\n+            \"svc/UserGrpc.java\", \"svc/UserGrpc.cs\", \"web/user_grpc.ts\", \"web/user_grpc.js\",\n+            \"pkg/user_gen.go\", \"pkg/zz_generated.go\", \"pkg/schema.generated.go\",\n+        ):\n+            assert is_review_excluded_path(p), p\n+\n+    def test_hand_written_lookalikes_kept(self):\n+        for p in (\n+            \"src/grpc_client.py\", \"src/pb_utils.py\", \"src/gen_report.py\",\n+            \"src/regenerated.go\", \"docs/swagger.json\", \"docs/openapi.yaml\",\n+            \"src/generated_names.py\", \"src/msg_pb.py\", \"src/my_grpc.py\",\n+            \"src/openapi_client_config.py\",\n+        ):\n+            assert not is_review_excluded_path(p), p\n+\n     def test_split_partitions_and_dedupes(self):\n         hunks = (\n             self._hunk(\"src/a.py\"),"
+    }
+  ],
+  "file_contents": {
+    "services/_shared/personas/code_reviewer/diff_parser.py": {
+      "sidecar": "files/services/_shared/personas/code_reviewer/diff_parser.py"
+    },
+    "services/webhook/tests/test_diff_parser.py": {
+      "sidecar": "files/services/webhook/tests/test_diff_parser.py"
+    }
+  }
+}

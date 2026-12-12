@@ -1,0 +1,40 @@
+name: ticket evidence
+
+# Thin caller of the shared reusable in quadseven/infra-public
+# (ticket-evidence.yml). A merged pull request's `## Ticket evidence` section,
+# or an evidence comment from a member or a fleet App bot, ticks the quoted
+# boxes of the ticket and closes it when none is left. `Part of` only ticks;
+# open sub-issues and hold labels keep a ticket open; the close-completeness
+# guard, where a repository has one, stays as the backstop.
+#
+# Recorded `Proof:` commands (read-only shapes only) run every six hours and
+# on dispatch; a new or edited ticket whose box names no proof gets one note.
+# The job-level `if` keeps ordinary comments from starting a runner.
+
+on:
+  pull_request:
+    types: [closed]
+  issue_comment:
+    types: [created]
+  issues:
+    types: [opened, edited]
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  contents: read
+  pull-requests: read
+
+jobs:
+  evidence:
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.merged) ||
+      (github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
+       startsWith(github.event.comment.body, '## Ticket evidence')) ||
+      github.event_name == 'issues' || github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    uses: quadseven/infra-public/.github/workflows/ticket-evidence.yml@769980e855bc885f7e135d8f852f9cd42c735a7e
+    with:
+      allowed-authors: agent-anthropic-claude-code,agent-nvidia-spark,agent-free-models,agent-zai-glm,agent-openai-codex

@@ -89,13 +89,115 @@ _EXISTING = [
 ]
 
 
+def _edit_existing(old: str, new: str, extra: list[str] | None = None):
+    """Scan a diff that replaces one line of `_EXISTING` (plus `extra` tail
+    lines) with `new`; the head file holds the edited workload."""
+    lines = _EXISTING + (extra or [])
+    i = lines.index(old)
+    head = [*lines[:i], new, *lines[i + 1:]]
+    path = "k8s/web.yaml"
+    diff = (
+        f"diff --git a/{path} b/{path}\nindex 2222222..3333333 100644\n"
+        f"--- a/{path}\n+++ b/{path}\n@@ -1,{len(lines)} +1,{len(head)} @@\n"
+        + "".join(f" {ln}\n" for ln in lines[:i])
+        + f"-{old}\n+{new}\n"
+        + "".join(f" {ln}\n" for ln in lines[i + 1:])
+    )
+    return _scan(diff, {path: "\n".join(head) + "\n"})
+
+
 def test_a_changed_existing_workload_is_checked_without_the_pdb_gap():
-    diff = _changed("k8s/web.yaml", _EXISTING, ["          image: registry.example/web:2.0"], [])
-    contents = {"k8s/web.yaml": "\n".join(_EXISTING + ["          image: registry.example/web:2.0"]) + "\n"}
-    found = _scan(diff, contents)
+    found = _edit_existing("  replicas: 1", "  replicas: 1  # still one")
     assert len(found) == 1
     assert "replicas 1" in found[0].message
     assert "PodDisruptionBudget in this PR" not in found[0].message
+
+
+_WITH_IMAGE_AND_ENV = [
+    "          image: registry.example/web@sha256:aaaa",
+    "          env:",
+    "            - name: MODELS",
+    "              value: one,two",
+    "      nodeSelector:",
+    "        pool: general",
+]
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("          image: registry.example/web@sha256:aaaa", "          image: registry.example/web@sha256:bbbb"),
+    ("              value: one,two", "              value: one"),
+], ids=["image-digest-only", "env-value-only"])
+def test_an_existing_workload_whose_diff_touches_no_ha_property_is_not_checked(old, new):
+    # A singleton with no spread, but the PR only bumps an image or an env value.
+    assert _edit_existing(old, new, _WITH_IMAGE_AND_ENV) == ()
+
+
+def test_an_existing_workload_whose_diff_touches_a_scheduling_key_is_checked():
+    found = _edit_existing("        pool: general", "        pool: large", _WITH_IMAGE_AND_ENV)
+    assert len(found) == 1
+    assert "replicas 1" in found[0].message
+
+
+def test_a_new_singleton_deployment_is_still_checked():
+    found = _scan(_changed("k8s/new.yaml", [], _EXISTING, []))
+    assert len(found) == 1
+    assert "replicas 1" in found[0].message
+
+
+_HA_POD = [
+    "      affinity:",
+    "        podAntiAffinity:",
+    "          requiredDuringSchedulingIgnoredDuringExecution:",
+    "            - topologyKey: kubernetes.io/hostname",
+    "              labelSelector:",
+    "                matchLabels: {app: web}",
+]
+
+
+def _node_affinity(*exprs: str) -> list[str]:
+    return [
+        "        nodeAffinity:",
+        "          requiredDuringSchedulingIgnoredDuringExecution:",
+        "            nodeSelectorTerms:",
+        *exprs,
+    ]
+
+
+def _pin_gaps(pod_extra: list[str]) -> bool:
+    head = [ln.replace("replicas: 1", "replicas: 2") for ln in _EXISTING] + _HA_POD[:1] + pod_extra + _HA_POD[1:]
+    found = _scan(_changed("k8s/new.yaml", [], head, []))
+    return any("pinned to one hostname" in f.message for f in found)
+
+
+_TERM = "              - matchExpressions:"
+
+
+def _expr(op: str, values: str | None) -> list[str]:
+    out = [_TERM, "                  - key: kubernetes.io/hostname", f"                    operator: {op}"]
+    if values is not None:
+        out.append(f"                    values: {values}")
+    return out
+
+
+@pytest.mark.parametrize(("pod_extra", "pinned"), [
+    (_node_affinity(*_expr("NotIn", "[node-a]")), False),
+    (_node_affinity(*_expr("In", "[node-a, node-b]")), False),
+    (_node_affinity(*_expr("Exists", None)), False),
+    (_node_affinity(*_expr("In", "[node-a]")), True),
+    (_node_affinity(*_expr("In", "[node-a]"), *_expr("In", "[node-b]")), False),
+    (_node_affinity(*_expr("In", "[node-a]"), *_expr("In", "[node-a]")), True),
+], ids=["not-in", "in-two", "exists", "in-one", "two-terms-two-hosts", "two-terms-one-host"])
+def test_only_a_single_hostname_in_term_is_a_pin(pod_extra, pinned):
+    assert _pin_gaps(pod_extra) is pinned
+
+
+def test_node_name_and_hostname_node_selector_are_still_pins():
+    head_node_name = ["      nodeName: node-a"]
+    head_selector = ["      nodeSelector:", "        kubernetes.io/hostname: node-a"]
+    for extra in (head_node_name, head_selector):
+        head = [ln.replace("replicas: 1", "replicas: 2") for ln in _EXISTING] + extra + _HA_POD
+        found = _scan(_changed("k8s/new.yaml", [], head, []))
+        assert any("pinned to one hostname" in f.message for f in found)
 
 
 def test_an_untouched_workload_in_a_changed_file_is_not_checked():

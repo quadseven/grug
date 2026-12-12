@@ -86,7 +86,10 @@ def test_the_three_posted_findings_no_longer_block():
         )
     )
     out, downgraded = downgrade_unanchored_quotes(findings, {PATH: HEAD})
-    assert len(out) == 3 and len(downgraded) == 3
+    # The third quotes `start.index('home.mkdir')`, which names `index`, a
+    # word this file never uses, so it is held back rather than posted (#2068).
+    assert [d.action for d in downgraded] == ["downgraded", "downgraded", "held"]
+    assert len(out) == 2
     assert all(f.severity == "low" for f in out)
     assert all("Unverified" in f.message for f in out)
     failing = CodeReviewEvaluation(findings=findings, conclusion="failure")

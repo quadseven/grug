@@ -151,7 +151,8 @@ def test_the_shipped_chain_leads_with_go_then_the_free_cloud_tiers(monkeypatch) 
     """grug#1575: OpenCode Go leads again, then the free cloud tiers, and only
     then the Cave. OpenRouter's paid pool stays off, Poolside is off while it
     answers 400, and the OpenRouter free tier is not shipped: its model left
-    the catalogue."""
+    the catalogue. The Go fallback names the primary (grug#2031), so it
+    collapses into one tier."""
     assert not any(
         "GRUG_CLOUD_FREE_TIER_MODEL" in (Path(__file__).resolve().parents[3] / "k8s" / name).read_text()
         for name in ("consumer-deployment.yaml", "webhook-deployment.yaml", "poller-cronjob.yaml")
@@ -165,7 +166,6 @@ def test_the_shipped_chain_leads_with_go_then_the_free_cloud_tiers(monkeypatch) 
     monkeypatch.delenv("GRUG_OPENCODE_GO_SECOND_MODEL")
     assert [(t.backend, t.model) for t in lc._cloud_chain_tiers()] == [
         (Backend.OPENCODE_GO, "deepseek-v4.1-flash"),
-        (Backend.OPENCODE_GO, "beam-free"),
     ]
     assert not availability._backend_enabled(Backend.OPENROUTER, "anthropic/claude-opus-4.7")
     assert availability._backend_enabled(Backend.OPENROUTER, _FREE)

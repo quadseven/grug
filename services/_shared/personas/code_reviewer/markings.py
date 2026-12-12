@@ -58,7 +58,7 @@ from personas.code_reviewer.repo_config import (
 from personas.code_reviewer.linked_issue import (
     RULE_CATEGORIES as _LINKED_ISSUE_RULE_CATEGORIES,
 )
-from personas.code_reviewer.pinned_review import pin_line, pin_review
+from personas.code_reviewer.pinned_review import pin_line, pin_review, withheld_line
 from personas.code_reviewer.persona import CodeReviewEvaluation, Finding
 from personas.code_reviewer.verify_only import should_demote_inline
 from personas.code_reviewer.degraded_gate import (
@@ -1010,9 +1010,12 @@ def _inline_comment_body(
     # blank-line commit (FLINT finding on #558).
     stripped_suggestion = f.suggestion.strip("\n\r") if f.suggestion else ""
     if span is not None and committable:
+        where = (
+            f"line {span.start_line}" if span.start_line == span.end_line
+            else f"lines {span.start_line}-{span.end_line}"
+        )
         body = (
-            f"{head}\n\n{fold}\n\n**Fix** (one-click, lines "
-            f"{span.start_line}-{span.end_line}):\n"
+            f"{head}\n\n{fold}\n\n**Fix** (one-click, {where}):\n"
             f"```suggestion\n{span.text}\n```"
         )
     elif (
@@ -1348,6 +1351,7 @@ def _review_stack_body(
     linked_issues: tuple[int, ...] = (),
     muted: dict[str, ClassPrecision] | None = None,
     held_note: str = "",
+    withheld: str = "",
 ) -> str:
     """PR-timeline review stack comment (Markings v2 / FLINT-style shell).
 
@@ -1469,7 +1473,7 @@ def _review_stack_body(
     )
     section = pin_review(
         "\n".join(parts), evaluation,
-        head_sha=head_sha, linked_issues=linked_issues,
+        head_sha=head_sha, linked_issues=linked_issues, withheld=withheld,
     )
     return board.upsert_section(body, "elder", section)
 
@@ -1530,6 +1534,13 @@ def _checked_inline_comment(
         return InlineComment(
             path=f.file, line=f.line,
             body=_checked_comment_body(f, file_text, precedent_note, hunks),
+        )
+    if span.start_line == span.end_line:
+        # A one-line statement: SpanComment needs start_line < line, so the
+        # block that replaces it anchors that one line (#2132).
+        return InlineComment(
+            path=f.file, line=span.end_line,
+            body=_inline_comment_body(f, precedent_note, span=span),
         )
     return SpanComment(
         path=f.file, line=span.end_line, start_line=span.start_line,
@@ -1625,8 +1636,14 @@ def _tags(persona: str, run_started_at: datetime | None) -> str:
     return tag + (f"\n{run_marker(run_started_at)}" if run_started_at else "")
 
 
+def _withheld_note(event: ReviewEvent, withheld: str) -> str:
+    """The review-body paragraph saying why a clean head is not approved."""
+    return f"\n\n{withheld_line(withheld)}" if withheld and event == "COMMENT" else ""
+
+
 def _verdict_only_review(
     head_sha: str, event: ReviewEvent, persona: str, run_started_at: datetime | None,
+    withheld: str = "",
 ) -> ReviewResult:
     """A verdict review with no inline comment (#1758): the head's formal
     state when every finding is already posted, or there is none. Carries
@@ -1638,6 +1655,7 @@ def _verdict_only_review(
             f'<img src="{_PERSONA_PORTRAIT}" width="46" align="left" alt="Grug {_PERSONA}" />'
             f"\n\n{_review_verdict_line(head_sha, event, 0)}"
             + (f"\n\n{pin_line(head_sha)}" if head_sha else "")
+            + _withheld_note(event, withheld)
             + _tags(persona, run_started_at)
         ),
         comments=(),
@@ -1656,8 +1674,14 @@ def build_review_result(
     posts_verdict: bool = False,
     run_started_at: datetime | None = None,
     diff_text: str = "",
+    withheld: str = "",
 ) -> tuple[ReviewResult | None, tuple[Finding, ...]]:
     """Build the ReviewResult, or (None, ()) if nothing NEW to post.
+
+    `withheld` (with `posts_verdict` and a `COMMENT` event) is why a head
+    with nothing blocking is not approved. The review says so, and is
+    posted even with no new inline comment: a passing check with no
+    approval and no word on why reads to the author as a go.
 
     `run_started_at` (Elder) is written into the body as the run marker, so
     later runs order verdicts by run start (`review_run_started`).
@@ -1728,9 +1752,13 @@ def build_review_result(
             f for f in new_findings
             if finding_key(f.file, f.line, f.rule_name) not in held_back
         )
+    if not posts_verdict:
+        withheld = ""
     if not new_findings:
-        if posts_verdict and event != "COMMENT":
-            return _verdict_only_review(head_sha, event, persona, run_started_at), ()
+        if posts_verdict and (event != "COMMENT" or withheld):
+            return _verdict_only_review(
+                head_sha, event, persona, run_started_at, withheld,
+            ), ()
         return None, ()
     notes = precedent_notes or {}
     texts = file_contents or {}
@@ -1757,6 +1785,7 @@ def build_review_result(
             f'<img src="{_PERSONA_PORTRAIT}" width="46" align="left" alt="Grug {_PERSONA}" />'
             f"\n\n{verdict_line}"
             + (f"\n\n{pin_line(head_sha)}" if head_sha else "")
+            + _withheld_note(event, withheld)
             + f"\n\n{_review_findings_table(new_findings)}"
             + f"\n\n{folds}"
             + _tags(persona, run_started_at)
@@ -1804,6 +1833,9 @@ class FinishedPass:
     posts_verdict: bool
     # When this Elder run started: the run marker later runs order by.
     run_started_at: datetime | None
+    # Why a head with nothing blocking is still not approved, or "". The
+    # review then says so, even with no new finding to post.
+    withheld: str
 
 
 @dataclass(frozen=True)
@@ -1842,6 +1874,7 @@ def project(finished: FinishedPass) -> Markings:
         posts_verdict=finished.posts_verdict,
         run_started_at=finished.run_started_at,
         diff_text=finished.diff_text,
+        withheld=finished.withheld,
     )
     stack_body: str | None = None
     stack_error = ""
@@ -1861,6 +1894,7 @@ def project(finished: FinishedPass) -> Markings:
             linked_issues=finished.linked_issues,
             muted=finished.muted,
             held_note=finished.held_note,
+            withheld=finished.withheld,
         )
     except Exception as error:  # noqa: BLE001 - stack is cosmetic UX
         stack_error = type(error).__name__

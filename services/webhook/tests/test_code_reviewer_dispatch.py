@@ -242,7 +242,6 @@ def test_dispatch_synchronize_dedups_already_commented_finding(monkeypatch):
         cr_dispatch, "post_review",
         lambda *a, **kw: posted_review.append(kw["result"]) or {},
     )
-
     # The diff GET and the prior-comments GET both go through httpx.get;
     # route by URL.
     prior_comment = {
@@ -262,8 +261,11 @@ def test_dispatch_synchronize_dedups_already_commented_finding(monkeypatch):
     with patch("httpx.get", side_effect=staged_get):
         out = cr_dispatch.dispatch_code_review(_payload(action="synchronize"), blocking=False)
 
-    # The single finding was already commented → no inline review posted.
-    assert posted_review == []
+    # The single finding was already commented → no inline comment posted.
+    # (Earlier threads cannot be listed here, so the only review is the
+    # body-only COMMENT saying why the head is not approved.)
+    assert [r.comments for r in posted_review] == [()]
+    assert all(r.event == "COMMENT" for r in posted_review)
     # Check-run still ran (the bug is still there) — result reflects it.
     assert out["result"] == "pass"
 
@@ -1387,6 +1389,8 @@ def test_stacked_pr_reads_steering_files_from_the_default_branch(monkeypatch):
     assert contexts[0]["pr_base_sha"] == "mainhead9999"
     # The diff still starts at the PR's own base.
     assert contexts[0]["base_sha"] == "base5678ijkl"
+    # grug#2142: the lane checks learn that the diff omits its base's work.
+    assert contexts[0]["stacked_base"] is True
     assert sum(url.endswith("/git/ref/heads/main") for url, _ in gets) == 1
     config_refs = [p["ref"] for url, p in gets if url.endswith("/contents/.grug.yaml")]
     assert config_refs == ["mainhead9999"]
@@ -2761,7 +2765,7 @@ def test_dispatch_suggestion_survives_pipe_to_inline_comment(monkeypatch):
         kind="reviewed",
         findings=(LlmFinding(
             path="src/x.py", line=2, rule="inverted-logic",
-            severity="medium", message="The gate inverts the enabled flag",  # type: ignore[arg-type]
+            severity="medium", message="The gate inverts the enabled flag: `allowed = not enabled`",  # type: ignore[arg-type]
             suggestion="allowed = enabled", effort="quick-win",
         ),),
         backend_used=Backend.POOLSIDE,
@@ -2963,7 +2967,7 @@ def test_dispatch_refute_gate_kills_confidently_refuted_high_finding(monkeypatch
         findings=(
             LlmFinding(
                 path="src/x.py", line=2, rule="inverted-logic",
-                severity="high", message="condition reads backwards",  # type: ignore[arg-type]
+                severity="high", message="condition `y > 2` reads backwards",  # type: ignore[arg-type]
             ),
             LlmFinding(
                 path="src/x.py", line=3, rule="nit",
@@ -2981,7 +2985,7 @@ def test_dispatch_refute_gate_kills_confidently_refuted_high_finding(monkeypatch
     )
     monkeypatch.setattr(
         cr_dispatch, "fetch_file_contents",
-        lambda token, owner, repo, paths, sha: {"src/x.py": "x = 1\ny = 2\nz = 3\n"},
+        lambda token, owner, repo, paths, sha: {"src/x.py": "x = 1\nif y > 2:\nz = 3\n"},
     )
     refute_calls = []
 
@@ -4532,7 +4536,9 @@ def test_carried_open_finding_keeps_the_block(monkeypatch):
     listed, dismissed = _run_dismiss(
         monkeypatch, llm, reviews=[_review(1)], carried_conclusion="failure",
     )
-    assert listed == [7, 7]  # #1781: only the approval withdrawals, start and end
+    # #1781, #2130: only the approval withdrawals, at the start, on the block
+    # and at the end; the block itself is never withdrawn.
+    assert listed == [7, 7, 7]
     assert dismissed == []
 
 
@@ -4555,7 +4561,9 @@ def test_failing_review_keeps_the_block(monkeypatch):
         backend_used=Backend.POOLSIDE,
     )
     listed, dismissed = _run_dismiss(monkeypatch, llm, reviews=[_review(1)])
-    assert listed == [7, 7]  # #1781: only the approval withdrawals, start and end
+    # #1781, #2130: only the approval withdrawals, at the start, on the block
+    # and at the end; the block itself is never withdrawn.
+    assert listed == [7, 7, 7]
     assert dismissed == []
 
 
@@ -4626,7 +4634,9 @@ def test_failing_improve_rerun_keeps_the_block(monkeypatch):
     listed, dismissed = _run_dismiss(
         monkeypatch, llm, reviews=reviews, action="rerun",
     )
-    assert listed == [7, 7]  # #1781: only the approval withdrawals, start and end
+    # #1781, #2130: only the approval withdrawals, at the start, on the block
+    # and at the end; the block itself is never withdrawn.
+    assert listed == [7, 7, 7]
     assert dismissed == []
 
 

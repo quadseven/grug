@@ -658,6 +658,39 @@ def test_removed_production_lines_count_as_runtime_change():
     assert not _by_rule(findings, "intent-mismatch")
 
 
+def test_an_edited_signature_is_not_a_new_def():
+    # #2142: a private pull request (head 2104fcb) changed only the return
+    # annotation of an existing payload function, whose caller lives in a
+    # file the diff does not touch. The re-added `def` line made it "new".
+    head = (
+        "def member_payload(wanted: str, where: str) -> dict | None:\n"
+        '    """The frame for one member, or None outside the closed set."""\n'
+        "    if wanted not in MEMBERS:\n"
+        "        return None\n"
+        "    return {'name': wanted, 'where': where}\n"
+    )
+    edit = _hunk(
+        "server/members.py", 1,
+        ["def member_payload(wanted: str, where: str) -> dict | None:"],
+        removed=["def member_payload(wanted: str, where: str) -> dict:"],
+    )
+    findings = scan_criteria_coverage(
+        (edit,), {"server/members.py": head},
+        criteria=_RUNTIME_CRITERIA, pr_title=_TITLE, pr_body=_BODY,
+    )
+    assert not _by_rule(findings, "dead-code"), findings
+    assert not _by_rule(findings, "intent-mismatch"), findings
+
+
+def test_a_new_def_beside_a_removed_one_of_another_name_is_still_dead():
+    hunks, contents = _helper_only_diff()
+    rename = _hunk("station/verify.py", 8, _VERIFY_ADDED, removed=["def verify_old(ticket):"])
+    findings = scan_criteria_coverage(
+        (rename,) + hunks[1:], contents, criteria=(), pr_title=_TITLE, pr_body=_BODY,
+    )
+    assert [f.line for f in _by_rule(findings, "dead-code")] == [_VERIFY_DEF_LINE]
+
+
 # --- dispatch merge ------------------------------------------------------------
 
 

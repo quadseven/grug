@@ -57,6 +57,7 @@ from personas.code_reviewer.dispatch import (
 from github_reviews_client import list_reviews
 from personas.code_reviewer.thread_resolver import is_grug
 from personas.code_reviewer.degraded_gate import (
+    RERUN_SCHEDULED_MARKER,
     alert_operator_could_not_review,
     could_not_review_sentence,
     could_not_review_title,
@@ -387,6 +388,32 @@ def _settled_elder_check(
     return None
 
 
+def _rerun_scheduled_elder_check(
+    runs: list[dict[str, Any]], *, owner: str, repo_name: str,
+    pr_number: int, head_sha: str, since: float,
+) -> bool:
+    """#2120: this job's own pending check says a queue re-run is owed.
+
+    Only Elder's own marked `grug-cr:` run counts, so another app or an
+    ordinary pending placeholder cannot make a replay review twice."""
+    review_external_id = f"grug-cr:{owner}/{repo_name}#{pr_number}:{head_sha}"
+    for run in runs:
+        if str(run.get("name") or "") not in _ELDER_CHECK_NAMES:
+            continue
+        if str(run.get("status") or "") != "in_progress":
+            continue
+        if str(run.get("external_id") or "") != review_external_id:
+            continue
+        if not is_grug(str((run.get("app") or {}).get("slug") or "")):
+            continue
+        summary = str((run.get("output") or {}).get("summary") or "")
+        started_at = _parse_github_time(run.get("started_at"))
+        if RERUN_SCHEDULED_MARKER in summary and started_at is not None \
+                and started_at >= since:
+            return True
+    return False
+
+
 def _posted_elder_review(
     reviews: list[dict[str, Any]], *, head_sha: str, since: float,
 ) -> dict[str, Any] | None:
@@ -467,6 +494,11 @@ def _replayed_review_status(
         install_id,
         lambda token: list_check_runs_for_ref(token, owner, repo_name, head_sha),
     )
+    if _rerun_scheduled_elder_check(
+        runs, owner=owner, repo_name=repo_name, pr_number=pr_number,
+        head_sha=head_sha, since=first_received_at,
+    ):
+        return None
     settled = _settled_elder_check(
         runs, owner=owner, repo_name=repo_name, pr_number=pr_number,
         head_sha=head_sha, since=first_received_at,
@@ -2295,13 +2327,18 @@ def _run_hot_review(
             try:
                 with count_review_calls(repo_full, pr_number):
                     result = dispatch_code_review(
-                        _review_payload(
-                            install_id=install_id,
-                            owner=owner,
-                            repo_name=repo_name,
-                            pr_number=pr_number,
-                            pr=after,
-                        ),
+                        {
+                            **_review_payload(
+                                install_id=install_id,
+                                owner=owner,
+                                repo_name=repo_name,
+                                pr_number=pr_number,
+                                pr=after,
+                            ),
+                            # grug#2119: every delivery after the first follows
+                            # a pass that did not settle.
+                            "prior_degraded_passes": max(receive_count - 1, 0),
+                        },
                         blocking=elder_blocking,
                         cancel_event=watch.cancel,
                         rerun_pending=rerun_pending(receive_count),

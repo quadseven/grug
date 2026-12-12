@@ -63,7 +63,7 @@ import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
-from personas.code_reviewer.diff_parser import DiffHunk, added_lines
+from personas.code_reviewer.diff_parser import DiffHunk, added_lines, diff_lines
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.test_paths import is_test_file
 
@@ -251,6 +251,12 @@ class _NewDef:
 class _ParsedFile:
     tree: ast.Module
     added: frozenset[int]
+    # Names on a `def` line the diff removes: a def re-added under one of
+    # them had its signature edited and is not new (#2142).
+    edited: frozenset[str] = frozenset()
+
+
+_REMOVED_DEF_RE = re.compile(r"^-\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(")
 
 
 def _is_doc_path(path: str) -> bool:
@@ -313,6 +319,7 @@ def _new_defs(path: str, parsed: _ParsedFile) -> list[_NewDef]:
         _NewDef(path, node.lineno, node.name, node.end_lineno or node.lineno)
         for node, cls in _defs(parsed.tree)
         if node.lineno in parsed.added
+        and node.name not in parsed.edited
         and not node.decorator_list
         and not (node.name.startswith("__") and node.name.endswith("__"))
         and not _has_base(cls)
@@ -838,16 +845,23 @@ def _parse_production(
 ) -> tuple[dict[str, _ParsedFile], str]:
     """Parsed Python production files, and the joined text of the rest."""
     added_by_path: dict[str, set[int]] = {}
+    edited_by_path: dict[str, set[str]] = {}
     for hunk in production:
         added_by_path.setdefault(hunk.file_path, set()).update(
             n for n, _ in added_lines(hunk)
+        )
+        edited_by_path.setdefault(hunk.file_path, set()).update(
+            m.group(1) for row in diff_lines(hunk.body)
+            if (m := _REMOVED_DEF_RE.match(row))
         )
     parsed: dict[str, _ParsedFile] = {}
     other_text: list[str] = []
     for path, added in added_by_path.items():
         tree = _parse(file_contents.get(path)) if path.endswith(".py") else None
         if tree is not None:
-            parsed[path] = _ParsedFile(tree, frozenset(added))
+            parsed[path] = _ParsedFile(
+                tree, frozenset(added), frozenset(edited_by_path[path]),
+            )
         else:
             other_text.append(file_contents.get(path, ""))
     return parsed, "\n".join(other_text)
