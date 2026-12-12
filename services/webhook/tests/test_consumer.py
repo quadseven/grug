@@ -703,6 +703,7 @@ def test_watchdog_requeues_only_the_overdue_review(monkeypatch):
     monkeypatch.setattr(consumer._sqs_cleanup, "change_message_visibility", scenario.reset_visibility)
     monkeypatch.setattr(consumer, "_is_final_attempt", lambda *_: False)
     monkeypatch.setattr(rerun, "_fetch_current_pr", fetch_pr)
+    monkeypatch.setattr(rerun, "_fetch_pr_if_changed", lambda *a: (fetch_pr(*a[:4]), ""))
     monkeypatch.setattr(rerun, "get_repo_config", lambda *_: {})
     monkeypatch.setattr(github_app_auth, "_app_id", lambda: "1")
     monkeypatch.setattr(github_app_auth, "get_install_token", lambda *a, **kw: "test")

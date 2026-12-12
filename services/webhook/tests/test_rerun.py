@@ -406,6 +406,101 @@ def test_hot_review_settles_then_dispatches_same_current_snapshot(monkeypatch):
     release.assert_not_called()
 
 
+def _pr_http(status, pr=None, etag="", headers=None):
+    request = httpx.Request(
+        "GET", "https://api.github.com/repos/myorg/myrepo/pulls/7",
+    )
+    all_headers = dict(headers or {})
+    if etag:
+        all_headers["ETag"] = etag
+    if pr is None:
+        return httpx.Response(status, headers=all_headers, request=request)
+    return httpx.Response(status, json=pr, headers=all_headers, request=request)
+
+
+def _script_pr_reads(monkeypatch, answers):
+    """Drive the real PR reads against scripted GitHub answers; return the
+    If-None-Match each read sent."""
+    sent, pending = [], list(answers)
+    monkeypatch.setattr(rerun, "with_install_token_retry", lambda _i, fn: fn("tok"))
+    monkeypatch.setattr(rerun, "_set_board_in_progress_note", lambda *a: None)
+
+    def _get(_url, headers=None, timeout=None):
+        sent.append((headers or {}).get("If-None-Match", ""))
+        return pending.pop(0)
+
+    monkeypatch.setattr(rerun.httpx, "get", _get)
+    return sent
+
+
+def test_hot_review_settle_reuses_the_entry_read_when_unchanged(monkeypatch):
+    """#2022: the settle re-read carries the entry ETag, so an unchanged PR
+    answers an uncharged 304 and the entry snapshot is the one dispatched."""
+    sent = _script_pr_reads(monkeypatch, [
+        _pr_http(200, _pr_data(head_sha="latest"), etag='W/"entry"'),
+        _pr_http(304),
+    ])
+    monkeypatch.setattr(rerun, "get_repo_config", lambda iid, rid: {})
+    _patch_hot_claims(monkeypatch)
+    monkeypatch.setattr(rerun.time, "sleep", lambda seconds: None)
+    dispatch = MagicMock(return_value={"persona": "code_reviewer", "result": "pass"})
+    monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
+
+    status = rerun._run_one(_job(
+        kind="review", requested_head_sha="latest", settle_seconds=90,
+    ))
+
+    assert status == "dispatched"
+    assert sent == ["", 'W/"entry"']
+    assert dispatch.call_args.args[0]["pull_request"]["title"] == "Improve review depth"
+
+
+def test_hot_review_settle_fetches_a_moved_pr_on_a_changed_etag(monkeypatch):
+    """#2022: conditional is not blind reuse. A PR that moved during the
+    quiet window comes back charged and still cancels the stale job."""
+    sent = _script_pr_reads(monkeypatch, [
+        _pr_http(200, _pr_data(head_sha="same-head", title="Before"), etag='W/"one"'),
+        _pr_http(200, _pr_data(head_sha="same-head", title="After"), etag='W/"two"'),
+    ])
+    _patch_hot_claims(monkeypatch)
+    monkeypatch.setattr(rerun.time, "sleep", lambda seconds: None)
+    requeue = MagicMock()
+    monkeypatch.setattr(rerun, "_enqueue_current_review", requeue)
+    dispatch = MagicMock()
+    monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
+
+    status = rerun._run_one(_job(
+        kind="review", requested_head_sha="same-head", settle_seconds=90,
+    ))
+
+    assert status == "stale_snapshot"
+    assert sent == ["", 'W/"one"']
+    assert requeue.call_args.kwargs["pr"]["title"] == "After"
+    dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("headers", [{}, {"X-RateLimit-Remaining": "0"}])
+def test_hot_review_settle_denial_still_propagates(monkeypatch, headers):
+    """#2022: a 304 is the only quiet answer. A denied or primary-rate-limit
+    settle read raises for redrive, never reuses the entry snapshot."""
+    sent = _script_pr_reads(monkeypatch, [
+        _pr_http(200, _pr_data(head_sha="latest"), etag='W/"entry"'),
+        _pr_http(403, {"message": "denied"}, headers=headers),
+    ])
+    _patch_hot_claims(monkeypatch)
+    monkeypatch.setattr(rerun.time, "sleep", lambda seconds: None)
+    dispatch = MagicMock()
+    monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        rerun._run_one(_job(
+            kind="review", requested_head_sha="latest", settle_seconds=90,
+        ))
+
+    assert sent == ["", 'W/"entry"']
+    dispatch.assert_not_called()
+
+
 def test_hot_review_cancels_when_snapshot_moves_during_quiet_window(monkeypatch):
     pulls = iter((
         _pr_data(head_sha="same-head", title="Before"),
@@ -962,7 +1057,7 @@ def test_hot_review_newer_job_dispatches_when_stale_job_precedes_it_in_group(mon
         _pr_data(head_sha="fresh-head"),   # fresh job's post-settle check
     ))
     monkeypatch.setattr(rerun, "with_install_token_retry", lambda iid, fn: fn("tok"))
-    monkeypatch.setattr(rerun, "_fetch_current_pr", lambda *a, **k: next(pr_fetches))
+    monkeypatch.setattr(rerun, "_fetch_pr_if_changed", lambda *a, **k: (next(pr_fetches), ""))
     monkeypatch.setattr(rerun, "post_check_run", lambda *a, **k: {"id": 1})
     monkeypatch.setattr(rerun, "get_repo_config", lambda iid, rid: {})
     acquire, complete, release = _patch_hot_claims(monkeypatch)
@@ -2491,6 +2586,30 @@ def test_staleness_watch_still_cancels_when_the_etag_moves(monkeypatch):
     ])
     assert sent == ["", 'W/"one"']
     assert cancelled is True
+
+
+def test_staleness_watch_seeded_with_the_settle_etag_sends_it_first(monkeypatch):
+    """#2022: seeded with the settle read's ETag, the first poll of an
+    unchanged PR is a free 304 instead of a charged full read."""
+    monkeypatch.setattr(elder_review, "_STALENESS_WATCH_INTERVAL_S", 0.001)
+    polled = threading.Event()
+    sent = []
+
+    def _fetch(_iid, _owner, _repo_name, _pr_number, etag):
+        sent.append(etag)
+        polled.set()
+        return None, etag
+
+    watch = elder_review.start_staleness_watch(
+        1, "o", "r", 7, "aaaa1111",
+        fetch_pr_if_changed=_fetch, etag='W/"settle"',
+    )
+    try:
+        assert polled.wait(1.0)
+    finally:
+        elder_review.stop_staleness_watch(watch)
+    assert sent[0] == 'W/"settle"'
+    assert watch.cancel.is_set() is False
 
 
 def test_diff_too_large_completes_instead_of_redriving(monkeypatch):

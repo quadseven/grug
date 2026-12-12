@@ -232,6 +232,7 @@ def world(monkeypatch):
 
     monkeypatch.setattr(rerun, "with_install_token_retry", lambda _iid, fn: fn("tok"))
     monkeypatch.setattr(rerun, "_fetch_current_pr", lambda *_a, **_k: gh.pr())
+    monkeypatch.setattr(rerun, "_fetch_pr_if_changed", lambda *_a, **_k: (gh.pr(), ""))
     monkeypatch.setattr(rerun, "_gh_get", lambda _tok, _url: gh.pr())
     monkeypatch.setattr(rerun, "list_check_runs_for_ref", gh.list_check_runs_for_ref)
     monkeypatch.setattr(rerun, "post_check_run", gh.post_check_run)
