@@ -370,7 +370,7 @@ def _build_comment(
         # path above counts high/critical records specifically. Asserting
         # "severity high/critical" made one comment say both "0 blocking,
         # 1 total" (quoted from Elder, below) and "still blocking, severity
-        # high/critical" about the same review (#775, infra#1998, where the
+        # high/critical" about the same review (#775, the private tracker, where the
         # finding was `low | dead-code`).
         #
         # The real signal - a PR merged while its check was still blocking -

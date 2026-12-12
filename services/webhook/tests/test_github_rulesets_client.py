@@ -301,7 +301,7 @@ def test_detect_grug_managed_via_stored_id_despite_mismatched_name():
     grug_managed. Regression for a live repo-rename incident: a ruleset
     named "Grug TPM gate" (no em-dash, doesn't match GRUG_RULESET_PREFIX)
     was misclassified as external/none purely on the name heuristic even
-    though Grug created and tracks it (infra#943 rename investigation).
+    though Grug created and tracks it (the private tracker rename investigation).
     """
     summaries = [_summary(999, "Grug TPM gate")]
     detail = _detail(999, "Grug TPM gate", required_checks=["Grug - Chief"])
