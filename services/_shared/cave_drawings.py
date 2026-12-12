@@ -70,7 +70,7 @@ _SECURITY_TERMS = re.compile(
     r"|api[\W_]?key|(access|bearer|session|jwt|api|leaked)[\W_]?tokens?",
     re.IGNORECASE,
 )
-_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z])(?=[A-Z])")
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 _MIN_REASON_WORDS = 4
 
