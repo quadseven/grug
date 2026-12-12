@@ -101,6 +101,7 @@ from review_ladder import (
     _CloudPrimaryResult,
     _DEGENERATE_MAX_OUTPUT_TOKENS,
     _DEGENERATE_MIN_DIFF_CHARS,
+    _LOW_CONFIDENCE_PREFIX,
     _cave_empty_is_trusted,
     _empty_answers_agree,
     _empty_confirms_nothing,
@@ -4677,6 +4678,7 @@ class _RerunStart:
         return start
 
     def apply(self, chunk: ChunkAttempt) -> ChunkAttempt:
+        chunk.rerun_skipped_self_hosted = self.skip_self_hosted and not chunk.skip_self_hosted
         chunk.skip_self_hosted = chunk.skip_self_hosted or self.skip_self_hosted
         chunk.strongest_first = self.strongest_first
         return chunk
@@ -5190,7 +5192,7 @@ class _ArmOutcome:
 # retried and split, which spent the staged budget and left later cohorts
 # unattempted. `evaluate_diff` maps this prefix to
 # degraded_reason="low_confidence_review", which keeps the check advisory.
-_LOW_CONFIDENCE_PREFIX = "low confidence: "
+# `_LOW_CONFIDENCE_PREFIX` lives in `review_ladder`, which also reads it.
 
 
 def _review_attempt_log_context(pr_tags: dict[str, str]) -> dict[str, str]:
