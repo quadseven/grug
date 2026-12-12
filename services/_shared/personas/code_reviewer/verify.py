@@ -1565,6 +1565,22 @@ def _grounded_action(
     return "held", 0
 
 
+def _foreign_snippet(
+    finding: "Finding", source: str, hunks: tuple["DiffHunk", ...],
+) -> bool:
+    """A non-blocking finding's cited snippet is code from another file
+    (#2142). The blocking hold needs one identifier the file never uses, but
+    a note often quotes its own fix (`run(cmd, timeout=60)` beside a real
+    `run(cmd)`), so here the snippet's root name, the module or object the
+    quoted code starts from, must be one the anchored file never uses. Code
+    rooted in a name the file never mentions cannot be in the file, while a
+    fix extends a root the file already has."""
+    if _grounded_action(finding, source, hunks) != ("held", 0):
+        return False
+    names = _IDENT_RE.findall(_cited_snippet(finding) or "")
+    return bool(names) and names[0] not in set(_IDENT_RE.findall(source))
+
+
 def _quote_window(source: str, line: int) -> str | None:
     """The head text a finding at `line` can be about: its enclosing
     function, else a few lines either side. None when the file has no such
@@ -1604,12 +1620,17 @@ def _anchor_outcome(
     hunks: tuple["DiffHunk", ...],
 ) -> tuple[str, int, tuple[str, ...]] | None:
     """(action, line, spans) for a blocking finding whose quote is not at
-    its anchor; None keeps the finding as it is."""
-    if finding.severity not in _BLOCKING or _is_prose_file(finding.file):
+    its anchor; None keeps the finding as it is. A non-blocking finding is
+    only ever held, and only on the stricter `_foreign_snippet` evidence."""
+    if _is_prose_file(finding.file):
         return None
     source = file_contents.get(finding.file)
     if source is None:
         return None  # no evidence either way
+    if finding.severity not in _BLOCKING:
+        if _foreign_snippet(finding, source, hunks):
+            return "held", 0, (_cited_snippet(finding) or "",)
+        return None
     grounded = _grounded_action(finding, source, hunks)
     if grounded is not None:
         action, line = grounded
@@ -1629,7 +1650,9 @@ def downgrade_unanchored_quotes(
     line of the diff (`hunks`), re-anchors it there; cited code naming
     something the file never uses holds it back (not returned); otherwise a
     finding none of whose quoted code is at its anchor becomes an unverified,
-    non-blocking note. Returns (findings, rows); order is preserved and
+    non-blocking note. A non-blocking finding is held when its cited code is
+    rooted in a name the file never uses (#2142), and is otherwise left
+    alone. Returns (findings, rows); order is preserved and
     untouched findings are the same objects. Never raises: any per-finding
     error keeps the finding."""
     from dataclasses import replace

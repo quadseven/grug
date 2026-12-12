@@ -777,6 +777,19 @@ def steering_base_ref(
     return sha
 
 
+def _is_stacked(pr: dict[str, Any], repository: dict[str, Any] | None) -> bool:
+    """The PR targets a branch other than the default branch, read from the
+    payload alone (grug#2142). Unknown either way is not stacked."""
+    base = pr.get("base") or {}
+    base_ref = str(base.get("ref") or "")
+    default = str(
+        (repository or {}).get("default_branch")
+        or (base.get("repo") or {}).get("default_branch")
+        or ""
+    )
+    return bool(base_ref and default and base_ref != default)
+
+
 def _repo_default_branch(token: str, owner: str, repo_name: str) -> str:
     """The repo's default branch name, via the repos API."""
     resp = httpx.get(
@@ -2324,6 +2337,7 @@ def _merge_lane_work(
         criteria_judge=criteria_judge_for(pr_context),
         failed=failed,
         repo=str(pr_context.get("repo") or ""),
+        stacked=bool(pr_context.get("stacked_base")),
     )
     if skipped is not None:
         skipped.extend((f"lane-work:{rule}", kind) for rule, kind in failed)
@@ -2986,6 +3000,8 @@ def _start_review_run(
         "title": str(pr.get("title") or ""),
         "body": str(pr.get("body") or ""),
     }
+    if _is_stacked(pr, repo):
+        pr_context["stacked_base"] = True
     private = _repo_private(payload)
     if private is not None:
         pr_context["repo_private"] = private

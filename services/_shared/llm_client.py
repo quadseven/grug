@@ -265,6 +265,9 @@ class PrContext(TypedDict, total=False):
     base_sha: str
     # The PR's own base commit, on every pass. Steering files read this (#1574).
     pr_base_sha: str
+    # The PR targets a branch other than the default branch: it is stacked on
+    # other work its diff does not show (grug#2142). Unset means not stacked.
+    stacked_base: bool
     title: str
     body: str
     review_phase: str
