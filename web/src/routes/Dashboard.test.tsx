@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
-import { Dashboard } from "./Dashboard";
+import { Dashboard, SKINS } from "./Dashboard";
 
 // grug#1206: the Personas panel must read each persona's mode from the
 // repo's real config and save a change with the config PUT, not with
@@ -294,23 +294,47 @@ describe("Accessible button-based controls (WCAG 2.1.1 / 4.1.2)", () => {
     expect(pauseAllSwitch.getAttribute("aria-checked")).toBe("false");
   });
 
-  it("supports arrow-key navigation across skin cards in AppearancePanel", async () => {
+  it("supports WAI-ARIA radio group keyboard navigation across skin cards in AppearancePanel", async () => {
     mount();
     const appearanceRail = await screen.findByText("Appearance", { selector: ".lbl" });
     fireEvent.click(appearanceRail.closest("button")!);
 
     const group = screen.getByRole("radiogroup", { name: "Active skin" });
     const radios = within(group).getAllByRole("radio");
-    expect(radios).toHaveLength(5);
-    expect(radios[0].getAttribute("aria-checked")).toBe("true");
-    expect(radios[0].tabIndex).toBe(0);
-    expect(radios[1].tabIndex).toBe(-1);
+    expect(radios).toHaveLength(SKINS.length);
+
+    const lastIdx = SKINS.length - 1;
+    const expectRovingState = (selectedIdx: number, checkFocus: boolean) => {
+      radios.forEach((radio, idx) => {
+        expect(radio.getAttribute("aria-checked")).toBe(String(idx === selectedIdx));
+        expect(radio.tabIndex).toBe(idx === selectedIdx ? 0 : -1);
+      });
+      if (checkFocus) {
+        expect(document.activeElement).toBe(radios[selectedIdx]);
+      }
+    };
+
+    expectRovingState(0, false);
 
     radios[0].focus();
     fireEvent.keyDown(radios[0], { key: "ArrowRight" });
-    expect(radios[1].getAttribute("aria-checked")).toBe("true");
-    expect(radios[1].tabIndex).toBe(0);
-    expect(radios[0].tabIndex).toBe(-1);
-    expect(document.activeElement).toBe(radios[1]);
+    expectRovingState(1, true);
+
+    fireEvent.keyDown(radios[1], { key: "ArrowLeft" });
+    expectRovingState(0, true);
+
+    // Wrap-around from first to last on ArrowLeft.
+    fireEvent.keyDown(radios[0], { key: "ArrowLeft" });
+    expectRovingState(lastIdx, true);
+
+    // Wrap-around from last to first on ArrowRight.
+    fireEvent.keyDown(radios[lastIdx], { key: "ArrowRight" });
+    expectRovingState(0, true);
+
+    fireEvent.keyDown(radios[0], { key: "End" });
+    expectRovingState(lastIdx, true);
+
+    fireEvent.keyDown(radios[lastIdx], { key: "Home" });
+    expectRovingState(0, true);
   });
 });

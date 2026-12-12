@@ -99,7 +99,7 @@ function patchForMode(flags: PersonaFlags, mode: PMode): RepoConfigPatch {
   return patch;
 }
 
-const SKINS = [
+export const SKINS = [
   { id: "classic", cap: "Classic", img: "grug-angry.png" },
   { id: "pro", cap: "Professional", img: "grug_professional.png" },
   { id: "mullet", cap: "Mullet", img: "grug_mullet.png" },

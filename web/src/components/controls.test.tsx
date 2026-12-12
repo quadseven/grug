@@ -105,33 +105,33 @@ describe("SkinRadioGroup (WCAG 2.1.1 / 4.1.2 roving tabindex)", () => {
     radios[0].focus();
 
     fireEvent.keyDown(radios[0], { key: "ArrowRight" });
-    expect(onChange).toHaveBeenLastCalledWith(SAMPLE_SKINS[1]);
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ id: "pro" }));
     expect(document.activeElement).toBe(radios[1]);
 
     fireEvent.keyDown(radios[1], { key: "ArrowDown" });
-    expect(onChange).toHaveBeenLastCalledWith(SAMPLE_SKINS[2]);
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ id: "mullet" }));
     expect(document.activeElement).toBe(radios[2]);
 
     // Wraps from last to first on ArrowRight.
     fireEvent.keyDown(radios[2], { key: "ArrowRight" });
-    expect(onChange).toHaveBeenLastCalledWith(SAMPLE_SKINS[0]);
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ id: "classic" }));
     expect(document.activeElement).toBe(radios[0]);
 
     // Wraps from first to last on ArrowLeft and ArrowUp.
     fireEvent.keyDown(radios[0], { key: "ArrowLeft" });
-    expect(onChange).toHaveBeenLastCalledWith(SAMPLE_SKINS[2]);
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ id: "mullet" }));
     expect(document.activeElement).toBe(radios[2]);
 
     fireEvent.keyDown(radios[2], { key: "ArrowUp" });
-    expect(onChange).toHaveBeenLastCalledWith(SAMPLE_SKINS[1]);
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ id: "pro" }));
     expect(document.activeElement).toBe(radios[1]);
 
     fireEvent.keyDown(radios[1], { key: "Home" });
-    expect(onChange).toHaveBeenLastCalledWith(SAMPLE_SKINS[0]);
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ id: "classic" }));
     expect(document.activeElement).toBe(radios[0]);
 
     fireEvent.keyDown(radios[0], { key: "End" });
-    expect(onChange).toHaveBeenLastCalledWith(SAMPLE_SKINS[2]);
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ id: "mullet" }));
     expect(document.activeElement).toBe(radios[2]);
   });
 
