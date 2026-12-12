@@ -45,6 +45,7 @@ from personas.code_reviewer.sca import scan_dependencies
 from personas.code_reviewer.secret_scan import scan_secrets
 from personas.review_publish import (
     ReviewMode,
+    _MAX_CONTEXT_FILES,
     fetch_file_contents,
     fetch_pr_diff,
     plan_publish,
@@ -197,6 +198,9 @@ def dispatch_guard_review(
     # Full-file context (#336) so the judge sees mitigations outside the
     # hunks - best-effort, diff-only on failure.
     changed_paths = tuple(dict.fromkeys(h.file_path for h in hunks))
+    degraded_reason: str | None = (
+        "security_files_truncated" if len(changed_paths) > _MAX_CONTEXT_FILES else None
+    )
     try:
         file_contents = with_install_token_retry(
             installation_id,
@@ -210,6 +214,7 @@ def dispatch_guard_review(
             extra={"pr": f"{owner}/{repo_name}#{pull_number}", "error": str(e)},
         )
         file_contents = {}
+        degraded_reason = "security_files_truncated"
 
     # The security pipeline, moved VERBATIM from Elder's dispatch (#466):
     # four candidate sources -> ONE exploitability-judge pass (recall from
@@ -233,6 +238,14 @@ def dispatch_guard_review(
                 },
             )
             candidates = candidates[:_JUDGE_MAX_FINDINGS]
+            degraded_reason = "security_candidates_truncated"
+        judge_failed = False
+
+        def _on_judge_status(ok: bool) -> None:
+            nonlocal judge_failed
+            if not ok:
+                judge_failed = True
+
         security_findings = judge_candidates(
             candidates,
             hunks,
@@ -244,7 +257,10 @@ def dispatch_guard_review(
                 "head_sha": head_sha,
             },
             file_contents=file_contents,
+            judge_status=_on_judge_status,
         )
+        if judge_failed:
+            degraded_reason = "security_judge_failed"
         if security_findings:
             evaluation = with_extra_findings(evaluation, security_findings)
             log.info(
@@ -256,6 +272,7 @@ def dispatch_guard_review(
                 },
             )
     except Exception as e:  # noqa: BLE001 — the scan must not kill the check-run publish
+        degraded_reason = "security_detection_failed"
         log.warning(
             "security_detection_failed",
             extra={
@@ -263,6 +280,12 @@ def dispatch_guard_review(
                 "pr": f"{owner}/{repo_name}#{pull_number}",
                 "kind": type(e).__name__,
             },
+        )
+    if not evaluation.findings and degraded_reason is not None:
+        evaluation = CodeReviewEvaluation(
+            findings=(),
+            conclusion="neutral",
+            degraded_reason=degraded_reason,
         )
 
     # Publish: check-run + inline review on independent surfaces, same
