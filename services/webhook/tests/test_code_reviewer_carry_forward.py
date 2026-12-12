@@ -757,6 +757,10 @@ _UNMET = (
     "No hunk in this diff can satisfy #1178 criterion 3 \"The rule cites "
     "#4242 and the follow-up PR as the measured examples.\"."
 )
+_UNBACKED = (
+    "The PR body ticks 1 box for a check of a live system, host or "
+    "measurement: #1178 criterion 1: \"standard-testing gains a rule\"."
+)
 
 
 def _lane_thread(rule, message, *, severity="🔥 high", tid="T9"):
@@ -773,9 +777,22 @@ def _lane_thread(rule, message, *, severity="🔥 high", tid="T9"):
 def _recorded_threads():
     return [
         _lane_thread("intent-mismatch", _UNMET),
-        _lane_thread("unbacked-claim", "The PR body ticks 1 box for a check",
+        _lane_thread("unbacked-claim", _UNBACKED,
                      severity="🟠 medium", tid="T10"),
     ]
+
+
+def test_an_unbacked_claim_thread_without_the_checks_wording_stays_carried():
+    # Provenance, not the rule name: a thread labelled unbacked-claim that
+    # the lane check did not write is never cleared by its re-measure.
+    other = _lane_thread("unbacked-claim", "This box claims a deploy that never ran",
+                         severity="🔥 high", tid="T11")
+    measured = frozenset({"criteria-coverage", "unbacked-claims"})
+    out = cf.select_carried([other], (), remeasured=measured)
+    assert [c.rule for c in out] == ["unbacked-claim"]
+    # The lane check's own wording clears on the same clean re-measure.
+    ours = _lane_thread("unbacked-claim", _UNBACKED, severity="🔥 high", tid="T12")
+    assert cf.select_carried([ours], (), remeasured=measured) == ()
 
 
 def test_clean_remeasure_drops_the_lane_work_threads():

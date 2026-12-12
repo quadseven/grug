@@ -58,6 +58,8 @@ from personas.code_reviewer.measurement_only import scan_measurement_only
 from personas.code_reviewer.partial_delivery import CriteriaJudge, scan_partial_delivery
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.sanitizer_review import scan_sanitizers
+from personas.code_reviewer.unbacked_claim import MESSAGE_MARK as UNBACKED_MARK
+from personas.code_reviewer.unbacked_claim import MESSAGE_PREFIX as UNBACKED_PREFIX
 from personas.code_reviewer.unbacked_claim import RULE as UNBACKED_RULE
 from personas.code_reviewer.unbacked_claim import scan_unbacked_claims
 from personas.code_reviewer.weakened_verification import scan_weakened_verification
@@ -124,9 +126,14 @@ _REMEASURED = frozenset({CRITERIA_COVERAGE, UNBACKED_CLAIMS})
 
 def remeasured_by(rule_name: str, message: str) -> str | None:
     """The lane-work rule that wrote a finding with this rule and message,
-    when every review measures it again; else None. The model also writes
-    `intent-mismatch`, so only the criteria check's own wording counts."""
-    if rule_name == UNBACKED_RULE:
+    when every review measures it again; else None. A finding is matched by
+    its check's own wording, never by rule name alone: the model writes
+    `intent-mismatch`, and any other producer may reuse a rule name, so a
+    thread without that wording stays carried (fail closed)."""
+    if (
+        rule_name == UNBACKED_RULE
+        and UNBACKED_PREFIX in message and UNBACKED_MARK in message
+    ):
         return UNBACKED_CLAIMS
     if rule_name == "intent-mismatch" and UNMET_PREFIX in message:
         return CRITERIA_COVERAGE
