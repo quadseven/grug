@@ -89,3 +89,16 @@ def _reset_llm_provider_switches(monkeypatch: pytest.MonkeyPatch) -> None:
     if availability is not None:
         monkeypatch.setattr(availability, "_provider_blocked_until", {}, raising=False)
         monkeypatch.setattr(availability, "_limit_hold_level", {}, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _reset_install_repo_index_cache() -> None:
+    """Clear the process-local installation repo index cache between tests so
+    cached entries from one test never leak into another."""
+    inst_mod = sys.modules.get("installations")
+    if inst_mod is not None and hasattr(inst_mod, "_repo_index_cache"):
+        inst_mod._repo_index_cache.clear()
+    yield
+    inst_mod = sys.modules.get("installations")
+    if inst_mod is not None and hasattr(inst_mod, "_repo_index_cache"):
+        inst_mod._repo_index_cache.clear()

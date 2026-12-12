@@ -26,6 +26,7 @@ shape audit.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -118,6 +119,7 @@ def paginate_all(
     per_page: int = _DEFAULT_PER_PAGE,
     max_pages: int | None = _DEFAULT_MAX_PAGES,
     timeout: float = _DEFAULT_TIMEOUT,
+    stop_when: Callable[[dict[str, Any]], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch every page of a GitHub list endpoint.
 
@@ -125,10 +127,11 @@ def paginate_all(
     (e.g. `"repositories"`). Pass `item_key=None` when the body itself is
     a list (e.g. the PR reviews / review-comments endpoints).
 
-    Stops on a short page, or when `max_pages` is reached - in which case
-    a `github_rest_pagination_cap` warning is logged and the items
-    collected so far are returned. `max_pages=None` scans every page with
-    no cap.
+    Stops on a short page, when `stop_when(item)` returns True for any item
+    on the current page (returning all items collected through that page),
+    or when `max_pages` is reached - in which case a
+    `github_rest_pagination_cap` warning is logged and the items collected
+    so far are returned. `max_pages=None` scans every page with no cap.
 
     Raises `GitHubMalformedPayload` when a page's shape doesn't match
     `item_key` (never silently returns an empty list for an upstream
@@ -162,6 +165,8 @@ def paginate_all(
                     )
                 batch = body[item_key] or []
             items.extend(batch)
+            if stop_when is not None and any(stop_when(item) for item in batch):
+                break
             if len(batch) < per_page:
                 break
             page += 1

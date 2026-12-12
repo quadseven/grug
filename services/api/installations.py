@@ -28,19 +28,28 @@ INST#installed_by_user_id). Admins bypass the ownership check.
 from __future__ import annotations
 
 import logging
+import threading
+import time
+from dataclasses import dataclass
 from typing import Annotated, Any
 
 import httpx
+import psycopg
 from adapters.install_store import (
+    INSTALL_REPO_INDEX_TTL_SECONDS,
     default_repo_config,
+    delete_install_repo_index,
+    get_install_repo_index,
     get_installation,
     get_repo_config,
     get_repo_configs,
     list_check_verdicts,
     list_ledger_rows,
     list_user_installations,
+    put_install_repo_index,
     set_repo_config,
 )
+from adapters.pg_base import DatabaseUrlMissingError
 from adapters.user_store import UserIdentity
 from auth.dependencies import require_authenticated
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -53,6 +62,126 @@ from review_types import verdict as derive_verdict
 log = logging.getLogger("grug.api.installations")
 
 router = APIRouter(prefix="/api/v1")
+
+
+@dataclass(frozen=True)
+class _CachedRepoIndex:
+    repos: dict[int, tuple[str, str]]
+    expires_at: float
+
+    def is_fresh(self) -> bool:
+        return time.monotonic() < self.expires_at
+
+
+class _InMemoryRepoIndexCache:
+    """Short-lived per-process cache over the shared grug_kv repo index,
+    modeled on `ports.token_cache.InMemoryTokenCache`."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._store: dict[int, _CachedRepoIndex] = {}
+
+    def get(self, install_id: int) -> dict[int, tuple[str, str]] | None:
+        with self._lock:
+            cached = self._store.get(install_id)
+            if cached is None:
+                return None
+            if not cached.is_fresh():
+                self._store.pop(install_id, None)
+                return None
+            return dict(cached.repos)
+
+    def put(
+        self,
+        install_id: int,
+        repos: dict[int, tuple[str, str]],
+        *,
+        ttl_seconds: float = INSTALL_REPO_INDEX_TTL_SECONDS,
+        merge: bool = False,
+    ) -> None:
+        with self._lock:
+            existing = self._store.get(install_id)
+            if merge and existing is not None and existing.is_fresh():
+                merged = {**existing.repos, **repos}
+            else:
+                merged = dict(repos)
+            self._store[install_id] = _CachedRepoIndex(
+                repos=merged,
+                expires_at=time.monotonic() + ttl_seconds,
+            )
+
+    def invalidate(self, install_id: int) -> None:
+        with self._lock:
+            self._store.pop(install_id, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+
+
+_repo_index_cache = _InMemoryRepoIndexCache()
+
+
+def _index_from_github_repos(gh_repos: list[dict[str, Any]]) -> dict[int, tuple[str, str]]:
+    out: dict[int, tuple[str, str]] = {}
+    for r in gh_repos:
+        if "id" in r and "full_name" in r:
+            out[int(r["id"])] = (str(r["full_name"]), str(r.get("default_branch") or "main"))
+    return out
+
+
+def _log_repo_index_store_error(op: str, install_id: int, exc: Exception) -> None:
+    if isinstance(exc, DatabaseUrlMissingError):
+        log.debug(
+            "install_repo_index_store_unavailable",
+            extra={"op": op, "install_id": install_id},
+        )
+    else:
+        log.warning(
+            "install_repo_index_store_error",
+            extra={"op": op, "install_id": install_id, "kind": type(exc).__name__},
+        )
+
+
+def _store_install_repo_index(
+    install_id: int,
+    index: dict[int, tuple[str, str]],
+    *,
+    merge: bool = False,
+) -> None:
+    _repo_index_cache.put(install_id, index, merge=merge)
+    try:
+        put_install_repo_index(install_id, index, merge=merge)
+    except (DatabaseUrlMissingError, psycopg.Error) as e:
+        _log_repo_index_store_error("write", install_id, e)
+
+
+def _lookup_cached_repo(install_id: int, repo_id: int) -> tuple[str, str] | None:
+    local = _repo_index_cache.get(install_id)
+    if local is not None and repo_id in local:
+        return local[repo_id]
+    try:
+        shared = get_install_repo_index(install_id)
+    except (DatabaseUrlMissingError, psycopg.Error) as e:
+        _log_repo_index_store_error("read", install_id, e)
+        return None
+    if shared is None:
+        return None
+    _repo_index_cache.put(install_id, shared, merge=False)
+    return shared.get(repo_id)
+
+
+def _invalidate_install_repo_index(install_id: int) -> None:
+    _repo_index_cache.invalidate(install_id)
+    try:
+        delete_install_repo_index(install_id)
+    except (DatabaseUrlMissingError, psycopg.Error) as e:
+        _log_repo_index_store_error("delete", install_id, e)
+
+
+def _invalidate_if_stale_status(install_id: int, exc: httpx.HTTPStatusError) -> None:
+    if exc.response is not None and exc.response.status_code in (403, 404):
+        _invalidate_install_repo_index(install_id)
 
 
 class RepoConfigPayload(BaseModel):
@@ -246,6 +375,9 @@ def list_install_repos(
             ) from None
 
     gh_repos = with_install_token_retry(install_id, _fetch)
+    _store_install_repo_index(
+        install_id, _index_from_github_repos(gh_repos), merge=False,
+    )
     configs = get_repo_configs(install_id) if gh_repos else {}
     repos = [
         {
@@ -289,7 +421,9 @@ def _toggle_enforcement(
                 ),
                 purpose=TokenPurpose.RULESET,
             )
-    except Exception:
+    except Exception as e:
+        if isinstance(e, httpx.HTTPStatusError):
+            _invalidate_if_stale_status(install_id, e)
         log.warning(
             "enforcement_toggle_failed",
             extra={"install_id": install_id, "repo_id": repo_id,
@@ -319,7 +453,9 @@ def _reconcile_required_checks(
             ),
             purpose=TokenPurpose.RULESET,
         )
-    except Exception:
+    except Exception as e:
+        if isinstance(e, httpx.HTTPStatusError):
+            _invalidate_if_stale_status(install_id, e)
         log.warning(
             "enforcement_reconcile_failed",
             extra={"install_id": install_id, "repo_id": repo_id,
@@ -568,35 +704,30 @@ def update_repo_config(
     # which returns 200 for ANY public repo regardless of install access.
     # Now enumerate via `GET /installation/repositories` (the dedicated
     # endpoint that lists ONLY this install's repos) and verify
-    # membership.
-    # Wrapped in with_install_token_retry — see list_repos above.
-    def _lookup(token: str) -> tuple[bool, str, str]:
-        try:
-            # No page cap — single-repo membership lookup must scan all
-            # pages on large org installs (>1000 repos). Codex P2
-            # follow-up to the Seer CRITICAL fix. Worst case
-            # ~Npages*100ms; acceptable for an admin write path.
-            repos = paginate_all(
-                token, f"{_GH_API}/installation/repositories",
-                item_key="repositories", max_pages=None,
+    # membership — checking the short-lived installation repo index first,
+    # and falling back to an uncapped early-exit scan on cache miss so
+    # repositories beyond page 10 remain writable.
+    cached = _lookup_cached_repo(install_id, repo_id)
+    if cached is not None:
+        full_name, default_branch = cached
+    else:
+        def _lookup(token: str) -> tuple[str, str] | None:
+            return _resolve_repo_from_github(
+                token,
+                install_id,
+                repo_id,
+                max_pages=None,
+                raise_on_malformed=True,
+                malformed_context="update_repo_config",
             )
-        except GitHubMalformedPayload:
-            log.error(
-                "gh_install_repos_malformed",
-                extra={"install_id": install_id, "context": "update_repo_config"},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="gh_upstream_malformed",
-            ) from None
-        for r in repos:
-            if r["id"] == repo_id:
-                return True, r["full_name"], r.get("default_branch", "main")
-        return False, "", ""
 
-    found, full_name, default_branch = with_install_token_retry(install_id, _lookup)
-    if not found:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="repo not visible to install")
+        found = with_install_token_retry(install_id, _lookup)
+        if found is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="repo not visible to install",
+            )
+        full_name, default_branch = found
 
     previous_cfg = get_repo_config(install_id, repo_id)
     cfg = set_repo_config(
@@ -655,17 +786,24 @@ def get_enforcement(
     from github_rulesets_client import detect_enforcement  # type: ignore
 
     def _detect(token: str) -> dict[str, Any]:
-        repos = _resolve_repo(token, install_id, repo_id)
-        if not repos:
+        resolved = _resolve_repo_with_source(token, install_id, repo_id)
+        if not resolved:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="repo not found")
-        full_name, default_branch = repos
+        full_name, default_branch, from_cache = resolved
         owner, repo_name = full_name.split("/", 1)
-        # #686: detect_enforcement now also returns the live-matched ruleset
-        # id. This endpoint's HTTP response shape is unchanged - callers get
-        # the state string only.
-        state = detect_enforcement(
-            token, owner, repo_name, default_branch, GRUG_DOR_CHECK_NAME,
-        ).state
+        try:
+            # #686: detect_enforcement now also returns the live-matched ruleset
+            # id. This endpoint's HTTP response shape is unchanged - callers get
+            # the state string only.
+            state = detect_enforcement(
+                token, owner, repo_name, default_branch, GRUG_DOR_CHECK_NAME,
+            ).state
+        except httpx.HTTPStatusError as e:
+            if from_cache:
+                _invalidate_if_stale_status(install_id, e)
+            raise
+        if from_cache and state == "permission_denied":
+            _invalidate_install_repo_index(install_id)
         return {"repo_id": repo_id, "enforcement_state": state}
 
     try:
@@ -709,12 +847,19 @@ def fix_enforcement(
     from enforcement import ensure_enforcement  # type: ignore
 
     def _fix(token: str) -> dict[str, Any]:
-        repos = _resolve_repo(token, install_id, repo_id)
-        if not repos:
+        resolved = _resolve_repo_with_source(token, install_id, repo_id)
+        if not resolved:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="repo not found")
-        full_name, default_branch = repos
+        full_name, default_branch, from_cache = resolved
         owner, repo_name = full_name.split("/", 1)
-        state = ensure_enforcement(token, owner, repo_name, default_branch, install_id, repo_id)
+        try:
+            state = ensure_enforcement(token, owner, repo_name, default_branch, install_id, repo_id)
+        except httpx.HTTPStatusError as e:
+            if from_cache:
+                _invalidate_if_stale_status(install_id, e)
+            raise
+        if from_cache and state == "permission_denied":
+            _invalidate_install_repo_index(install_id)
         return {"repo_id": repo_id, "enforcement_state": state}
 
     try:
@@ -756,26 +901,77 @@ def fix_enforcement(
         ) from e
 
 
+def _resolve_repo_from_github(
+    token: str,
+    install_id: int,
+    repo_id: int,
+    *,
+    max_pages: int | None = 10,
+    raise_on_malformed: bool = False,
+    malformed_context: str = "",
+) -> tuple[str, str] | None:
+    """Query `/installation/repositories` with early exit for `repo_id`,
+    update the cached installation index with discovered repos, and return
+    `(full_name, default_branch)` if found or None."""
+    try:
+        repos = paginate_all(
+            token,
+            f"{_GH_API}/installation/repositories",
+            item_key="repositories",
+            max_pages=max_pages,
+            stop_when=lambda r: r.get("id") == repo_id,
+        )
+    except GitHubMalformedPayload:
+        if raise_on_malformed:
+            log.error(
+                "gh_install_repos_malformed",
+                extra={"install_id": install_id, "context": malformed_context},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="gh_upstream_malformed",
+            ) from None
+        # Preserve the old lenient shape for enforcement routes: a malformed
+        # page reads as empty, so the repo simply isn't found and the caller 404s.
+        return None
+    scanned = _index_from_github_repos(repos)
+    if scanned:
+        _store_install_repo_index(install_id, scanned, merge=True)
+    return scanned.get(repo_id)
+
+
+def _resolve_repo_with_source(
+    token: str,
+    install_id: int,
+    repo_id: int,
+    *,
+    max_pages: int | None = 10,
+) -> tuple[str, str, bool] | None:
+    """Resolve `(full_name, default_branch, from_cache)` for `repo_id` within
+    `install_id`, checking the short-lived installation index before calling
+    GitHub."""
+    cached = _lookup_cached_repo(install_id, repo_id)
+    if cached is not None:
+        return cached[0], cached[1], True
+    found = _resolve_repo_from_github(
+        token, install_id, repo_id, max_pages=max_pages,
+    )
+    if found is None:
+        return None
+    return found[0], found[1], False
+
+
 def _resolve_repo(
     token: str, install_id: int, repo_id: int,
 ) -> tuple[str, str] | None:
     """Find repo full_name + default_branch from the installation's repos.
 
-    Capped at 10 pages (1000 repos) — same limit as `_fetch` — so a
-    large install can't exhaust the api Lambda's 15s budget on a repo
-    not found in its first N pages. paginate_all logs a warning when the
-    cap is hit so an over-large install is visible in DD.
+    Checks the short-lived installation repo index first; on a miss, scans
+    `/installation/repositories` with early exit, capped at 10 pages
+    (1000 repos) — same limit as `_fetch` — so a large install can't exhaust
+    the api request budget on a repo not found in its first N pages.
     """
-    try:
-        repos = paginate_all(
-            token, f"{_GH_API}/installation/repositories",
-            item_key="repositories", max_pages=10,
-        )
-    except GitHubMalformedPayload:
-        # Preserve the old lenient shape: a malformed page reads as empty,
-        # so the repo simply isn't found and the caller 404s.
+    resolved = _resolve_repo_with_source(token, install_id, repo_id, max_pages=10)
+    if resolved is None:
         return None
-    for r in repos:
-        if r["id"] == repo_id:
-            return r["full_name"], r.get("default_branch", "main")
-    return None
+    return resolved[0], resolved[1]
