@@ -15,6 +15,10 @@ import {
   type RepoConfig,
   type RepoConfigPatch,
 } from "../lib/installations";
+import { NavActionButton } from "../components/NavActionButton";
+import { SignOutButton } from "../components/SignOutButton";
+import { SkinRadioGroup } from "../components/SkinRadioGroup";
+import { ToggleSwitch } from "../components/ToggleSwitch";
 import "./dashboard-grug.css";
 
 // ── Grug Caveman Editorial dashboard (design bundle Dashboard.html). The
@@ -191,15 +195,15 @@ export function Dashboard() {
             <span>grug</span>
           </a>
           <nav className="links">
-            <a className={panel !== "activity" ? "active" : ""} onClick={() => setPanel("repos")}>Dashboard</a>
-            <a className={panel === "activity" ? "active" : ""} onClick={() => setPanel("activity")}>Activity</a>
+            <NavActionButton active={panel !== "activity"} onClick={() => setPanel("repos")}>Dashboard</NavActionButton>
+            <NavActionButton active={panel === "activity"} onClick={() => setPanel("activity")}>Activity</NavActionButton>
             {me.data.role === "admin" && <Link to="/admin">Admin</Link>}
             <a href="https://github.com/quadseven/grug">Docs</a>
           </nav>
           <div className="userchip">
             <div className="who"><b>@{me.data.login}</b><span>{me.data.role}</span></div>
             <span className="av"><img src="/assets/grug-angry.png" alt="" /></span>
-            <SignOut />
+            <SignOutButton />
           </div>
         </div>
       </header>
@@ -258,18 +262,6 @@ export function Dashboard() {
 
       {toast && <div className="toast show" dangerouslySetInnerHTML={{ __html: toast }} />}
     </div>
-  );
-}
-
-function SignOut() {
-  const nav = useNavigate();
-  const [busy, setBusy] = useState(false);
-  return (
-    <a className="btn sm ghost" onClick={async () => {
-      setBusy(true);
-      try { await fetch(`${API_BASE}/api/v1/auth/logout`, { method: "POST", credentials: "include" }); } catch { /* ignore */ }
-      nav("/", { replace: true });
-    }} aria-disabled={busy}>Sign out</a>
   );
 }
 
@@ -388,17 +380,17 @@ function RepoRow({ repo, installId, onToggle, onGuardToggle, onDepWatchToggle, o
       {fixPending && <span className="state paused">fixing…</span>}
       {fixError && !fixPending && <span className="fixerr" title={fixError}>⚠ fix failed</span>}
       <span className={`state ${guardOn ? "live" : "paused"}`} title={guardOn ? "GUARD ON: Guard watches the cave mouth (secrets, SAST, sick deps, IaC) on every PR." : "GUARD OFF: no Guard check-run on this repo's PRs."}>{guardOn ? "GUARD" : "GUARD OFF"}</span>
-      <div className={`sw${guardOn ? " on" : ""}`} onClick={() => onGuardToggle(!guardOn)} role="switch" aria-checked={guardOn} title="Toggle the Guard (security) persona for this repo"></div>
+      <ToggleSwitch checked={guardOn} onChange={onGuardToggle} aria-label={`Toggle Guard for ${repo.full_name}`} title="Toggle the Guard (security) persona for this repo" />
       <span className={`state ${on ? "live" : "paused"}`} title={on ? "GUARDED: Grug watches this repo and posts a Check Run on every PR. Toggle off to silence Grug here." : "PAUSED: Grug is asleep on this repo. Toggle on to guard it."}>{on ? "GUARDED" : "PAUSED"}</span>
-      <div className={`sw${on ? " on" : ""}`} onClick={() => onToggle(!on)} role="switch" aria-checked={on}></div>
+      <ToggleSwitch checked={on} onChange={onToggle} aria-label={`Toggle Grug guard for ${repo.full_name}`} />
       <span className={`state ${depWatchOn ? "live" : "paused"}`} title={depWatchOn ? "DEP WATCH ON: Grug watches for dependency updates." : "DEP WATCH OFF."}>{depWatchOn ? "DEP WATCH" : "DEP WATCH OFF"}</span>
-      <div className={`sw${depWatchOn ? " on" : ""}`} onClick={() => onDepWatchToggle(!depWatchOn)} role="switch" aria-checked={depWatchOn} title="Toggle dependency watch for this repo"></div>
+      <ToggleSwitch checked={depWatchOn} onChange={onDepWatchToggle} aria-label={`Toggle dependency watch for ${repo.full_name}`} title="Toggle dependency watch for this repo" />
       <span className={`state ${reopenWatchOn ? "live" : "paused"}`} title={reopenWatchOn ? "REOPEN WATCH ON: Grug watches for reopened issues/PRs." : "REOPEN WATCH OFF."}>{reopenWatchOn ? "REOPEN WATCH" : "REOPEN WATCH OFF"}</span>
-      <div className={`sw${reopenWatchOn ? " on" : ""}`} onClick={() => onReopenWatchToggle(!reopenWatchOn)} role="switch" aria-checked={reopenWatchOn} title="Toggle reopen watch for this repo"></div>
+      <ToggleSwitch checked={reopenWatchOn} onChange={onReopenWatchToggle} aria-label={`Toggle reopen watch for ${repo.full_name}`} title="Toggle reopen watch for this repo" />
       <span className={`state ${guardHygieneWatchOn ? "live" : "paused"}`} title={guardHygieneWatchOn ? "GUARD HYGIENE WATCH ON." : "GUARD HYGIENE WATCH OFF."}>{guardHygieneWatchOn ? "HYGIENE WATCH" : "HYGIENE WATCH OFF"}</span>
-      <div className={`sw${guardHygieneWatchOn ? " on" : ""}`} onClick={() => onGuardHygieneWatchToggle(!guardHygieneWatchOn)} role="switch" aria-checked={guardHygieneWatchOn} title="Toggle guard hygiene watch for this repo"></div>
+      <ToggleSwitch checked={guardHygieneWatchOn} onChange={onGuardHygieneWatchToggle} aria-label={`Toggle guard hygiene watch for ${repo.full_name}`} title="Toggle guard hygiene watch for this repo" />
       <span className={`state ${pulseNudgeOn ? "live" : "paused"}`} title={pulseNudgeOn ? "PULSE NUDGE ON: Grug replies with a suggested fix on stale unanswered review threads." : "PULSE NUDGE OFF."}>{pulseNudgeOn ? "PULSE NUDGE" : "PULSE NUDGE OFF"}</span>
-      <div className={`sw${pulseNudgeOn ? " on" : ""}`} onClick={() => onPulseCommentNudgeToggle(!pulseNudgeOn)} role="switch" aria-checked={pulseNudgeOn} title={`Toggle the pulse comment nudge for ${repo.full_name}`}></div>
+      <ToggleSwitch checked={pulseNudgeOn} onChange={onPulseCommentNudgeToggle} aria-label={`Toggle pulse comment nudge for ${repo.full_name}`} title={`Toggle the pulse comment nudge for ${repo.full_name}`} />
     </div>
   );
 }
@@ -507,13 +499,15 @@ function AppearancePanel({ show, local, setLocal, fireToast }: { show: boolean; 
       <div className="card">
         <div className="card-head">Active skin</div>
         <div className="card-body">
-          <div className="skins">
-            {SKINS.map((s) => (
-              <div key={s.id} className={`skin${local.skin === s.id ? " act" : ""}`} onClick={() => { setLocal({ skin: s.id }); fireToast(`Skin → <span class="am">${s.cap}</span>`); }}>
-                <div className="art"><img src={`/assets/${s.img}`} alt="" /></div><div className="cap">{s.cap}</div>
-              </div>
-            ))}
-          </div>
+          <SkinRadioGroup
+            options={SKINS}
+            value={local.skin}
+            aria-label="Active skin"
+            onChange={(s) => {
+              setLocal({ skin: s.id });
+              fireToast(`Skin → <span class="am">${s.cap}</span>`);
+            }}
+          />
         </div>
       </div>
       <div className="card">
@@ -572,7 +566,7 @@ function NotificationsPanel({ show, notif, toggle }: { show: boolean; notif: Rec
           {NOTIF.map((n) => (
             <div className="field" key={n.id}>
               <div className="lbl"><b>{n.name}</b><span>{n.desc}</span></div>
-              <div className={`sw${notif[n.id] ? " on" : ""}`} onClick={() => toggle(n.id)} role="switch" aria-checked={!!notif[n.id]}></div>
+              <ToggleSwitch checked={!!notif[n.id]} onChange={() => toggle(n.id)} aria-label={`Toggle ${n.name}`} />
             </div>
           ))}
         </div>
@@ -608,7 +602,7 @@ function AccountPanel({ show, me }: { show: boolean; me: { login: string; role: 
         <div className="card-body">
           <div className="field">
             <div className="lbl"><b>Pause all personas</b><span>Grug stops posting Check Runs everywhere until you flip it back. <span className="mono" style={{ color: "var(--muted)" }}>// not configurable yet - pause a repo from the Repositories panel</span></span></div>
-            <div className="sw" role="switch" aria-checked={false} aria-disabled={true} title="Not configurable yet - there is no account-wide pause setting." style={{ opacity: 0.4, cursor: "not-allowed" }}></div>
+            <ToggleSwitch checked={false} disabled aria-label="Pause all personas" title="Not configurable yet - there is no account-wide pause setting." />
           </div>
           <div className="field">
             <div className="lbl"><b>Sign out all sessions</b><span>Ends every active session for your account across all browsers and devices.</span></div>

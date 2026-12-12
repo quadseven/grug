@@ -248,3 +248,69 @@ describe("Activity panel lazy fetch", () => {
     await waitFor(() => expect(activityCalls()).toHaveLength(1));
   });
 });
+
+describe("Accessible button-based controls (WCAG 2.1.1 / 4.1.2)", () => {
+  it("renders header panel switchers and sign-out as native buttons with aria-current", async () => {
+    mount();
+    const header = (await screen.findByRole("banner"));
+    const nav = within(header).getByRole("navigation");
+
+    const dashBtn = within(nav).getByRole("button", { name: "Dashboard" });
+    const actBtn = within(nav).getByRole("button", { name: "Activity" });
+    const signOutBtn = within(header).getByRole("button", { name: "Sign out" });
+
+    expect(dashBtn.getAttribute("type")).toBe("button");
+    expect(dashBtn.getAttribute("aria-current")).toBe("page");
+    expect(actBtn.getAttribute("aria-current")).toBeNull();
+    expect(signOutBtn.getAttribute("type")).toBe("button");
+
+    fireEvent.click(actBtn);
+    expect(actBtn.getAttribute("aria-current")).toBe("page");
+    expect(dashBtn.getAttribute("aria-current")).toBeNull();
+  });
+
+  it("renders repository, notification, and disabled account switches as native button switches", async () => {
+    mount();
+    const guardSwitch = await screen.findByRole("switch", { name: "Toggle Guard for acme/app" });
+    expect(guardSwitch.tagName).toBe("BUTTON");
+    expect(guardSwitch.getAttribute("aria-checked")).toBe("true");
+
+    const mainSwitch = screen.getByRole("switch", { name: "Toggle Grug guard for acme/app" });
+    expect(mainSwitch.tagName).toBe("BUTTON");
+
+    const notifRail = await screen.findByText("Notifications", { selector: ".lbl" });
+    fireEvent.click(notifRail.closest("button")!);
+    const emailSwitch = screen.getByRole("switch", { name: "Toggle Email on block" });
+    expect(emailSwitch.tagName).toBe("BUTTON");
+    expect(emailSwitch.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(emailSwitch);
+    expect(emailSwitch.getAttribute("aria-checked")).toBe("false");
+
+    const accountRail = await screen.findByText("Account & org", { selector: ".lbl" });
+    fireEvent.click(accountRail.closest("button")!);
+    const pauseAllSwitch = screen.getByRole("switch", { name: "Pause all personas" }) as HTMLButtonElement;
+    expect(pauseAllSwitch.tagName).toBe("BUTTON");
+    expect(pauseAllSwitch.disabled).toBe(true);
+    expect(pauseAllSwitch.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("supports arrow-key navigation across skin cards in AppearancePanel", async () => {
+    mount();
+    const appearanceRail = await screen.findByText("Appearance", { selector: ".lbl" });
+    fireEvent.click(appearanceRail.closest("button")!);
+
+    const group = screen.getByRole("radiogroup", { name: "Active skin" });
+    const radios = within(group).getAllByRole("radio");
+    expect(radios).toHaveLength(5);
+    expect(radios[0].getAttribute("aria-checked")).toBe("true");
+    expect(radios[0].tabIndex).toBe(0);
+    expect(radios[1].tabIndex).toBe(-1);
+
+    radios[0].focus();
+    fireEvent.keyDown(radios[0], { key: "ArrowRight" });
+    expect(radios[1].getAttribute("aria-checked")).toBe("true");
+    expect(radios[1].tabIndex).toBe(0);
+    expect(radios[0].tabIndex).toBe(-1);
+    expect(document.activeElement).toBe(radios[1]);
+  });
+});
