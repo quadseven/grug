@@ -454,7 +454,7 @@ def test_config_skip_exit_withdraws_an_approval_on_another_commit(monkeypatch):
 def test_carried_verdict_exit_withdraws_an_approval_on_another_commit(monkeypatch):
     monkeypatch.setattr(
         cr_dispatch.carry_verdict, "carry_if_unchanged",
-        lambda *a, **k: {"persona": "code_reviewer", "result": "pass"},
+        lambda *a, **k: {"persona": "code_reviewer", "result": "pass", "carried_from": "prior"},
     )
     posted, dismissed = _run(
         monkeypatch, _clean(), blocking=True, reviews=_old_approval(),
