@@ -511,6 +511,33 @@ with `@event:judge_verdicts_unparseable`. Recall/precision baseline lives at
 
 **Guard planted-corpus measurement:** Run `python guard_sast_counts.py --image-digest sha256:<full deployed consumer image digest> --output /tmp/guard-sast.json` as the command of a one-off Job pinned to that same consumer image digest. Give the Job the consumer's normal judge configuration and service identity; collect its JSON from stdout or the output file. The image includes the planted Python, YAML, and Swift fixtures from `services/webhook/sast_planted_corpus.py`. This command uses Guard's scanner and exploitability judge, checks `paths.scanned` for every planted file, and exits without a report if the scan or any judge batch is incomplete. Record the image digest, per-language `planted`, `candidates`, and `guard_findings` counts, and all `swift_paths_scanned` in the deployment verification record. Use a Job, not an exec into the running consumer pod.
 
+**Guard planted-corpus measurement — recorded run (2026-12-12, #1704).** The
+deployed consumer image was `grug-webhook@sha256:4825a207714ed45e6e60ddd0a584ee875018c39949202e11e81df33a8cd58c63`
+(build commit `8b2ab25f`). Neither execution venue the procedure requires was
+reachable from the measuring pod — one-off Jobs (`kubectl auth can-i create
+jobs.batch -n grug` → no) and a workflow pinned to the digest (the pushing
+identity holds no `workflows` permission, so the workflow file could not even
+be pushed) — and the registry plus the in-cluster `spark-gateway` are not
+routable from it. `scripts/guard_sast_planted_local.py` stood in: the same
+`guard_sast_counts.measure` (same corpus, `scan_candidates`, judge prompt,
+redaction and parsing) on a tree whose `services/` is byte-identical to build
+commit `8b2ab25f` (`git diff 8b2ab25f HEAD -- services/` empty), the
+Dockerfile-pinned opengrep 1.27.1 (asset sha256-verified against the
+Dockerfile), Python 3.13 (the image base is `python:3.13-slim`), and the
+consumer's judge env (`GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool`).
+The deployed SaaS refusal fired exactly as in production
+(`judge_backend_failed backend=poolside kind=BackendDisabledError`, before any
+network request) and the shipped #2064 Cave fallback carried the
+11-candidate batch — pointed, for this run only, at an operator-supplied
+OpenAI-compatible endpoint (`glm-5.3-flash`) because the gateway was
+unreachable; the report JSON names that judge-route deviation. Result: python
+2 planted / 2 candidates / 2 guard findings; yaml 3 / 3 / 3; swift 6 / 6 / 6;
+all six planted `Sources/*.swift` paths in `paths.scanned`; zero
+`sast_opengrep_files_not_scanned` lines; two consecutive runs produced
+byte-identical reports. A later rule change re-running this baseline should
+use the in-cluster procedure first and fall back to the script only if the
+venue is still unreachable.
+
 ### Elder async offload + self-recovery
 
 <a id="deploy-rollback"></a>
