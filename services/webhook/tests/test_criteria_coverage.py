@@ -823,3 +823,66 @@ def test_a_pair_whose_branches_both_need_runtime_is_still_unmet():
         "If the cache is not enabled, the handler returns 200 on a repeat read.",
     )
     assert _pair_mismatches(both_runtime) == 1
+
+
+# grug#2156: the recorded shape. A skill-file change whose ticket asked for
+# a rule that cites two measured examples. The criterion carries no doc
+# vocabulary word, so it read as runtime behavior and the docs-only diff
+# drew a high intent-mismatch though its table cites the reference.
+_CITE_TITLE = "standard-testing: a test never waits on wall-clock time"
+_CITE_CRITERION = (
+    "The rule cites #4242 and the follow-up PR as the measured examples."
+)
+
+
+def _skill_diff(table_row: str) -> tuple[DiffHunk, ...]:
+    return (
+        _hunk("skills/standard-testing/SKILL.md", 3, [
+            "description: Use when a suite or CI check is slow.",
+            "| Shape | Fix | Measured |",
+            table_row,
+        ]),
+    )
+
+
+def _cite_mismatches(text: str, table_row: str) -> int:
+    findings = scan_criteria_coverage(
+        _skill_diff(table_row), {},
+        criteria=(LinkedCriterion(1178, 3, text),),
+        pr_title=_CITE_TITLE, pr_body="Refs #1178",
+    )
+    return len(_by_rule(findings, "intent-mismatch"))
+
+
+_CITED_ROW = "| server stop | close at once | #4242 (160s to 24s), #4250 |"
+
+
+def test_a_citation_criterion_a_doc_line_carries_needs_no_runtime_hunk():
+    assert _cite_mismatches(_CITE_CRITERION, _CITED_ROW) == 0
+
+
+def test_a_citation_criterion_whose_reference_no_doc_line_adds_is_flagged():
+    # A nearby number is not the reference: #42420 is not #4242.
+    row = "| server stop | close at once | #42420, #4250 |"
+    assert _cite_mismatches(_CITE_CRITERION, row) == 1
+
+
+def test_a_citation_only_in_a_test_file_does_not_meet_the_criterion():
+    hunks = _skill_diff("| server stop | close at once | none |") + (
+        _hunk("tests/test_rule.py", 1, ["# measured in #4242"]),
+    )
+    findings = scan_criteria_coverage(
+        hunks, {}, criteria=(LinkedCriterion(1178, 3, _CITE_CRITERION),),
+        pr_title=_CITE_TITLE, pr_body="Refs #1178",
+    )
+    assert len(_by_rule(findings, "intent-mismatch")) == 1
+
+
+def test_a_citation_criterion_with_a_runtime_clause_stays_checked():
+    text = "The handler returns 503 and the log line cites #4242"
+    assert _cite_mismatches(text, _CITED_ROW) == 1
+
+
+def test_a_criterion_naming_a_reference_without_a_citation_verb_stays_checked():
+    text = "The station closes the stale lease from #4242 on restart"
+    assert _cite_mismatches(text, _CITED_ROW) == 1
