@@ -1,0 +1,20 @@
+@@ -0,0 +1,19 @@
++import Vapor
++
++final class PromoService: @unchecked Sendable {
++    private var redeemed: Set<String> = []
++    private let credits: CreditClient
++
++    init(credits: CreditClient) {
++        self.credits = credits
++    }
++
++    func redeem(code: String, user: UUID) async throws -> Bool {
++        if redeemed.contains(code) {
++            return false
++        }
++        try await credits.grant(user: user, amount: 500)
++        redeemed.insert(code)
++        return true
++    }
++}
