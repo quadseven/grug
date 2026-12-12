@@ -126,6 +126,14 @@ def measure(
     contents, languages, hunks = build_corpus(fixtures)
     if not contents:
         raise ValueError("the planted corpus is empty")
+    # Same rule as measure_scan_gate: counts are comparable only within one
+    # engine version, so a report without one is not a measurement.
+    version = engine_version if engine_version is not None else _engine_version()
+    if version is None:
+        raise RuntimeError(
+            "no usable opengrep on PATH: a report without an engine version "
+            "is not a measurement"
+        )
     candidates, scanned = _scan_corpus(
         contents, hunks, scan_candidates if scanner is None else scanner
     )
@@ -135,7 +143,7 @@ def measure(
     )
     return {
         "image_digest": image_digest,
-        "opengrep_version": engine_version if engine_version is not None else _engine_version(),
+        "opengrep_version": version,
         "counts": _count_by_language(languages, candidates, findings),
         "swift_paths_scanned": sorted(
             path for path in contents if languages[path] == "swift" and path in scanned

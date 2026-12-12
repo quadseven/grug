@@ -52,7 +52,7 @@ def _judge(candidates, hunks, installation_id, *, judge_status, **_):
 
 
 def test_counts_are_per_planted_file_after_the_real_guard_boundaries():
-    report = measure(DIGEST, scanner=_scanner(), judge=_judge)
+    report = measure(DIGEST, engine_version="1.27.1", scanner=_scanner(), judge=_judge)
     assert report["counts"] == {
         "python": {"planted": 2, "candidates": 2, "guard_findings": 1},
         "yaml": {"planted": 3, "candidates": 3, "guard_findings": 1},
@@ -68,7 +68,7 @@ def test_counts_are_per_planted_file_after_the_real_guard_boundaries():
 def test_an_unscanned_swift_file_refuses_a_report():
     scanned = set(_paths()) - {"Sources/Hasher.swift"}
     with pytest.raises(RuntimeError, match="did not scan every planted file"):
-        measure(DIGEST, scanner=_scanner(scanned), judge=_judge)
+        measure(DIGEST, engine_version="1.27.1", scanner=_scanner(scanned), judge=_judge)
 
 
 def test_judge_outage_refuses_a_false_zero_count():
@@ -77,7 +77,7 @@ def test_judge_outage_refuses_a_false_zero_count():
         return ()
 
     with pytest.raises(RuntimeError, match="did not complete"):
-        measure(DIGEST, scanner=_scanner(), judge=outage)
+        measure(DIGEST, engine_version="1.27.1", scanner=_scanner(), judge=outage)
 
 
 def test_a_completed_all_suppressed_verdict_is_a_real_zero():
@@ -85,7 +85,7 @@ def test_a_completed_all_suppressed_verdict_is_a_real_zero():
         judge_status(True)
         return ()
 
-    report = measure(DIGEST, scanner=_scanner(), judge=suppressed)
+    report = measure(DIGEST, engine_version="1.27.1", scanner=_scanner(), judge=suppressed)
     assert all(row["guard_findings"] == 0 for row in report["counts"].values())
 
 
@@ -105,7 +105,7 @@ def test_judge_status_seam_reports_a_failed_batch(monkeypatch):
 
 def test_digest_must_be_immutable():
     with pytest.raises(ValueError, match="full sha256 digest"):
-        measure("latest", scanner=_scanner(), judge=_judge)
+        measure("latest", engine_version="1.27.1", scanner=_scanner(), judge=_judge)
 
 
 # --- scan gate only: the half a source checkout or CI can measure ----------
@@ -190,3 +190,9 @@ def test_scan_gate_through_the_real_engine_matches_the_recorded_numbers():
     )
     assert report["unscanned_files"] == []
     assert report["coverage_log_lines"] == {name: 0 for name in _COVERAGE_LOG_LINES}
+
+
+def test_measure_refuses_a_report_without_an_engine_version(monkeypatch):
+    monkeypatch.setattr(guard_sast_counts, "_engine_version", lambda: None)
+    with pytest.raises(RuntimeError, match="engine version"):
+        measure(DIGEST, scanner=_scanner(), judge=_judge)
