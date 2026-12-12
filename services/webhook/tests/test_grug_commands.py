@@ -124,6 +124,9 @@ _PERSONA_PRODUCT_NAMES = {
     "walkthrough": "Teller",
 }
 
+_ALLOWED_APP_BOT_PHRASE = "allowed App bot"
+_ACCEPT_REMOVAL_AUTH_PHRASES = ("admin", "trusted operator")
+
 
 def _parse_markdown_section_table(markdown: str, heading: str) -> list[list[str]]:
     """Return data rows (list of stripped cell strings) from the first table under `heading`."""
@@ -204,13 +207,22 @@ def _check_commands_doc_drift(markdown: str) -> list[str]:
 
     documented_bot_verbs = {
         verb for verb, (_, _, who) in documented_verbs.items()
-        if "allowed app bot" in who.lower()
+        if _ALLOWED_APP_BOT_PHRASE.lower() in who.lower()
     }
     if documented_bot_verbs != set(BOT_RERUN_VERBS):
         errors.append(
             f"Bot rerun verbs drift: docs has {sorted(documented_bot_verbs)}, "
             f"expected {sorted(BOT_RERUN_VERBS)}"
         )
+
+    accept_removal_entry = documented_verbs.get("accept-removal")
+    if accept_removal_entry:
+        who_lower = accept_removal_entry[2].lower()
+        missing_auth = [p for p in _ACCEPT_REMOVAL_AUTH_PHRASES if p not in who_lower]
+        if missing_auth:
+            errors.append(
+                f"Authorization gate drift for `accept-removal`: missing {missing_auth} in `Who can run` cell"
+            )
 
     label_rows = _parse_markdown_section_table(markdown, "## PR label triggers")
     documented_labels = {
@@ -247,8 +259,10 @@ def test_commands_doc_matches_runtime_definitions():
 
 def test_commands_doc_drift_detector_catches_missing_entries():
     """Verify the drift detector fails when a verb, persona gate, bot rerun
-    verb, alias, or PR trigger label is dropped or altered in docs/COMMANDS.md."""
+    verb, accept-removal auth gate, alias, or PR trigger label is dropped or
+    altered in docs/COMMANDS.md."""
     from pathlib import Path
+    from grug_commands import VERB_PERSONA
 
     repo_root = Path(__file__).resolve().parents[3]
     baseline = (repo_root / "docs" / "COMMANDS.md").read_text(encoding="utf-8")
@@ -260,17 +274,37 @@ def test_commands_doc_drift_detector_catches_missing_entries():
     assert any("Missing verbs" in e and "tests" in e for e in _check_commands_doc_drift(no_tests))
 
     # Changing a verb's persona triggers persona-mismatch drift.
+    recheck_persona = _PERSONA_PRODUCT_NAMES[VERB_PERSONA["recheck"]]
+    alt_persona = next(p for p in _PERSONA_PRODUCT_NAMES.values() if p != recheck_persona)
     wrong_persona = baseline.replace(
-        "| `/grug recheck` | — | Chief |", "| `/grug recheck` | — | Elder |"
+        f"| `/grug recheck` | — | {recheck_persona} |",
+        f"| `/grug recheck` | — | {alt_persona} |",
     )
+    assert wrong_persona != baseline
     assert any("Persona mismatch for `recheck`" in e for e in _check_commands_doc_drift(wrong_persona))
 
     # Dropping a bot-rerun permission triggers bot-rerun drift.
     no_bot_recheck = baseline.replace(
-        "| `/grug recheck` | — | Chief | PR author, write+ collaborator, or allowed App bot |",
-        "| `/grug recheck` | — | Chief | PR author or write+ collaborator |",
+        f"| `/grug recheck` | — | {recheck_persona} | PR author, write+ collaborator, or {_ALLOWED_APP_BOT_PHRASE} |",
+        f"| `/grug recheck` | — | {recheck_persona} | PR author or write+ collaborator |",
     )
+    assert no_bot_recheck != baseline
     assert any("Bot rerun verbs drift" in e for e in _check_commands_doc_drift(no_bot_recheck))
+
+    # Weakening the accept-removal authorization cell triggers auth-gate drift.
+    weak_accept_removal_lines = []
+    for line in baseline.splitlines():
+        if line.startswith("| `/grug accept-removal"):
+            parts = line.split("|")
+            parts[4] = " PR author or write+ collaborator "
+            line = "|".join(parts)
+        weak_accept_removal_lines.append(line)
+    weak_accept_removal = "\n".join(weak_accept_removal_lines)
+    assert weak_accept_removal != baseline
+    assert any(
+        "Authorization gate drift for `accept-removal`" in e
+        for e in _check_commands_doc_drift(weak_accept_removal)
+    )
 
     # Dropping an underscore alias triggers alias drift.
     no_alias = baseline.replace("`/grug test_gaps`", "—")
