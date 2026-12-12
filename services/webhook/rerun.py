@@ -51,6 +51,7 @@ from github_checks_client import (
 from personas import board_client
 from personas.code_reviewer.dispatch import (
     RETRIED_DEGRADATIONS,
+    SUPERSEDED_BY_LATER_RUN,
     _REVIEW_PERSONA_TAG,
     dispatch_code_review,
 )
@@ -78,6 +79,7 @@ from personas.code_reviewer.elder_review import (
     start_staleness_watch,
     stop_staleness_watch,
 )
+from personas.code_reviewer.markings import review_run_started
 from personas.guard.dispatch import dispatch_guard_review
 from personas.smasher.dispatch import dispatch_smasher_review
 from personas.walkthrough.dispatch import dispatch_walkthrough_review
@@ -884,8 +886,13 @@ _COMMAND_DONE_RESULTS = frozenset({"pass", "fail", "review_rejected"})
 
 
 def _command_done(result: Any) -> bool:
-    """True when a persona dispatch result is a finished command."""
-    return isinstance(result, dict) and str(result.get("result", "")) in _COMMAND_DONE_RESULTS
+    """True when a persona dispatch result is a finished command. A run that
+    stood down for a later run's verdict on the head was answered by that
+    verdict (grug#2160)."""
+    return isinstance(result, dict) and (
+        str(result.get("result", "")) in _COMMAND_DONE_RESULTS
+        or result.get("degraded_reason") == SUPERSEDED_BY_LATER_RUN
+    )
 
 
 def _settle_command_reaction(
@@ -1032,6 +1039,19 @@ def _run_one(
         # grug#1430: a command job waits behind a review in flight, and a
         # command an earlier run already served completes as coalesced.
         head_sha = str((pr.get("head") or {}).get("sha") or "")
+        if str(pr.get("state") or "open") != "open":
+            # grug#2160: a command queued before a merge or close reviews
+            # nothing: its review would only email a verdict nobody can act on.
+            log.info(
+                "rerun_skipped_pr_closed",
+                extra={"repo": repo_full, "pr": pr_number, "head_sha": head_sha[:8],
+                       "merged": bool(pr.get("merged"))},
+            )
+            _settle_command_reaction(
+                job, install_id=install_id, owner=owner, repo_name=repo_name,
+                done=False,
+            )
+            return "rerun_skipped_pr_closed"
         queued = _command_queue_status(
             job, install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, head_sha=head_sha, message_id=message_id,
@@ -1378,9 +1398,55 @@ def _command_already_served(
             extra={"repo": repo_full, "pr": pr_number, "kind": type(error).__name__},
         )
         return False
-    return bool(
-        last and last["head_sha"] == head_sha and last["started_at"] >= queued_at
+    if last and last["head_sha"] == head_sha and last["started_at"] >= queued_at:
+        return True
+    return _verdict_since_command(
+        install_id=install_id, repo_full=repo_full, pr_number=pr_number,
+        head_sha=head_sha, queued_at=queued_at,
     )
+
+
+_VERDICT_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED"})
+
+
+def _verdict_since_command(
+    *, install_id: int, repo_full: str, pr_number: int, head_sha: str,
+    queued_at: float,
+) -> bool:
+    """True when an Elder verdict review stands on `head_sha` from a run that
+    started at or after `queued_at`, whatever started that run (grug#2160).
+
+    The command store records only command-triggered runs, so a review a
+    body or ticket edit started after the command was queued did not count,
+    and the command ran a second review of the same head and inputs. The run
+    start comes from the review's marker (#1764), never its post time. A
+    failed listing is NOT served: a repeat review beats a lost one."""
+    owner, _, repo_name = repo_full.partition("/")
+    try:
+        reviews = with_install_token_retry(
+            install_id,
+            lambda token: list_reviews(token, owner, repo_name, pull_number=pr_number),
+        )
+    except Exception as error:  # noqa: BLE001 - not served on a read error
+        log.warning(
+            "rerun_command_verdict_lookup_failed",
+            extra={"repo": repo_full, "pr": pr_number, "kind": type(error).__name__},
+        )
+        return False
+    tag = _REVIEW_PERSONA_TAG.format("elder")
+    for review in reviews or ():
+        if (
+            not isinstance(review, dict)
+            or review.get("state") not in _VERDICT_STATES
+            or str(review.get("commit_id") or "") != head_sha
+            or not is_grug(str((review.get("user") or {}).get("login") or ""))
+            or tag not in str(review.get("body") or "")
+        ):
+            continue
+        started = review_run_started(review.get("body"))
+        if started is not None and started.timestamp() >= queued_at:
+            return True
+    return False
 
 
 def _command_queue_status(
@@ -1390,7 +1456,8 @@ def _command_queue_status(
     """Coalesce or hold a COMMAND job (grug#1430), or None to run it now.
 
     - coalesced: a command-triggered run of this head that started after the
-      command was queued already served it; the job completes without a
+      command was queued already served it, or any Elder run that did so
+      posted a verdict on the head (grug#2160); the job completes without a
       second review.
     - held: an Elder review is in flight on this head. The job goes back on
       the queue (its own group, so it stays behind the in-flight work) with
@@ -2526,6 +2593,7 @@ def handle_rerun_jobs(event: dict[str, Any]) -> dict[str, int]:
                 "draft_skipped", "pr_ineligible", "pr_read_forbidden", "superseded_at_entry",
                 "intent_drift_exhausted", "replay_already_reviewed",
                 "replay_review_posted", "rejected_invalid",
+                "rerun_skipped_pr_closed",
             }
         ),
     }

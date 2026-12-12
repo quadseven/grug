@@ -4482,7 +4482,9 @@ def test_clean_rereview_dismisses_only_elders_own_stale_block(monkeypatch):
         _review(6, state="COMMENTED"),                               # not a block
     ]
     listed, dismissed = _run_dismiss(monkeypatch, llm, reviews=reviews)
-    assert listed == [7, 7, 7]  # #1781: approvals at start and end, plus the block
+    # #1781: approvals at start and end, plus the block; grug#2160: the
+    # later-run check before publishing.
+    assert listed == [7, 7, 7, 7]
     assert dismissed == [1]
 
 
@@ -4541,7 +4543,7 @@ def test_carried_open_finding_keeps_the_block(monkeypatch):
     )
     # #1781, #2130: only the approval withdrawals, at the start, on the block
     # and at the end; the block itself is never withdrawn.
-    assert listed == [7, 7, 7]
+    assert listed == [7, 7, 7, 7]  # grug#2160: plus the later-run check
     assert dismissed == []
 
 
@@ -4566,7 +4568,7 @@ def test_failing_review_keeps_the_block(monkeypatch):
     listed, dismissed = _run_dismiss(monkeypatch, llm, reviews=[_review(1)])
     # #1781, #2130: only the approval withdrawals, at the start, on the block
     # and at the end; the block itself is never withdrawn.
-    assert listed == [7, 7, 7]
+    assert listed == [7, 7, 7, 7]  # grug#2160: plus the later-run check
     assert dismissed == []
 
 
@@ -4639,7 +4641,7 @@ def test_failing_improve_rerun_keeps_the_block(monkeypatch):
     )
     # #1781, #2130: only the approval withdrawals, at the start, on the block
     # and at the end; the block itself is never withdrawn.
-    assert listed == [7, 7, 7]
+    assert listed == [7, 7, 7, 7]  # grug#2160: plus the later-run check
     assert dismissed == []
 
 
@@ -4652,7 +4654,9 @@ def test_advisory_clean_review_approves_and_withdraws_the_block(monkeypatch):
     listed, dismissed = _run_dismiss(
         monkeypatch, llm, reviews=reviews, action="synchronize", blocking=False,
     )
-    assert listed == [7, 7, 7]  # #1781: approvals at start and end, plus the block
+    # #1781: approvals at start and end, plus the block; grug#2160: the
+    # later-run check before publishing.
+    assert listed == [7, 7, 7, 7]
     assert dismissed == [1]
 
 
@@ -4680,7 +4684,9 @@ def test_clean_improve_rerun_never_touches_a_human_block(monkeypatch):
     listed, dismissed = _run_dismiss(
         monkeypatch, llm, reviews=reviews, action="rerun",
     )
-    assert listed == [7, 7, 7]  # #1781: approvals at start and end, plus the block
+    # #1781: approvals at start and end, plus the block; grug#2160: the
+    # later-run check before publishing.
+    assert listed == [7, 7, 7, 7]
     assert dismissed == []
 
 
@@ -5210,3 +5216,119 @@ def test_rerun_posts_finding_that_was_never_commented(monkeypatch):
     assert len(inline_comments) == 1
     assert inline_comments[0].path == "src/x.py"
     assert inline_comments[0].line == 2
+
+
+# --- grug#2160: no review after a merge; a later run's verdict stands -------
+
+
+def _publish_spies(monkeypatch):
+    review = MagicMock(return_value=_llm_with_span())
+    post_check = MagicMock(return_value={"id": 1})
+    post_review = MagicMock(return_value={"id": 2})
+    monkeypatch.setattr(cr_dispatch, "review_diff", review)
+    monkeypatch.setattr(cr_dispatch, "post_check_run", post_check)
+    monkeypatch.setattr(cr_dispatch, "post_review", post_review)
+    monkeypatch.setattr(cr_dispatch, "list_reviews", lambda *a, **kw: [])
+    return review, post_check, post_review
+
+
+def test_a_command_rerun_of_a_merged_pr_never_runs_elder(monkeypatch):
+    """`/grug improve` (action `rerun`) skipped the closed-PR gate, so a
+    command dequeued after the merge reviewed the merged PR."""
+    review, post_check, post_review = _publish_spies(monkeypatch)
+    monkeypatch.setattr(
+        cr_dispatch, "_fetch_current_review_snapshot",
+        lambda *a: ("snap", "abcd1234efgh", "closed", False),
+    )
+    with patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(action="rerun"), blocking=True)
+    assert out["degraded_reason"] == "pr_ineligible"
+    review.assert_not_called()
+    post_check.assert_not_called()
+    post_review.assert_not_called()
+
+
+def test_a_command_rerun_whose_pr_merges_mid_run_posts_nothing(monkeypatch):
+    """The incident's first command: open when its run started, merged
+    while the models ran, then it posted a block after the merge."""
+    review, post_check, post_review = _publish_spies(monkeypatch)
+    states = iter(("open", "closed"))
+    monkeypatch.setattr(
+        cr_dispatch, "_fetch_current_review_snapshot",
+        lambda *a: ("snap", "abcd1234efgh", next(states), False),
+    )
+    with patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(action="rerun"), blocking=True)
+    assert out["degraded_reason"] == "pr_ineligible"
+    review.assert_called_once()
+    post_check.assert_not_called()
+    post_review.assert_not_called()
+
+
+def test_a_command_rerun_on_an_open_draft_still_reviews(monkeypatch):
+    """A command may review a draft; only the durable gate refuses one."""
+    _, post_check, post_review = _publish_spies(monkeypatch)
+    monkeypatch.setattr(
+        cr_dispatch, "_fetch_current_review_snapshot",
+        lambda *a: ("snap", "abcd1234efgh", "open", True),
+    )
+    with patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(action="rerun"), blocking=True)
+    assert "degraded_reason" not in out
+    post_check.assert_called()
+    post_review.assert_called()
+
+
+def _marked_verdict(started: str, *, state: str) -> dict:
+    from datetime import datetime
+
+    from personas.code_reviewer.markings import run_marker
+
+    marker = run_marker(datetime.fromisoformat(started.replace("Z", "+00:00")))
+    return _review(9, state=state, commit=_HEAD, body=f"{_ELDER_TAG}\n{marker}")
+
+
+@pytest.mark.parametrize("state", ["APPROVED", "CHANGES_REQUESTED"])
+def test_a_run_stands_down_when_a_later_started_run_posted_the_verdict(monkeypatch, state):
+    """The incident's flip: a run started at 18:22 published its block at
+    18:32, over the approval of a run that started at 18:25. Verdicts on a
+    head are ordered by run start, so the earlier run posts nothing."""
+    _, post_check, post_review = _publish_spies(monkeypatch)
+    monkeypatch.setattr(
+        cr_dispatch, "list_reviews",
+        lambda *a, **kw: [_marked_verdict(_AFTER_RUN, state=state)],
+    )
+    with patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+    assert out == {
+        "persona": "code_reviewer", "result": "skipped",
+        "degraded_reason": cr_dispatch.SUPERSEDED_BY_LATER_RUN,
+    }
+    post_check.assert_not_called()
+    post_review.assert_not_called()
+
+
+def test_an_earlier_started_verdict_does_not_stop_a_run(monkeypatch):
+    _, post_check, post_review = _publish_spies(monkeypatch)
+    monkeypatch.setattr(
+        cr_dispatch, "list_reviews",
+        lambda *a, **kw: [_marked_verdict(_BEFORE_RUN, state="APPROVED")],
+    )
+    with patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+    assert out["result"] in ("pass", "fail")
+    post_check.assert_called()
+    post_review.assert_called()
+
+
+def test_a_failed_review_listing_does_not_stop_a_run(monkeypatch):
+    _, post_check, _ = _publish_spies(monkeypatch)
+
+    def _boom(*a, **kw):
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(cr_dispatch, "list_reviews", _boom)
+    with patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+    assert out["result"] in ("pass", "fail")
+    post_check.assert_called()
