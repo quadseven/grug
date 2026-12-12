@@ -507,6 +507,57 @@ def _trusted_empty_cave_models() -> frozenset[str]:
     return named or _TRUSTED_EMPTY_CAVE_MODELS
 
 
+# A short empty answer kept until a second model confirms it (grug#1097).
+_LOW_CONFIDENCE_PREFIX = "low confidence: "
+
+
+def _is_low_confidence_empty(response: LlmReviewResponse | None) -> bool:
+    return (
+        response is not None
+        and response.kind == "reviewed"
+        and not response.findings
+        and response.error.startswith(_LOW_CONFIDENCE_PREFIX)
+    )
+
+
+def _empties_agree_across_paths(
+    cloud_empty: LlmReviewResponse | None,
+    cave_empty: LlmReviewResponse,
+    pr_context: PrContext | None,
+) -> LlmReviewResponse | None:
+    """A cloud model and a listed self-hosted model both gave a short empty
+    answer on the same chunk: the two-model agreement the cloud chain already
+    trusts (`_empty_answers_agree`), checked across the two paths.
+
+    On a private repo the only cloud model allowed to read the code is one
+    paid Go model, so no second cloud model can confirm its empty answer, and
+    the Cave's empty answer was never compared with it. Every such chunk ended
+    `low_confidence_review`, and each re-run degraded the same way. The Cave
+    model must be on the trusted-empty list, so a spill model behind the
+    route never counts."""
+    if cloud_empty is None or not _is_low_confidence_empty(cloud_empty):
+        return None
+    if not _is_low_confidence_empty(cave_empty):
+        return None
+    if cloud_empty.backend_used is None or cave_empty.backend_used is None:
+        return None
+    cave_model = cave_empty.model_name or ""
+    if cave_model not in _trusted_empty_cave_models() or cave_model == cloud_empty.model_name:
+        return None
+    if not _empty_answers_agree(
+        (cloud_empty.backend_used, cloud_empty.model_name or ""),
+        (cave_empty.backend_used, cave_model),
+        pr_context,
+    ):
+        return None
+    return replace(
+        cave_empty,
+        error="",
+        backends_used=tuple(dict.fromkeys(cloud_empty.backends_used + cave_empty.backends_used)),
+        models_used=tuple(dict.fromkeys(cloud_empty.models_used + cave_empty.models_used)),
+    )
+
+
 def _cave_empty_is_trusted(outcome: "_ArmOutcome") -> bool:
     """A named, listed model that took a real look. A reply naming no model
     fails closed."""
@@ -530,6 +581,10 @@ class ChunkAttempt:
     # A re-run after repeated degraded passes asks the strongest allowed tier
     # (the subscription lane) before the free pool (grug#2119).
     strongest_first: bool = False
+    # The self-hosted arms are left out only because this is a re-run's first
+    # attempt (grug#2119), not because the Sparks are too slow. A short empty
+    # answer from the cloud still asks them for the second opinion it needs.
+    rerun_skipped_self_hosted: bool = False
 
 
 _ROUTED_REVIEW_MODELS = frozenset({"spark:warm-any", "free-pool"})
@@ -621,15 +676,36 @@ def walk_review(
     A diff from a private repo walks the Sparks first: no free cloud model
     may read it, and the Cave path then asks the subscription lane, so the
     paid OpenCode Go plan comes last rather than first."""
+    def ask_sparks_again(low_confidence: LlmReviewResponse | None) -> bool:
+        """A re-run's first attempt leaves the Sparks out (grug#2119) and a
+        short empty answer is never retried, so without them the chunk ends
+        low confidence again on every re-run. Lift that skip, and only that
+        one: a chunk the Sparks are too slow for stays off them."""
+        if low_confidence is None or chunk is None or not chunk.rerun_skipped_self_hosted:
+            return False
+        chunk.skip_self_hosted = False
+        chunk.rerun_skipped_self_hosted = False
+        return True
+
     def sparks_first(walk: ReviewWalk) -> LlmReviewResponse:
         response = cave(walk)
-        if response.kind == "reviewed" or (cancel_event and cancel_event.is_set()):
+        if cancel_event and cancel_event.is_set():
+            return response
+        if response.kind == "reviewed" and not _is_low_confidence_empty(response):
             return response
         result = cloud(walk)
-        if result.answer is not None:
+        if result.answer is not None and (
+            result.answer.kind == "reviewed" or not _is_low_confidence_empty(response)
+        ):
             return result.answer
-        if result.low_confidence is not None and response.kind in ("all_failed", "parse_failed"):
-            return result.low_confidence
+        low_confidence = result.low_confidence
+        if ask_sparks_again(low_confidence):
+            response = cave(walk)
+        agreed = _empties_agree_across_paths(low_confidence, response, pr_context)
+        if agreed is not None:
+            return agreed
+        if low_confidence is not None and response.kind in ("all_failed", "parse_failed"):
+            return low_confidence
         return response
 
     def run(same_family_only: bool, walk_family: str | None = None) -> LlmReviewResponse:
@@ -646,8 +722,12 @@ def walk_review(
         result = cloud(walk) if priority != "cave" else _CloudPrimaryResult()
         if result.answer is not None:
             return result.answer
-        response = cave(walk)
         low_confidence = result.low_confidence
+        ask_sparks_again(low_confidence)
+        response = cave(walk)
+        agreed = _empties_agree_across_paths(low_confidence, response, pr_context)
+        if agreed is not None:
+            return agreed
         if low_confidence is None or response.kind not in ("all_failed", "parse_failed"):
             return response
         log.warning(
