@@ -203,8 +203,8 @@ Open work is tracked in the goal
 ## Contributing
 
 Changes land through a pull request; direct pushes to `main` are refused.
-The branch rules require `grug python tests` and `Grug - Chief`, and a PR
-merges only once `Grug - Elder` also passes on its head commit.
+The branch rules require `grug python tests`, `Grug - Chief` and
+`Grug - Elder`, and a PR merges only once Elder passes on its head commit.
 Read [`AGENTS.md`](AGENTS.md) first: this repository is public.
 
 Grug reviews its own repo, so fill in the Hunt Plan from the
