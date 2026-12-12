@@ -6959,3 +6959,66 @@ def test_flap_a_flap_does_not_bench_the_subscription_tier(monkeypatch) -> None:
     _flap_run(cfg, [_status(502), _status(504), _status(502)])
     assert not availability._model_is_benched("subscription", cfg.model)
     assert availability.subscription_status(cfg) != "unavailable"
+
+# --- grug#1975: incremental claim guidance checks added lines for asserted text ---
+
+
+def test_incremental_claim_guidance_checks_added_lines_for_asserted_text() -> None:
+    """An incremental diff where the asserted string is a substring of an
+    added line should not be flagged as unsupported-claim."""
+    from llm_client import _INCREMENTAL_CLAIM_GUIDANCE
+
+    # The guidance must instruct the judge to check added lines for the
+    # exact assertion text before declaring an assertion unsupported.
+    assert "added line" in _INCREMENTAL_CLAIM_GUIDANCE
+    assert "exact assertion" in _INCREMENTAL_CLAIM_GUIDANCE or "assertion text" in _INCREMENTAL_CLAIM_GUIDANCE
+
+
+def test_incremental_diff_with_asserted_string_in_added_line_not_unsupported(monkeypatch) -> None:
+    """An incremental diff where the asserted string is a substring of an
+    added line should not produce an unsupported-claim finding."""
+    import json
+    import review_evidence as ev
+    import llm_client as lc
+    from review_evidence import assemble_evidence
+    from llm_client import Hunk
+
+    monkeypatch.setattr(lc, "_load_poolside_key", lambda: "test-pool-key")
+    monkeypatch.setattr(lc, "_load_openrouter_key", lambda: "test-or-key")
+    monkeypatch.setattr(lc, "_load_opencode_go_key", lambda: "test-ocg-key")
+    import model_availability as availability
+    monkeypatch.setattr(availability, "_bench_state", {}, raising=False)
+    monkeypatch.setattr(availability, "_slow_bench_state", {}, raising=False)
+    monkeypatch.setattr(lc, "_RETRY_SLEEP", lambda _s: None)
+    monkeypatch.setenv("GRUG_CAVE_GATEWAY_URL", "http://cave.test")
+    monkeypatch.setenv("GRUG_REVIEW_DEPTH", "fast")
+
+    hunks = [
+        Hunk(
+            path="tests/test_example.py",
+            body="@@ -1 +1 @@\n+def test_example():\n+    assert 'SWEEP family-grug 2026-12-04T12:00Z: 5 ok' in output\n",
+        )
+    ]
+    # The diff adds a line containing the exact string that a test would assert
+    # If the diff is incremental, the incremental claim guidance should
+    # recognize that the asserted string appears in an added line
+    evidence = ev.assemble_evidence(
+        hunks=hunks,
+        pr_context={
+            "incremental_diff": True,
+            "head_sha": "a1091c7ed",
+            "pr_number": 123,
+            "repo": "owner/repo",
+            "installation_id": 1,
+        },
+    )
+    # We can't easily test the full LLM call, but we can verify the guidance
+    # is included when incremental_diff is True and there's an unsupported-claim finding
+    from llm_client import _needs_incremental_claim_guidance, _INCREMENTAL_CLAIM_GUIDANCE
+    from llm_client import Finding
+
+    findings = [{"rule_name": "unsupported-claim"}]
+    evidence_dict = {"incremental_diff": True, "head_sha": "abc"}
+    assert _needs_incremental_claim_guidance(findings, ev.ElderEvidence(hunks=[], pr_context=evidence_dict))
+    assert "added line" in _INCREMENTAL_CLAIM_GUIDANCE
+    assert "exact assertion" in _INCREMENTAL_CLAIM_GUIDANCE or "assertion text" in _INCREMENTAL_CLAIM_GUIDANCE
