@@ -3,7 +3,15 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Grug - Grug crush bug. Grug guard code. Grug run project.</title>
+  <title>Grug — Review every PR before it merges</title>
+  <meta name="description" content="Open-source GitHub App for engineering teams and agent fleets. Reviews every pull request for plan, code, and security using native GitHub Check Runs and inline review comments." />
+  <meta property="og:title" content="Grug — Review every PR before it merges" />
+  <meta property="og:description" content="Open-source GitHub App for engineering teams and agent fleets. Reviews every pull request for plan, code, and security using native GitHub Check Runs and inline review comments." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://grug.lol/" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="Grug — Review every PR before it merges" />
+  <meta name="twitter:description" content="Open-source GitHub App for engineering teams and agent fleets. Reviews every pull request for plan, code, and security using native GitHub Check Runs and inline review comments." />
   <!-- Google tag (gtag.js) -->
   <script async src="https://www.googletagmanager.com/gtag/js?id=G-0T49Q7GFC6"></script>
   <script>
@@ -147,6 +155,7 @@
       box-shadow:var(--shadow-sm);
       cursor:pointer;
       text-decoration:none;
+      white-space:nowrap;
       transition: transform .08s, box-shadow .08s;
     }
     .btn:hover{ transform:translate(-1px,-1px); box-shadow:4px 4px 0 0 var(--ink); }
@@ -154,7 +163,7 @@
     .btn.primary{ background:var(--amber); color:var(--ink); }
     .btn.ghost{ background:var(--bg); color:var(--ink); }
     .btn.lg{ padding:14px 22px; font-size:14px; box-shadow:var(--shadow); }
-    .btn .ico{ width:14px; height:14px; }
+    .btn .ico{ width:14px; height:14px; flex-shrink:0; }
 
     /* ---------- Layout ---------- */
     html, body{ overflow-x:hidden; }
@@ -200,7 +209,7 @@
       max-width:560px;
       color:var(--ink-2);
     }
-    .lede .grug-speak{ font-family:'JetBrains Mono', monospace; font-size:14px; background:var(--bg-2); padding:1px 6px; border:1px solid var(--ink); }
+    .lede .grug-speak{ font-family:'JetBrains Mono', monospace; font-size:14px; background:var(--bg-2); padding:1px 6px; border:1px solid var(--ink); white-space:nowrap; }
 
     /* ---------- HERO ---------- */
     .hero{
@@ -215,13 +224,19 @@
     .hero-cta{ display:flex; gap:14px; flex-wrap:wrap; margin-top:30px; }
     .hero-meta{
       margin-top:28px;
-      display:flex; gap:22px; flex-wrap:wrap;
+      display:flex; gap:14px 18px; flex-wrap:wrap; align-items:center;
       font-family:'JetBrains Mono', monospace; font-size:12px;
       color:var(--muted);
     }
     .hero-meta b{ color:var(--ink); font-weight:700; }
     .hero-meta .pill{
-      background:var(--bg-2); padding:6px 10px; border:1.5px solid var(--ink);
+      background:var(--bg-2); padding:5px 10px; border:1.5px solid var(--ink);
+      color:var(--ink); font-weight:700; white-space:nowrap;
+    }
+    .hero-access-note{
+      margin:10px 0 0;
+      font-family:'JetBrains Mono', monospace; font-size:12px; line-height:1.5;
+      color:var(--muted);
     }
 
     .hero-stage{
@@ -794,7 +809,16 @@
       .foot-top{ grid-template-columns: 1fr 1fr; }
     }
     @media (max-width: 640px){
+      .nav-inner{ padding:10px 14px; gap:8px; }
+      .brand{ font-size:24px; gap:8px; margin-right:auto; }
+      .brand-mark{ width:28px; height:28px; }
+      .brand-mark img{ width:28px; height:28px; }
       nav.links{ display:none; }
+      header.nav .btn{ padding:7px 9px; font-size:11px; gap:5px; }
+      header.nav .btn .ico{ width:12px; height:12px; }
+      main{ padding:0 16px; }
+      .hero{ padding:36px 0 64px; gap:32px; }
+      .hero-stage{ margin-top:28px; aspect-ratio: 1 / 1.35; }
       section{ padding:56px 0; }
       .market-grid{ grid-template-columns: 1fr; }
       .price-grid{ grid-template-columns: 1fr; }
@@ -903,11 +927,11 @@
         <a href="#free">Free</a>
         <a href="https://github.com/quadseven/grug">Docs</a>
       </nav>
-      <a class="btn" href="/signin">
+      <a class="btn" href="/signin" title="Sign in for allowlisted users">
         <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.92.58.11.79-.25.79-.56 0-.27-.01-1-.02-1.97-3.2.7-3.87-1.54-3.87-1.54-.52-1.32-1.27-1.67-1.27-1.67-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.75 2.69 1.24 3.34.95.1-.74.4-1.24.72-1.53-2.55-.29-5.24-1.27-5.24-5.66 0-1.25.45-2.27 1.18-3.07-.12-.29-.51-1.46.11-3.04 0 0 .96-.31 3.16 1.17a11 11 0 0 1 5.76 0c2.2-1.48 3.16-1.17 3.16-1.17.62 1.58.23 2.75.11 3.04.74.8 1.18 1.82 1.18 3.07 0 4.4-2.7 5.36-5.27 5.65.41.35.78 1.05.78 2.13 0 1.54-.01 2.78-.01 3.16 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
-        Sign in
+        Allowlist sign in
       </a>
-      <a class="btn primary" href="https://github.com/quadseven/grug">Get Grug →</a>
+      <a class="btn primary" href="https://github.com/quadseven/grug/blob/HEAD/docs/SELF_HOST.md">Self-host →</a>
     </div>
   </header>
 
@@ -917,27 +941,29 @@
       <div>
         <div class="eyebrow">v0.7.0</div>
         <h1 class="headline">
-          Grug <span class="strike">code monkey</span>.<br>
-          Grug <span class="em">whole <em class="serif" style="font-style:italic">cave</em></span>.
+          Review every PR<br>
+          <span class="em">before it merges.</span>
         </h1>
         <p class="lede">
-          One grumpy caveman. Whole software lifecycle. Grug crush bug, block evil CVE, gate weak code,
-          run project smooth like rock. <span class="grug-speak">Grug know SDLC.</span> Grug live in
-          GitHub, post Check Runs, never spam comments. <b>You ship. Grug guard.</b>
+          Grug is an open-source GitHub App for engineering teams and agent fleets.
+          It checks every pull request for plan, code, and security using native GitHub
+          Check Runs and inline review comments, not comment spam.
         </p>
         <div class="hero-cta">
-          <a class="btn primary lg" href="https://github.com/quadseven/grug">
+          <a class="btn primary lg" href="https://github.com/quadseven/grug/blob/HEAD/docs/SELF_HOST.md">
             <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.92.58.11.79-.25.79-.56 0-.27-.01-1-.02-1.97-3.2.7-3.87-1.54-3.87-1.54-.52-1.32-1.27-1.67-1.27-1.67-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.75 2.69 1.24 3.34.95.1-.74.4-1.24.72-1.53-2.55-.29-5.24-1.27-5.24-5.66 0-1.25.45-2.27 1.18-3.07-.12-.29-.51-1.46.11-3.04 0 0 .96-.31 3.16 1.17a11 11 0 0 1 5.76 0c2.2-1.48 3.16-1.17 3.16-1.17.62 1.58.23 2.75.11 3.04.74.8 1.18 1.82 1.18 3.07 0 4.4-2.7 5.36-5.27 5.65.41.35.78 1.05.78 2.13 0 1.54-.01 2.78-.01 3.16 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
-            Get Grug on GitHub
+            Self-host on GitHub
           </a>
-          <a class="btn ghost lg" href="#dashboard">Open dashboard →</a>
+          <a class="btn ghost lg" href="https://github.com/quadseven/grug#quick-start">Request hosted access →</a>
         </div>
         <div class="hero-meta">
-          <span class="pill">AGPL-3.0</span>
-          <span>Posts as GitHub <b>Check Runs</b></span>
-          <span>Many personas, one app</span>
-          <span><b>$0</b> to self-host</span>
+          <span class="pill">AGPL-3.0 · $0 self-hosted</span>
+          <span>Native GitHub <b>Check Runs</b></span>
+          <span>For teams &amp; agent fleets</span>
         </div>
+        <p class="hero-access-note">
+          Self-host on your infra, or open a GitHub issue for private hosted allowlist access.
+        </p>
       </div>
 
       <div class="hero-stage">
@@ -1645,7 +1671,6 @@
       "accent": "sky",
       "background": "warm",
       "moodSticker": "ANGRY",
-      "headline": "caveman",
       "tapeOn": true
     }/*EDITMODE-END*/;
 
@@ -1673,17 +1698,6 @@
       if(sticker) sticker.textContent = 'GRUG.MOOD = ' + (t.moodSticker||'ANGRY');
       const tape = document.querySelector('.tape');
       if(tape) tape.style.display = t.tapeOn ? '' : 'none';
-      // headline variant
-      const h1 = document.querySelector('h1.headline');
-      if(h1){
-        if(t.headline === 'plain'){
-          h1.innerHTML = 'Grug crush bug. Block CVE.<br><span class="em">Run whole cave</span>.';
-        } else if(t.headline === 'caveman'){
-          h1.innerHTML = 'Grug see bug.<br><span class="em">Grug crush</span>.';
-        } else {
-          h1.innerHTML = 'Grug <span class="strike">code monkey</span>.<br>Grug <span class="em">whole <em class="serif" style="font-style:italic">cave</em></span>.';
-        }
-      }
     }
 
     let state = {...TWEAKS};
@@ -1713,11 +1727,6 @@
           <div class="tw-row"><label>Background</label>
             <div class="tw-seg">
               ${['warm','paper','stone'].map(a=>`<button data-k="background" data-v="${a}" class="${state.background===a?'on':''}">${a}</button>`).join('')}
-            </div>
-          </div>
-          <div class="tw-row"><label>Headline</label>
-            <div class="tw-seg">
-              ${[['strikeout','strike'],['plain','plain'],['caveman','caveman']].map(([l,a])=>`<button data-k="headline" data-v="${a}" class="${state.headline===a?'on':''}">${l}</button>`).join('')}
             </div>
           </div>
           <div class="tw-row"><label>Mood sticker text</label>
