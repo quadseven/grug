@@ -412,22 +412,22 @@ def put_install_repo_index(
     with get_pool().connection() as conn:
         if merge:
             conn.execute(
-                f"""
+                """
                 INSERT INTO grug_kv (pk, sk, data, ttl)
                 VALUES (%(pk)s, %(sk)s, %(data)s, %(ttl)s)
                 ON CONFLICT (pk, sk) DO UPDATE SET
                     data = CASE
-                        WHEN {TTL_LIVE.replace('ttl', 'grug_kv.ttl')}
+                        WHEN (grug_kv.ttl IS NULL OR grug_kv.ttl > EXTRACT(EPOCH FROM now()))
                         THEN jsonb_set(
                             %(data)s,
-                            '{{repos}}',
-                            COALESCE(grug_kv.data->'repos', '{{}}'::jsonb)
-                            || COALESCE(%(data)s->'repos', '{{}}'::jsonb)
+                            '{repos}',
+                            COALESCE(grug_kv.data->'repos', '{}'::jsonb)
+                            || COALESCE(%(data)s->'repos', '{}'::jsonb)
                         )
                         ELSE %(data)s
                     END,
                     ttl = %(ttl)s
-                """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
+                """,
                 params,
             )
         else:

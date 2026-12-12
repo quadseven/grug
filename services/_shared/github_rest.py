@@ -110,6 +110,27 @@ def _log_rate_limit(exc: httpx.HTTPStatusError) -> None:
     )
 
 
+def _extract_page_batch(
+    body: Any,
+    *,
+    url: str,
+    page: int,
+    item_key: str | None,
+) -> list[dict[str, Any]]:
+    if item_key is None:
+        if not isinstance(body, list):
+            raise GitHubMalformedPayload(
+                f"expected a list body at {url} page {page}, "
+                f"got {type(body).__name__}"
+            )
+        return body
+    if not isinstance(body, dict) or item_key not in body:
+        raise GitHubMalformedPayload(
+            f"missing {item_key!r} key in {url} page {page} body"
+        )
+    return body[item_key] or []
+
+
 def paginate_all(
     token: str,
     url: str,
@@ -150,20 +171,9 @@ def paginate_all(
                 params=req_params,
             )
             resp.raise_for_status()
-            body = resp.json() or {}
-            if item_key is None:
-                if not isinstance(body, list):
-                    raise GitHubMalformedPayload(
-                        f"expected a list body at {url} page {page}, "
-                        f"got {type(body).__name__}"
-                    )
-                batch: list[Any] = body
-            else:
-                if not isinstance(body, dict) or item_key not in body:
-                    raise GitHubMalformedPayload(
-                        f"missing {item_key!r} key in {url} page {page} body"
-                    )
-                batch = body[item_key] or []
+            batch = _extract_page_batch(
+                resp.json() or {}, url=url, page=page, item_key=item_key
+            )
             items.extend(batch)
             if stop_when is not None and any(stop_when(item) for item in batch):
                 break

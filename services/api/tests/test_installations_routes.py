@@ -503,8 +503,8 @@ def test_shared_store_index_reused_when_in_process_cache_cold(monkeypatch):
 
 def test_benchmark_500_repo_dashboard_load_reduces_pagination_calls(monkeypatch):
     """Acceptance criterion benchmark: on a mocked 500-repo (5-page)
-    installation, compare uncached baseline ((500 + 1) x 5 = 2,505
-    /installation/repositories calls) vs cached dashboard load (5 calls)."""
+    installation, compare uncached baseline ((500 + 1) x 6 = 3,006
+    /installation/repositories calls) vs cached dashboard load (6 calls)."""
     from unittest.mock import patch
 
     import github_rulesets_client
@@ -547,7 +547,7 @@ def test_benchmark_500_repo_dashboard_load_reduces_pagination_calls(monkeypatch)
     assert before_calls["count"] == (total_repos + 1) * expected_pages_per_scan  # 3,006
 
     # After (cached dashboard load: list_install_repos + 500 get_enforcement calls).
-    inst._repo_index_cache.clear()
+    inst._repo_index_cache.invalidate(500)
     after_client_cls, after_calls = _make_paginated_client(pages)
     with patch("github_rest.httpx.Client", after_client_cls):
         listed = inst.list_install_repos(install_id=500, user=_user("100"))
