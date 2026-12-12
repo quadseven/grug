@@ -143,6 +143,7 @@ def lane_work_findings(
     criteria_judge: CriteriaJudge | None = None,
     failed: list[tuple[str, str]] | None = None,
     repo: str = "",
+    stacked: bool = False,
 ) -> tuple[Finding, ...]:
     """Every deterministic lane-work finding for one PR.
 
@@ -156,7 +157,10 @@ def lane_work_findings(
     decides the criteria the partial-delivery mapping cannot (#1389).
     Each rule runs apart: one that raises is appended to `failed` as
     (rule name, exception kind) and the rest still run (#1834). `repo`
-    (`owner/name`) gates the HA bar check to `ha_bar.HA_OWNERS`."""
+    (`owner/name`) gates the HA bar check to `ha_bar.HA_OWNERS`. `stacked`:
+    the PR targets a branch other than the default branch, whose own open
+    work may deliver criteria this diff never shows, so partial delivery
+    is not judged from it (#2142); the base PR is judged on its own."""
     if changes is None:
         changes = file_changes(diff_text)
     boxes = tuple(boxes() if callable(boxes) else boxes)
@@ -201,7 +205,9 @@ def lane_work_findings(
     ))
     # Criteria coverage already reports every runtime criterion unmet when
     # nothing in the diff runs; partial delivery would say it again.
-    if not any(f.rule_name == "intent-mismatch" and f.severity == "high" for f in findings):
+    if not stacked and not any(
+        f.rule_name == "intent-mismatch" and f.severity == "high" for f in findings
+    ):
         run("partial-delivery", lambda: scan_partial_delivery(
             _open_only(criteria, boxes), changes, hunks, judge=criteria_judge,
         ))

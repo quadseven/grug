@@ -1389,6 +1389,8 @@ def test_stacked_pr_reads_steering_files_from_the_default_branch(monkeypatch):
     assert contexts[0]["pr_base_sha"] == "mainhead9999"
     # The diff still starts at the PR's own base.
     assert contexts[0]["base_sha"] == "base5678ijkl"
+    # grug#2142: the lane checks learn that the diff omits its base's work.
+    assert contexts[0]["stacked_base"] is True
     assert sum(url.endswith("/git/ref/heads/main") for url, _ in gets) == 1
     config_refs = [p["ref"] for url, p in gets if url.endswith("/contents/.grug.yaml")]
     assert config_refs == ["mainhead9999"]
