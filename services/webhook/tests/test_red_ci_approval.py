@@ -58,6 +58,30 @@ def test_unreadable_rules_count_every_red_non_grug_check():
     assert red_required_checks(runs, None) == ("unit tests", "report only")
 
 
+def test_a_red_run_a_later_run_superseded_does_not_count():
+    # A closed and reopened pull request: the old suite's red run of the
+    # required check stays listed under filter=latest beside the new
+    # suite's green run of the same check on the same head.
+    old = {**_run("unit tests"), "id": 10, "started_at": "2026-01-01T04:12:49Z", "app": {"id": 1}}
+    new = {**_run("unit tests", "success"), "id": 20, "started_at": "2026-01-01T04:39:40Z", "app": {"id": 1}}
+    assert red_required_checks([new, old], _REQUIRED) == ()
+    assert red_required_checks([old, new], None) == ()
+
+
+def test_a_newer_red_run_still_counts_over_an_older_green_one():
+    old = {**_run("unit tests", "success"), "id": 10, "started_at": "2026-01-01T04:00:00Z"}
+    new = {**_run("unit tests"), "id": 20, "started_at": "2026-01-01T04:30:00Z"}
+    assert red_required_checks([old, new], _REQUIRED) == ("unit tests",)
+    queued = {**_run("unit tests", None, "queued"), "id": 30, "started_at": None}
+    assert red_required_checks([new, queued], _REQUIRED) == ()
+
+
+def test_same_name_from_another_app_is_judged_on_its_own():
+    ours = {**_run("unit tests", "success"), "id": 20, "started_at": "2026-01-01T04:39:40Z", "app": {"id": 1}}
+    theirs = {**_run("unit tests"), "id": 10, "started_at": "2026-01-01T04:00:00Z", "app": {"id": 2}}
+    assert red_required_checks([ours, theirs], _REQUIRED) == ("unit tests",)
+
+
 def test_a_branch_that_requires_nothing_never_blocks_an_approval():
     assert red_required_checks([_run("unit tests")], frozenset()) == ()
 
