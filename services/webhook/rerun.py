@@ -104,6 +104,7 @@ from rerun_queue import (
     KIND_REVIEW,
     InvalidJob,
     JobNotDue,
+    QueueJob,
     decode_job,
     encode_ask,
     encode_learn,
@@ -340,6 +341,65 @@ def _complete_elder_check_open(
         return False
 
 
+_REVIEW_TIMEOUT_REASON = "review_timeout"
+
+
+def close_timed_out_elder_check(job: QueueJob) -> None:
+    """Close this job's pending check without replacing a completed verdict."""
+    if not isinstance(job, QueueJob):
+        return
+    if (
+        isinstance(job.install_id, bool)
+        or not isinstance(job.install_id, int)
+        or job.install_id <= 0
+        or not isinstance(job.repo, str)
+        or not isinstance(job.pr_number, int)
+        or isinstance(job.pr_number, bool)
+        or job.pr_number <= 0
+        or not isinstance(job.payload, dict)
+    ):
+        return
+    head_sha = job.payload.get("requested_head_sha")
+    if not isinstance(head_sha, str) or not head_sha:
+        return
+    owner, separator, repo_name = job.repo.partition("/")
+    if not owner or not separator or not repo_name or "/" in repo_name:
+        return
+    check_key = f"{job.repo}#{job.pr_number}:{head_sha}"
+    pending_ids = {f"grug-cr-pending:{check_key}", f"grug-cr:{check_key}"}
+
+    def close(token: str) -> None:
+        for run in list_check_runs_for_ref(token, owner, repo_name, head_sha):
+            if (
+                run.get("name") in _ELDER_CHECK_NAMES
+                and run.get("status") == "in_progress"
+                and not run.get("conclusion")
+                and run.get("external_id") in pending_ids
+                and is_grug((run.get("app") or {}).get("slug"))
+                and isinstance(run.get("id"), int)
+            ):
+                result = CheckRunResult(
+                    name=run["name"], head_sha=head_sha, status="completed",
+                    conclusion=degraded_conclusion(
+                        elder_blocking_for(job.install_id, owner, repo_name, job.pr_number),
+                    ),
+                    title="Elder review timed out",
+                    summary=lead_with_degraded_line(
+                        "The review worker exceeded its deadline and is restarting.",
+                        _REVIEW_TIMEOUT_REASON,
+                    ),
+                )
+                patch_check_run(token, owner, repo_name, run["id"], result)
+
+    try:
+        with_install_token_retry(job.install_id, close)
+    except Exception as error:  # noqa: BLE001 - the watchdog must still return the job
+        log.warning(
+            "elder_review_timeout_publish_failed",
+            extra={"repo": job.repo, "pr": job.pr_number, "kind": type(error).__name__},
+        )
+
+
 def _parse_github_time(value: Any) -> float | None:
     """Epoch seconds for a GitHub ISO-8601 timestamp, or None if unusable."""
     text = str(value or "")
@@ -367,7 +427,8 @@ def _settled_elder_check(
     again."""
     review_external_id = f"grug-cr:{owner}/{repo_name}#{pr_number}:{head_sha}"
     retried_leads = tuple(
-        degraded_lead_line(reason) for reason in sorted(RETRIED_DEGRADATIONS)
+        degraded_lead_line(reason)
+        for reason in sorted(RETRIED_DEGRADATIONS | {_REVIEW_TIMEOUT_REASON})
     )
     for run in runs:
         if str(run.get("name") or "") not in _ELDER_CHECK_NAMES:

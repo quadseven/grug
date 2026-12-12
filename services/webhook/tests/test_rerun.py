@@ -863,6 +863,96 @@ def test_hot_review_gives_up_mid_flight_once_the_redrive_cap_is_exhausted(monkey
     release.assert_called_once()
 
 
+def test_review_redelivery_ignores_a_timed_out_retry_check(monkeypatch):
+    monkeypatch.setattr(rerun, "with_install_token_retry", lambda install_id, fn: fn("test"))
+    monkeypatch.setattr(
+        rerun, "list_check_runs_for_ref",
+        lambda *args: [{
+            "id": 17,
+            "name": "Grug - Elder",
+            "status": "completed",
+            "conclusion": "failure",
+            "app": {"slug": "grug-tribe"},
+            "external_id": "grug-cr:myorg/myrepo#7:head-1",  # leak-guard-allow: test fixture
+            "completed_at": "2026-01-01T00:00:00Z",
+            "output": {"summary": rerun.degraded_lead_line("review_timeout")},
+        }],
+    )
+    monkeypatch.setattr(rerun, "list_reviews", lambda *args, **kwargs: [])
+
+    assert rerun._replayed_review_status(
+        install_id=11, owner="myorg", repo_name="myrepo", pr_number=7,
+        head_sha="head-1", receive_count=2, first_received_at=1_767_225_599,
+    ) is None
+
+
+@pytest.mark.parametrize(
+    ("install_id", "repo", "pr_number", "payload"),
+    [
+        (0, "myorg/myrepo", 7, {"requested_head_sha": "head-1"}),
+        (11, "myorg/myrepo", 0, {"requested_head_sha": "head-1"}),
+        (11, "not-a-repo", 7, {"requested_head_sha": "head-1"}),
+        (11, "myorg/myrepo", 7, None),
+        (11, "myorg/myrepo", 7, {"requested_head_sha": 17}),
+    ],
+)
+def test_close_timed_out_elder_check_ignores_malformed_job(
+    monkeypatch, install_id, repo, pr_number, payload,
+):
+    job = rerun_queue.QueueJob(
+        kind="review", install_id=install_id, repo=repo, pr_number=pr_number,
+        persona="elder", payload=payload,
+    )
+    monkeypatch.setattr(
+        rerun, "list_check_runs_for_ref",
+        lambda *args: pytest.fail("malformed job must not query GitHub"),
+    )
+
+    rerun.close_timed_out_elder_check(job)
+
+
+@pytest.mark.parametrize(
+    ("status", "conclusion", "slug", "patched"),
+    [
+        ("in_progress", None, "grug-tribe", True),
+        ("completed", None, "grug-tribe", False),
+        ("in_progress", "failure", "grug-tribe", False),
+        ("in_progress", None, "other-app", False),
+    ],
+)
+def test_close_timed_out_elder_check_closes_only_a_pending_grug_check(
+    monkeypatch, status, conclusion, slug, patched,
+):
+    job = rerun_queue.decode_job(_job(kind="review", requested_head_sha="head-1"))
+    run = {
+        "id": 17,
+        "name": "Grug - Elder",
+        "status": status,
+        "conclusion": conclusion,
+        "app": {"slug": slug},
+        "external_id": "grug-cr-pending:myorg/myrepo#7:head-1",  # leak-guard-allow: test fixture
+    }
+    monkeypatch.setattr(rerun, "with_install_token_retry", lambda iid, fn: fn("test"))
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [run])
+    monkeypatch.setattr(rerun, "elder_blocking_for", lambda *args: True)
+    writes: list[tuple] = []
+    monkeypatch.setattr(rerun, "patch_check_run", lambda *args: writes.append(args))
+
+    rerun.close_timed_out_elder_check(job)
+
+    if not patched:
+        assert writes == []
+        return
+    assert len(writes) == 1
+    _, owner, repo, run_id, result = writes[0]
+    assert (owner, repo, run_id) == ("myorg", "myrepo", 17)
+    assert (result.head_sha, result.status, result.conclusion) == (
+        "head-1", "completed", "failure",
+    )
+    assert "timed out" in result.title.lower()
+    assert "review_timeout" in result.summary
+
+
 def test_hot_review_retires_at_entry_when_already_superseded(monkeypatch):
     """grug#892: a job whose requested_head_sha no longer matches the live
     current head retires BEFORE any claim/settle/dispatch work - the exact
