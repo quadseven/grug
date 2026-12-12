@@ -1336,6 +1336,9 @@ def test_dispatch_passes_identity_and_intent_to_review_diff(monkeypatch):
         # The engine:private read (box 3 of quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work) always
         # writes its verdict: False here, the body has no ticket link.
         "engine_private": False,
+        # grug#2156: the lane-work pass records the whole-PR rules it
+        # re-measured; a first review reads no fresh body, so none.
+        "lane_work_measured": frozenset(),
     }
 
 

@@ -505,7 +505,8 @@ def _payload(action="synchronize"):
     }
 
 
-def _run(monkeypatch, *, blocking, threads, action="synchronize", llm=None):
+def _run(monkeypatch, *, blocking, threads, action="synchronize", llm=None,
+         reviews=None):
     monkeypatch.setattr(
         cr_dispatch, "with_install_token_retry",
         lambda install_id, fn: fn("tok"))
@@ -518,7 +519,9 @@ def _run(monkeypatch, *, blocking, threads, action="synchronize", llm=None):
     checks: list = []
     monkeypatch.setattr(cr_dispatch, "post_check_run",
                         lambda tok, o, r, res, **kw: checks.append(res) or {})
-    monkeypatch.setattr(cr_dispatch, "post_review", lambda *a, **kw: {})
+    posted = reviews if reviews is not None else []
+    monkeypatch.setattr(cr_dispatch, "post_review",
+                        lambda *a, **kw: posted.append(kw["result"]) or {})
     listings: list = []
 
     def list_threads(*a, **kw):
@@ -740,3 +743,117 @@ def test_fetch_pr_title_and_body_handles_http_errors_and_propagates_unexpected()
         with pytest.raises(TypeError, match="bug in code"):
             _fetch_pr_title_and_body(11, "owner", "repo", 1)
 
+
+
+# --- whole-PR lane-work rules are measured again on every review (#2156) ---
+#
+# Recorded shape: a skill-file PR. Its first head drew the criteria check's
+# high intent-mismatch and an unbacked-claim, both anchored on a line no
+# later push changed. Every later `/grug improve` ran both rules over the
+# full PR, raised neither, and still requested changes on the carried high,
+# in a body that read "0 finding(s)".
+
+_UNMET = (
+    "No hunk in this diff can satisfy #1178 criterion 3 \"The rule cites "
+    "#4242 and the follow-up PR as the measured examples.\"."
+)
+
+
+def _lane_thread(rule, message, *, severity="🔥 high", tid="T9"):
+    t = _thread(rule=rule, severity=severity, path="skills/x/SKILL.md", line=3,
+                tid=tid)
+    root = t["comments"]["nodes"][0]
+    root["body"] = (
+        f"{severity} | _general_ | `{rule}` | 🪨 heavy lift | "
+        f"`skills/x/SKILL.md:3` | {message}\n\n" + rule_marker(rule)
+    )
+    return t
+
+
+def _recorded_threads():
+    return [
+        _lane_thread("intent-mismatch", _UNMET),
+        _lane_thread("unbacked-claim", "The PR body ticks 1 box for a check",
+                     severity="🟠 medium", tid="T10"),
+    ]
+
+
+def test_clean_remeasure_drops_the_lane_work_threads():
+    out = cf.select_carried(
+        _recorded_threads(), (),
+        remeasured=frozenset({"criteria-coverage", "unbacked-claims"}),
+    )
+    assert out == ()
+
+
+def test_without_a_remeasure_the_lane_work_threads_are_still_carried():
+    out = cf.select_carried(_recorded_threads(), ())
+    assert [(c.rule, c.severity) for c in out] == [
+        ("intent-mismatch", "high"), ("unbacked-claim", "medium")]
+
+
+def test_a_failed_rule_keeps_only_its_own_threads_carried():
+    from personas.code_reviewer.lane_work import measured_cleanly
+
+    measured = measured_cleanly(
+        [("criteria-coverage", "ValueError")], inputs_complete=True, has_criteria=True,
+    )
+    assert measured == frozenset({"unbacked-claims"})
+    out = cf.select_carried(_recorded_threads(), (), remeasured=measured)
+    assert [c.rule for c in out] == ["intent-mismatch"]
+
+
+def test_a_model_intent_mismatch_is_carried_after_a_remeasure():
+    # The model writes intent-mismatch too, about lines a delta may not
+    # show again; only the criteria check's own wording is re-measured.
+    model = _lane_thread("intent-mismatch", "The diff adds the forbidden retry")
+    out = cf.select_carried(
+        [model], (), remeasured=frozenset({"criteria-coverage", "unbacked-claims"}),
+    )
+    assert [c.rule for c in out] == ["intent-mismatch"]
+
+
+def test_review_note_names_only_the_blocking_carried_findings():
+    carried = cf.select_carried(_recorded_threads(), ())
+    note = cf.review_note(carried)
+    assert note.startswith("Changes requested for 1 earlier finding(s) still open")
+    assert "`skills/x/SKILL.md:3` `intent-mismatch` high" in note
+    assert "unbacked-claim" not in note
+    assert cf.review_note(carried[1:]) == ""
+
+
+def _run_capturing_reviews(monkeypatch, threads):
+    real_pass = cr_dispatch._merge_lane_work_for_pass
+
+    def lane_pass(evaluation, this_pass, pr_context, **kw):
+        out = real_pass(evaluation, this_pass, pr_context, **kw)
+        # The stubbed fetches give this pass no ticket to read, so it records
+        # nothing; record what a complete pass records (that path has its
+        # own tests in test_lane_rule_isolation.py).
+        pr_context["lane_work_measured"] = frozenset(
+            {"criteria-coverage", "unbacked-claims"},
+        )
+        return out
+    monkeypatch.setattr(cr_dispatch, "_merge_lane_work_for_pass", lane_pass)
+    reviews: list = []
+    check, _, _ = _run(monkeypatch, blocking=True, threads=threads, reviews=reviews)
+    return check, reviews
+
+
+def test_recorded_shape_clean_remeasure_does_not_fail_the_check(monkeypatch):
+    check, reviews = _run_capturing_reviews(monkeypatch, _recorded_threads())
+    assert check.conclusion == "success"
+    assert "earlier finding" not in check.title
+    assert all(r.event != "REQUEST_CHANGES" for r in reviews)
+
+
+def test_a_carried_high_names_itself_in_the_request_changes_body(monkeypatch):
+    check, reviews = _run_capturing_reviews(monkeypatch, [_thread()])
+    assert check.conclusion == "failure"
+    (review,) = [r for r in reviews if r.event == "REQUEST_CHANGES"]
+    assert "0 finding(s)" in review.body
+    assert "Changes requested for 1 earlier finding(s) still open" in review.body
+    assert "`a.py:10` `null-deref` high [thread](https://example.test/t1)" in review.body
+    # The note sits above the machine-read tags.
+    assert review.body.index("Changes requested for") < review.body.index(
+        "<!-- grug:review persona=")

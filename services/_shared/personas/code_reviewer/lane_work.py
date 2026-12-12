@@ -44,6 +44,7 @@ import re
 from collections.abc import Callable, Iterable
 
 from personas.code_reviewer.criteria_coverage import (
+    UNMET_PREFIX,
     LinkedCriterion,
     scan_criteria_coverage,
 )
@@ -57,6 +58,7 @@ from personas.code_reviewer.measurement_only import scan_measurement_only
 from personas.code_reviewer.partial_delivery import CriteriaJudge, scan_partial_delivery
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.sanitizer_review import scan_sanitizers
+from personas.code_reviewer.unbacked_claim import RULE as UNBACKED_RULE
 from personas.code_reviewer.unbacked_claim import scan_unbacked_claims
 from personas.code_reviewer.weakened_verification import scan_weakened_verification
 from personas.code_reviewer.wrong_target import scan_wrong_target
@@ -109,6 +111,40 @@ def _open_only(
     """The criteria whose box is still open on the issue."""
     ticked = {(b[0], b[1]) for b in boxes if b[2] != "open"}
     return tuple(c for c in criteria if (c.issue, c.number) not in ticked)
+
+
+# The lane-work rules whose finding names the whole PR, not a line a later
+# push may leave alone: every review measures them again over the full PR
+# diff (#1343), so a thread one of them opened that a clean pass does not
+# raise again is gone (#2156).
+CRITERIA_COVERAGE = "criteria-coverage"
+UNBACKED_CLAIMS = "unbacked-claims"
+_REMEASURED = frozenset({CRITERIA_COVERAGE, UNBACKED_CLAIMS})
+
+
+def remeasured_by(rule_name: str, message: str) -> str | None:
+    """The lane-work rule that wrote a finding with this rule and message,
+    when every review measures it again; else None. The model also writes
+    `intent-mismatch`, so only the criteria check's own wording counts."""
+    if rule_name == UNBACKED_RULE:
+        return UNBACKED_CLAIMS
+    if rule_name == "intent-mismatch" and UNMET_PREFIX in message:
+        return CRITERIA_COVERAGE
+    return None
+
+
+def measured_cleanly(
+    failed: Iterable[tuple[str, str]], *, inputs_complete: bool, has_criteria: bool,
+) -> frozenset[str]:
+    """The re-measured rules that ran this pass without raising, on inputs
+    that let them judge again. Both read the PR body and the linked
+    criteria, so neither counts when this pass could not read the current
+    body or every linked ticket (`inputs_complete`), or had no criterion in
+    scope: an earlier thread names a criterion, and a pass with none to
+    read cannot say it is met (fail closed: the thread stays carried)."""
+    if not (inputs_complete and has_criteria):
+        return frozenset()
+    return _REMEASURED - {name for name, _ in failed}
 
 
 def _run_rule(
@@ -171,7 +207,7 @@ def lane_work_findings(
     def run(name: str, rule: Callable[[], Iterable[Finding]]) -> None:
         findings.extend(_run_rule(name, rule, failed))
 
-    run("criteria-coverage", lambda: scan_criteria_coverage(
+    run(CRITERIA_COVERAGE, lambda: scan_criteria_coverage(
         hunks, file_contents, criteria=criteria,
         pr_title=pr_title, pr_body=pr_body,
         new_files=frozenset(c.path for c in changes if c.status == "added"),
@@ -192,7 +228,7 @@ def lane_work_findings(
     run("sanitizers", lambda: scan_sanitizers(changes, hunks))
     run("fabricated-results", lambda: scan_fabricated_results(changes, hunks))
     run("ha-bar", lambda: scan_ha_bar(hunks, file_contents, repo=repo))
-    run("unbacked-claims", lambda: scan_unbacked_claims(
+    run(UNBACKED_CLAIMS, lambda: scan_unbacked_claims(
         pr_body, criteria=criteria, hunks=hunks,
     ))
     # A ticked box was delivered by an earlier slice; only open boxes can
