@@ -354,11 +354,54 @@ def _collect_workflow_hosted_identifiers() -> list[tuple[str, str]]:
     return items
 
 
+# Independently maintained baseline of hosted-fleet identifiers audited under
+# #1143 from infra/pulumi/__main__.py, k8s/*.yaml, .github/workflows/iac.deploy.yml,
+# and .github/workflows/web.deploy.yml. Checking the collectors against this
+# baseline prevents a broken collector regex from silently passing the drift test.
+_EXPECTED_HOSTED_FLEET_IDENTIFIERS = frozenset(
+    {
+        "quadseven/grug",
+        "quadseven@59060157/grug@1227364190",
+        "/infra/llm/openrouter_api_key",
+        "/infra/llm/poolside_api_key",
+        "/infra/llm/opencode_go_api_key",
+        "GRUG_BOT_SLUG",
+        "GRUG_OPERATOR_ALERT_REPO",
+        "GRUG_REVIEW_BACKEND_PRIORITY",
+        "subscription",
+        "GRUG_DISABLED_BACKENDS",
+        "openrouter:paid,poolside,free-pool",
+        "openrouter:paid",
+        "GRUG_CAVE_GATEWAY_URL",
+        "http://spark-gateway.spark-gateway.svc:8080",
+        "GRUG_SUBSCRIPTION_URL",
+        "http://forward.subscription-lane.svc:8080/v1/chat/completions",
+        "GRUG_APP_AUTHOR_FAMILIES",
+        "agent-anthropic-claude-code[bot]:claude;agent-openai-codex[bot]:gpt;agent-zai-glm[bot]:glm;agent-nvidia-spark[bot]:nemotron",
+        "GRUG_APP_FOOTER_AUTHORS",
+        "loom-lanes[bot],loom-brain[bot]",
+        "GRUG_OPENROUTER_API_KEY_SSM",
+        "GRUG_POOLSIDE_API_KEY_SSM",
+        "GRUG_OPENCODE_GO_API_KEY_SSM",
+        "cert-manager.io/v1",
+        "ClusterIssuer",
+        "pki-intermediate",
+        "cloudflared",
+        "databases",
+        "spark-gateway",
+        "subscription-lane",
+        "stack=prod",
+        "grug-web",
+        "quadseven/infra-public/.github/workflows/_reusable.smoke-test.yml",
+    }
+)
+
+
 def test_self_host_doc_covers_all_hosted_fleet_identifiers():
     """Every hosted-fleet identifier in infra/pulumi/__main__.py, k8s/*.yaml,
     .github/workflows/iac.deploy.yml, and .github/workflows/web.deploy.yml
-    must be documented in docs/SELF_HOST.md so self-hosters do not hit
-    undocumented fork-customization failures."""
+    must be extracted by the collectors (verified against the #1143 baseline)
+    and documented in docs/SELF_HOST.md."""
     self_host = (_ROOT / "docs" / "SELF_HOST.md").read_text(encoding="utf-8")
     all_items = (
         _collect_pulumi_hosted_identifiers()
@@ -366,7 +409,12 @@ def test_self_host_doc_covers_all_hosted_fleet_identifiers():
         + _collect_k8s_prereq_identifiers()
         + _collect_workflow_hosted_identifiers()
     )
-    assert all_items, "no hosted-fleet identifiers extracted; update collectors"
+    collected_tokens = {token for _, token in all_items}
+    missing_from_collectors = sorted(_EXPECTED_HOSTED_FLEET_IDENTIFIERS - collected_tokens)
+    assert not missing_from_collectors, (
+        "hosted-fleet baseline identifier(s) no longer extracted by collectors: "
+        + "; ".join(missing_from_collectors)
+    )
     missing = sorted({f"{src}: {token}" for src, token in all_items if token not in self_host})
     assert not missing, "undocumented hosted-fleet identifier(s) in docs/SELF_HOST.md: " + "; ".join(missing)
 
