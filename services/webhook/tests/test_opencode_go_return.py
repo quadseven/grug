@@ -460,6 +460,27 @@ def test_a_training_go_model_serves_known_public_repos_only(trains) -> None:
     availability._refuse_unusable_backend(tier, public=True)
 
 
+def test_past_the_even_line_and_the_floor_the_review_goes_to_the_cave_not_another_cloud_tier(
+    monkeypatch,
+) -> None:
+    """With the shipped switches, paid Go spent for the day hands the review to
+    the Cave: no paid Go call, and no Poolside or OpenRouter call first."""
+    monkeypatch.setenv("GRUG_DISABLED_BACKENDS", "openrouter:paid,poolside,free-pool")
+    monkeypatch.setenv("GRUG_OPENCODE_GO_FALLBACK_MODEL", _PAID)
+    urls: list[str] = []
+
+    class _Recording(_Http):
+        def __call__(self, url, **kwargs):
+            urls.append(str(url))
+            return super().__call__(url, **kwargs)
+
+    http = _Recording({_PAID: _finding(_PAID)})
+    _review(http, _Counter(used=2), _PRIVATE)
+    assert _PAID not in http.models
+    assert urls, "the Cave was never asked"
+    assert all(url.startswith("http://cave.test") for url in urls), urls
+
+
 def test_a_model_off_the_list_may_read_a_public_diff(monkeypatch) -> None:
     monkeypatch.setenv("GRUG_OPENCODE_GO_SECOND_MODEL", "kimi-k3")
     http = _Http({_PAID: httpx.ConnectError("down"), "kimi-k3": _finding()})

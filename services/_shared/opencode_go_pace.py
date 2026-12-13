@@ -4,9 +4,10 @@ OpenCode Go is a flat subscription whose allowance is shared by Grug and the
 fleet's other agents on the same account. A fixed daily call count either
 left paid allowance unspent or let one user starve the others, so paid calls
 now follow the account's own usage meter (`/inference/go/v1/usage`), on the
-same pace line the fleet's own meter uses: a window may be spent up
-to its elapsed share plus a lead, capped at a reserve kept for the final
-stretch, where the cap rises to 100%, and the last stretch has no limit.
+same even line the fleet's own meter uses: a window may be spent up to its
+elapsed share, with a small floor so a fresh window works, capped at a
+reserve kept for the final stretch, where the cap rises to 100%, and the
+last stretch has no limit.
 
 Every window the endpoint reports as weekly or monthly must be under its
 line. The reading is cached per process, so a review costs at most one meter
@@ -32,10 +33,12 @@ FETCH_TIMEOUT_SECONDS = 10.0
 TTL_SECONDS = 300.0
 ERROR_TTL_SECONDS = 60.0
 
-# The fleet's pace line: elapsed share plus LEAD points, capped
-# at STOP until FINAL_FROM, then a straight rise to 100% at RAMP_TO, then no
-# limit. Fractions of the window, so the month has the week's shape.
-LEAD = 25.0
+# The fleet's even line: the elapsed share plus LEAD points (none), never
+# below FLOOR points so a fresh window works, capped at STOP until
+# FINAL_FROM, then a straight rise to 100% at RAMP_TO, then no limit.
+# Fractions of the window, so the month has the week's shape.
+LEAD = 0.0
+FLOOR = 5.0
 STOP = 90.0
 FINAL_FROM = 1.0 - 24 / 168
 RAMP_TO = 1.0 - 6 / 168
@@ -43,13 +46,15 @@ RAMP_TO = 1.0 - 6 / 168
 _WINDOWS = {"weekly": 7 * 86400.0, "monthly": 30 * 86400.0}
 
 
-def pace_line(elapsed: float, stop: float = STOP, lead: float = LEAD) -> float | None:
+def pace_line(
+    elapsed: float, stop: float = STOP, lead: float = LEAD, floor: float = FLOOR,
+) -> float | None:
     """The pace budget (percent of the window) at an elapsed fraction, or
     None in the final stretch, where the window has no limit."""
     if elapsed < FINAL_FROM:
-        return min(stop, 100.0 * elapsed + lead)
+        return min(stop, max(floor, 100.0 * elapsed + lead))
     if elapsed < RAMP_TO:
-        base = min(stop, 100.0 * FINAL_FROM + lead)
+        base = min(stop, max(floor, 100.0 * FINAL_FROM + lead))
         return base + (100.0 - base) * (elapsed - FINAL_FROM) / (RAMP_TO - FINAL_FROM)
     return None
 
