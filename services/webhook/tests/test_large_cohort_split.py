@@ -78,7 +78,7 @@ def test_a_partial_review_requeues_while_a_rerun_is_ahead() -> None:
     assert ReviewResult.from_dispatch(result, rerun_ahead=True).rerun_scheduled is True
 
 
-def test_a_partial_review_on_the_last_delivery_publishes() -> None:
+def test_a_partial_review_on_the_last_delivery_is_not_rescheduled() -> None:
     result = {"result": "skipped", "degraded_reason": "partial_review"}
     assert not rerun_pending(99)
     assert ReviewResult.from_dispatch(result, rerun_ahead=False).rerun_scheduled is False
