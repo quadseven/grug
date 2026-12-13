@@ -111,7 +111,9 @@ def test_async_deep_appends_after_tier1_publish(monkeypatch):
         call_order.append("check")
         return {"id": len(posted_checks)}
 
-    def _fake_post_review(install_token, owner, repo, *, pull_number, result):
+    def _fake_post_review(
+        install_token, owner, repo, *, pull_number, result, timeout=10.0,
+    ):
         posted_reviews.append(result)
         call_order.append("review")
         return {"id": len(posted_reviews)}
