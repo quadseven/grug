@@ -1444,8 +1444,7 @@ def test_the_infra_9591_finding_is_downgraded_despite_resolving_context():
     assert len(kept) == 1
     assert kept[0].severity == "low"
     assert "Downgraded" in kept[0].message
-    # The bare `pace_by_engine` ledger key resolves nowhere either (grug#2179).
-    assert downgraded[0].names == ("paces_by_engine", "pace_by_engine")
+    assert downgraded[0].names == ("paces_by_engine",)
     assert downgraded[0].finding is f
 
 
@@ -1577,6 +1576,39 @@ def test_a_bare_private_name_the_head_file_holds_keeps_the_finding():
     head = _ECHO_HEAD + "\n\ndef _await_marker(claim, done):\n    return done\n"
     f = _echo_finding()
     kept, downgraded = downgrade_unresolved_symbols((f,), {_ECHO_PATH: head})
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_an_absence_claim_security_finding_stays_blocking():
+    f = _echo_finding(
+        rule_name="unvalidated-external-input", category="security",
+        message="`validate_input` is missing, so the endpoint accepts raw input.",
+    )
+    kept, downgraded = downgrade_unresolved_symbols((f,), {_ECHO_PATH: _ECHO_HEAD})
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_a_security_finding_is_never_demoted_on_a_bare_name_alone():
+    f = _echo_finding(
+        rule_name="auth-bypass", category="security",
+        message="`check_token_scope` accepts any token, so a read key can write.",
+    )
+    kept, downgraded = downgrade_unresolved_symbols((f,), {_ECHO_PATH: _ECHO_HEAD})
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+@pytest.mark.parametrize("message", [
+    "`validate_input` is missing, so the endpoint accepts raw input.",
+    "Add `verify_signature` before the body is trusted.",
+    "The handler should call `verify_signature` first.",
+    "`verify_signature` is not defined anywhere in the module.",
+])
+def test_a_name_the_finding_says_is_absent_or_proposes_is_kept(message):
+    f = _echo_finding(rule_name="missing-error-handling", message=message)
+    kept, downgraded = downgrade_unresolved_symbols((f,), {_ECHO_PATH: _ECHO_HEAD})
     assert kept == (f,)
     assert downgraded == ()
 
