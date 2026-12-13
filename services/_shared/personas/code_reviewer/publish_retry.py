@@ -33,7 +33,9 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
 from adapters import pg_publish_retry_store as store
-from github_reviews_client import InlineComment, ReviewResult, SpanComment
+from github_reviews_client import (
+    InlineComment, ReviewResult, SpanComment, truncate_review_body,
+)
 from llm_client import Backend, FindingOrigin
 
 from personas.code_reviewer.persona import Finding
@@ -79,7 +81,10 @@ def publication_key(
 
 def with_publish_marker(result: ReviewResult, key: str) -> ReviewResult:
     """`result` with the key's hidden marker appended to its body."""
-    return replace(result, body=f"{result.body}\n\n{PUBLISH_KEY_MARKER.format(key)}")
+    return replace(
+        result,
+        body=truncate_review_body(f"{result.body}\n\n{PUBLISH_KEY_MARKER.format(key)}"),
+    )
 
 
 def review_carrying_key(reviews: list[dict[str, Any]], key: str) -> dict[str, Any] | None:

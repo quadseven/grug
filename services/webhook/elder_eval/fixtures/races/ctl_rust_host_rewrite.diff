@@ -1,0 +1,15 @@
+@@ -0,0 +1,14 @@
++pub fn rewrite_host(url: &str, from: &str, to: &str) -> String {
++    let Some((scheme, rest)) = url.split_once("://") else {
++        return url.to_string();
++    };
++    let (host, path) = match rest.find('/') {
++        Some(i) => (&rest[..i], &rest[i..]),
++        None => (rest, ""),
++    };
++    if host.eq_ignore_ascii_case(from) {
++        format!("{scheme}://{to}{path}")
++    } else {
++        url.to_string()
++    }
++}

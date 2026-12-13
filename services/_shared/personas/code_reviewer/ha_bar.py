@@ -7,10 +7,13 @@ topology spread, a PodDisruptionBudget, and no hostname pin or node-local
 state. A workload that cannot meet it carries a ticketed exemption comment
 in its own document: `# ha-exempt: <reason> (infra#N)`.
 
-One medium `ha-bar` finding per workload document the diff adds lines to,
-naming each gap. Advisory: medium never blocks. The PDB gap is reported only
-for a workload this PR adds, because a PDB for an existing workload may live
-in a file the PR does not touch, and reading it would cost an API call.
+One medium `ha-bar` finding per workload document the diff adds, or adds a
+line to at or under a key the bar reads (`HA_KEYS`), naming each gap. A
+change to only an image, env value or annotation is not a change to the
+workload's availability, so it raises nothing. Advisory: medium never
+blocks. The PDB gap is reported only for a workload this PR adds, because a
+PDB for an existing workload may live in a file the PR does not touch, and
+reading it would cost an API call.
 Leader election for a single writer cannot be seen in a manifest, so the
 message names it and the review does not check it.
 
@@ -36,6 +39,15 @@ RULE = "ha-bar"
 HA_OWNERS: frozenset[str] = frozenset({"quadseven"})
 WORKLOAD_KINDS = frozenset({"Deployment", "StatefulSet"})
 HOSTNAME_KEY = "kubernetes.io/hostname"
+# `matchFields` selects a node by `metadata.name`, the same pin as the label.
+_NODE_KEYS = frozenset({HOSTNAME_KEY, "metadata.name"})
+# Keys the HA bar reads. A diff to an existing workload that adds no line at
+# or under one of these (an image, env or annotation change) leaves its
+# availability as it was, so the check stays silent.
+HA_KEYS = frozenset({
+    "replicas", "affinity", "topologySpreadConstraints", "nodeSelector", "nodeName",
+    "volumes", "volumeClaimTemplates",
+})
 MIN_REPLICAS = 2
 # Bounds, so one crafted file cannot make the check costly.
 MAX_FILE_BYTES = 512_000
@@ -122,12 +134,22 @@ def _hostname_pin(pod: object) -> bool:
     selector = _get(pod, "nodeSelector")
     if isinstance(selector, dict) and HOSTNAME_KEY in selector:
         return True
-    terms = _get(pod, "affinity", "nodeAffinity", "requiredDuringSchedulingIgnoredDuringExecution", "nodeSelectorTerms")
-    return any(
-        _get(expr, "key") == HOSTNAME_KEY
-        for term in _as_list(terms)
-        for expr in _as_list(_get(term, "matchExpressions")) + _as_list(_get(term, "matchFields"))
-    )
+    # Terms are ORed, so required node affinity pins only when every term
+    # names the same single host with `In`. `NotIn`, `Exists` and a list of
+    # hosts leave the pod free to move.
+    terms = _as_list(_get(pod, "affinity", "nodeAffinity", "requiredDuringSchedulingIgnoredDuringExecution", "nodeSelectorTerms"))
+    hosts: set[str] = set()
+    for term in terms:
+        single = [
+            str(values[0])
+            for expr in _as_list(_get(term, "matchExpressions")) + _as_list(_get(term, "matchFields"))
+            if _get(expr, "key") in _NODE_KEYS and _get(expr, "operator") == "In"
+            and len(values := _as_list(_get(expr, "values"))) == 1
+        ]
+        if not single:
+            return False
+        hosts.update(single)
+    return len(hosts) == 1
 
 
 def _node_local_state(workload: dict, pod: object) -> bool:
@@ -229,12 +251,43 @@ def _content_lines(doc: _Doc) -> list[int]:
     ]
 
 
+_KEY_RE = re.compile(r"""^(?P<key>[^\s:#'"][^:#]*?|"[^"]*"|'[^']*')\s*:(?:\s|$)""")
+
+
+def _ha_lines(doc: _Doc) -> set[int]:
+    """Line numbers of `doc` that sit at or under a key in `HA_KEYS`, read
+    from indentation. Erring wide only keeps a finding the check would have
+    raised before, so a flow-style or odd layout cannot hide one."""
+    out: set[int] = set()
+    stack: list[tuple[int, str]] = []  # (column, key) of open mappings
+    for n, line in enumerate(doc.text.splitlines(), start=doc.start):
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        col = len(line) - len(stripped)
+        dash = stripped.startswith("- ") or stripped == "-"
+        # A list item belongs to the key at its own column or left of it.
+        while stack and (stack[-1][0] > col or (stack[-1][0] == col and not dash)):
+            stack.pop()
+        if dash:
+            body = stripped[1:].lstrip()
+            col += len(stripped) - len(body)
+            stripped = body
+        m = _KEY_RE.match(stripped)
+        if m:
+            stack.append((col, m.group("key").strip("\"'")))
+        if any(k in HA_KEYS for _, k in stack):
+            out.add(n)
+    return out
+
+
 def _doc_finding(
     path: str, doc: _Doc, lines: dict[int, str], all_docs: list[object],
 ) -> Finding | None:
     """The finding for one YAML document, or None when it is not a whole
-    workload, the diff does not touch it, it carries a ticketed exemption,
-    or it meets the bar."""
+    workload, the diff does not touch it, the diff to an existing workload
+    touches no key in `HA_KEYS`, it carries a ticketed exemption, or it
+    meets the bar."""
     value = doc.value
     if not isinstance(value, dict) or value.get("kind") not in WORKLOAD_KINDS:
         return None
@@ -245,6 +298,8 @@ def _doc_finding(
     if not touched or exemption == "ticketed":
         return None
     new = all(n in lines for n in _content_lines(doc))
+    if not new and not _ha_lines(doc).intersection(touched):
+        return None
     gaps = _gaps(value, all_docs, new=new)
     if not gaps:
         return None

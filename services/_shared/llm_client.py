@@ -54,6 +54,7 @@ from typing import (
 import httpx
 
 from code_review_prompt import _RULE_NAME_RE, PromptVariant, build_system_prompt
+from direction_claims import DIRECTION_GUIDANCE, is_direction_claim
 from openrouter_free_limiter import is_free_tier_model
 from operator_alert import alert_backend_unusable
 from llm_backend import Backend as Backend, BackendConfig as BackendConfig
@@ -100,6 +101,7 @@ from review_ladder import (
     _CloudPrimaryResult,
     _DEGENERATE_MAX_OUTPUT_TOKENS,
     _DEGENERATE_MIN_DIFF_CHARS,
+    _LOW_CONFIDENCE_PREFIX,
     _cave_empty_is_trusted,
     _empty_answers_agree,
     _empty_confirms_nothing,
@@ -264,6 +266,9 @@ class PrContext(TypedDict, total=False):
     base_sha: str
     # The PR's own base commit, on every pass. Steering files read this (#1574).
     pr_base_sha: str
+    # The PR targets a branch other than the default branch: it is stacked on
+    # other work its diff does not show (grug#2142). Unset means not stacked.
+    stacked_base: bool
     title: str
     body: str
     review_phase: str
@@ -281,6 +286,8 @@ class PrContext(TypedDict, total=False):
     merge_hold_open_refs: frozenset[int]
     # Cited issues past the per-review read cap; any fails the check closed.
     merge_hold_unchecked: int
+    # The whole-PR lane-work rules this pass ran cleanly (grug#2156).
+    lane_work_measured: frozenset[str]
     # The fetched diff is relative to a previous Elder-reviewed head.
     incremental_diff: bool
     review_scope: str
@@ -303,6 +310,9 @@ class PrContext(TypedDict, total=False):
     # judges make no cloud call. Unset (direct callers, canaries) keeps
     # today's arm order.
     engine_private: bool
+    # How many earlier passes of this review message did not settle, from the
+    # queue's delivery count (grug#2119). Unset or 0 is a first pass.
+    prior_degraded_passes: int
 
 
 def _elapsed_ms(start_ns: int) -> int:
@@ -677,6 +687,22 @@ def _staged_review_budget_s() -> float:
         _MAX_STAGED_REVIEW_BUDGET_SECONDS,
         max(_MIN_STAGED_REVIEW_BUDGET_SECONDS, value),
     )
+
+
+_DEFAULT_RERUN_STRONGEST_AFTER = 2
+
+
+def _rerun_strongest_after() -> int:
+    """Earlier degraded passes on one head before a re-run asks the strongest
+    allowed tier first (GRUG_ELDER_RERUN_STRONGEST_AFTER, default 2)."""
+    raw = os.getenv("GRUG_ELDER_RERUN_STRONGEST_AFTER", "")
+    if not raw:
+        return _DEFAULT_RERUN_STRONGEST_AFTER
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        log.warning("elder_rerun_strongest_after_invalid", extra={"value": raw})
+        return _DEFAULT_RERUN_STRONGEST_AFTER
 
 
 def _review_llm_timeout_s() -> float:
@@ -2228,6 +2254,72 @@ def _coerce_evidence_ref(raw: object) -> EvidenceReference | None:
     return None
 
 
+# Text cut off mid-answer. The Cave arms decode under a JSON schema
+# (`_CAVE_FINDINGS_RESPONSE_FORMAT`), so an unescaped `"` the model meant as
+# part of a code quote ends the string there and the grammar moves on to the
+# next key. Live 2026-12-09: a high finding published as "Grug see `node=~",
+# its PromQL selector cut at the first quote, and two fixes ended at
+# `stack.get(` and `{job=`. The lost text cannot be recovered, so a message is
+# trimmed back to its last whole sentence before the open quote, a fix that
+# stops at an open bracket is dropped, and a finding with nothing left to say
+# is not published.
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_SENTENCE_END_RE = re.compile(r"[.!?](?=\s|$)")
+_MIN_CUT_MESSAGE_CHARS = 20
+_CUT_MESSAGE_NOTE = (
+    " [Cut off: the reviewer's answer ended inside a code quote, so the rest "
+    "of this finding is missing.]"
+)
+_BRACKET_PAIRS = {"(": ")", "[": "]", "{": "}"}
+# `{` is left out: `if (ok) {` is a whole line in a brace language.
+_CUT_CODE_ENDINGS = frozenset("([=,~")
+
+
+def _open_code_span_start(text: str) -> int | None:
+    """The offset of a backtick run that opens a code span and never closes
+    (a run closes only on a later run of the same length), or None."""
+    runs = list(_BACKTICK_RUN_RE.finditer(text))
+    i = 0
+    while i < len(runs):
+        width = len(runs[i].group())
+        close = next(
+            (j for j in range(i + 1, len(runs)) if len(runs[j].group()) == width),
+            None,
+        )
+        if close is None:
+            return runs[i].start()
+        i = close + 1
+    return None
+
+
+def _trim_cut_message(message: str) -> str | None:
+    """`message` unchanged when every code span closes. Otherwise the text up
+    to its last whole sentence before the open span, with a visible note, or
+    None when no whole sentence of usable length is left."""
+    start = _open_code_span_start(message)
+    if start is None:
+        return message
+    before = message[:start]
+    ends = list(_SENTENCE_END_RE.finditer(before))
+    kept = before[: ends[-1].end()].strip() if ends else ""
+    if len(kept) < _MIN_CUT_MESSAGE_CHARS:
+        return None
+    return kept + _CUT_MESSAGE_NOTE
+
+
+def _suggestion_is_cut(suggestion: str) -> bool:
+    """True when a fix stops at `(`, `[`, `=`, `,` or `~` with more brackets
+    opened than closed: code cut off mid-expression, which a
+    committable block would paste into source half-written."""
+    stripped = suggestion.rstrip()
+    if not stripped or stripped[-1] not in _CUT_CODE_ENDINGS:
+        return False
+    return any(
+        stripped.count(opener) > stripped.count(closer)
+        for opener, closer in _BRACKET_PAIRS.items()
+    )
+
+
 def _coerce_finding(raw: Any) -> tuple[Optional[Finding], str]:
     """Validate one raw dict from the LLM into a `Finding`. Returns
     `(finding, "")` on success or `(None, reason)` on rejection so
@@ -2288,8 +2380,17 @@ def _coerce_finding(raw: Any) -> tuple[Optional[Finding], str]:
     # OUTLIVES a force-push that scrubs the diff. Every downstream surface
     # (inline comment, agent prompts, summary table) inherits this.
     message = _redact_secrets(message)
-    if len(message) > _MAX_FINDING_MESSAGE_CHARS:
+    # A message at the cap ran into it: the Cave schema enforces the same
+    # bound as `maxLength`, so the model's text stopped there unmarked.
+    if len(message) >= _MAX_FINDING_MESSAGE_CHARS:
         message = message[:_MAX_FINDING_MESSAGE_CHARS] + " [truncated]"
+    else:
+        trimmed = _trim_cut_message(message)
+        if trimmed is None:
+            return None, "message_cut_off"
+        message = trimmed
+    if suggestion is not None and _suggestion_is_cut(suggestion):
+        suggestion = None
     if suggestion is not None:
         redacted = _redact_secrets(suggestion)
         if redacted != suggestion:
@@ -4004,6 +4105,20 @@ def _is_retryable_cohort_failure(response: LlmReviewResponse) -> bool:
     return not (response.error or "").startswith(_OVERSIZED_COHORT_ERROR)
 
 
+def _remaining_staged_budget_s(
+    started_at: float,
+    budget_seconds: float,
+    now: Callable[[], float] | None = None,
+) -> float:
+    """Seconds left in the staged budget, clamped to any active outer deadline."""
+    current = (time.monotonic if now is None else now)()
+    local_left = budget_seconds - (current - started_at)
+    outer = _REVIEW_DEADLINE.get()
+    if outer is None:
+        return local_left
+    return min(local_left, outer - current)
+
+
 def _run_staged_cohorts(
     *,
     cohort_count: int,
@@ -4036,7 +4151,7 @@ def _run_staged_cohorts(
         cancelled = cancel_event is not None and cancel_event.is_set()
         out_of_budget = (
             cohort_index > 0
-            and now() - started_at + reserve_seconds > budget_seconds
+            and _remaining_staged_budget_s(started_at, budget_seconds, now) < reserve_seconds
         )
         if cancelled or out_of_budget:
             reason = _SKIPPED_COHORT_PREFIX + (
@@ -4062,7 +4177,7 @@ def _run_staged_cohorts(
                 break
             if cancel_event is not None and cancel_event.is_set():
                 break
-            if now() - started_at + reserve_seconds > budget_seconds:
+            if _remaining_staged_budget_s(started_at, budget_seconds, now) < reserve_seconds:
                 log.warning(
                     "llm_staged_review_retry_skipped",
                     extra={
@@ -4184,9 +4299,10 @@ def review_reasoner_diff(
         max_cohorts=_review_max_cohorts(),
     )
     if not plan.staged:
-        return _review_reasoner_diff_once(
-            evidence, installation_id, voice, cancel_event,
-        )
+        with _review_deadline(time.monotonic() + _staged_review_budget_s()):
+            return _review_reasoner_diff_once(
+                evidence, installation_id, voice, cancel_event,
+            )
 
     review_map = render_review_map(plan)
     ctx = pr_context or {}
@@ -4230,13 +4346,14 @@ def review_reasoner_diff(
             cohort_evidence, installation_id, voice, cancel_event, review_map,
         )
 
-    responses = _run_staged_cohorts(
-        cohort_count=len(plan.cohorts),
-        run_cohort=run_cohort,
-        budget_seconds=_staged_review_budget_s(),
-        reserve_seconds=_review_llm_timeout_s(),
-        cancel_event=cancel_event,
-    )
+    with _review_deadline(time.monotonic() + _staged_review_budget_s()):
+        responses = _run_staged_cohorts(
+            cohort_count=len(plan.cohorts),
+            run_cohort=run_cohort,
+            budget_seconds=_staged_review_budget_s(),
+            reserve_seconds=_review_llm_timeout_s(),
+            cancel_event=cancel_event,
+        )
     return _merge_cohort_responses(responses, installation_id, pr_context, plan)
 
 
@@ -4541,6 +4658,118 @@ def _splice_file_chunks(
 
 
 @dataclass(frozen=True, slots=True)
+class _RerunStart:
+    """Where a re-run's first attempt starts (grug#2119).
+
+    A pass that degraded on the self-hosted tier (a read timeout ran the whole
+    pass out, or its answer was low confidence) is redelivered by the queue,
+    and the re-run walked the same tier first and failed the same way: ten
+    degraded passes on one head in three hours. A re-run now starts at the
+    next tier up; after `_rerun_strongest_after()` earlier passes it also asks
+    the strongest allowed tier before the free pool. A skipped tier is only
+    skipped on a chunk's first attempt, so the retry, a capped lane and a
+    disabled backend fall through exactly as on a first pass."""
+
+    skip_self_hosted: bool = False
+    strongest_first: bool = False
+
+    @classmethod
+    def of(cls, pr_context: PrContext | None) -> _RerunStart:
+        try:
+            prior = int((pr_context or {}).get("prior_degraded_passes") or 0)
+        except (TypeError, ValueError):
+            prior = 0
+        if prior < 1:
+            return cls()
+        start = cls(skip_self_hosted=True, strongest_first=prior >= _rerun_strongest_after())
+        log.warning(
+            "llm_rerun_starts_above_failed_tier",
+            extra={
+                "prior_degraded_passes": prior,
+                "strongest_first": start.strongest_first,
+                "repo": (pr_context or {}).get("repo"),
+                "pr_number": (pr_context or {}).get("pr_number"),
+            },
+        )
+        return start
+
+    def apply(self, chunk: ChunkAttempt) -> ChunkAttempt:
+        chunk.rerun_skipped_self_hosted = self.skip_self_hosted and not chunk.skip_self_hosted
+        chunk.skip_self_hosted = chunk.skip_self_hosted or self.skip_self_hosted
+        chunk.strongest_first = self.strongest_first
+        return chunk
+
+
+@dataclass(slots=True)
+class _SparkTimes:
+    """Seconds the Sparks spent on the chunks of one review.
+
+    Every schedule in the review shares it, so a file split starts from what
+    the cohort pass measured (grug#1974)."""
+
+    spent: float = 0.0
+    ran: int = 0
+
+
+class _SparkPace:
+    """Whether the Sparks can still cover the chunks one schedule has left.
+
+    The Sparks answer one chunk at a time and may take minutes each. A slow
+    but healthy answer never fails, so the ladder never reached its next tier
+    and the budget ran out with the last chunks "never attempted": a partial
+    review that fails the check, and `/grug improve` asked the same Sparks the
+    same way (a private-repo review, failed twice). Once the mean time per Spark chunk says the
+    chunks left cannot finish in the time left, the rest skip the Sparks on
+    their first attempt and go to the next tier. A retry asks the Sparks again,
+    so a chunk the next tier could not serve still gets its chance.
+
+    `times` carries the measurement from one schedule of a review to the next.
+    A file split used to start with none, so its first file chunk asked the
+    Sparks the cohort pass had already found too slow, ran to the deadline,
+    and left the other file chunks never attempted (grug#1974)."""
+
+    def __init__(
+        self,
+        count: int,
+        budget_seconds: float,
+        rerun: _RerunStart | None = None,
+        times: _SparkTimes | None = None,
+    ) -> None:
+        self._rerun = rerun or _RerunStart()
+        self._count = count
+        self._budget_seconds = budget_seconds
+        self._started = time.monotonic()
+        self._times = times if times is not None else _SparkTimes()
+        self._asked: set[int] = set()
+        self._demoted = False
+
+    def route(self, index: int, chunk: ChunkAttempt) -> ChunkAttempt:
+        first_attempt = index not in self._asked
+        self._asked.add(index)
+        if first_attempt and not self._demoted and self._times.ran:
+            mean = self._times.spent / self._times.ran
+            left = self._budget_seconds - (time.monotonic() - self._started)
+            if mean * (self._count - index) > left:
+                self._demoted = True
+                log.warning(
+                    "llm_staged_review_sparks_too_slow",
+                    extra={
+                        "first_rerouted_chunk": index + 1,
+                        "chunks": self._count,
+                        "mean_chunk_s": round(mean, 1),
+                        "left_s": round(left, 1),
+                    },
+                )
+        chunk.skip_self_hosted = self._demoted and first_attempt
+        return self._rerun.apply(chunk) if first_attempt else chunk
+
+    def note(self, chunk: ChunkAttempt, seconds: float) -> None:
+        if not chunk.skip_self_hosted:
+            self._times.spent += seconds
+            self._times.ran += 1
+
+
+@dataclass(frozen=True, slots=True)
 class _Tier1Review:
     """The Tier-1 review of one diff: whole, staged, then split by file.
 
@@ -4564,6 +4793,7 @@ class _Tier1Review:
     voice: VoiceSelection
     cancel_event: threading.Event | None
     started_at: float = field(default_factory=time.monotonic)
+    spark_times: _SparkTimes = field(default_factory=_SparkTimes)
 
     @staticmethod
     def reserve_s() -> float:
@@ -4627,10 +4857,24 @@ class _Tier1Review:
         budget_seconds: float,
     ) -> list[LlmReviewResponse]:
         ladder = _ChunkLadder(_RETRY_SLEEP)
+        pace = _SparkPace(
+            len(cohorts), budget_seconds, _RerunStart.of(self.evidence.pr_context),
+            self.spark_times,
+        )
 
         def run_in_share(index: int) -> LlmReviewResponse:
+            routed: list[ChunkAttempt] = []
+
+            def call(chunk: ChunkAttempt) -> LlmReviewResponse:
+                routed.append(pace.route(index, chunk))
+                return run_chunk(index, chunk)
+
+            started = time.monotonic()
             with _cohort_share(index, len(cohorts)):
-                return ladder.run(index, lambda chunk: run_chunk(index, chunk))
+                response = ladder.run(index, call)
+            if routed:
+                pace.note(routed[-1], time.monotonic() - started)
+            return response
 
         return _run_staged_cohorts(
             cohort_count=len(cohorts),
@@ -4650,8 +4894,14 @@ class _Tier1Review:
 
     def _run_whole_diff(self, plan: ReviewPlan) -> LlmReviewResponse:
         ladder = _ChunkLadder(_RETRY_SLEEP)
+        rerun = _RerunStart.of(self.evidence.pr_context)
+        first_attempt = True
 
         def call(chunk: ChunkAttempt) -> LlmReviewResponse:
+            nonlocal first_attempt
+            if first_attempt:
+                first_attempt = False
+                rerun.apply(chunk)
             return self._dispatch(self.evidence, chunk=chunk)
 
         response = ladder.run(0, call)
@@ -4680,9 +4930,9 @@ class _Tier1Review:
         return self.cancel_event is not None and self.cancel_event.is_set()
 
     def _can_retry(self) -> bool:
-        elapsed = time.monotonic() - self.started_at
         return not self._cancelled() and (
-            elapsed + self.reserve_s() <= _staged_review_budget_s()
+            _remaining_staged_budget_s(self.started_at, _staged_review_budget_s())
+            >= self.reserve_s()
         )
 
     def run_staged(self, plan: ReviewPlan) -> LlmReviewResponse:
@@ -4723,7 +4973,7 @@ class _Tier1Review:
         """Seconds left for a file split, or None when it cannot afford one."""
         if self._cancelled():
             return None
-        remaining = _staged_review_budget_s() - (time.monotonic() - self.started_at)
+        remaining = _remaining_staged_budget_s(self.started_at, _staged_review_budget_s())
         return remaining if remaining > self.reserve_s() else None
 
     def _file_split(
@@ -4958,7 +5208,7 @@ class _ArmOutcome:
 # retried and split, which spent the staged budget and left later cohorts
 # unattempted. `evaluate_diff` maps this prefix to
 # degraded_reason="low_confidence_review", which keeps the check advisory.
-_LOW_CONFIDENCE_PREFIX = "low confidence: "
+# `_LOW_CONFIDENCE_PREFIX` lives in `review_ladder`, which also reads it.
 
 
 def _review_attempt_log_context(pr_tags: dict[str, str]) -> dict[str, str]:
@@ -6785,7 +7035,10 @@ def _review_cave_primary(
         # When the Cave spent the rungs' share, the free tier would only be
         # refused on the deadline. It waits for the lane instead and gets the
         # lane's reserve if the lane cannot serve.
-        free_deferred = _rung_deadline_spent()
+        # A re-run after repeated degraded passes asks the lane first too.
+        free_deferred = _rung_deadline_spent() or (
+            walk.chunk is not None and walk.chunk.strongest_first
+        )
         free_tier = partial(
             _run_free_provider_fallback,
             messages=messages,
@@ -7113,6 +7366,13 @@ def _judge_finding_guidance(
         system = f"{system}\n\n{_JUDGE_INTENT_REACHABILITY_GUIDANCE}"
     if _needs_incremental_claim_guidance(findings_repr, evidence):
         system = f"{system}\n\n{_INCREMENTAL_CLAIM_GUIDANCE}"
+    # #2077: refute and plain alike, a reversed-logic claim is traced from its
+    # condition to its consequence before it is confirmed.
+    if any(
+        is_direction_claim(str(f.get("rule_name", "")), str(f.get("message", "")))
+        for f in findings_repr
+    ):
+        system = f"{system}\n\n{DIRECTION_GUIDANCE}"
     return system
 
 

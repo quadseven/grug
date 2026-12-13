@@ -89,3 +89,37 @@ def _reset_llm_provider_switches(monkeypatch: pytest.MonkeyPatch) -> None:
     if availability is not None:
         monkeypatch.setattr(availability, "_provider_blocked_until", {}, raising=False)
         monkeypatch.setattr(availability, "_limit_hold_level", {}, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _reset_install_repo_index_cache() -> None:
+    """Clear the process-local installation repo index cache between tests so
+    cached entries from one test never leak into another."""
+    inst_mod = sys.modules.get("installations")
+    if inst_mod is not None and hasattr(inst_mod, "_InMemoryRepoIndexCache"):
+        inst_mod._repo_index_cache = inst_mod._InMemoryRepoIndexCache()
+    yield
+    inst_mod = sys.modules.get("installations")
+    if inst_mod is not None and hasattr(inst_mod, "_InMemoryRepoIndexCache"):
+        inst_mod._repo_index_cache = inst_mod._InMemoryRepoIndexCache()
+
+
+@pytest.fixture(autouse=True)
+def _mock_api_install_allowlisted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Assume installations are allowlisted by default in offline API route tests.
+
+    Mutating and execution routes call `is_install_allowlisted(install_id)` for
+    non-admin callers. Existing unit tests mock `get_installation` /
+    `list_user_installations` without seeding Postgres; tests that verify the
+    allowlist gate patch `installations.is_install_allowlisted` themselves
+    (innermost patch wins).
+
+    `make pg-test` runs `test_pg_stores.py` in a minimal virtualenv without
+    `httpx`/`fastapi`, so skip patching when `installations` cannot be imported.
+    """
+    try:
+        import installations
+    except ModuleNotFoundError:
+        return
+
+    monkeypatch.setattr(installations, "is_install_allowlisted", lambda _install_id: True)

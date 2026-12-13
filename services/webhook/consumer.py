@@ -28,6 +28,7 @@ message and FIFO group ordering is preserved within each queue.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import logging
@@ -42,6 +43,7 @@ from typing import Any, Callable
 import boto3
 from botocore.config import Config as _BotoConfig
 
+import llm_client
 from personas.code_reviewer.elder_review import (
     ReviewJobCancellation,
     review_job_cancellation,
@@ -89,6 +91,7 @@ _DEFAULT_REVIEW_JOB_TIMEOUT_S = 720.0
 _MIN_REVIEW_JOB_TIMEOUT_S = 60.0
 _MAX_REVIEW_JOB_TIMEOUT_S = 840.0
 _REVIEW_CANCEL_GRACE_S = 20.0
+_REVIEW_PUBLISH_RESERVE_S = 40.0
 _REVIEW_CLEANUP_TIMEOUT_S = 5.0
 _REVIEW_VISIBILITY_LOCK_TIMEOUT_S = 1.0
 _DEFAULT_RERUN_WORKERS = 4
@@ -767,8 +770,16 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
     cancellation_token = review_job_cancellation.set(
         active_review.cancellation if active_review is not None else None,
     )
+    deadline_ctx = (
+        llm_client._review_deadline(
+            active_review.deadline_at - _REVIEW_PUBLISH_RESERVE_S,
+        )
+        if active_review is not None
+        else contextlib.nullcontext()
+    )
     try:
-        spec.handler(_esm_event(arn, message))
+        with deadline_ctx:
+            spec.handler(_esm_event(arn, message))
     except JobNotDue as e:
         # A deferred job arrived early. Hiding it for the remaining delay
         # spends this one receive; it is not a failure, so no redrive

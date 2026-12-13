@@ -44,6 +44,7 @@ from personas.code_reviewer.sast import judge_candidates, scan_candidates
 from personas.code_reviewer.sca import scan_dependencies
 from personas.code_reviewer.secret_scan import scan_secrets
 from personas.review_publish import (
+    MAX_CONTEXT_FILES,
     ReviewMode,
     fetch_file_contents,
     fetch_pr_diff,
@@ -144,6 +145,94 @@ def _publish_degraded(
     return {"persona": "guard", "result": "degraded"}
 
 
+def _evaluate_security(
+    hunks: tuple[Any, ...],
+    file_contents: dict[str, str],
+    *,
+    installation_id: int,
+    owner: str,
+    repo_name: str,
+    pull_number: int,
+    head_sha: str,
+    degraded_reason: str | None,
+) -> CodeReviewEvaluation:
+    """Run the four security candidate scanners and exploitability judge,
+    degrading to neutral when coverage or evaluation fails with no confirmed
+    findings."""
+    # The security pipeline, moved VERBATIM from Elder's dispatch (#466):
+    # four candidate sources -> ONE exploitability-judge pass (recall from
+    # the engines, precision from the judge). Secrets FIRST so a committed
+    # live credential survives the judge-budget truncation on a noisy PR.
+    evaluation = CodeReviewEvaluation(findings=(), conclusion="success")
+    try:
+        candidates = (
+            scan_secrets(hunks)
+            + scan_candidates(hunks, file_contents=file_contents)
+            + scan_dependencies(hunks)
+            + scan_iac(hunks)
+        )
+        if len(candidates) > _JUDGE_MAX_FINDINGS:
+            log.info(
+                "security_candidates_truncated_to_judge_budget",
+                extra={
+                    "installation_id": installation_id,
+                    "total": len(candidates),
+                    "max": _JUDGE_MAX_FINDINGS,
+                },
+            )
+            candidates = candidates[:_JUDGE_MAX_FINDINGS]
+            degraded_reason = "security_candidates_truncated"
+        judge_failed = False
+
+        def _on_judge_status(ok: bool) -> None:
+            nonlocal judge_failed
+            if not ok:
+                judge_failed = True
+
+        security_findings = judge_candidates(
+            candidates,
+            hunks,
+            installation_id,
+            pr_context={
+                "installation_id": installation_id,
+                "repo": f"{owner}/{repo_name}",
+                "pr_number": pull_number,
+                "head_sha": head_sha,
+            },
+            file_contents=file_contents,
+            judge_status=_on_judge_status,
+        )
+        if judge_failed:
+            degraded_reason = "security_judge_failed"
+        if security_findings:
+            evaluation = with_extra_findings(evaluation, security_findings)
+            log.info(
+                "security_findings_merged",
+                extra={
+                    "installation_id": installation_id,
+                    "pr": f"{owner}/{repo_name}#{pull_number}",
+                    "count": len(security_findings),
+                },
+            )
+    except Exception as e:  # noqa: BLE001 — the scan must not kill the check-run publish
+        degraded_reason = "security_detection_failed"
+        log.warning(
+            "security_detection_failed",
+            extra={
+                "installation_id": installation_id,
+                "pr": f"{owner}/{repo_name}#{pull_number}",
+                "kind": type(e).__name__,
+            },
+        )
+    if not evaluation.findings and degraded_reason is not None:
+        return CodeReviewEvaluation(
+            findings=(),
+            conclusion="neutral",
+            degraded_reason=degraded_reason,
+        )
+    return evaluation
+
+
 def dispatch_guard_review(
     payload: dict[str, Any], *, blocking: bool,
 ) -> dict[str, str]:
@@ -197,6 +286,9 @@ def dispatch_guard_review(
     # Full-file context (#336) so the judge sees mitigations outside the
     # hunks - best-effort, diff-only on failure.
     changed_paths = tuple(dict.fromkeys(h.file_path for h in hunks))
+    degraded_reason: str | None = (
+        "security_files_truncated" if len(changed_paths) > MAX_CONTEXT_FILES else None
+    )
     try:
         file_contents = with_install_token_retry(
             installation_id,
@@ -210,60 +302,18 @@ def dispatch_guard_review(
             extra={"pr": f"{owner}/{repo_name}#{pull_number}", "error": str(e)},
         )
         file_contents = {}
+        degraded_reason = "security_files_truncated"
 
-    # The security pipeline, moved VERBATIM from Elder's dispatch (#466):
-    # four candidate sources -> ONE exploitability-judge pass (recall from
-    # the engines, precision from the judge). Secrets FIRST so a committed
-    # live credential survives the judge-budget truncation on a noisy PR.
-    evaluation = CodeReviewEvaluation(findings=(), conclusion="success")
-    try:
-        candidates = (
-            scan_secrets(hunks)
-            + scan_candidates(hunks, file_contents=file_contents)
-            + scan_dependencies(hunks)
-            + scan_iac(hunks)
-        )
-        if len(candidates) > _JUDGE_MAX_FINDINGS:
-            log.info(
-                "security_candidates_truncated_to_judge_budget",
-                extra={
-                    "installation_id": installation_id,
-                    "total": len(candidates),
-                    "max": _JUDGE_MAX_FINDINGS,
-                },
-            )
-            candidates = candidates[:_JUDGE_MAX_FINDINGS]
-        security_findings = judge_candidates(
-            candidates,
-            hunks,
-            installation_id,
-            pr_context={
-                "installation_id": installation_id,
-                "repo": f"{owner}/{repo_name}",
-                "pr_number": pull_number,
-                "head_sha": head_sha,
-            },
-            file_contents=file_contents,
-        )
-        if security_findings:
-            evaluation = with_extra_findings(evaluation, security_findings)
-            log.info(
-                "security_findings_merged",
-                extra={
-                    "installation_id": installation_id,
-                    "pr": f"{owner}/{repo_name}#{pull_number}",
-                    "count": len(security_findings),
-                },
-            )
-    except Exception as e:  # noqa: BLE001 — the scan must not kill the check-run publish
-        log.warning(
-            "security_detection_failed",
-            extra={
-                "installation_id": installation_id,
-                "pr": f"{owner}/{repo_name}#{pull_number}",
-                "kind": type(e).__name__,
-            },
-        )
+    evaluation = _evaluate_security(
+        hunks,
+        file_contents,
+        installation_id=installation_id,
+        owner=owner,
+        repo_name=repo_name,
+        pull_number=pull_number,
+        head_sha=head_sha,
+        degraded_reason=degraded_reason,
+    )
 
     # Publish: check-run + inline review on independent surfaces, same
     # dual-publish discipline as Elder. The dedup path is SHARED (Elder's
