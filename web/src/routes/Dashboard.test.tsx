@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
-import { Dashboard, SKINS } from "./Dashboard";
+import { Dashboard, NOTIF, SKINS } from "./Dashboard";
 
 // grug#1206: the Personas panel must read each persona's mode from the
 // repo's real config and save a change with the config PUT, not with
@@ -280,9 +280,12 @@ describe("Accessible button-based controls (WCAG 2.1.1 / 4.1.2)", () => {
 
     const notifRail = await screen.findByText("Notifications", { selector: ".lbl" });
     fireEvent.click(notifRail.closest("button")!);
-    const emailSwitch = screen.getByRole("switch", { name: "Toggle Email on block" });
+    // NotificationsPanel switches are named by their visible FormField heading via aria-labelledby (WCAG ARIA16).
+    const emailSwitch = screen.getByRole("switch", { name: "Email on block" });
     expect(emailSwitch.tagName).toBe("BUTTON");
     expect(emailSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(emailSwitch.getAttribute("aria-labelledby")).toBeTruthy();
+    expect(emailSwitch.getAttribute("aria-describedby")).toBeTruthy();
     fireEvent.click(emailSwitch);
     expect(emailSwitch.getAttribute("aria-checked")).toBe("false");
 
@@ -292,6 +295,66 @@ describe("Accessible button-based controls (WCAG 2.1.1 / 4.1.2)", () => {
     expect(pauseAllSwitch.tagName).toBe("BUTTON");
     expect(pauseAllSwitch.disabled).toBe(true);
     expect(pauseAllSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(pauseAllSwitch.getAttribute("aria-labelledby")).toBeTruthy();
+    expect(pauseAllSwitch.getAttribute("aria-describedby")).toBeTruthy();
+  });
+
+  // WCAG 2.2 SC 4.1.2 / 1.3.1 / 3.3.2: verify every form input, select, and switch
+  // across Dashboard panels exposes a programmatic accessible name.
+  it("exposes programmatic accessible names for repository search, mood sticker, BYO key, and all notification switches", async () => {
+    mount();
+
+    // ReposPanel: sr-only label paired with search input (Technique H44).
+    const searchInput = (await screen.findByLabelText("Search repositories")) as HTMLInputElement;
+    expect(searchInput.tagName).toBe("INPUT");
+    const searchLabel = document.querySelector(`label[for="${searchInput.id}"]`);
+    expect(searchLabel?.className).toContain("sr-only");
+    fireEvent.change(searchInput, { target: { value: "acme/lib" } });
+    expect(screen.queryByRole("switch", { name: "Toggle Guard for acme/app" })).toBeNull();
+    expect(screen.getByRole("switch", { name: "Toggle Guard for acme/lib" })).toBeTruthy();
+    fireEvent.change(searchInput, { target: { value: "" } });
+
+    // All 6 RepoRow switches for acme/app expose repo-scoped accessible names (Technique ARIA14 / G131).
+    for (const name of [
+      "Toggle Guard for acme/app",
+      "Toggle Grug guard for acme/app",
+      "Toggle dependency watch for acme/app",
+      "Toggle reopen watch for acme/app",
+      "Toggle guard hygiene watch for acme/app",
+      "Toggle pulse comment nudge for acme/app",
+    ]) {
+      expect(screen.getByRole("switch", { name })).toBeTruthy();
+    }
+
+    // PersonasPanel: existing Repository <select> label remains intact.
+    await openPersonas();
+    expect(screen.getByRole("combobox", { name: "Repository" })).toBeTruthy();
+
+    // AppearancePanel: Mood sticker input associated via FormField <label htmlFor> and aria-describedby.
+    const appearanceRail = await screen.findByText("Appearance", { selector: ".lbl" });
+    fireEvent.click(appearanceRail.closest("button")!);
+    const moodInput = screen.getByLabelText("Mood sticker") as HTMLInputElement;
+    expect(moodInput.tagName).toBe("INPUT");
+    expect(moodInput.getAttribute("aria-describedby")).toBeTruthy();
+
+    // NotificationsPanel: every channel in NOTIF exposes its visible heading and description.
+    const notifRail = await screen.findByText("Notifications", { selector: ".lbl" });
+    fireEvent.click(notifRail.closest("button")!);
+    for (const channel of NOTIF) {
+      const sw = screen.getByRole("switch", { name: channel.name });
+      const descId = sw.getAttribute("aria-describedby");
+      expect(descId).toBeTruthy();
+      expect(document.getElementById(descId!)?.textContent).toBe(channel.desc);
+    }
+
+    // AccountPanel: BYO model key password input associated via FormField <label htmlFor> and aria-describedby.
+    const accountRail = await screen.findByText("Account & org", { selector: ".lbl" });
+    fireEvent.click(accountRail.closest("button")!);
+    const keyInput = screen.getByLabelText("BYO model key") as HTMLInputElement;
+    expect(keyInput.tagName).toBe("INPUT");
+    expect(keyInput.type).toBe("password");
+    expect(keyInput.disabled).toBe(true);
+    expect(keyInput.getAttribute("aria-describedby")).toBeTruthy();
   });
 
   it("supports WAI-ARIA radio group keyboard navigation across skin cards in AppearancePanel", async () => {
