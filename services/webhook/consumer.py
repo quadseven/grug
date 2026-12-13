@@ -847,10 +847,10 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
             spec.handler(_esm_event(arn, message))
     except JobNotDue as e:
         # A deferred job arrived early. Hiding it for the remaining delay
-        # spends this one receive; it is not a failure, so no redrive
-        # warning and no DLQ announcement.
+        # spends this one receive; it is not a failure unless this is the
+        # final SQS attempt before dead-lettering.
         delete = False
-        _hide_until_due(spec, queue_url, receipt, message, e.delay_seconds)
+        _handle_job_not_due(spec, queue_url, receipt, message, e)
     except Exception as e:  # noqa: BLE001 — the rerun contract REQUIRES surviving a raise
         requeue = active_review is not None and active_review.cancellation.deadline.is_set()
         delete = spec.delete_on_error and not requeue
@@ -893,6 +893,28 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
                 extra={"queue": spec.kind, "kind": type(e).__name__},
             )
     return 1
+
+
+def _handle_job_not_due(
+    spec: QueueSpec, queue_url: str, receipt: str, message: dict,
+    error: JobNotDue,
+) -> None:
+    """Hide a not-yet-due message until due, or announce terminal failure when
+    this receive is already the final SQS attempt before dead-lettering."""
+    receive_count = _receive_count(message)
+    if _is_final_attempt(queue_url, receive_count):
+        log.warning(
+            "consumer_job_not_due_final_attempt",
+            extra={
+                "queue": spec.kind,
+                "message_id": message.get("MessageId", ""),
+                "receive_count": receive_count,
+                "delay_s": int(error.delay_seconds),
+            },
+        )
+        _announce_terminal_failure(spec, message, error)
+        return
+    _hide_until_due(spec, queue_url, receipt, message, error.delay_seconds)
 
 
 def _hide_until_due(

@@ -888,6 +888,141 @@ def test_persona_rerun_held_until_budget_reset_when_pr_read_hits_primary_limit(
     assert posted == []
 
 
+def test_hot_review_primary_rate_limit_requeues_deferred_copy_with_not_before(monkeypatch):
+    """Rate-limit deferral contract: when a hot review hits a primary rate
+    limit with message_id and _RERUN_QUEUE_URL present, it enqueues a fresh
+    deferred copy with not_before = reset + _BUDGET_RESET_SLACK_S and
+    requeue_of=message_id instead of burning SQS receives or posting a new
+    check-run."""
+    now = 1_800_000_000.0
+    reset = int(now) + 600
+    monkeypatch.setattr(rerun, "_now", lambda: now)
+    monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/jobs.fifo")
+    response = httpx.Response(
+        403,
+        headers={
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": str(reset),
+            "X-RateLimit-Resource": "core",
+        },
+        request=httpx.Request(
+            "GET", "https://api.github.com/repos/myorg/myrepo/pulls/7",
+        ),
+    )
+
+    def exhausted(iid, fn):
+        raise httpx.HTTPStatusError("Forbidden", request=response.request, response=response)
+
+    sent = []
+    posted = []
+    monkeypatch.setattr(rerun, "with_install_token_retry", exhausted)
+    monkeypatch.setattr(rerun._sqs, "send_message", lambda **kw: sent.append(kw))
+    monkeypatch.setattr(
+        rerun, "post_check_run",
+        lambda token, owner, repo, result, external_id=None: posted.append(result) or {"id": 1},
+    )
+
+    status = rerun._run_one(
+        _job(kind="review", requested_head_sha="queued-head", requested_snapshot_id="snap-1"),
+        receive_count=1,
+        message_id="msg-42",
+    )
+
+    assert status == "review_deferred_requeued"
+    assert posted == []
+    assert len(sent) == 1
+    body = json.loads(sent[0]["MessageBody"])
+    assert body["kind"] == "review"
+    assert body["not_before"] == float(reset + rerun._BUDGET_RESET_SLACK_S)
+    expected_dedup = rerun_queue.review_dedup_id(
+        11, "myorg/myrepo", 7, "snap-1",
+        not_before=float(reset + rerun._BUDGET_RESET_SLACK_S),
+        requeue_of="msg-42",
+    )
+    assert sent[0]["MessageDeduplicationId"] == expected_dedup
+
+
+def test_deferred_hot_review_holds_on_first_receive_and_requeues_on_repeat_receive(monkeypatch):
+    """Rate-limit deferral contract: a deferred hot review holds via JobNotDue
+    on receive_count=1 without fetching the PR, and replaces itself with a
+    fresh deferred copy on receive_count=2 without fetching the PR."""
+    now = 1_800_000_000.0
+    not_before = now + 600.0
+    monkeypatch.setattr(rerun, "_now", lambda: now)
+    monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/jobs.fifo")
+    fetched = []
+    monkeypatch.setattr(
+        rerun, "_fetch_pr_if_changed",
+        lambda *a, **kw: fetched.append(a) or (_pr_data(), ""),
+    )
+    sent = []
+    monkeypatch.setattr(rerun._sqs, "send_message", lambda **kw: sent.append(kw))
+
+    body = _job(
+        kind="review",
+        requested_head_sha="queued-head",
+        requested_snapshot_id="snap-1",
+        not_before=not_before,
+    )
+
+    with pytest.raises(rerun_queue.JobNotDue) as held:
+        rerun._run_one(body, receive_count=1, message_id="msg-1")
+    assert held.value.delay_seconds == 600.0
+    assert fetched == []
+    assert sent == []
+
+    status = rerun._run_one(body, receive_count=2, message_id="msg-1")
+    assert status == "review_deferred_requeued"
+    assert fetched == []
+    assert len(sent) == 1
+    requeued_body = json.loads(sent[0]["MessageBody"])
+    assert requeued_body["not_before"] == not_before
+    assert sent[0]["MessageDeduplicationId"] == rerun_queue.review_dedup_id(
+        11, "myorg/myrepo", 7, "snap-1",
+        not_before=not_before, requeue_of="msg-1",
+    )
+
+
+def test_persona_rerun_primary_rate_limit_requeues_deferred_copy(monkeypatch):
+    """Rate-limit deferral contract: a KIND_RERUN primary rate-limit refusal
+    requeues via enqueue_rerun with not_before and requeue_of when message_id
+    and _RERUN_QUEUE_URL are set."""
+    now = 1_800_000_000.0
+    reset = int(now) + 900
+    monkeypatch.setattr(rerun, "_now", lambda: now)
+    monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/jobs.fifo")
+    response = httpx.Response(
+        403,
+        headers={
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": str(reset),
+            "X-RateLimit-Resource": "core",
+        },
+        request=httpx.Request(
+            "GET", "https://api.github.com/repos/myorg/myrepo/pulls/7",
+        ),
+    )
+
+    def exhausted(iid, fn):
+        raise httpx.HTTPStatusError("Forbidden", request=response.request, response=response)
+
+    monkeypatch.setattr(rerun, "with_install_token_retry", exhausted)
+    with patch.object(rerun, "enqueue_rerun") as enq:
+        status = rerun._run_one(
+            _job(persona="elder"), receive_count=1, message_id="msg-99",
+        )
+
+    assert status == "rerun_deferred_requeued"
+    enq.assert_called_once_with(
+        install_id=11,
+        repo="myorg/myrepo",
+        pr_number=7,
+        persona="elder",
+        not_before=float(reset + rerun._BUDGET_RESET_SLACK_S),
+        requeue_of="msg-99",
+    )
+
+
 def test_persona_rerun_permission_403_still_raises_for_guard(monkeypatch):
     """A plain permission 403 (no exhausted budget) on a Guard rerun keeps
     its old contract: it raises so the queue retries."""

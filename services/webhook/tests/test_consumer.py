@@ -1909,6 +1909,39 @@ def test_poll_not_yet_due_visibility_is_capped_below_the_sqs_maximum():
     assert mock_vis.call_args.kwargs["VisibilityTimeout"] <= 43200
 
 
+def test_poll_job_not_due_on_final_attempt_announces_terminal_failure(caplog):
+    """Final-attempt JobNotDue guard: when _is_final_attempt is True, _poll_once
+    logs consumer_job_not_due_final_attempt at warning level, calls
+    _announce_terminal_failure instead of hiding the message, and leaves the
+    message undeleted (delete=False)."""
+    from rerun_queue import JobNotDue
+
+    err = JobNotDue(600.0)
+    handler = MagicMock(side_effect=err)
+    spec = _spec(False, handler)
+    msg = {**_MSG, "Attributes": {"ApproximateReceiveCount": "4"}}
+    with (
+        patch.object(
+            consumer._sqs, "receive_message", return_value={"Messages": [msg]},
+        ),
+        patch.object(consumer, "_is_final_attempt", return_value=True),
+        patch.object(consumer._sqs, "delete_message") as mock_delete,
+        patch.object(consumer, "_hide_until_due") as mock_hide,
+        patch.object(consumer, "_announce_terminal_failure") as announce,
+        caplog.at_level("WARNING"),
+    ):
+        n = consumer._poll_once(spec, "https://q", "arn")
+
+    assert n == 1
+    mock_delete.assert_not_called()
+    mock_hide.assert_not_called()
+    announce.assert_called_once_with(spec, msg, err)
+    warning_msgs = [
+        r.msg for r in caplog.records if r.levelname == "WARNING"
+    ]
+    assert "consumer_job_not_due_final_attempt" in warning_msgs
+
+
 # --- grug#584: one decode call and one redrive decision for a malformed job ---
 
 

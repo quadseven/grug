@@ -491,6 +491,50 @@ def test_the_delivery_count_reaches_dispatch_as_earlier_passes(
     assert dispatch.call_args.args[0]["prior_degraded_passes"] == earlier
 
 
+@pytest.mark.parametrize(
+    "receive_count, expected_prior, expected_pending",
+    [(2, 0, True), (3, 1, True), (4, 2, False)],
+)
+def test_deferred_review_does_not_count_rate_limit_hold_as_degraded_pass(
+    monkeypatch, receive_count, expected_prior, expected_pending,
+) -> None:
+    """Rate-limit deferral contract: a deferred KIND_REVIEW (not_before > 0)
+    spent receive 1 on its planned hold, so prior_degraded_passes subtracts
+    one hold while rerun_pending remains bound to true SQS deliveries."""
+    import json
+    import rerun
+
+    pr = _pr_data()
+    fetches = iter((pr, pr))
+
+    def token_retry(iid, fn):
+        try:
+            return next(fetches)
+        except StopIteration:
+            return fn("tok")
+
+    dispatch = MagicMock(return_value={
+        "persona": "code_reviewer", "result": "skipped", "degraded_reason": "all_failed",
+    })
+    monkeypatch.setattr(rerun, "_now", lambda: 2_000.0)
+    monkeypatch.setattr(rerun, "with_install_token_retry", token_retry)
+    monkeypatch.setattr(rerun, "post_check_run", lambda *a, **kw: {"id": 1})
+    monkeypatch.setattr(
+        rerun, "get_repo_config", lambda iid, rid: {"code_reviewer_blocking": True},
+    )
+    monkeypatch.setattr(rerun, "_set_board_in_progress_note", lambda *a: None)
+    _patch_claims(monkeypatch)
+    monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
+
+    deferred_job = json.loads(_job())
+    deferred_job["not_before"] = 1_500.0
+    with pytest.raises(RuntimeError, match="all_failed"):
+        rerun._run_one(json.dumps(deferred_job), receive_count=receive_count)
+
+    assert dispatch.call_args.args[0]["prior_degraded_passes"] == expected_prior
+    assert dispatch.call_args.kwargs["rerun_pending"] is expected_pending
+
+
 @pytest.mark.parametrize("earlier, carried", [(0, None), (1, 1), (2, 2)])
 def test_earlier_passes_reach_the_review_context(monkeypatch, earlier, carried) -> None:
     contexts: list = []
