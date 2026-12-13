@@ -1228,6 +1228,7 @@ def _run_one(
         result = _dispatch_elder_rerun(
             payload, install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, pr=pr, cfg=cfg,
+            receive_count=receive_count,
         )
         # Recorded only once the run returned: a record written at the start
         # let a run killed by a restart coalesce its own redelivery, dropping
@@ -1751,6 +1752,7 @@ def _hold_or_requeue_deferred(
 def _dispatch_elder_rerun(
     payload: dict[str, Any], *, install_id: int, owner: str, repo_name: str,
     pr_number: int, pr: dict[str, Any], cfg: dict[str, Any],
+    receive_count: int = 0,
 ) -> dict[str, Any]:
     """Run Elder on the re-run, label the PR while it runs, and clear the
     label when the Elder check concludes. Returns Elder's dispatch result.
@@ -1764,15 +1766,64 @@ def _dispatch_elder_rerun(
     that is over, and a `grug:reviewing` label left on it would tell every
     later reader - and the command path - that Elder is still busy."""
     head_sha = str((pr.get("head") or {}).get("sha") or "")
-    _mark_reviewing_label(
-        install_id=install_id, owner=owner, repo_name=repo_name,
-        pr_number=pr_number,
-    )
-    try:
-        return dispatch_code_review(
-            payload, blocking=bool(cfg.get("code_reviewer_blocking", False)),
+    snapshot_id = review_snapshot_id_from_pr(pr)
+    claim_args = {
+        "install_id": install_id,
+        "repo": f"{owner}/{repo_name}",
+        "pr_number": pr_number,
+        "persona": "code_reviewer_rerun",
+        "head_sha": snapshot_id,
+    }
+    claim_status, lease = ReviewClaimLease.acquire(claim_args)
+    if claim_status != "acquired" or lease is None:
+        log.info(
+            "elder_rerun_claim_busy",
+            extra={
+                "repo": f"{owner}/{repo_name}",
+                "pr": pr_number,
+                "head_sha": head_sha[:8],
+                "snapshot_id": snapshot_id[:11],
+                "claim_status": claim_status,
+            },
         )
+        raise RuntimeError("Elder rerun claim is busy")
+
+    cancellation = review_job_cancellation.get()
+    try:
+        _mark_reviewing_label(
+            install_id=install_id, owner=owner, repo_name=repo_name,
+            pr_number=pr_number,
+        )
+        check_review_job_cancelled()
+        watch = start_staleness_watch(
+            install_id, owner, repo_name, pr_number, head_sha,
+            fetch_pr_if_changed=_fetch_pr_if_changed,
+            cancel=cancellation.inference if cancellation is not None else None,
+        )
+        try:
+            result = dispatch_code_review(
+                payload,
+                blocking=bool(cfg.get("code_reviewer_blocking", False)),
+                cancel_event=watch.cancel,
+                rerun_pending=rerun_pending(receive_count),
+            )
+        finally:
+            stop_staleness_watch(watch)
+        check_review_job_cancelled()
+        if isinstance(result, dict) and (
+            result.get("rerun_scheduled")
+            or (result.get("result") == "publish_failed" and rerun_pending(receive_count))
+        ):
+            raise RuntimeError(
+                f"Elder rerun needs redrive ({result.get('degraded_reason') or result.get('result')})"
+            )
+        lease.settle(Transition.RELEASE, "after rerun")
+        return result
+    except Exception:
+        lease.abort()
+        raise
     finally:
+        lease.close()
         # Elder concluded: the sign goes with it. The CHECK RUN is the source
         # of truth - success, failure and a degraded neutral all end the
         # review.

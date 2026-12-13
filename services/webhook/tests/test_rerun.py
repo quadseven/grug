@@ -10,6 +10,7 @@ import json
 import logging
 import threading
 import time
+import types
 from unittest.mock import ANY, MagicMock, patch
 
 import httpx
@@ -4450,3 +4451,143 @@ def test_handle_rerun_jobs_counts_non_allowlisted_as_skipped_without_raising(mon
     )
     out = rerun.handle_rerun_jobs(_event(_job(install_id=101, persona="guard")))
     assert out == {"records": 1, "dispatched": 0, "skipped": 1}
+
+
+def test_dispatch_elder_rerun_acquires_and_releases_scoped_claim_lease(monkeypatch):
+    """Elder reruns acquire a code_reviewer_rerun claim lease, release (never
+    complete) it on success, link staleness watch to cancellation, and pass
+    cancel_event and rerun_pending(receive_count) to dispatch_code_review."""
+    events = []
+    monkeypatch.setattr(
+        "adapters.install_store.acquire_review_claim",
+        lambda **kw: events.append(("acquire", kw["persona"])) or "acquired",
+    )
+    monkeypatch.setattr(
+        "adapters.install_store.release_review_claim",
+        lambda **kw: events.append(("release", kw["persona"])) or True,
+    )
+    monkeypatch.setattr(
+        "adapters.install_store.complete_review_claim",
+        MagicMock(side_effect=AssertionError("rerun must never complete claim")),
+    )
+    monkeypatch.setattr(
+        "adapters.install_store.renew_review_claim",
+        lambda **kw: True,
+    )
+    monkeypatch.setattr(rerun, "_mark_reviewing_label", lambda **kw: True)
+    cleared = []
+    monkeypatch.setattr(rerun, "_clear_reviewing_label", lambda **kw: cleared.append(kw) or True)
+    watch_calls = []
+    watch_stopped = []
+    fake_watch = types.SimpleNamespace(cancel=threading.Event())
+    monkeypatch.setattr(
+        rerun,
+        "start_staleness_watch",
+        lambda *a, **kw: watch_calls.append((a, kw)) or fake_watch,
+    )
+    monkeypatch.setattr(rerun, "stop_staleness_watch", lambda w: watch_stopped.append(w))
+    seen = {}
+    monkeypatch.setattr(
+        rerun,
+        "dispatch_code_review",
+        lambda payload, **kw: seen.update(kw) or {"result": "pass"},
+    )
+
+    cancellation = elder_review.ReviewJobCancellation()
+    token = elder_review.review_job_cancellation.set(cancellation)
+    try:
+        pr = {"head": {"sha": "deadbeef"}, "base": {"sha": "base123"}, "title": "t", "body": "b"}
+        res = rerun._dispatch_elder_rerun(
+            {"pr_number": 7},
+            install_id=11, owner="o", repo_name="r", pr_number=7,
+            pr=pr, cfg={"code_reviewer_blocking": True}, receive_count=1,
+        )
+    finally:
+        elder_review.review_job_cancellation.reset(token)
+
+    assert res["result"] == "pass"
+    assert events == [("acquire", "code_reviewer_rerun"), ("release", "code_reviewer_rerun")]
+    assert watch_calls[0][1]["cancel"] is cancellation.inference
+    assert watch_stopped == [fake_watch]
+    assert seen["cancel_event"] is fake_watch.cancel
+    assert seen["rerun_pending"] is True
+    assert len(cleared) == 1
+
+
+def test_dispatch_elder_rerun_redrives_when_claim_is_busy(monkeypatch):
+    """Concurrent Elder rerun delivery redrives when the scoped claim is busy."""
+    monkeypatch.setattr(
+        "adapters.install_store.acquire_review_claim",
+        lambda **kw: "busy",
+    )
+    called = []
+    monkeypatch.setattr(rerun, "dispatch_code_review", lambda *a, **kw: called.append(1))
+    pr = {"head": {"sha": "deadbeef"}, "base": {"sha": "base123"}, "title": "t", "body": "b"}
+    with pytest.raises(RuntimeError, match="busy"):
+        rerun._dispatch_elder_rerun(
+            {"pr_number": 7},
+            install_id=11, owner="o", repo_name="r", pr_number=7,
+            pr=pr, cfg={}, receive_count=2,
+        )
+    assert called == []
+
+
+def test_dispatch_elder_rerun_aborts_claim_and_clears_label_on_redrive_or_cancel(
+    monkeypatch,
+):
+    """When dispatch_code_review requests redrive or consumer cancellation fires,
+    _dispatch_elder_rerun aborts the claim lease, stops the staleness watch,
+    and clears grug:reviewing in finally."""
+    events = []
+    monkeypatch.setattr(
+        "adapters.install_store.acquire_review_claim",
+        lambda **kw: events.append(("acquire", kw["persona"])) or "acquired",
+    )
+    monkeypatch.setattr(
+        "adapters.install_store.release_review_claim",
+        lambda **kw: events.append(("release", kw["persona"])) or True,
+    )
+    monkeypatch.setattr("adapters.install_store.renew_review_claim", lambda **kw: True)
+    monkeypatch.setattr(rerun, "_mark_reviewing_label", lambda **kw: True)
+    cleared = []
+    monkeypatch.setattr(rerun, "_clear_reviewing_label", lambda **kw: cleared.append(kw) or True)
+    stopped = []
+    fake_watch = types.SimpleNamespace(cancel=threading.Event())
+    monkeypatch.setattr(rerun, "start_staleness_watch", lambda *a, **kw: fake_watch)
+    monkeypatch.setattr(rerun, "stop_staleness_watch", lambda w: stopped.append(w))
+    monkeypatch.setattr(
+        rerun,
+        "dispatch_code_review",
+        lambda payload, **kw: {"result": "skipped", "rerun_scheduled": True, "degraded_reason": "timeout"},
+    )
+
+    pr = {"head": {"sha": "deadbeef"}, "base": {"sha": "base123"}, "title": "t", "body": "b"}
+    with pytest.raises(RuntimeError, match="needs redrive"):
+        rerun._dispatch_elder_rerun(
+            {"pr_number": 7},
+            install_id=11, owner="o", repo_name="r", pr_number=7,
+            pr=pr, cfg={}, receive_count=1,
+        )
+
+    assert events == [("acquire", "code_reviewer_rerun"), ("release", "code_reviewer_rerun")]
+    assert stopped == [fake_watch]
+    assert len(cleared) == 1
+
+    # Also verify consumer deadline cancellation aborts the lease and clears label.
+    events.clear()
+    cleared.clear()
+    cancellation = elder_review.ReviewJobCancellation()
+    cancellation.request()
+    token = elder_review.review_job_cancellation.set(cancellation)
+    try:
+        with pytest.raises(elder_review.ReviewJobCancelled):
+            rerun._dispatch_elder_rerun(
+                {"pr_number": 7},
+                install_id=11, owner="o", repo_name="r", pr_number=7,
+                pr=pr, cfg={}, receive_count=1,
+            )
+    finally:
+        elder_review.review_job_cancellation.reset(token)
+
+    assert events == [("acquire", "code_reviewer_rerun"), ("release", "code_reviewer_rerun")]
+    assert len(cleared) == 1
