@@ -705,6 +705,9 @@ describe("Dashboard PageShell landmarks and dynamic document.title (WCAG 2.2 SC 
     expect(screen.getByRole("link", { name: "Skip to main content" }).getAttribute("href")).toBe("#main-content");
     expect(screen.getByRole("banner")).toBeTruthy();
     expect(screen.getByRole("navigation", { name: "Primary" })).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: "Troubleshooting" }).getAttribute("href"),
+    ).toBe("https://github.com/quadseven/grug/blob/HEAD/docs/TROUBLESHOOTING.md");
     const mains = screen.getAllByRole("main");
     expect(mains).toHaveLength(1);
     expect(mains[0].id).toBe("main-content");
@@ -720,6 +723,9 @@ describe("Dashboard PageShell landmarks and dynamic document.title (WCAG 2.2 SC 
     expect(screen.getByRole("link", { name: "Skip to main content" }).getAttribute("href")).toBe("#main-content");
     expect(screen.getByRole("region", { name: "Announcements" })).toBeTruthy();
     expect(screen.getByRole("navigation", { name: "Primary" })).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: "Troubleshooting" }).getAttribute("href"),
+    ).toBe("https://github.com/quadseven/grug/blob/HEAD/docs/TROUBLESHOOTING.md");
 
     const mains = screen.getAllByRole("main");
     expect(mains).toHaveLength(1);

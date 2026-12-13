@@ -267,12 +267,17 @@ def test_slow_rungs_leave_every_cohort_room_for_the_subscription_lane(monkeypatc
 
 
 def test_a_lane_at_its_daily_cap_reserves_nothing(monkeypatch) -> None:
-    """A reserve for a lane that cannot answer would only cut working rungs."""
+    """When the lane cannot answer, lane_reserve is 0s, so cohort 0 of 6 in a
+    600s deadline still receives its full fair share (600 / 6 = 100s) rather
+    than leaving _RUNG_DEADLINE unset."""
     monkeypatch.setenv("GRUG_SUBSCRIPTION_FALLBACK", "true")
     monkeypatch.setenv("GRUG_SUBSCRIPTION_DAILY_CAP", "0")
-    with lc._review_deadline(time.monotonic() + 600.0):
+    now = time.monotonic()
+    with lc._review_deadline(now + 600.0):
         with lc._cohort_share(0, 6):
-            assert lc._RUNG_DEADLINE.get() is None
+            rung = lc._RUNG_DEADLINE.get()
+    assert rung is not None
+    assert 95.0 < rung - now <= 100.5
 
 
 def test_a_tight_share_still_asks_the_first_rungs(monkeypatch) -> None:
@@ -283,3 +288,210 @@ def test_a_tight_share_still_asks_the_first_rungs(monkeypatch) -> None:
         with lc._cohort_share(0, 11):
             left = lc._RUNG_DEADLINE.get() - time.monotonic()
     assert 25.0 < left <= 30.0
+
+
+def test_run_staged_cohorts_respects_tighter_outer_review_deadline() -> None:
+    """An active outer _REVIEW_DEADLINE below reserve_seconds stops starting later cohorts."""
+    now = time.monotonic()
+    calls: list[int] = []
+    with lc._review_deadline(now + 40.0):
+        responses = lc._run_staged_cohorts(
+            cohort_count=2,
+            run_cohort=lambda idx: (
+                calls.append(idx),
+                LlmReviewResponse(kind="reviewed", findings=()),
+            )[1],
+            budget_seconds=700.0,
+            reserve_seconds=60.0,
+            cancel_event=None,
+        )
+    assert calls == [0]
+    assert responses[1].error.startswith(lc._SKIPPED_COHORT_PREFIX)
+
+
+def test_tier1_retry_and_split_respect_tighter_outer_review_deadline() -> None:
+    """_Tier1Review._can_retry and _split_budget_s obey a tighter outer _REVIEW_DEADLINE."""
+    review = lc._Tier1Review(
+        evidence=assemble_evidence([_big_hunk("src/a.py", "AAA")]),
+        installation_id=2,
+        voice="caveman",
+        cancel_event=None,
+    )
+    now = time.monotonic()
+    with lc._review_deadline(now + 20.0):
+        assert review._can_retry() is False
+        assert review._split_budget_s() is None
+    with lc._review_deadline(now + 300.0):
+        assert review._can_retry() is True
+        split_budget = review._split_budget_s()
+        assert split_budget is not None and split_budget <= 300.0
+
+
+def test_review_reasoner_diff_sets_deadline_without_extending_outer(monkeypatch) -> None:
+    """review_reasoner_diff runs inside _REVIEW_DEADLINE and never extends an outer deadline."""
+    seen: list[float | None] = []
+
+    def fake_once(*_args, **_kwargs) -> LlmReviewResponse:
+        seen.append(lc._REVIEW_DEADLINE.get())
+        return LlmReviewResponse(kind="reviewed", findings=())
+
+    monkeypatch.setattr(lc, "_review_reasoner_diff_once", fake_once)
+    evidence = assemble_evidence([_big_hunk("src/a.py", "AAA")])
+
+    lc.review_reasoner_diff(evidence, installation_id=2)
+    assert seen[0] is not None
+
+    outer = time.monotonic() + 90.0
+    with lc._review_deadline(outer):
+        lc.review_reasoner_diff(evidence, installation_id=2)
+    assert seen[1] == outer
+
+
+def test_review_reasoner_diff_uses_deadline_and_runs_cohorts_past_370s(monkeypatch) -> None:
+    """Three cohorts taking 200s each in a 700s budget with timeout=330s:
+    with a 60s reserve (_MIN_DEADLINE_COHORT_SECONDS) instead of 330s, cohort 3
+    starts at 400s (300s left >= 60s) and all three complete with clamped timeouts."""
+    clock = _Clock()
+    monkeypatch.setattr(lc.time, "monotonic", clock)
+    monkeypatch.setenv("GRUG_REVIEW_BACKEND_PRIORITY", "cave")
+    monkeypatch.setenv("GRUG_STAGED_REVIEW_BUDGET_S", "700")
+    monkeypatch.setenv("GRUG_REVIEW_LLM_TIMEOUT_S", "330")
+    hunks = [
+        _big_hunk("src/a.py", "AAA"),
+        _big_hunk("src/b.py", "BBB"),
+        _big_hunk("src/c.py", "CCC"),
+    ]
+    assert lc.review_is_staged(hunks)
+    timeouts: list[float] = []
+    seen_job_headers: list[str | None] = []
+
+    def respond(_url, **kwargs) -> httpx.Response:
+        timeouts.append(kwargs["timeout"])
+        seen_job_headers.append(kwargs.get("headers", {}).get("X-Spark-Job"))
+        clock.now += 200.0
+        return _completion(json.dumps({"findings": []}))
+
+    evidence = assemble_evidence(
+        hunks, pr_context={"repo": "org/repo", "pr_number": 42},
+    )
+    with patch.object(httpx, "post", side_effect=respond):
+        out = lc.review_reasoner_diff(evidence, installation_id=2)
+
+    assert out.kind == "reviewed", out.error
+    assert out.coverage is not None
+    assert out.coverage.completed_cohorts == out.coverage.total_cohorts == 3
+    assert out.coverage.unattempted_cohorts == ()
+    assert len(timeouts) == 3
+    # Cohort 1 at t=0 (700s left), cohort 2 at t=200 (500s left), cohort 3 at t=400 (300s left).
+    assert timeouts[0] <= 330.0
+    assert timeouts[1] <= 330.0
+    assert timeouts[2] <= 300.0
+    assert all(header is not None for header in seen_job_headers)
+
+
+def test_tier1_review_honors_inherited_outer_deadline(monkeypatch) -> None:
+    """An outer _REVIEW_DEADLINE tighter than the 700s staged budget governs
+    _schedule, _can_retry, _split_budget_s, and _SparkPace.route, and an
+    already-expired deadline yields 0.0 remaining budget."""
+    clock = _Clock()
+    monkeypatch.setattr(lc.time, "monotonic", clock)
+    hunks = [
+        _big_hunk("src/a.py", "AAA"),
+        _big_hunk("src/b.py", "BBB"),
+        _big_hunk("src/c.py", "CCC"),
+    ]
+    evidence = assemble_evidence(hunks)
+    seen_budgets: list[float] = []
+    real_schedule = lc._Tier1Review._schedule
+
+    def spy_schedule(self, cohorts, run_chunk, budget_seconds):
+        seen_budgets.append(budget_seconds)
+        return real_schedule(self, cohorts, run_chunk, budget_seconds)
+
+    monkeypatch.setattr(lc._Tier1Review, "_schedule", spy_schedule)
+
+    def respond(_url, **_kwargs) -> httpx.Response:
+        clock.now += 70.0
+        return _completion(json.dumps({"findings": []}))
+
+    with (
+        lc._review_deadline(clock.now + 120.0),
+        patch.object(httpx, "post", side_effect=respond),
+    ):
+        out = review_diff(evidence, installation_id=2)
+
+    # _schedule received the 120s outer budget, not 700s; after cohort 1 takes
+    # 70s only 50s remain (< 60s reserve), so cohorts 2 and 3 are skipped.
+    assert seen_budgets == [pytest.approx(120.0)]
+    assert out.coverage is not None
+    assert out.coverage.completed_cohorts == 1
+    assert out.coverage.unattempted_cohorts == (2, 3)
+
+    # Direct checks for _SparkPace.route and expired outer deadline returning 0.0.
+    review = lc._Tier1Review(
+        evidence=evidence,
+        installation_id=2,
+        voice="caveman",
+        cancel_event=None,
+    )
+    pace = lc._SparkPace(count=3, budget_seconds=700.0)
+    pace.note(lc.ChunkAttempt(), 50.0)
+    with lc._review_deadline(clock.now + 80.0):
+        # 2 remaining chunks * 50s mean = 100s > 80s outer deadline -> demoted.
+        routed = pace.route(1, lc.ChunkAttempt())
+        assert routed.skip_self_hosted is True
+
+    with lc._review_deadline(clock.now - 5.0):
+        assert review._remaining_budget_s() == 0.0
+        assert review._can_retry() is False
+        assert review._split_budget_s() is None
+
+
+def test_cohort_share_caps_cohort_zero_without_subscription_lane(monkeypatch) -> None:
+    """With the subscription lane disabled, cohort 0 is still capped to its
+    1/6 fair share (~100s of 600s) so cohorts 1..5 are not starved, and the
+    final cohort caps _RUNG_DEADLINE at _REVIEW_DEADLINE."""
+    monkeypatch.setenv("GRUG_SUBSCRIPTION_FALLBACK", "false")
+    monkeypatch.setenv("GRUG_STAGED_REVIEW_BUDGET_S", "600")
+    clock = _Clock()
+    monkeypatch.setattr(lc.time, "monotonic", clock)
+    hunks = [_big_hunk(f"src/m{i}.py", f"C{i}C") for i in range(6)]
+    cohort0_timeouts: list[float] = []
+
+    def respond(_url, **kwargs) -> httpx.Response:
+        prompt = kwargs["json"]["messages"][1]["content"]
+        if "C0C" in prompt:
+            cohort0_timeouts.append(kwargs["timeout"])
+            clock.now += kwargs["timeout"]
+            raise httpx.ReadTimeout("slow cohort 0")
+        clock.now += 20.0
+        return _completion(json.dumps({"findings": []}))
+
+    with patch.object(httpx, "post", side_effect=respond):
+        out = review_diff(assemble_evidence(hunks), installation_id=2)
+
+    assert cohort0_timeouts
+    assert max(cohort0_timeouts) <= 100.0 + 0.5
+    assert out.coverage is not None
+    assert out.coverage.completed_cohorts == 5
+    assert out.coverage.unattempted_cohorts == ()
+
+    # Final cohort with less than _MIN_RUNG_SECONDS left must not exceed deadline.
+    deadline = clock.now + 15.0
+    with lc._review_deadline(deadline):
+        with lc._cohort_share(5, 6):
+            assert lc._RUNG_DEADLINE.get() == deadline
+            with lc._post_lane_rung_context(False):
+                assert lc._RUNG_DEADLINE.get() == deadline
+
+    # When the subscription lane could answer, _post_lane_rung_context releases the cap.
+    monkeypatch.setenv("GRUG_SUBSCRIPTION_FALLBACK", "true")
+    monkeypatch.delenv("GRUG_SUBSCRIPTION_DAILY_CAP", raising=False)
+    availability._subscription_daily_calls.clear()
+    with lc._review_deadline(clock.now + 600.0):
+        with lc._cohort_share(0, 6):
+            assert lc._RUNG_DEADLINE.get() is not None
+            with lc._post_lane_rung_context(True):
+                assert lc._RUNG_DEADLINE.get() is None
+
+

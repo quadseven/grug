@@ -1459,6 +1459,17 @@ def test_dispatch_fetches_immutable_base_head_diff(monkeypatch):
 
     def capture_get(url, *, headers, timeout, params=None):
         captured.append({"url": url, "headers": headers, "timeout": timeout})
+        if "/compare/" in url and headers.get("Accept") == "application/vnd.github+json":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ahead",
+                    "ahead_by": 1,
+                    "behind_by": 0,
+                    "commits": [{"sha": "abcd1234efgh", "parents": [{"sha": "base5678ijkl"}]}],
+                },
+                request=httpx.Request("GET", url),
+            )
         return _diff_response()
 
     with patch("httpx.get", side_effect=capture_get):
@@ -1497,9 +1508,15 @@ def test_fetch_pr_diff_falls_back_when_immutable_compare_is_unavailable(
 
     assert diff == "fallback diff"
     assert "/compare/base...head" in get.call_args_list[0].args[0]
+    assert get.call_args_list[0].kwargs["headers"]["Accept"] == (
+        "application/vnd.github+json"
+    )
     assert get.call_args_list[1].args[0].endswith("/pulls/7")
-    assert get.call_args_list[0].kwargs["headers"] == (
-        get.call_args_list[1].kwargs["headers"]
+    assert get.call_args_list[1].kwargs["headers"]["Accept"] == (
+        "application/vnd.github.diff"
+    )
+    assert get.call_args_list[0].kwargs["headers"]["Authorization"] == (
+        get.call_args_list[1].kwargs["headers"]["Authorization"]
     )
 
 
@@ -3529,7 +3546,7 @@ def test_worth_an_email_is_findings_or_degraded_only():
     The degraded exemplar is a TERMINAL one. It used to be `all_failed`, which
     the durable lane retries - so that assertion was pinning the behaviour
     that mailed a doomed verdict six minutes before the retry produced the
-    real one (infra#2157). The guarantee this test exists for is unchanged:
+    real one (the private tracker). The guarantee this test exists for is unchanged:
     a last-word failure still mails.
     """
     from personas.code_reviewer.persona import CodeReviewEvaluation, Finding
@@ -3741,7 +3758,7 @@ def test_degraded_review_does_not_claim_clear():
     assert "Trail clear" not in body and "could not review" in body
 
 
-# --- infra#2157: do not mail a verdict a retry is about to overwrite --------
+# --- private tracker: do not mail a verdict a retry is about to overwrite --------
 
 
 def test_no_board_for_a_degradation_that_will_be_retried():
@@ -4159,6 +4176,90 @@ def test_diff_over_githubs_size_limit_is_terminal_not_retried(monkeypatch):
     assert recorded["conclusion"] == "neutral"
     assert len(posted) == 1
     assert posted[0].conclusion == "neutral"
+    assert "HTTP 406" in posted[0].summary
+    assert "size limit" in posted[0].summary
+
+
+def test_diff_406_too_large_falls_back_to_pr_files_for_review(monkeypatch):
+    """When GitHub's diff endpoint returns HTTP 406 too_large, Elder falls back
+    to /pulls/{n}/files, reviews the reconstructed patches, and notes any
+    omitted patchless files in the summary."""
+    posted: list = []
+    monkeypatch.setattr(
+        cr_dispatch, "review_diff",
+        lambda *a, **kw: LlmReviewResponse(
+            kind="reviewed", findings=(), backend_used=Backend.POOLSIDE,
+        ),
+    )
+    monkeypatch.setattr(
+        cr_dispatch, "post_check_run",
+        lambda token, owner, repo, result, **kw: posted.append(result) or {},
+    )
+    monkeypatch.setattr(cr_dispatch, "post_review", lambda *a, **kw: {})
+    monkeypatch.setattr(cr_dispatch, "record_check_verdict", lambda **kw: None)
+
+    def fake_get(url: str, **kw):
+        if url.endswith("/files"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "filename": "src/app.py",
+                        "status": "modified",
+                        "patch": "@@ -1,1 +1,2 @@\n x = 1\n+y = 2",
+                    },
+                    {
+                        "filename": "assets/huge.bin",
+                        "status": "added",
+                    },
+                ],
+                request=httpx.Request("GET", url),
+            )
+        if "/pulls/" in url and kw.get("headers", {}).get("Accept") == "application/vnd.github.diff":
+            raise _diff_status_error(406, body=_TOO_LARGE_BODY)
+        if "/comments" in url or "/check-runs" in url:
+            return httpx.Response(200, json=[], request=httpx.Request("GET", url))
+        return httpx.Response(404, request=httpx.Request("GET", url))
+
+    with patch("httpx.get", side_effect=fake_get):
+        result = cr_dispatch.dispatch_code_review(_payload(), blocking=False)
+
+    assert result["result"] == "pass"
+    assert len(posted) == 1
+    assert "HTTP 406" in posted[0].summary
+    assert "assets/huge.bin" in posted[0].summary
+
+
+def test_diff_406_too_large_with_empty_files_patches_publishes_diff_too_large(monkeypatch):
+    """When /pulls/{n}/files returns only patchless entries (zero reviewable
+    patches), Elder re-raises the original 406 and posts terminal DIFF_TOO_LARGE
+    instead of a false clean pass."""
+    recorded: dict = {}
+    posted: list = []
+    monkeypatch.setattr(cr_dispatch, "record_check_verdict", lambda **kw: recorded.update(kw))
+    monkeypatch.setattr(
+        cr_dispatch, "post_check_run",
+        lambda token, owner, repo, result, **kw: posted.append(result) or {},
+    )
+
+    def fake_get(url: str, **kw):
+        if url.endswith("/files"):
+            return httpx.Response(
+                200,
+                json=[{"filename": "assets/huge.bin", "status": "added"}],
+                request=httpx.Request("GET", url),
+            )
+        if "/pulls/" in url and kw.get("headers", {}).get("Accept") == "application/vnd.github.diff":
+            raise _diff_status_error(406, body=_TOO_LARGE_BODY)
+        return httpx.Response(404, request=httpx.Request("GET", url))
+
+    with patch("httpx.get", side_effect=fake_get):
+        result = cr_dispatch.dispatch_code_review(_payload(), blocking=False)
+
+    assert result["result"] == "skipped"
+    assert result["degraded_reason"] == cr_dispatch.DIFF_TOO_LARGE
+    assert recorded["degraded_reason"] == cr_dispatch.DIFF_TOO_LARGE
+    assert len(posted) == 1
     assert "HTTP 406" in posted[0].summary
     assert "size limit" in posted[0].summary
 
@@ -5474,3 +5575,104 @@ def test_tier1_projection_value_error_falls_back_to_verdict_only(monkeypatch, ca
     assert posted[0].event == "REQUEST_CHANGES"
     assert posted[0].comments == ()
     assert any(r.message == "code_review_review_projection_failed" for r in caplog.records)
+
+
+def test_async_deep_append_skips_reasoner_when_remaining_budget_below_floor(monkeypatch):
+    """Deep append skips review_reasoner_diff below _MIN_DEADLINE_COHORT_SECONDS and publishes degraded."""
+    import time as _time
+    import llm_client
+
+    monkeypatch.setenv("GRUG_REVIEW_DEPTH", "tiered")
+    monkeypatch.setenv("GRUG_DEEP_ASYNC", "1")
+    monkeypatch.setenv("GRUG_DEEP_SAMPLE_RATE", "0")
+    monkeypatch.setenv("GRUG_DEEP_DIFF_LINES", "1")
+
+    reasoner_called = False
+
+    def fake_reasoner(*_args, **_kwargs):
+        nonlocal reasoner_called
+        reasoner_called = True
+        return LlmReviewResponse(kind="reviewed", findings=())
+
+    tier1 = LlmReviewResponse(
+        kind="reviewed",
+        findings=(),
+        backend_used=Backend.CAVE,
+        model_name="coder",
+        backends_used=(Backend.CAVE,),
+        models_used=("coder",),
+    )
+    posted_checks: list[dict] = []
+
+    def fake_post_check(_token, _owner, _repo, result, external_id=None):
+        posted_checks.append({
+            "title": result.title,
+            "conclusion": result.conclusion,
+            "summary": result.summary,
+        })
+        return {"id": len(posted_checks)}
+
+    monkeypatch.setattr(cr_dispatch, "review_diff", lambda *a, **kw: tier1)
+    monkeypatch.setattr(cr_dispatch, "review_reasoner_diff", fake_reasoner)
+    monkeypatch.setattr(cr_dispatch, "post_check_run", fake_post_check)
+    monkeypatch.setattr(cr_dispatch, "post_review", lambda *a, **kw: {"id": 1})
+    monkeypatch.setattr(cr_dispatch, "list_reviews", lambda *a, **kw: [])
+    monkeypatch.setattr(cr_dispatch, "_newer_elder_verdict_on_head", lambda **kw: False)
+
+    payload = _payload()
+    payload["pull_request"]["body"] = "deep-review please"
+    with (
+        patch("httpx.get", return_value=_diff_response()),
+        llm_client._review_deadline(_time.monotonic() + 10.0),
+    ):
+        cr_dispatch.dispatch_code_review(payload, blocking=True)
+
+    assert reasoner_called is False
+    deep_checks = [c for c in posted_checks if "(deep append)" in c["title"]]
+    assert len(deep_checks) == 1
+    assert deep_checks[0]["conclusion"] in ("failure", "neutral")
+    assert "did not run" in deep_checks[0]["summary"]
+
+
+def test_assess_review_propagates_shared_deadline_to_analyzers_and_lane_work(monkeypatch):
+    """_assess_review passes the effective outer deadline to run_analyzers and wraps lane work."""
+    import time as _time
+    import llm_client
+    from personas.code_reviewer import analyzers as an
+
+    outer_deadline = _time.monotonic() + 120.0
+    seen_analyzer_deadline: list[float | None] = []
+    seen_lane_work_context: list[tuple[float | None, float | None]] = []
+
+    def fake_run_analyzers(*_args, **kwargs):
+        seen_analyzer_deadline.append(kwargs.get("deadline"))
+        return an.AnalyzerRun(findings=(), ran=(), skipped=(), policy_dropped=0)
+
+    real_lane_work = cr_dispatch._merge_lane_work_for_pass
+
+    def fake_lane_work(evaluation, this_pass, pr_context, **kwargs):
+        seen_lane_work_context.append((
+            llm_client._REVIEW_DEADLINE.get(),
+            kwargs.get("deadline"),
+        ))
+        return real_lane_work(evaluation, this_pass, pr_context, **kwargs)
+
+    monkeypatch.setattr(cr_dispatch, "configured_engines", lambda: ("ruff",))
+    monkeypatch.setattr(cr_dispatch, "run_analyzers", fake_run_analyzers)
+    monkeypatch.setattr(cr_dispatch, "_merge_lane_work_for_pass", fake_lane_work)
+    monkeypatch.setattr(
+        cr_dispatch, "review_diff",
+        lambda *a, **kw: LlmReviewResponse(kind="reviewed", findings=()),
+    )
+    monkeypatch.setattr(cr_dispatch, "post_check_run", lambda *a, **kw: {"id": 1})
+    monkeypatch.setattr(cr_dispatch, "post_review", lambda *a, **kw: {"id": 1})
+
+    with (
+        patch("httpx.get", return_value=_diff_response()),
+        llm_client._review_deadline(outer_deadline),
+    ):
+        cr_dispatch.dispatch_code_review(_payload(), blocking=False)
+
+    assert seen_analyzer_deadline == [outer_deadline]
+    assert seen_lane_work_context == [(outer_deadline, outer_deadline)]
+

@@ -79,6 +79,14 @@
     }
     .mono{font-family:'JetBrains Mono', ui-monospace, monospace;}
     .serif{font-family:'Instrument Serif', 'Times New Roman', serif; font-weight:400; letter-spacing:-0.01em;}
+    code.inline-code{
+      font-family:'JetBrains Mono', ui-monospace, monospace;
+      font-size:0.88em;
+      background:var(--paper);
+      border:1.5px solid var(--ink);
+      padding:1px 6px;
+      white-space:nowrap;
+    }
 
     /* ---------- Skip link (WCAG 2.2 SC 2.4.1) ---------- */
     .skip-link{
@@ -232,13 +240,6 @@
       margin: 22px 0 22px;
     }
     h1 .em{ font-style:italic; color:var(--amber-deep); }
-    h1 .strike{
-      position:relative; display:inline-block; color:var(--ink);
-    }
-    h1 .strike::after{
-      content:""; position:absolute; left:-2%; right:-2%; top:55%;
-      height:6px; background:var(--ink); transform:rotate(-2deg);
-    }
     .lede{
       font-size:19px; line-height:1.55;
       max-width:560px;
@@ -298,9 +299,9 @@
     }
     .grug-img{
       position:absolute;
-      left:50%; top:54%;
+      left:50%; top:50%;
       transform: translate(-50%, -50%) rotate(-2deg);
-      width:88%;
+      width:86%;
       filter: drop-shadow(8px 10px 0 rgba(0,0,0,0.15));
       z-index:2;
       pointer-events:none;
@@ -327,15 +328,15 @@
       filter: drop-shadow(0 1px 0 var(--ink));
     }
 
-    /* DoR card floats over Grug */
+    /* Check-run preview card floats over Grug */
     .dor-card{
       position:absolute; z-index:4;
-      left:-44px; bottom:-36px;
-      width:380px; max-width:80%;
+      left:-44px; bottom:-48px;
+      width:448px; max-width:94%;
       background:var(--paper);
       border:2px solid var(--ink);
       box-shadow:var(--shadow);
-      transform: rotate(-1.5deg);
+      transform: rotate(-1.2deg);
     }
     .dor-head{
       display:flex; align-items:center; gap:10px;
@@ -349,36 +350,36 @@
     .dor-head .traffic i:nth-child(1){background:#ff5f57}
     .dor-head .traffic i:nth-child(2){background:#febc2e}
     .dor-head .traffic i:nth-child(3){background:#28c840}
-    .dor-head .breadcrumb{ color:var(--muted); margin-left:auto; }
+    .dor-head .breadcrumb{ color:var(--muted); margin-left:auto; font-size:11px; }
     .dor-title{
-      padding:14px 14px 8px;
-      display:flex; align-items:baseline; gap:10px;
+      padding:12px 14px 8px;
+      display:flex; align-items:center; gap:8px; flex-wrap:wrap;
       font-family:'JetBrains Mono', monospace;
     }
     .dor-title .icn{
       width:18px;height:18px; border:2px solid var(--ink); display:inline-grid; place-items:center;
-      background:var(--tomato); color:#fff; font-weight:700; font-size:12px;
+      background:var(--tomato); color:#fff; font-weight:700; font-size:12px; flex-shrink:0;
     }
-    .dor-title .dor-heading{ margin:0; font-size:14px; font-weight:700; }
-    .dor-title .stat{ margin-left:auto; font-size:12px; color:var(--ink-2); }
-    .dor-title .stat b{color:var(--tomato);}
-    .dor-table{ width:100%; border-collapse:collapse; font-family:'JetBrains Mono', monospace; font-size:12px; }
+    .dor-title .dor-heading{ margin:0; font-size:13px; font-weight:700; }
+    .dor-title .stat{ margin-left:auto; font-size:11px; color:var(--ink-2); white-space:nowrap; }
+    .dor-table{ width:100%; border-collapse:collapse; font-family:'JetBrains Mono', monospace; font-size:11.5px; }
     .dor-table th, .dor-table td{
-      text-align:left; padding:8px 14px;
+      text-align:left; padding:7px 12px;
       border-top:1px dashed var(--ink);
+      vertical-align:top;
     }
     .dor-table th{ font-size:10px; text-transform:uppercase; letter-spacing:0.1em; color:var(--muted); border-top:2px solid var(--ink); }
-    .dor-table td.k{ width:108px; }
+    .dor-table td.k{ width:150px; white-space:nowrap; }
     .dor-table .tag{
       display:inline-block; font-size:10px; font-weight:700;
-      padding:2px 6px; margin-left:6px;
+      padding:1px 6px; margin-left:6px;
       border:1.5px solid var(--ink);
       vertical-align:1px;
     }
     .tag.block{ background:var(--tomato); color:#fff; }
     .tag.warn{ background:var(--amber); color:var(--ink); }
     .tag.ok{ background:var(--moss); color:#fff; }
-    .check{ width:14px; height:14px; display:inline-block; vertical-align:-2px; margin-right:6px; }
+    .check{ width:13px; height:13px; display:inline-block; vertical-align:-2px; margin-right:5px; }
 
     .floaty{
       position:absolute; z-index:5;
@@ -386,23 +387,10 @@
       background:var(--paper); border:2px solid var(--ink);
       padding:6px 10px; font-size:12px; box-shadow:var(--shadow-sm);
     }
-    .floaty.top-r{ top:32px; right:-18px; transform:rotate(4deg); background:var(--amber); z-index:6; }
-    .floaty.mid-r{ top:46%; right:-24px; transform:rotate(-3deg); z-index:6; }
-
-    /* ---------- Logos strip ---------- */
-    .logos{
-      padding:28px 0;
-      border-top:2px solid var(--ink);
-      border-bottom:2px solid var(--ink);
-      display:flex; align-items:center; gap:36px; flex-wrap:wrap;
-      font-family:'JetBrains Mono', monospace; font-size:12px;
-      color:var(--ink-2);
-    }
-    .logos b{ color:var(--ink); }
-    .logos .sep{ width:6px; height:6px; background:var(--ink); border-radius:50%; }
+    .floaty.top-r{ top:28px; right:-18px; transform:rotate(4deg); background:var(--amber); z-index:6; }
 
     /* ---------- Section heads ---------- */
-    .sec-head{ display:flex; align-items:end; justify-content:space-between; gap:24px; flex-wrap:wrap; margin-bottom:48px; }
+    .sec-head{ display:flex; align-items:end; justify-content:space-between; gap:24px; flex-wrap:wrap; margin-bottom:44px; }
     .sec-head h2{
       font-family:'Instrument Serif', serif; font-weight:400;
       font-size: clamp(40px, 5vw, 72px);
@@ -412,11 +400,11 @@
     }
     .sec-head h2 em{ color:var(--amber-deep); }
     .sec-head .aside{
-      max-width:340px; font-size:14px; color:var(--ink-2);
+      max-width:380px; font-size:14px; color:var(--ink-2);
       font-family:'JetBrains Mono', monospace;
     }
 
-    /* ---------- Features grid ---------- */
+    /* ---------- What Grug checks grid ---------- */
     .feat-grid{
       display:grid; grid-template-columns: repeat(12, 1fr); gap:0;
       border:2px solid var(--ink);
@@ -437,372 +425,144 @@
     .feat:nth-child(4){ grid-column: span 7; background:var(--amber); border-right:none; border-bottom:none; }
     .feat .num{
       font-family:'JetBrains Mono', monospace; font-size:11px; letter-spacing:0.1em;
-      text-transform:uppercase; opacity:0.8;
+      text-transform:uppercase; opacity:0.85; font-weight:700;
     }
     .feat h3{
       font-family:'Instrument Serif', serif; font-weight:400;
       font-size:36px; line-height:1.05; letter-spacing:-0.02em;
       margin:8px 0 12px;
     }
-    .feat p{ font-size:14.5px; line-height:1.55; max-width:46ch; margin:0 0 18px; }
+    .feat p{ font-size:14.5px; line-height:1.55; max-width:50ch; margin:0 0 18px; }
     .feat .visual{ margin-top:auto; }
 
-    /* DoR mini list */
-    .dor-mini{ display:grid; gap:6px; font-family:'JetBrains Mono', monospace; font-size:12.5px; }
-    .dor-mini .row{ display:flex; align-items:center; gap:10px; padding:6px 10px; border:1.5px solid var(--ink); background:var(--paper); }
+    /* Mini list inside What Grug checks */
+    .dor-mini{ display:grid; gap:6px; font-family:'JetBrains Mono', monospace; font-size:12px; }
+    .dor-mini .row{ display:flex; align-items:center; gap:10px; padding:6px 10px; border:1.5px solid var(--ink); background:var(--paper); color:var(--ink); }
     .dor-mini .row.fail{ background:#fde6df; }
-    .dor-mini .row.warn{ background:#fff2cc; }
+    .dor-mini .row.warn{ background:#e8f2fa; }
     .dor-mini .row.ok{ background:#dff0d6; }
-    .dor-mini .k{ font-weight:700; min-width:96px; }
-    .dor-mini .v{ color:var(--ink-2); flex:1; }
-    .dor-mini .badge{ font-size:10px; padding:2px 6px; border:1.5px solid var(--ink); font-weight:700; }
+    .dor-mini .k{ font-weight:700; min-width:86px; }
+    .dor-mini .v{ color:var(--ink-2); flex:1; min-width:0; }
+    .dor-mini .badge{ font-size:10px; padding:2px 6px; border:1.5px solid var(--ink); font-weight:700; flex-shrink:0; background:var(--paper); }
 
-    /* persona toggles */
-    .persona-list{ display:grid; gap:10px; }
-    .persona{
-      display:flex; align-items:center; gap:14px;
-      padding:12px 14px;
-      background:var(--paper); border:2px solid var(--ink);
-      font-family:'JetBrains Mono', monospace; font-size:13px;
-    }
-    .persona .av{
-      width:34px;height:34px; border:2px solid var(--ink); display:grid; place-items:center;
-      font-size:18px;
-    }
-    .persona .name{ font-weight:700; }
-    .persona .desc{ color:var(--muted); font-size:11px; }
-    .persona .switch{
-      margin-left:auto;
-      width:44px; height:22px; border:2px solid var(--ink); position:relative; background:var(--bg-2);
-    }
-    .persona.on .switch{ background:var(--amber); }
-    .persona .switch::after{
-      content:""; position:absolute; top:1px; left:1px; width:16px; height:16px; background:var(--ink);
-      transition: left .15s;
-    }
-    .persona.on .switch::after{ left:23px; }
-    .persona.soon{ opacity:0.6; }
-    .persona.soon .pill{ font-size:10px; background:var(--ink); color:var(--bg); padding:2px 6px; }
-
-    /* check-run preview (dark feat) */
+    /* Command preview (dark feat) */
     .checkrun{
       background:#0e0c0a; border:2px solid var(--bg);
       padding:14px;
       font-family:'JetBrains Mono', monospace; font-size:12px;
       color:var(--bg);
     }
-    .checkrun .ln{ display:flex; gap:10px; padding:3px 0; }
-    .checkrun .ln .ts{ color:#8a7f6f; min-width:46px; }
-    .checkrun .ln.fail{ color:#ff8a6e; }
+    .checkrun .ln{ display:flex; gap:10px; padding:4px 0; }
+    .checkrun .ln .ts{ color:var(--amber); min-width:120px; font-weight:700; }
     .checkrun .ln.ok{ color:#9fd58a; }
-    .checkrun .ln.amber{ color:var(--amber); }
 
-    /* self-host code block */
+    /* .grug.yaml code block */
     .codebx{
       background:var(--paper);
+      color:var(--ink);
       border:2px solid var(--ink);
       padding:14px;
-      font-family:'JetBrains Mono', monospace; font-size:12.5px;
+      font-family:'JetBrains Mono', monospace; font-size:12px;
+      line-height:1.55;
       box-shadow:var(--shadow-sm);
+      overflow-x:auto;
     }
     .codebx .c{ color:var(--muted); }
-    .codebx .k{ color:var(--tomato); font-weight:700; }
+    .codebx .k{ color:var(--amber-deep); font-weight:700; }
     .codebx .s{ color:var(--moss); }
 
-    /* ---------- Skills ---------- */
-    .market{ background:var(--bg-2); }
-    .market-grid{
-      display:grid; grid-template-columns: repeat(4, 1fr); gap:24px;
-    }
-    .skill{
-      background:var(--paper);
-      border:2px solid var(--ink);
-      box-shadow:var(--shadow-sm);
-      display:flex; flex-direction:column;
-      transition: transform .12s, box-shadow .12s;
-    }
-    .skill:hover{ transform:translate(-2px,-2px); box-shadow:var(--shadow); }
-    .skill .art{
-      aspect-ratio: 1/1;
-      border-bottom:2px solid var(--ink);
-      position:relative; overflow:hidden;
-      display:grid; place-items:center;
-    }
-    .skill .body{ padding:16px; display:flex; flex-direction:column; gap:6px; flex:1; }
-    .skill .row1{ display:flex; align-items:center; gap:8px; }
-    .skill h3{ font-family:'Instrument Serif', serif; font-size:24px; font-weight:400; margin:0; line-height:1.05; }
-    .skill .tag-mini{
-      font-family:'JetBrains Mono', monospace; font-size:10px; padding:2px 6px;
-      border:1.5px solid var(--ink); font-weight:700;
-    }
-    .skill p{ font-family:'JetBrains Mono', monospace; font-size:12px; color:var(--ink-2); margin:4px 0 0; line-height:1.45; }
-    .skill .foot{
-      display:flex; align-items:center; justify-content:space-between;
-      padding:12px 16px; border-top:2px dashed var(--ink);
+    /* ---------- Persona roster (grouped Default ON / Opt-in) ---------- */
+    .roster-group{ margin-bottom:40px; }
+    .roster-group:last-child{ margin-bottom:0; }
+    .roster-band-head{
+      display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap;
+      margin-bottom:16px;
       font-family:'JetBrains Mono', monospace;
     }
-    .skill .price{ font-weight:700; font-size:14px; }
-    .skill .price.free{ color:var(--moss); }
-    .skill .add{
-      font-size:11px; font-weight:700;
-      padding:6px 10px; border:2px solid var(--ink); background:var(--ink); color:var(--bg);
-      cursor:pointer;
+    .roster-band-head h3{
+      margin:0; font-size:13px; font-weight:700; letter-spacing:0.12em; text-transform:uppercase;
     }
-    .skill .add:hover{ background:var(--amber); color:var(--ink); }
-
-    /* MANIFESTO STRIP */
-    .manifesto{
-      background:var(--ink); color:var(--bg);
-      border-top:2px solid var(--ink); border-bottom:2px solid var(--ink);
-    }
-    .manifesto-inner{
-      max-width:1240px; margin:0 auto; padding:36px 28px;
-    }
-    .manifesto-eyebrow{
-      display:block; font-family:'JetBrains Mono', monospace;
-      font-size:12px; letter-spacing:0.12em; color:var(--amber);
-      margin-bottom:18px;
-    }
-    .manifesto-grid{
-      display:grid; grid-template-columns:repeat(4,1fr); gap:0;
-      border:2px solid var(--bg);
-    }
-    .manifesto-cell{
-      padding:20px; border-right:2px solid var(--bg);
-    }
-    .manifesto-cell:last-child{ border-right:none; }
-    .manifesto-cell .num{
-      display:block; font-family:'JetBrains Mono', monospace;
-      font-size:11px; color:var(--amber); margin-bottom:10px;
-    }
-    .manifesto-cell h2{
-      margin:0 0 8px; font-family:'Instrument Serif', serif;
-      font-size:24px; font-weight:400; letter-spacing:-0.01em;
-    }
-    .manifesto-cell p{
-      margin:0; font-size:13px; color:#d4cdbf; line-height:1.5;
-    }
-    @media (max-width:760px){
-      .manifesto-grid{ grid-template-columns:repeat(2,1fr); }
-      .manifesto-cell:nth-child(2){ border-right:none; }
-      .manifesto-cell:nth-child(1), .manifesto-cell:nth-child(2){ border-bottom:2px solid var(--bg); }
-    }
-
-    /* mascot variants drawn fresh w/ original components from photo */
-    .mascot{
-      width:80%; aspect-ratio:1/1;
-      position:relative;
-    }
-    .mascot .head{
-      position:absolute; inset:14% 14% 14% 14%;
-      background:#f4e3c4;
-      border:3px solid var(--ink);
-      border-radius:46% 46% 38% 38%;
-    }
-    .mascot .brow{
-      position:absolute; top:36%; left:20%; right:20%; height:6px;
-      background:var(--ink); border-radius:3px;
-      transform:rotate(-4deg);
-    }
-    .mascot .eye{
-      position:absolute; width:8px; height:8px; background:var(--ink); border-radius:50%; top:42%;
-    }
-    .mascot .eye.l{ left:34%; }
-    .mascot .eye.r{ right:34%; }
-    .mascot .mouth{
-      position:absolute; left:42%; right:42%; bottom:30%; height:6px; background:var(--ink); border-radius:3px;
-    }
-    .mascot .vest{
-      position:absolute; left:18%; right:18%; bottom:6%; height:18%;
-      background:var(--tomato); border:3px solid var(--ink);
-      border-radius:50% 50% 0 0 / 80% 80% 0 0;
-    }
-    .mascot .vest::before, .mascot .vest::after{
-      content:""; position:absolute; width:6px; height:6px; background:#7a2410; border-radius:50%;
-      top:30%;
-    }
-    .mascot .vest::before{ left:30%; }
-    .mascot .vest::after{ right:35%; }
-    .mascot.classic{ background: #fff3d6; }
-    .mascot.classic .head{ transform:rotate(-2deg); }
-
-    /* alt variants - we'll layer different accessories */
-    .mascot.pro .vest{ background:#1f2937; border-color:var(--ink); border-radius:0; height:22%; }
-    .mascot.pro .tie{ position:absolute; left:48%; bottom:6%; width:6%; height:18%; background:var(--tomato); border:2px solid var(--ink); }
-    .mascot.pro .mouth{ height:4px; }
-    .mascot.pro{ background:#dde7f0; }
-
-    .mascot.mullet .hair{
-      position:absolute; left:8%; right:8%; top:8%; height:24%;
-      background:var(--ink); border:3px solid var(--ink);
-      border-radius:50% 50% 12% 12%;
-    }
-    .mascot.mullet .tail{
-      position:absolute; right:6%; top:30%; width:14%; height:34%;
-      background:var(--ink); border-radius:8px 30% 8px 8px;
-      transform:rotate(8deg);
-    }
-    .mascot.mullet{ background:#ffe8cf; }
-
-    .mascot.custom{ background:#e8e0ff; }
-    .mascot.custom .crown{
-      position:absolute; left:24%; right:24%; top:6%; height:14%;
-      background:var(--amber); border:3px solid var(--ink);
-      clip-path: polygon(0 100%, 12% 30%, 25% 70%, 38% 10%, 50% 70%, 62% 10%, 75% 70%, 88% 30%, 100% 100%);
-    }
-    .mascot.custom .star{
-      position:absolute; right:8%; top:14%; width:18%; height:18%;
-      background:var(--tomato); border:3px solid var(--ink);
-      clip-path: polygon(50% 0,61% 35%,98% 35%,68% 57%,79% 91%,50% 70%,21% 91%,32% 57%,2% 35%,39% 35%);
-    }
-
-    /* ---------- Dashboard mock ---------- */
-    .dash-section{ background:var(--paper); }
-    .dash-frame{
+    .roster-band-pill{
+      font-size:11px; font-weight:700; padding:4px 10px;
       border:2px solid var(--ink);
-      box-shadow:var(--shadow-lg);
-      background:var(--bg);
+    }
+    .roster-band-pill.default-on{ background:var(--moss); color:#fff; }
+    .roster-band-pill.opt-in{ background:var(--amber); color:var(--ink); }
+
+    .persona-roster{
+      display:grid; grid-template-columns: repeat(3, 1fr); gap:0;
+      border:2px solid var(--ink); box-shadow:var(--shadow);
+      background:var(--paper);
+    }
+    .persona-roster.roster-5{
+      grid-template-columns: repeat(6, 1fr);
+    }
+    .proster{
+      display:flex; flex-direction:column;
+      border-right:2px solid var(--ink);
+      border-bottom:2px solid var(--ink);
+      background:var(--paper);
+    }
+    .persona-roster.roster-5 .proster:nth-child(-n+3){ grid-column: span 2; }
+    .persona-roster.roster-5 .proster:nth-child(3){ border-right:none; }
+    .persona-roster.roster-5 .proster:nth-child(n+4){ grid-column: span 3; border-bottom:none; }
+    .persona-roster.roster-5 .proster:nth-child(5){ border-right:none; }
+    .persona-roster.roster-3 .proster:nth-child(3n){ border-right:none; }
+    .persona-roster.roster-3 .proster{ border-bottom:none; }
+    .proster-art{
+      aspect-ratio: 4/2.4;
+      border-bottom:2px solid var(--ink);
+      display:grid; place-items:center; position:relative;
       overflow:hidden;
     }
-    .dash-titlebar{
-      display:flex; align-items:center; gap:10px;
-      padding:10px 16px;
-      border-bottom:2px solid var(--ink);
-      background:var(--ink); color:var(--bg);
-      font-family:'JetBrains Mono', monospace; font-size:12px;
+    .proster-art img.persona-portrait{
+      width:86%; max-height:106%; object-fit:contain;
+      transform: translateY(6%) rotate(-2deg);
+      filter: drop-shadow(6px 8px 0 rgba(0,0,0,0.12));
+      pointer-events:none;
     }
-    .dash-titlebar .traffic{ display:flex; gap:6px; }
-    .dash-titlebar .traffic i{ width:10px; height:10px; border:1.5px solid var(--bg); border-radius:50%; background:transparent; }
-    .dash-titlebar .url{ background:#2a2520; padding:4px 10px; border:1.5px solid #3a342c; flex:1; max-width:520px; margin-left:8px; color:#cdc2ad; }
-    .dash-titlebar .user{ margin-left:auto; display:flex; align-items:center; gap:8px; }
-    .dash-titlebar .user .av{ width:22px; height:22px; border:1.5px solid var(--bg); border-radius:50%; background:var(--amber); overflow:hidden; }
-    .dash-titlebar .user .av img{width:100%; height:100%; object-fit:cover; transform: scale(1.4) translateY(2px);}
+    .proster-art .persona-stamp{
+      position:absolute; top:10px; right:10px;
+      font-family:'JetBrains Mono', monospace; font-size:10px; font-weight:700;
+      padding:3px 8px; background:var(--paper); border:1.5px solid var(--ink);
+      letter-spacing:0.06em;
+    }
+    .proster-body{ padding:20px 22px 22px; display:flex; flex-direction:column; gap:8px; flex:1; }
+    .proster-tag{ font-family:'JetBrains Mono', monospace; font-size:10.5px; letter-spacing:0.08em; color:var(--muted); font-weight:700; }
+    .proster h4{ font-family:'Instrument Serif', serif; font-weight:400; font-size:32px; line-height:1; letter-spacing:-0.02em; margin:2px 0 4px; }
+    .proster p{ font-size:13.5px; line-height:1.5; color:var(--ink-2); margin:0 0 8px; }
+    .proster-list{ list-style:none; padding:0; margin:auto 0 0; display:grid; gap:5px; font-family:'JetBrains Mono', monospace; font-size:11.5px; color:var(--ink-2); }
+    .proster-list li{ padding-left:14px; position:relative; }
+    .proster-list li::before{ content:"+"; position:absolute; left:0; color:var(--amber-deep); font-weight:700; }
 
-    .dash-grid{
-      display:grid; grid-template-columns: 280px 1fr 320px;
-      min-height:520px;
-    }
-    .dash-col{ padding:18px; border-right:2px solid var(--ink); }
-    .dash-col:last-child{ border-right:none; }
-    .dash-col h3{
-      margin:0 0 14px; font-family:'JetBrains Mono', monospace;
-      font-size:11px; letter-spacing:0.12em; text-transform:uppercase; color:var(--muted);
-      display:flex; align-items:center; justify-content:space-between;
-    }
-    .dash-col h3 .count{
-      background:var(--amber); color:var(--ink); padding:2px 6px; border:1.5px solid var(--ink); font-size:10px;
-    }
-    .repo{
-      display:flex; align-items:center; gap:10px; padding:10px;
-      border:1.5px solid var(--ink); background:var(--paper); margin-bottom:8px;
-      font-family:'JetBrains Mono', monospace; font-size:12px;
-    }
-    .repo .org{
-      width:22px; height:22px; background:var(--ink); color:var(--bg);
-      display:grid; place-items:center; font-size:10px; font-weight:700;
-    }
-    .repo .name{ flex:1; }
-    .repo .name b{ font-weight:700; }
-    .repo .name span{ color:var(--muted); display:block; font-size:10px; }
-    .repo .sw{
-      width:32px; height:18px; border:1.5px solid var(--ink); position:relative; background:var(--bg-2);
-    }
-    .repo.on .sw{ background:var(--moss); }
-    .repo .sw::after{ content:""; position:absolute; top:1px; left:1px; width:13px; height:13px; background:#fff; border:1px solid var(--ink); }
-    .repo.on .sw::after{ left:16px; }
-    .repo.active{ outline: 2px solid var(--amber); outline-offset:1px; }
-
-    .dash-mid{ background:var(--bg-2); }
-    .repo-banner{
-      display:flex; align-items:center; gap:10px; padding:12px 14px;
-      background:var(--paper); border:2px solid var(--ink); margin-bottom:14px;
-      font-family:'JetBrains Mono', monospace; font-size:12.5px;
-    }
-    .repo-banner .badge{ background:var(--amber); padding:2px 8px; border:1.5px solid var(--ink); font-size:11px; font-weight:700; }
-    .persona-card{
-      background:var(--paper); border:2px solid var(--ink); padding:14px; margin-bottom:12px;
-      display:flex; gap:12px; align-items:flex-start;
-    }
-    .persona-card .ic{
-      width:40px; height:40px; border:2px solid var(--ink); background:var(--amber); display:grid; place-items:center;
-      font-family:'Instrument Serif', serif; font-size:22px;
-    }
-    .persona-card .body{ flex:1; }
-    .persona-card .name{ font-family:'JetBrains Mono', monospace; font-weight:700; font-size:13px; }
-    .persona-card .desc{ font-family:'JetBrains Mono', monospace; font-size:11px; color:var(--muted); margin-top:3px; }
-    .persona-card .meta{ display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; font-family:'JetBrains Mono', monospace; font-size:10px; }
-    .persona-card .meta span{ padding:2px 6px; border:1.5px solid var(--ink); }
-    .persona-card .sw{
-      width:38px; height:22px; border:2px solid var(--ink); position:relative; flex-shrink:0; background:var(--bg-2);
-    }
-    .persona-card.on .sw{ background:var(--moss); }
-    .persona-card .sw::after{ content:""; position:absolute; top:1px; left:1px; width:16px; height:16px; background:#fff; border:1px solid var(--ink); }
-    .persona-card.on .sw::after{ left:18px; }
-    .persona-card.soon{ opacity:0.7; }
-
-    .config-card{
-      background:var(--paper); border:2px solid var(--ink); padding:14px; margin-bottom:12px;
-      font-family:'JetBrains Mono', monospace; font-size:12px;
-    }
-    .config-card .label{ font-size:10px; color:var(--muted); text-transform:uppercase; letter-spacing:0.1em; }
-    .config-card .skin-pick{ display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; }
-    .skin-chip{
-      width:48px; aspect-ratio:1/1; border:2px solid var(--ink); cursor:pointer;
-      display:grid; place-items:center; background:var(--paper);
-    }
-    .skin-chip.act{ outline:2px solid var(--amber); outline-offset:2px; }
-    .skin-chip .mascot{ width:130%; }
-    .budget{
-      margin-top:6px; height:14px; background:var(--bg-2); border:1.5px solid var(--ink); position:relative;
-    }
-    .budget i{ display:block; height:100%; background:var(--amber); width:38%; border-right:1.5px solid var(--ink); }
-    .budget span{ position:absolute; right:6px; top:0; line-height:14px; font-size:10px; }
-
-    /* ---------- Pricing ---------- */
-    .pricing{ background:var(--bg-2); }
-    .price-grid{
-      display:grid; grid-template-columns: repeat(4, 1fr); gap:0;
+    /* ---------- Self-host / Free ---------- */
+    .pricing{ background:var(--bg-2); margin:0 -28px; padding-left:28px; padding-right:28px; }
+    .tier-grid{
+      display:grid; grid-template-columns: repeat(2, 1fr); gap:0;
       border:2px solid var(--ink); box-shadow:var(--shadow);
       background:var(--paper);
     }
     .tier{
-      padding:28px 24px;
+      padding:32px 28px;
       border-right:2px solid var(--ink);
       display:flex; flex-direction:column; gap:14px;
       position:relative;
     }
     .tier:last-child{ border-right:none; }
-    .tier.pop{ background:var(--amber); }
-    .tier.pop .stamp{
-      position:absolute; top:-14px; right:18px;
-      background:var(--ink); color:var(--bg);
-      font-family:'JetBrains Mono', monospace; font-size:10px; font-weight:700;
-      padding:4px 10px; border:2px solid var(--ink);
-      transform:rotate(-3deg);
-    }
-    .tier .name{ font-family:'Instrument Serif', serif; font-size:32px; line-height:1; }
+    .tier .name{ font-family:'Instrument Serif', serif; font-size:34px; line-height:1; }
     .tier .price{
       font-family:'JetBrains Mono', monospace; font-weight:700;
-      display:flex; align-items:baseline; gap:6px;
+      display:flex; align-items:baseline; gap:8px;
     }
-    .tier .price b{ font-size:38px; font-family:'Instrument Serif', serif; font-weight:400; }
+    .tier .price b{ font-size:40px; font-family:'Instrument Serif', serif; font-weight:400; }
     .tier .price span{ font-size:12px; color:var(--ink-2); }
-    .tier .feats{ list-style:none; padding:0; margin:0; display:grid; gap:8px; font-family:'JetBrains Mono', monospace; font-size:12.5px; }
-    .tier .feats li{ display:flex; gap:8px; align-items:flex-start; }
-    .tier .feats li::before{ content:"+"; font-weight:700; color:var(--ink); }
-    .tier .feats li.no::before{ content:"−"; opacity:0.5; }
-    .tier .feats li.no{ color:var(--muted); }
-    .tier .pick{ margin-top:auto; }
+    .tier ul{ list-style:none; padding:0; margin:0 0 8px; display:grid; gap:8px; font-family:'JetBrains Mono', monospace; font-size:12.5px; }
+    .tier ul li{ display:flex; gap:8px; align-items:flex-start; }
+    .tier ul li::before{ content:"+"; font-weight:700; color:var(--amber-deep); }
+    .tier .pick{ margin-top:auto; align-self:flex-start; }
 
-    /* ---------- Testimonials / quotes from Grug ---------- */
-    .grug-quotes{ background:var(--ink); color:var(--bg); }
-    .grug-quotes .sec-head h2{ color:var(--bg); }
-    .grug-quotes .sec-head .aside{ color:#cdc2ad; }
-    .quote-grid{ display:grid; grid-template-columns: repeat(3, 1fr); gap:0; border:2px solid var(--bg); }
-    .quote{ padding:26px; border-right:2px solid var(--bg); }
-    .quote:last-child{ border-right:none; }
-    .quote .q{ font-family:'Instrument Serif', serif; font-style:italic; font-size:24px; line-height:1.2; letter-spacing:-0.01em; }
-    .quote .who{ margin-top:14px; font-family:'JetBrains Mono', monospace; font-size:11px; color:var(--amber); }
+    /* ---------- Bottom CTA strip ---------- */
+    .cta-grid{ display:grid; grid-template-columns: 1fr auto; gap:32px; align-items:center; }
 
     /* ---------- Footer ---------- */
     footer{
@@ -812,7 +572,7 @@
     .foot-inner{ max-width:1240px; margin:0 auto; padding:0 28px; }
     .foot-top{ display:grid; grid-template-columns: 1.4fr 1fr 1fr 1fr; gap:32px; padding-bottom:48px; border-bottom:1px solid #3a342c; }
     .foot-brand{ font-family:'Instrument Serif', serif; font-size:64px; line-height:1; letter-spacing:-0.02em; }
-    .foot-brand p{ font-family:'JetBrains Mono', monospace; font-size:12px; color:#cdc2ad; max-width:280px; margin:14px 0 0; line-height:1.5; }
+    .foot-brand + p{ font-family:'JetBrains Mono', monospace; font-size:12px; color:#cdc2ad; max-width:300px; margin:14px 0 0; line-height:1.5; }
     .foot-col h2{ font-family:'JetBrains Mono', monospace; font-size:11px; letter-spacing:0.12em; text-transform:uppercase; color:var(--amber); margin:0 0 14px; }
     .foot-col a{ display:block; color:var(--bg); text-decoration:none; font-family:'JetBrains Mono', monospace; font-size:13px; padding:4px 0; }
     .foot-col a:hover{ color:var(--amber); }
@@ -823,24 +583,30 @@
     }
     .foot-bottom a{ color:var(--amber); }
 
+    /* SVG checks */
+    .svg-x{ color:var(--tomato); }
+    .svg-ok{ color:var(--moss); }
+    .svg-warn{ color:var(--amber-deep); }
+
     /* ---------- responsive ---------- */
+    @media (max-width: 980px){
+      .persona-roster, .persona-roster.roster-5{ grid-template-columns: 1fr 1fr; }
+      .persona-roster.roster-5 .proster{ grid-column: span 1 !important; }
+      .proster{ border-right:2px solid var(--ink) !important; border-bottom:2px solid var(--ink) !important; }
+      .proster:nth-child(2n){ border-right:none !important; }
+    }
     @media (max-width: 760px){
       .hero{ grid-template-columns: 1fr; }
       .hero-stage{ margin-left:0; margin-right:0; max-width:none; }
       .floaty.top-r{ right:8px; top:18px; }
-      .floaty.mid-r{ right:8px; top:42%; }
-      .dor-card{ left:8px; right:8px; width:auto; max-width:none; bottom:-24px; }
+      .dor-card{ left:8px; right:8px; width:auto; max-width:none; bottom:-36px; }
       .feat-grid{ grid-template-columns: 1fr; }
-      .feat{ grid-column: span 12 !important; border-right:none !important; }
-      .market-grid{ grid-template-columns: repeat(2,1fr); }
-      .dash-grid{ grid-template-columns: 1fr; }
-      .dash-col{ border-right:none; border-bottom:2px solid var(--ink); }
-      .price-grid{ grid-template-columns: 1fr 1fr; }
-      .tier{ border-bottom:2px solid var(--ink); }
-      .tier:nth-child(odd){ border-right:2px solid var(--ink); }
-      .tier:nth-child(even){ border-right:none; }
-      .quote-grid{ grid-template-columns: 1fr; }
-      .quote{ border-right:none; border-bottom:2px solid var(--bg); }
+      .feat{ grid-column: span 12 !important; border-right:none !important; border-bottom:2px solid var(--ink) !important; }
+      .feat:last-child{ border-bottom:none !important; }
+      .tier-grid{ grid-template-columns: 1fr; }
+      .tier{ border-right:none; border-bottom:2px solid var(--ink); }
+      .tier:last-child{ border-bottom:none; }
+      .cta-grid{ grid-template-columns: 1fr; }
       .foot-top{ grid-template-columns: 1fr 1fr; }
     }
     @media (max-width: 640px){
@@ -852,78 +618,12 @@
       header.nav .btn{ padding:7px 9px; font-size:11px; gap:5px; }
       header.nav .btn .ico{ width:12px; height:12px; }
       main{ padding:0 16px; }
-      .hero{ padding:36px 0 64px; gap:32px; }
-      .hero-stage{ margin-top:28px; aspect-ratio: 1 / 1.35; }
+      .pricing{ margin:0 -16px; padding-left:16px; padding-right:16px; }
+      .hero{ padding:36px 0 80px; gap:32px; }
+      .hero-stage{ margin-top:28px; aspect-ratio: 1 / 1.4; }
+      .dor-table td.k{ width:auto; }
       section{ padding:56px 0; }
-      .market-grid{ grid-template-columns: 1fr; }
-      .price-grid{ grid-template-columns: 1fr; }
-      .tier{ border-right:none; }
-    }
-
-    /* SVG checks */
-    .svg-x{ color:var(--tomato); }
-    .svg-ok{ color:var(--moss); }
-    .svg-warn{ color:var(--amber-deep); }
-
-    /* persona roster */
-    .persona-roster{
-      display:grid; grid-template-columns: repeat(3, 1fr); gap:0;
-      border:2px solid var(--ink); box-shadow:var(--shadow);
-      background:var(--paper);
-    }
-    .proster{
-      display:flex; flex-direction:column;
-      border-right:2px solid var(--ink);
-      border-bottom:2px solid var(--ink);
-      background:var(--paper);
-    }
-    .proster:nth-child(3n){ border-right:none; }
-    .proster:nth-last-child(-n+3){ border-bottom:none; }
-    .proster-art{
-      aspect-ratio: 4/2.4;
-      border-bottom:2px solid var(--ink);
-      display:grid; place-items:center; position:relative;
-    }
-    .proster-icon{ width:64px; height:64px; color:var(--ink); display:grid; place-items:center; }
-    .proster-icon svg{ width:100%; height:100%; }
-    .proster-art{ overflow:hidden; }
-    .proster-art img.persona-portrait{
-      width:88%; max-height:108%; object-fit:contain;
-      transform: translateY(8%) rotate(-2deg);
-      filter: drop-shadow(6px 8px 0 rgba(0,0,0,0.12));
-      pointer-events:none;
-    }
-    .proster-art .persona-stamp{
-      position:absolute; top:10px; right:10px;
-      font-family:'JetBrains Mono', monospace; font-size:10px; font-weight:700;
-      padding:3px 8px; background:var(--paper); border:1.5px solid var(--ink);
-      letter-spacing:0.08em;
-    }
-    .proster-body{ padding:20px 22px 22px; display:flex; flex-direction:column; gap:8px; }
-    .proster-tag{ font-family:'JetBrains Mono', monospace; font-size:10px; letter-spacing:0.12em; color:var(--muted); }
-    .proster h3{ font-family:'Instrument Serif', serif; font-weight:400; font-size:30px; line-height:1; letter-spacing:-0.02em; margin:2px 0 4px; }
-    .proster p{ font-size:13.5px; line-height:1.5; color:var(--ink-2); margin:0 0 8px; }
-    .proster-list{ list-style:none; padding:0; margin:0; display:grid; gap:4px; font-family:'JetBrains Mono', monospace; font-size:11.5px; color:var(--ink-2); }
-    .proster-list li{ padding-left:14px; position:relative; }
-    .proster-list li::before{ content:"+"; position:absolute; left:0; color:var(--amber-deep); font-weight:700; }
-    /* Honest capability status (#493): every roster line carries its real
-       state - the marketing page follows the dashboard's "no lies" rule. */
-    .proster-list li{ display:flex; justify-content:space-between; align-items:baseline; gap:8px; }
-    /* Let the label shrink + wrap so a long token can't overflow the chip
-       on the single-column mobile roster (Qodo review #534). */
-    .proster-list li > span:first-child{ flex:1 1 auto; min-width:0; overflow-wrap:anywhere; }
-    .cap{ font-size:9px; letter-spacing:0.08em; font-weight:700; padding:1px 6px; border-radius:3px; flex:none; }
-    .cap.live{ background:#1f7a3f; color:#fff; }
-    .cap.preview{ background:var(--preview-bg); color:#fff; }
-    .cap.soon{ background:var(--bg-2); color:var(--muted); outline:1px solid var(--muted); }
-    .proster-add{ background:var(--bg-2); }
-    @media (max-width: 980px){
-      .persona-roster{ grid-template-columns: 1fr 1fr; }
-      .proster{ border-right:2px solid var(--ink) !important; border-bottom:2px solid var(--ink) !important; }
-      .proster:nth-child(2n){ border-right:none !important; }
-    }
-    @media (max-width: 640px){
-      .persona-roster{ grid-template-columns: 1fr; }
+      .persona-roster, .persona-roster.roster-5{ grid-template-columns: 1fr; }
       .proster{ border-right:none !important; }
     }
     @media (prefers-reduced-motion: reduce){
@@ -942,15 +642,15 @@
       <span>GRUG CRUSH BUG.</span><span class="dot">●</span>
       <span>GRUG BLOCK EVIL CVE.</span><span class="dot">●</span>
       <span>GRUG GUARD STRONG CODE.</span><span class="dot">●</span>
-      <span>GRUG RUN PROJECT SMOOTH LIKE ROCK.</span><span class="dot">●</span>
-      <span>GRUG KNOW SDLC.</span><span class="dot">●</span>
+      <span>GRUG CHECK HUNT PLAN.</span><span class="dot">●</span>
       <span>GRUG OPEN SOURCE.</span><span class="dot">●</span>
       <span>GRUG SELF-HOSTABLE.</span><span class="dot">●</span>
       <span>GRUG CRUSH BUG.</span><span class="dot">●</span>
       <span>GRUG BLOCK EVIL CVE.</span><span class="dot">●</span>
       <span>GRUG GUARD STRONG CODE.</span><span class="dot">●</span>
-      <span>GRUG RUN PROJECT SMOOTH LIKE ROCK.</span><span class="dot">●</span>
-      <span>GRUG KNOW SDLC.</span><span class="dot">●</span>
+      <span>GRUG CHECK HUNT PLAN.</span><span class="dot">●</span>
+      <span>GRUG OPEN SOURCE.</span><span class="dot">●</span>
+      <span>GRUG SELF-HOSTABLE.</span><span class="dot">●</span>
     </div>
   </div>
 
@@ -962,12 +662,11 @@
         <span>grug</span>
       </a>
       <nav class="links" aria-label="Primary">
-        <a href="#features">What Grug do</a>
+        <a href="#what-grug-checks">What Grug checks</a>
         <a href="#personas">Personas</a>
-        <a href="#skills">Skills</a>
-        <a href="#dashboard">Dashboard</a>
-        <a href="#free">Free</a>
+        <a href="#free">Self-host</a>
         <a href="https://github.com/quadseven/grug">Docs</a>
+        <a href="https://github.com/quadseven/grug/blob/HEAD/docs/TROUBLESHOOTING.md">Troubleshooting</a>
       </nav>
       <a class="btn" href="/signin" title="Sign in for allowlisted users">
         <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.92.58.11.79-.25.79-.56 0-.27-.01-1-.02-1.97-3.2.7-3.87-1.54-3.87-1.54-.52-1.32-1.27-1.67-1.27-1.67-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.75 2.69 1.24 3.34.95.1-.74.4-1.24.72-1.53-2.55-.29-5.24-1.27-5.24-5.66 0-1.25.45-2.27 1.18-3.07-.12-.29-.51-1.46.11-3.04 0 0 .96-.31 3.16 1.17a11 11 0 0 1 5.76 0c2.2-1.48 3.16-1.17 3.16-1.17.62 1.58.23 2.75.11 3.04.74.8 1.18 1.82 1.18 3.07 0 4.4-2.7 5.36-5.27 5.65.41.35.78 1.05.78 2.13 0 1.54-.01 2.78-.01 3.16 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
@@ -981,7 +680,7 @@
   <main id="main-content" tabindex="-1">
     <section class="hero" id="hero">
       <div>
-        <div class="eyebrow">v0.7.0</div>
+        <div class="eyebrow">Open-source GitHub App</div>
         <h1 class="headline">
           Review every PR<br>
           <span class="em">before it merges.</span>
@@ -1000,8 +699,8 @@
         </div>
         <div class="hero-meta">
           <span class="pill">AGPL-3.0 · $0 self-hosted</span>
+          <span><b>8 shipped personas</b></span>
           <span>Native GitHub <b>Check Runs</b></span>
-          <span>For teams &amp; agent fleets</span>
         </div>
         <p class="hero-access-note">
           Self-host on your infra, or open a GitHub issue for private hosted allowlist access.
@@ -1012,8 +711,7 @@
         <div class="hero-bg"></div>
         <div class="angry-sticker">GRUG.MOOD = ANGRY</div>
         <img class="grug-img" src="assets/grug-clean.png" alt="Grug, the grumpy caveman, holding a wooden club">
-        <div class="floaty top-r">+ 4 personas active</div>
-        <div class="floaty mid-r">CLUB.SWING() ←</div>
+        <div class="floaty top-r">8 shipped personas</div>
 
         <div class="dor-card">
           <div class="dor-head">
@@ -1023,48 +721,48 @@
           </div>
           <div class="dor-title">
             <span class="icn">×</span>
-            <p class="dor-heading">Grug · 4 of 5 personas blocking</p>
-            <span class="stat"><b>11/16 pass</b> · 3 blocking</span>
+            <p class="dor-heading">Grug · 2 of 5 checks blocking</p>
+            <span class="stat">2 pass · 1 warn · 2 block</span>
           </div>
           <table class="dor-table">
             <thead>
-              <tr><th class="k">Persona</th><th>Verdict</th></tr>
+              <tr><th class="k">Check Run</th><th>Verdict</th></tr>
             </thead>
             <tbody>
               <tr>
                 <td class="k">
                   <svg class="check svg-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M18 6L6 18M6 6l12 12"/></svg>
-                  <b>smasher</b>
+                  <b>Grug - Chief</b>
                 </td>
-                <td>2 null-deref paths in <span class="mono">parser.go</span><span class="tag block">block</span></td>
+                <td>Missing acceptance criteria (11 Hunt Plan checks)<span class="tag block">block</span></td>
               </tr>
               <tr>
                 <td class="k">
                   <svg class="check svg-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M18 6L6 18M6 6l12 12"/></svg>
-                  <b>guard</b>
+                  <b>Grug - Elder</b>
                 </td>
-                <td>CVE-2026-1144 in lodash@4.17.20<span class="tag block">block</span></td>
-              </tr>
-              <tr>
-                <td class="k">
-                  <svg class="check svg-warn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M12 2L2 22h20L12 2zm0 7v6m0 3v.01"/></svg>
-                  <b>elder</b>
-                </td>
-                <td>complexity 18 in <span class="mono">resolveTree()</span><span class="tag warn">warn</span></td>
-              </tr>
-              <tr>
-                <td class="k">
-                  <svg class="check svg-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M18 6L6 18M6 6l12 12"/></svg>
-                  <b>chief</b>
-                </td>
-                <td>missing acceptance criteria<span class="tag block">block</span></td>
+                <td>Whole-file LLM review: 1 finding in <span class="mono">parser.go</span><span class="tag block">block</span></td>
               </tr>
               <tr>
                 <td class="k">
                   <svg class="check svg-ok" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M20 6L9 17l-5-5"/></svg>
-                  <b>warder</b>
+                  <b>Grug - Guard</b>
                 </td>
-                <td>changelog · semver hint <span class="mono">minor</span><span class="tag ok">pass</span></td>
+                <td>SAST, secrets, CVE, and IaC checks clean<span class="tag ok">pass</span></td>
+              </tr>
+              <tr>
+                <td class="k">
+                  <svg class="check svg-ok" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M20 6L9 17l-5-5"/></svg>
+                  <b>Grug - Teller</b>
+                </td>
+                <td>PR walkthrough posted to check summary<span class="tag ok">pass</span></td>
+              </tr>
+              <tr>
+                <td class="k">
+                  <svg class="check svg-warn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M12 2L2 22h20L12 2zm0 7v6m0 3v.01"/></svg>
+                  <b>Grug - Smasher</b>
+                </td>
+                <td>Diff-scoped mutation trial: 2 mutants survived<span class="tag warn">warn</span></td>
               </tr>
             </tbody>
           </table>
@@ -1072,108 +770,77 @@
       </div>
     </section>
 
-    <!-- MANIFESTO STRIP: what's in the cave -->
-    <div class="manifesto">
-      <div class="manifesto-inner">
-        <span class="manifesto-eyebrow">// what's in grug's cave</span>
-        <div class="manifesto-grid">
-          <div class="manifesto-cell">
-            <span class="num">01</span>
-            <h2>Grug crush bug</h2>
-            <p>Static analysis, symbolic execution, and LLM diff review on every PR.</p>
-          </div>
-          <div class="manifesto-cell">
-            <span class="num">02</span>
-            <h2>Grug block evil CVE</h2>
-            <p>Vulnerable dependencies and known exploits get gated before merge.</p>
-          </div>
-          <div class="manifesto-cell">
-            <span class="num">03</span>
-            <h2>Strong code only</h2>
-            <p>Complexity, coverage, dead code, and review hygiene held to a line.</p>
-          </div>
-          <div class="manifesto-cell">
-            <span class="num">04</span>
-            <h2>Grug run project</h2>
-            <p>Stale PRs, sprint burndown, changelog drafts, semver hints. No yaml.</p>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- FEATURES -->
-    <section id="features">
+    <!-- WHAT GRUG CHECKS -->
+    <section id="what-grug-checks">
       <div class="sec-head">
         <div>
-          <span class="eyebrow">02 · what grug do</span>
-          <h2>Grug do <em>whole cave</em>.<br>From <em>idea</em> to <em>ship</em>.</h2>
+          <span class="eyebrow">01 · what grug checks</span>
+          <h2>Plan, code, and <em>security</em><br>on every pull request.</h2>
         </div>
-        <p class="aside">// One GitHub App. Many personas. Posts as Check Runs so branch-protection rules can require any of them. Toggle the ones your team needs.</p>
+        <p class="aside">// One GitHub App. Each persona posts its own Check Run (<code class="inline-code">Grug - &lt;Persona&gt;</code>) so branch-protection rules can require the checks you want. Tune Elder per repo with optional <code class="inline-code">.grug.yaml</code>.</p>
       </div>
 
       <div class="feat-grid">
-        <!-- 1: Bug Hunter -->
+        <!-- 1: Chief -->
         <div class="feat">
-          <div class="num">F-01 / smasher</div>
-          <h3>Grug crush bug before bug ship.</h3>
-          <p>Static analysis + symbolic execution + LLM diff review. Finds null-derefs, race conditions, off-by-ones, and the sneaky logic bugs your linter misses.</p>
+          <div class="num">01 / Grug - Chief</div>
+          <h3>11 Hunt Plan checks, zero LLM latency.</h3>
+          <p>Chief reads the PR body at once: 8 blocking gates (Why, Acceptance criteria, Size XS–L, Out of scope, linked-issue completeness and epic, ticket evidence, and operator hold) plus 3 advisory checks (issue link, Loom footer, and in-scope).</p>
           <div class="visual">
             <div class="dor-mini">
-              <div class="row fail"><span class="k">null-deref</span><span class="v">parser.go:142 · req.body may be nil</span><span class="badge" style="background:var(--tomato);color:#fff;">block</span></div>
-              <div class="row fail"><span class="k">race</span><span class="v">cache.go:88 · concurrent map write</span><span class="badge" style="background:var(--tomato);color:#fff;">block</span></div>
-              <div class="row warn"><span class="k">off-by-one</span><span class="v">slice[i+1] when len-1</span><span class="badge">warn</span></div>
-              <div class="row ok"><span class="k">err-check</span><span class="v">all returns handled</span><span class="badge">pass</span></div>
+              <div class="row ok"><span class="k">why</span><span class="v">## Why has at least 5 words</span><span class="badge">blocking</span></div>
+              <div class="row fail"><span class="k">acceptance</span><span class="v">## Acceptance criteria has 3+ bullets</span><span class="badge" style="background:var(--tomato);color:#fff;">blocking</span></div>
+              <div class="row ok"><span class="k">estimate</span><span class="v">Size: XS, S, M, or L (XL must split)</span><span class="badge">blocking</span></div>
+              <div class="row warn"><span class="k">in-scope</span><span class="v">changed files trace to linked ticket</span><span class="badge">advisory</span></div>
             </div>
           </div>
         </div>
 
-        <!-- 2: Guard / Security -->
+        <!-- 2: Guard -->
         <div class="feat">
-          <div class="num">F-02 / guard</div>
-          <h3>Grug block evil virus at gate.</h3>
-          <p>SCA on every dependency, secret scanning, SAST on the diff, and a CVE database refreshed hourly. Evil shall not pass.</p>
+          <div class="num">02 / Grug - Guard</div>
+          <h3>SAST, secrets, CVEs, and IaC checks.</h3>
+          <p>Scans added lines for secrets, runs SAST and dependency CVE checks, and catches Terraform, Kubernetes, and Dockerfile misconfigs. An LLM judge drops noise first; advisory by default until you turn on blocking per repo.</p>
           <div class="visual">
-            <div class="dor-mini" style="--paper:#fffbf2;">
-              <div class="row fail"><span class="k">CVE-2026-1144</span><span class="v">lodash 4.17.20 · prototype pollution · CVSS 8.8</span><span class="badge" style="background:var(--tomato);color:#fff;">block</span></div>
-              <div class="row fail"><span class="k">secret</span><span class="v">AWS_SECRET_ACCESS_KEY in .env.example</span><span class="badge" style="background:var(--tomato);color:#fff;">block</span></div>
-              <div class="row warn"><span class="k">SAST</span><span class="v">SQL string concat · users.go:201</span><span class="badge">warn</span></div>
-              <div class="row ok"><span class="k">deps</span><span class="v">317 packages · 0 unmaintained</span><span class="badge">pass</span></div>
+            <div class="dor-mini">
+              <div class="row warn"><span class="k">SAST</span><span class="v">static analysis on the PR diff</span><span class="badge">advisory</span></div>
+              <div class="row warn"><span class="k">secrets</span><span class="v">credential scan on added lines</span><span class="badge">advisory</span></div>
+              <div class="row warn"><span class="k">CVEs</span><span class="v">dependency vulnerability check</span><span class="badge">advisory</span></div>
+              <div class="row warn"><span class="k">IaC</span><span class="v">Terraform, Kubernetes, Dockerfile</span><span class="badge">advisory</span></div>
             </div>
           </div>
         </div>
 
-        <!-- 3: Code Reviewer -->
+        <!-- 3: Elder -->
         <div class="feat">
-          <div class="num">F-03 / elder</div>
-          <h3>Strong code only. Grug not approve weak loop.</h3>
-          <p>Line-by-line review for naming, complexity, test coverage and dead code. Posts inline suggestions you can accept with one click.</p>
+          <div class="num">03 / Grug - Elder</div>
+          <h3>Whole-file LLM code review.</h3>
+          <p>Reviews every PR with whole-file and cross-file context, posting inline findings plus a summary table in the check run. Drive reviews and fixes from PR comments with slash commands.</p>
           <div class="visual">
             <div class="checkrun">
-              <div class="ln"><span class="ts">parser.go</span> @@ -142,7 +142,12 @@</div>
-              <div class="ln fail"><span class="ts">  -</span> for i := 0; i &lt; len(items); i++ {</div>
-              <div class="ln ok"><span class="ts">  +</span> for i, item := range items {</div>
-              <div class="ln amber"><span class="ts">grug</span> Grug see C-style loop. Go have range. Use range.</div>
-              <div class="ln"><span class="ts"></span></div>
-              <div class="ln fail"><span class="ts">  ×</span> resolveTree() · cyclomatic 18 (max 10)</div>
-              <div class="ln amber"><span class="ts">  !</span> coverage 67% on changed lines (target 80%)</div>
-              <div class="ln ok"><span class="ts">  ✓</span> 0 dead exports · 0 unused vars</div>
+              <div class="ln"><span class="ts">/grug improve</span> <span>Re-run Elder review on the PR</span></div>
+              <div class="ln"><span class="ts">/grug ask &lt;q&gt;</span> <span>Answer a question about the diff</span></div>
+              <div class="ln"><span class="ts">/grug fix</span> <span>Apply unresolved suggested fixes</span></div>
+              <div class="ln ok"><span class="ts">/grug recheck</span> <span>Re-run Chief Hunt Plan checks</span></div>
             </div>
           </div>
         </div>
 
-        <!-- 4: TPM / SDLC -->
+        <!-- 4: Optional .grug.yaml -->
         <div class="feat">
-          <div class="num">F-04 / chief + warder</div>
-          <h3>Grug run project. Grug ward off bad release.</h3>
-          <p>Hunt Plan on every PR (Chief ask before tribe leave cave). Stale-PR Pulse. Auto-changelog with semver hint. Sprint burndown that lives in your repo, not a Jira tab. Warder gates the deploy before virus infect tribe.</p>
+          <div class="num">04 / .grug.yaml</div>
+          <h3>Optional per-repo configuration.</h3>
+          <p>Drop an optional <code class="inline-code">.grug.yaml</code> at the repo root to tune Elder. Grug reads it from the PR's base commit so a PR cannot loosen its own review. Persona toggles and blocking modes live in the dashboard.</p>
           <div class="visual">
             <div class="codebx">
-<span class="c"># on PR open</span><br>
-<span class="k">grug.chief</span>   ✓ acceptance · ✓ estimate · ✗ rollback plan<br>
-<span class="k">grug.sprint</span>  burndown · 12 / 18 pts · on track<br>
-<span class="k">grug.warder</span> changelog drafted · semver: <span class="s">minor</span><br>
-<span class="k">grug.pulse</span>   3 PRs stale &gt; 4d · review blocked<br>
-<span class="c"># merge gated until rollback plan present</span>
+<span class="c"># optional .grug.yaml (read from PR base commit)</span><br>
+<span class="k">ignore:</span><br>
+&nbsp;&nbsp;- <span class="s">vendor/**</span><br>
+&nbsp;&nbsp;- <span class="s">"*.lock"</span><br>
+<span class="k">path_instructions:</span><br>
+&nbsp;&nbsp;- <span class="k">path:</span> <span class="s">"k8s/**"</span><br>
+&nbsp;&nbsp;&nbsp;&nbsp;<span class="k">instructions:</span> Check every container sets resource requests and limits.<br>
+<span class="k">min_inline_severity:</span> <span class="s">medium</span>
             </div>
           </div>
         </div>
@@ -1184,420 +851,164 @@
     <section id="personas">
       <div class="sec-head">
         <div>
-          <span class="eyebrow">03 · the personas</span>
-          <h2>Five Grugs. One <em>cave</em>.</h2>
+          <span class="eyebrow">02 · 8 shipped personas</span>
+          <h2>Eight Grugs. One <em>bar</em>.</h2>
         </div>
-        <p class="aside">// Each persona is its own Check Run. Require any of them in branch protection. Toggle per-repo. Bring your own model key if you self-host.</p>
+        <p class="aside">// Five personas are on by default; three are opt-in per repo in the dashboard. Every check run uses its canonical <code class="inline-code">Grug - &lt;Persona&gt;</code> title.</p>
       </div>
 
-      <div class="persona-roster">
-        <article class="proster">
-          <div class="proster-art" style="background:#fde6df;">
-            <span class="persona-stamp">F-01</span>
-            <img class="persona-portrait" src="assets/grug_smasher.png" alt="Smasher Grug, holding a stone club">
-          </div>
-          <div class="proster-body">
-            <div class="proster-tag">F-01 · SMASHER</div>
-            <h3>Smasher</h3>
-            <p>Diff-scoped mutation testing today (mutate the changed lines, run your suite, surface surviving mutants). LLM diff review rides the Elder; broader static analysis is on the roadmap.</p>
-            <ul class="proster-list">
-              <li><span>Languages: Go, TS, Py, Rust, Java, Ruby</span><span class="cap soon">SOON</span></li>
-              <li><span>Posts inline suggestions you can accept</span><span class="cap soon">SOON</span></li>
-              <li><span>Blocks merge on critical findings</span><span class="cap soon">SOON</span></li>
-            </ul>
-          </div>
-        </article>
-
-        <article class="proster">
-          <div class="proster-art" style="background:#dde7f0;">
-            <span class="persona-stamp">F-02</span>
-            <img class="persona-portrait" src="assets/grug_guard.png" alt="Guard Grug, wearing a stone helmet, arms crossed">
-          </div>
-          <div class="proster-body">
-            <div class="proster-tag">F-02 · GUARD</div>
-            <h3>Guard</h3>
-            <p>SCA, secret scanning, SAST on the diff, hourly CVE feed. Quarantines evil dependencies before they reach main.</p>
-            <ul class="proster-list">
-              <li><span>NIST + OSV + GHSA feeds merged</span><span class="cap soon">SOON</span></li>
-              <li><span>Inline secret revoke + rotate hint</span><span class="cap preview">PREVIEW</span></li>
-              <li><span>License compliance gate (GPL/AGPL/MIT/...)</span><span class="cap soon">SOON</span></li>
-            </ul>
-          </div>
-        </article>
-
-        <article class="proster">
-          <div class="proster-art" style="background:#dff0d6;">
-            <span class="persona-stamp">F-03</span>
-            <img class="persona-portrait" src="assets/grug_elder.png" alt="Elder Grug, grizzled with white hair">
-          </div>
-          <div class="proster-body">
-            <div class="proster-tag">F-03 · ELDER</div>
-            <h3>Elder</h3>
-            <p>Style, naming, complexity, test coverage, dead code. "Strong code only" is the motto. Grumpy but fair.</p>
-            <ul class="proster-list">
-              <li><span>Cyclomatic + cognitive complexity caps</span><span class="cap live">LIVE</span></li>
-              <li><span>Per-file test coverage thresholds</span><span class="cap soon">SOON</span></li>
-              <li><span>Style profiles or BYO ruleset</span><span class="cap soon">SOON</span></li>
-            </ul>
-          </div>
-        </article>
-
-        <article class="proster">
-          <div class="proster-art" style="background:#fff2cc;">
-            <span class="persona-stamp">F-04</span>
-            <img class="persona-portrait" src="assets/grug_chief.png" alt="Chief Grug, wearing a skull-and-feather crown">
-          </div>
-          <div class="proster-body">
-            <div class="proster-tag">F-04 · CHIEF</div>
-            <h3>Chief</h3>
-            <p>Hunt Plan first. Before the tribe leave the cave, Chief ask: hunt have a name? meat counted? path home known? Project management without leaving the repo.</p>
-            <ul class="proster-list">
-              <li><span>5 Hunt Plan checks (strict / lenient modes)</span><span class="cap live">LIVE</span></li>
-              <li><span>Burndown chart on every release branch</span><span class="cap soon">SOON</span></li>
-              <li><span>Nudges stale PRs (author pings live; reviewer pings soon)</span><span class="cap soon">SOON</span></li>
-            </ul>
-          </div>
-        </article>
-
-        <article class="proster">
-          <div class="proster-art" style="background:#e8e0ff;">
-            <span class="persona-stamp">F-05</span>
-            <img class="persona-portrait" src="assets/grug_mystic.png" alt="Warder Grug, shaman with a glowing staff">
-          </div>
-          <div class="proster-body">
-            <div class="proster-tag">F-05 · WARDER</div>
-            <h3>Warder</h3>
-            <p>Stand at cave mouth. Drafts the changelog from merged PRs, picks semver, gates the deploy on staging health, posts release notes to Slack. Bad release not get past warder. Virus not infect tribe.</p>
-            <ul class="proster-list">
-              <li><span>Conventional Commits or freeform</span><span class="cap live">LIVE</span></li>
-              <li><span>Semver hint: <span class="mono">major / minor / patch</span></span><span class="cap live">LIVE</span></li>
-              <li><span>Deploy gate on Datadog SLO breach</span><span class="cap soon">SOON</span></li>
-            </ul>
-          </div>
-        </article>
-
-        <article class="proster proster-add">
-          <div class="proster-art" style="background:var(--bg-2);">
-            <span class="persona-stamp">BYOG</span>
-            <img class="persona-portrait" src="assets/grug_byog.png" alt="Hooded Grug - bring your own persona">
-          </div>
-          <div class="proster-body">
-            <div class="proster-tag">CUSTOM</div>
-            <h3>Bring your own Grug.</h3>
-            <p>Define a persona in YAML or TS. Hook into the same Check Run pipeline. Grug ecosystem, your rules.</p>
-            <ul class="proster-list">
-              <li><span><span class="mono">grug.config.ts</span> in repo root</span><span class="cap soon">SOON</span></li>
-              <li><span>Reuse Grug's diff parser + GitHub plumbing</span><span class="cap soon">SOON</span></li>
-              <li><span>Publish it for others if you want</span><span class="cap soon">SOON</span></li>
-            </ul>
-          </div>
-        </article>
-      </div>
-    </section>
-    <section id="skills" class="market" style="margin: 0 -28px; padding-left:28px; padding-right:28px;">
-      <div class="sec-head">
-        <div>
-          <span class="eyebrow">04 &middot; skills</span>
-          <h2>Teach Grug a <em>new trick</em>.<br>Or a <em>new tie</em>.</h2>
+      <!-- Default ON (5 personas) -->
+      <div class="roster-group" data-group="default-on">
+        <div class="roster-band-head">
+          <h3>Default ON</h3>
+          <span class="roster-band-pill default-on">5 active by default</span>
         </div>
-        <p class="aside">// Drop-in skills extend Grug. Some are capabilities (Terraform plan review, GraphQL breaking-change). Some are cosmetic skins. All of them are free.</p>
-      </div>
-
-      <p class="aside" style="max-width:780px; margin:0 0 22px; font-family:'JetBrains Mono', monospace; font-size:13px; color:var(--ink-2);">
-        // Two kinds of skills. <b>Capabilities</b> are extra checks Grug runs on your PRs — turn them on and Grug starts reviewing that thing too. <b>Skins</b> just change how Grug looks and talks.
-      </p>
-      <div class="market-grid">
-        <!-- Terraform -->
-        <article class="skill">
-          <div class="body">
-            <div class="row1">
-              <span class="tag-mini" style="background:var(--moss); color:#fff;">CAPABILITY</span>
+        <div class="persona-roster roster-5">
+          <article class="proster" data-persona="Chief">
+            <div class="proster-art" style="background:#fff2cc;">
+              <span class="persona-stamp">DEFAULT ON · BLOCKING</span>
+              <img class="persona-portrait" src="assets/grug_chief.png" alt="Chief Grug, wearing a skull-and-feather crown">
             </div>
-            <h3>Terraform Reviewer</h3>
-            <p>Grug reads your Terraform changes before you apply them. Yells if you're about to delete a database, change permissions, or break something already running.</p>
-          </div>
-          <div class="foot">
-            <span class="price">free</span>
-            <button class="add">+ ADD</button>
-          </div>
-        </article>
-
-        <!-- GraphQL -->
-        <article class="skill">
-          <div class="body">
-            <div class="row1">
-              <span class="tag-mini" style="background:var(--moss); color:#fff;">CAPABILITY</span>
+            <div class="proster-body">
+              <div class="proster-tag">Grug - Chief</div>
+              <h4>Chief</h4>
+              <p>Checks the PR body as a Hunt Plan at once with no LLM. Enforces 8 blocking gates and reports 3 advisory checks so every PR states why it exists and what done looks like.</p>
+              <ul class="proster-list">
+                <li>11 Hunt Plan checks (8 blocking, 3 advisory)</li>
+                <li>Runs inline on PR open and edit</li>
+              </ul>
             </div>
-            <h3>API Breaking-Change Guard</h3>
-            <p>Watches your GraphQL or OpenAPI schema. If a PR removes a field or renames a type that callers still use, Grug blocks the merge until someone owns the migration.</p>
-          </div>
-          <div class="foot">
-            <span class="price">free</span>
-            <button class="add">+ ADD</button>
-          </div>
-        </article>
+          </article>
 
-        <!-- A11y -->
-        <article class="skill">
-          <div class="body">
-            <div class="row1">
-              <span class="tag-mini" style="background:var(--moss); color:#fff;">CAPABILITY</span>
+          <article class="proster" data-persona="Elder">
+            <div class="proster-art" style="background:#dff0d6;">
+              <span class="persona-stamp">DEFAULT ON · BLOCKING</span>
+              <img class="persona-portrait" src="assets/grug_elder.png" alt="Elder Grug, grizzled with white hair">
             </div>
-            <h3>Accessibility Checker</h3>
-            <p>Renders any UI components your PR touched and checks contrast, labels, and screen-reader behaviour. Won't let you ship a button no one can read.</p>
-          </div>
-          <div class="foot">
-            <span class="price">free</span>
-            <button class="add">+ ADD</button>
-          </div>
-        </article>
-
-        <!-- Migration -->
-        <article class="skill">
-          <div class="body">
-            <div class="row1">
-              <span class="tag-mini" style="background:var(--moss); color:#fff;">CAPABILITY</span>
+            <div class="proster-body">
+              <div class="proster-tag">Grug - Elder</div>
+              <h4>Elder</h4>
+              <p>LLM code review with whole-file and cross-file context. Posts inline findings plus a findings table in the check summary, and blocks merge on real problems by default.</p>
+              <ul class="proster-list">
+                <li>Blocking by default (configurable to warn or off)</li>
+                <li>Tunable per repo with optional .grug.yaml</li>
+              </ul>
             </div>
-            <h3>Database Migration Sitter</h3>
-            <p>Reads your Postgres or MySQL migrations and warns about ones that lock big tables, can't be re-run, or have no rollback. Catches the migrations that take prod down at 2am.</p>
-          </div>
-          <div class="foot">
-            <span class="price">free</span>
-            <button class="add">+ ADD</button>
-          </div>
-        </article>
+          </article>
 
-        <!-- Classic -->
-        <article class="skill">
-          <div class="art" style="background:#fff3d6;">
-            <img src="assets/grug.png" alt="Classic Grug" style="width:92%; transform:rotate(-3deg); filter: drop-shadow(6px 7px 0 rgba(0,0,0,0.12));">
-          </div>
-          <div class="body">
-            <div class="row1">
-              <span class="tag-mini" style="background:var(--amber);">SKIN</span>
-              <span class="tag-mini" style="background:var(--moss); color:#fff;">INCLUDED</span>
+          <article class="proster" data-persona="Guard">
+            <div class="proster-art" style="background:#dde7f0;">
+              <span class="persona-stamp">DEFAULT ON · ADVISORY</span>
+              <img class="persona-portrait" src="assets/grug_guard.png" alt="Guard Grug, wearing a stone helmet, arms crossed">
             </div>
-            <h3>Classic Grug</h3>
-            <p>Caveman. Wooden club. Orange polka-dot vest. The Grug your repo deserves.</p>
-          </div>
-          <div class="foot">
-            <span class="price free">FREE</span>
-            <button class="add">INSTALLED ✓</button>
-          </div>
-        </article>
-
-        <!-- persona -->
-        <article class="skill">
-          <div class="art" style="background:#dde7f0;">
-            <img src="assets/grug_professional.png" alt="Professional Grug, suit and tie" style="width:92%; transform:rotate(2deg); filter: drop-shadow(6px 7px 0 rgba(0,0,0,0.12));">
-          </div>
-          <div class="body">
-            <div class="row1">
-              <span class="tag-mini" style="background:var(--ink); color:var(--bg);">SKIN</span>
+            <div class="proster-body">
+              <div class="proster-tag">Grug - Guard</div>
+              <h4>Guard</h4>
+              <p>Security scanning for SAST, secrets on added lines, dependency CVEs, and Terraform, Kubernetes, and Dockerfile misconfigs. An LLM judge filters noise first.</p>
+              <ul class="proster-list">
+                <li>Advisory by default (neutral check conclusion)</li>
+                <li>Optional blocking mode per repo</li>
+              </ul>
             </div>
-            <h3>Professional Grug</h3>
-            <p>Suit and tie. Replaces caveman speak with passive-aggressive memos. For repos that take themselves seriously.</p>
-          </div>
-          <div class="foot">
-            <span class="price">free</span>
-            <button class="add">+ ADD</button>
-          </div>
-        </article>
+          </article>
 
-        <!-- Mullet -->
-        <article class="skill">
-          <div class="art" style="background:#ffe8cf;">
-            <img src="assets/grug_mullet.png" alt="Mullet Grug, business in front, party in back" style="width:92%; transform:rotate(-2deg); filter: drop-shadow(6px 7px 0 rgba(0,0,0,0.12));">
-          </div>
-          <div class="body">
-            <div class="row1">
-              <span class="tag-mini" style="background:var(--amber);">SKIN PACK</span>
+          <article class="proster" data-persona="Teller">
+            <div class="proster-art" style="background:#fde6df;">
+              <span class="persona-stamp">DEFAULT ON · ADVISORY</span>
+              <img class="persona-portrait" src="assets/grug_teller.png" alt="Teller Grug, holding a carved stone tablet">
             </div>
-            <h3>Mullet, Mohawk, Bald</h3>
-            <p>Three haircuts and a leather jacket. Includes a "club smash" reaction GIF.</p>
-          </div>
-          <div class="foot">
-            <span class="price">free</span>
-            <button class="add">+ ADD</button>
-          </div>
-        </article>
-
-        <!-- Custom -->
-        <article class="skill">
-          <div class="art" style="background:#e8e0ff;">
-            <img src="assets/grug_smile.png" alt="Custom Grug" style="width:92%; transform:rotate(3deg); filter: drop-shadow(6px 7px 0 rgba(0,0,0,0.12));">
-          </div>
-          <div class="body">
-            <div class="row1">
-              <span class="tag-mini" style="background:var(--tomato); color:#fff;">CUSTOM</span>
+            <div class="proster-body">
+              <div class="proster-tag">Grug - Teller</div>
+              <h4>Teller</h4>
+              <p>Writes a walkthrough of the pull request into its check run summary and the PR's board comment so reviewers get orientation before reading the diff.</p>
+              <ul class="proster-list">
+                <li>Walkthrough in check summary and board comment</li>
+                <li>Advisory only; never blocks merge</li>
+              </ul>
             </div>
-            <h3>Custom Reactions</h3>
-            <p>Bring your own emoji set and override Grug's failure copy. For in-jokes and angrier teams.</p>
-          </div>
-          <div class="foot">
-            <span class="price">free</span>
-            <button class="add">+ ADD</button>
-          </div>
-        </article>
-      </div>
-    </section>
+          </article>
 
-    <!-- DASHBOARD -->
-    <section id="dashboard" class="dash-section">
-      <div class="sec-head">
-        <div>
-          <span class="eyebrow">05 · the dashboard</span>
-          <h2>Sign in. Toggle. <em>Done.</em></h2>
+          <article class="proster" data-persona="Haunt">
+            <div class="proster-art" style="background:#e8e0ff;">
+              <span class="persona-stamp">DEFAULT ON · COMMENT-ONLY</span>
+              <img class="persona-portrait" src="assets/grug-angry.png" alt="Haunt Grug, glaring over unresolved findings">
+            </div>
+            <div class="proster-body">
+              <div class="proster-tag">Grug - Haunt</div>
+              <h4>Haunt</h4>
+              <p>Safety net that runs when a pull request closes or merges, commenting once if an unresolved critical finding was left unanswered.</p>
+              <ul class="proster-list">
+                <li>Comments once on closed PRs with unresolved criticals</li>
+                <li>Advisory only; posts no PR check run</li>
+              </ul>
+            </div>
+          </article>
         </div>
-        <p class="aside">// After GitHub OAuth you land here. Three columns: repos, personas, configuration. No yaml. No setup wizard.</p>
       </div>
 
-      <div class="dash-frame">
-        <div class="dash-titlebar">
-          <div class="traffic"><i></i><i></i><i></i></div>
-          <span class="url">grug.lol/dashboard</span>
-          <div class="user">
-            <span>signed in as @you</span>
-            <span class="av"><img src="assets/grug-angry.png" alt=""></span>
-          </div>
+      <!-- Opt-in (3 personas) -->
+      <div class="roster-group" data-group="opt-in">
+        <div class="roster-band-head">
+          <h3>Opt-in per repo</h3>
+          <span class="roster-band-pill opt-in">3 optional personas</span>
         </div>
+        <div class="persona-roster roster-3">
+          <article class="proster" data-persona="Smasher">
+            <div class="proster-art" style="background:#fde6df;">
+              <span class="persona-stamp">OPT-IN · ADVISORY</span>
+              <img class="persona-portrait" src="assets/grug_smasher.png" alt="Smasher Grug, holding a stone club">
+            </div>
+            <div class="proster-body">
+              <div class="proster-tag">Grug - Smasher</div>
+              <h4>Smasher</h4>
+              <p>Diff-scoped mutation testing: mutates changed lines, runs your repository's test suite, and surfaces surviving mutants on the PR.</p>
+              <ul class="proster-list">
+                <li>Always advisory (warn or off; never blocks merge)</li>
+                <li>On-demand trigger via /grug test-gaps</li>
+              </ul>
+            </div>
+          </article>
 
-        <div class="dash-grid">
-          <!-- Repos -->
-          <div class="dash-col">
-            <h3>Installed repos <span class="count">7</span></h3>
-            <div class="repo on active">
-              <div class="org">YO</div>
-              <div class="name"><b>api-gateway</b><span>your-org/ · 142 PRs</span></div>
-              <div class="sw"></div>
+          <article class="proster" data-persona="Totem">
+            <div class="proster-art" style="background:#e8e0ff;">
+              <span class="persona-stamp">OPT-IN · POST-MERGE</span>
+              <img class="persona-portrait" src="assets/grug_mystic.png" alt="Totem Grug, shaman with a staff">
             </div>
-            <div class="repo on">
-              <div class="org">GH</div>
-              <div class="name"><b>grug</b><span>quadseven/ · 38 PRs</span></div>
-              <div class="sw"></div>
+            <div class="proster-body">
+              <div class="proster-tag">Grug - Totem</div>
+              <h4>Totem</h4>
+              <p>Runs after merge to draft release notes and semver hints, with an optional release-time deploy-gate section (advisory by default).</p>
+              <ul class="proster-list">
+                <li>Changelog and semver hints after PR merge</li>
+                <li>Never blocks open PR merges</li>
+              </ul>
             </div>
-            <div class="repo on">
-              <div class="org">YO</div>
-              <div class="name"><b>edge-router</b><span>your-org/ · main</span></div>
-              <div class="sw"></div>
-            </div>
-            <div class="repo">
-              <div class="org">YO</div>
-              <div class="name"><b>platform-api</b><span>your-org/ · paused</span></div>
-              <div class="sw"></div>
-            </div>
-            <div class="repo on">
-              <div class="org">YO</div>
-              <div class="name"><b>retro-archive</b><span>your-org/ · main</span></div>
-              <div class="sw"></div>
-            </div>
-            <a class="btn ghost" style="margin-top:14px; width:100%; justify-content:center;" href="#dashboard">+ Add repository</a>
-          </div>
+          </article>
 
-          <!-- Personas -->
-          <div class="dash-col dash-mid">
-            <h3>Active personas <span class="count">api-gateway</span></h3>
-
-            <div class="repo-banner">
-              <span>📁</span>
-              <span><b>your-org/api-gateway</b></span>
-              <span class="badge">main</span>
+          <article class="proster" data-persona="Drum">
+            <div class="proster-art" style="background:#ffe8cf;">
+              <span class="persona-stamp">OPT-IN · SCHEDULED</span>
+              <img class="persona-portrait" src="assets/grug_mullet.png" alt="Drum Grug, keeping the project cadence">
             </div>
-
-            <div class="persona-card on">
-              <div class="ic">T</div>
-              <div class="body">
-                <div class="name">Chief - Hunt Plan</div>
-                <div class="desc">Blocks merge until Hunt Plan ready. 5 plan checks · strict mode</div>
-                <div class="meta">
-                  <span>312 runs / mo</span><span>98% pass-rate</span><span>1 blocking now</span>
-                </div>
-              </div>
-              <div class="sw"></div>
+            <div class="proster-body">
+              <div class="proster-tag">Grug - Drum</div>
+              <h4>Drum</h4>
+              <p>Scheduled project-health nudges on the poller cadence, covering stale-PR pokes and scheduled thread nudges for unanswered review threads.</p>
+              <ul class="proster-list">
+                <li>Runs on the scheduled poller cadence</li>
+                <li>Includes stale-PR and scheduled thread nudges</li>
+              </ul>
             </div>
-
-            <div class="persona-card">
-              <div class="ic">R</div>
-              <div class="body">
-                <div class="name">Elder</div>
-                <div class="desc">Comment-style review for naming, tests, complexity</div>
-                <div class="meta">
-                  <span>Cave review</span><span>BYO model key</span>
-                </div>
-              </div>
-              <div class="sw"></div>
-            </div>
-
-            <div class="persona-card soon">
-              <div class="ic">M</div>
-              <div class="body">
-                <div class="name">Warder</div>
-                <div class="desc">Ward off bad release · changelog, semver, deploy gate</div>
-                <div class="meta"><span>coming soon</span></div>
-              </div>
-              <div class="sw"></div>
-            </div>
-
-            <div class="persona-card soon">
-              <div class="ic">P</div>
-              <div class="body">
-                <div class="name">Stuck-PR Pulse</div>
-                <div class="desc">Nudges stale PRs · highlights blocked reviewers</div>
-                <div class="meta"><span>coming soon</span></div>
-              </div>
-              <div class="sw"></div>
-            </div>
-          </div>
-
-          <!-- Config -->
-          <div class="dash-col">
-            <h3>Grug configuration</h3>
-
-            <div class="config-card">
-              <div class="label">Active skin</div>
-              <div class="skin-pick">
-                <div class="skin-chip act" title="Classic Grug" style="overflow:hidden;">
-                  <img src="assets/grug-angry.png" alt="" style="width:140%; transform:translateY(6px);">
-                </div>
-                <div class="skin-chip" title="Professional" style="overflow:hidden;">
-                  <img src="assets/grug_professional.png" alt="" style="width:140%; transform:translateY(6px);">
-                </div>
-                <div class="skin-chip" title="Mullet" style="overflow:hidden;">
-                  <img src="assets/grug_mullet.png" alt="" style="width:140%; transform:translateY(6px);">
-                </div>
-                <div class="skin-chip" title="BYOG" style="overflow:hidden;">
-                  <img src="assets/grug_byog.png" alt="" style="width:140%; transform:translateY(6px);">
-                </div>
-              </div>
-            </div>
-
-            <div class="config-card">
-              <div class="label">Daily PR-check budget</div>
-              <div style="display:flex; align-items:baseline; gap:8px; margin-top:4px;"><b style="font-size:18px;">19</b><span style="color:var(--muted);">/ 50 used today</span></div>
-              <div class="budget"><i></i><span>38%</span></div>
-            </div>
-
-            <div class="config-card">
-              <div class="label">Failure tone</div>
-              <div style="display:flex; gap:6px; margin-top:8px; flex-wrap:wrap;">
-                <span class="tag-mini" style="background:var(--amber);">CAVEMAN</span>
-                <span class="tag-mini">PROFESSIONAL</span>
-                <span class="tag-mini">DEADPAN</span>
-                <span class="tag-mini">CUSTOM…</span>
-              </div>
-            </div>
-
-            <a class="btn primary" style="width:100%; justify-content:center; margin-top:8px;" href="#skills">Customize Grug →</a>
-          </div>
+          </article>
         </div>
       </div>
     </section>
 
     <!-- FREE / OPEN SOURCE -->
-    <section id="free" class="pricing" style="margin: 0 -28px; padding-left:28px; padding-right:28px;">
+    <section id="free" class="pricing">
       <div class="sec-head">
         <div>
-          <span class="eyebrow">06 &middot; free</span>
+          <span class="eyebrow">03 · self-host</span>
           <h2>Take Grug <em>home.</em></h2>
         </div>
         <p class="aside">// Grug is free and open source, AGPL-3.0. The way you get Grug is to run your own &mdash; the cave on this website is one tribe's private cave, not a public service.</p>
@@ -1612,7 +1023,7 @@
             <li>Code never leaves your network</li>
             <li>Check Runs your branch rules can require</li>
           </ul>
-          <a class="btn pick" href="https://github.com/quadseven/grug">Get the source &rarr;</a>
+          <a class="btn primary pick" href="https://github.com/quadseven/grug">Get the source &rarr;</a>
         </div>
         <div class="tier">
           <div class="name">This cave</div>
@@ -1623,44 +1034,19 @@
             <li>Not a signup, not a waitlist, not a product</li>
             <li>Same code as yours &mdash; no secret Grug</li>
           </ul>
-          <a class="btn ghost pick" href="https://github.com/quadseven/grug#self-hosting">How to run it &rarr;</a>
-        </div>
-      </div>
-    </section>
-
-    <!-- GRUG QUOTES -->
-    <section class="grug-quotes" style="margin: 0 -28px; padding-left:28px; padding-right:28px;">
-      <div class="sec-head">
-        <div>
-          <span class="eyebrow" style="background:var(--amber);">07 · grug speak</span>
-          <h2>What <em>Grug</em> say.</h2>
-        </div>
-        <p class="aside">// Lifted verbatim from real check-run output. Unedited.</p>
-      </div>
-      <div class="quote-grid">
-        <div class="quote">
-          <div class="q">"You import lodash 4.17.20. Lodash 4.17.20 have hole. Hole let bad man in cave. Grug not let bad man in cave. Grug block."</div>
-          <div class="who">— GUARD persona · CVE-2026-1144 · blocking</div>
-        </div>
-        <div class="quote">
-          <div class="q">"resolveTree() have eighteen branch. Grug brain have ten branch. If Grug brain explode, you fix. Refactor."</div>
-          <div class="who">— ELDER persona · run #20114 · warning</div>
-        </div>
-        <div class="quote">
-          <div class="q">"Bug in parser.go line 142. Body of request maybe nil. You crash on Tuesday. Grug fix Monday. Grug heroic."</div>
-          <div class="who">— SMASHER persona · run #20119 · blocking</div>
+          <a class="btn ghost pick" href="https://github.com/quadseven/grug/blob/HEAD/docs/SELF_HOST.md">How to run it &rarr;</a>
         </div>
       </div>
     </section>
 
     <!-- CTA STRIP -->
     <section style="border-bottom:none; padding:96px 0 80px;">
-      <div style="display:grid; grid-template-columns: 1fr auto; gap:32px; align-items:center; flex-wrap:wrap;">
+      <div class="cta-grid">
         <h2 class="serif" style="font-size:clamp(48px, 6vw, 88px); line-height:0.95; margin:0; max-width:14ch;">
           Stop merging <em style="font-style:italic; color:var(--amber-deep)">half-baked</em> PRs.
         </h2>
         <div style="display:flex; gap:14px; flex-wrap:wrap;">
-          <a class="btn primary lg" href="https://github.com/quadseven/grug">Get Grug on GitHub →</a>
+          <a class="btn primary lg" href="https://github.com/quadseven/grug/blob/HEAD/docs/SELF_HOST.md">Self-host on GitHub →</a>
           <a class="btn ghost lg" href="https://github.com/quadseven/grug">Read the source</a>
         </div>
       </div>
@@ -1673,20 +1059,20 @@
       <div class="foot-top">
         <div>
           <div class="foot-brand">grug.</div>
-          <p>Open-source GitHub App. Five caveman personas guarding your repo. Built for teams who keep merging PRs that aren't ready.</p>
+          <p>Open-source GitHub App. Eight personas checking plan, code, and security on every pull request.</p>
         </div>
         <div class="foot-col">
           <h2>Product</h2>
-          <a href="#features">Features</a>
-          <a href="#skills">Skills</a>
-          <a href="#dashboard">Dashboard</a>
-          <a href="#free">Free</a>
+          <a href="#what-grug-checks">What Grug checks</a>
+          <a href="#personas">Personas</a>
+          <a href="#free">Self-host</a>
+          <a href="/signin">Allowlist sign in</a>
         </div>
         <div class="foot-col">
           <h2>Open source</h2>
           <a href="https://github.com/quadseven/grug">github.com/quadseven/grug</a>
           <a href="https://www.gnu.org/licenses/agpl-3.0.html">AGPL-3.0 license</a>
-          <a href="https://github.com/quadseven/grug#self-hosting">Self-host guide</a>
+          <a href="https://github.com/quadseven/grug/blob/HEAD/docs/SELF_HOST.md">Self-host guide</a>
           <a href="https://github.com/quadseven/grug/releases">Changelog</a>
         </div>
         <div class="foot-col">
@@ -1702,133 +1088,6 @@
       </div>
     </div>
   </footer>
-
-  <!-- TWEAKS -->
-  <script type="application/json" id="__tweaks_defaults">
-  {}
-  </script>
-  <script>
-  (function(){
-    const TWEAKS = /*EDITMODE-BEGIN*/{
-      "accent": "sky",
-      "background": "warm",
-      "moodSticker": "ANGRY",
-      "tapeOn": true
-    }/*EDITMODE-END*/;
-
-    const accents = {
-      amber: { '--amber':'#fbbf24', '--amber-deep':'#9a5204' },
-      tomato:{ '--amber':'#b83818', '--amber-deep':'#a8341a' },
-      moss:  { '--amber':'#7aa15a', '--amber-deep':'#3f6b3a' },
-      sky:   { '--amber':'#7fb0d6', '--amber-deep':'#2e5d8a' }
-    };
-    const bgs = {
-      warm:    { '--bg':'#faf6ee', '--bg-2':'#f3ecdb', '--paper':'#fffbf2' },
-      paper:   { '--bg':'#ffffff', '--bg-2':'#f4f4f0', '--paper':'#ffffff' },
-      stone:   { '--bg':'#181613', '--bg-2':'#242018', '--paper':'#1f1c17', '--ink':'#faf6ee', '--ink-2':'#cdc2ad', '--muted':'#8a7f6f', '--line':'#faf6ee' }
-    };
-
-    function applyTweaks(t){
-      const r = document.documentElement;
-      // reset stone overrides if not stone
-      if(t.background !== 'stone'){
-        r.style.removeProperty('--ink'); r.style.removeProperty('--ink-2'); r.style.removeProperty('--muted'); r.style.removeProperty('--line');
-      }
-      Object.entries(bgs[t.background]||{}).forEach(([k,v])=>r.style.setProperty(k,v));
-      Object.entries(accents[t.accent]||{}).forEach(([k,v])=>r.style.setProperty(k,v));
-      const sticker = document.querySelector('.angry-sticker');
-      if(sticker) sticker.textContent = 'GRUG.MOOD = ' + (t.moodSticker||'ANGRY');
-      const tape = document.querySelector('.tape');
-      if(tape) tape.style.display = t.tapeOn ? '' : 'none';
-    }
-
-    let state = {...TWEAKS};
-    applyTweaks(state);
-
-    // Edit-mode panel
-    let panel = null;
-    function setKey(k,v){
-      state = {...state, [k]:v};
-      applyTweaks(state);
-      try{ window.parent.postMessage({type:'__edit_mode_set_keys', edits:{[k]:v}}, '*'); }catch(e){}
-      if(panel) renderPanel();
-    }
-    function renderPanel(){
-      if(!panel) return;
-      panel.innerHTML = `
-        <div class="tw-head">
-          <span class="serif">Tweaks</span>
-          <button class="tw-x" aria-label="Close">×</button>
-        </div>
-        <div class="tw-body">
-          <div class="tw-row"><label>Accent</label>
-            <div class="tw-seg">
-              ${['amber','tomato','moss','sky'].map(a=>`<button data-k="accent" data-v="${a}" class="${state.accent===a?'on':''}">${a}</button>`).join('')}
-            </div>
-          </div>
-          <div class="tw-row"><label>Background</label>
-            <div class="tw-seg">
-              ${['warm','paper','stone'].map(a=>`<button data-k="background" data-v="${a}" class="${state.background===a?'on':''}">${a}</button>`).join('')}
-            </div>
-          </div>
-          <div class="tw-row"><label>Mood sticker text</label>
-            <input type="text" value="${state.moodSticker||''}" data-k="moodSticker" />
-          </div>
-          <div class="tw-row"><label>Top news tape</label>
-            <button class="tw-toggle ${state.tapeOn?'on':''}" data-k="tapeOn" data-v="${!state.tapeOn}">${state.tapeOn?'ON':'OFF'}</button>
-          </div>
-        </div>
-      `;
-      panel.querySelector('.tw-x').onclick = ()=>{
-        panel.style.display='none';
-        try{ window.parent.postMessage({type:'__edit_mode_dismissed'}, '*'); }catch(e){}
-      };
-      panel.querySelectorAll('[data-k][data-v]').forEach(b=>{
-        b.onclick = ()=>{
-          let v = b.dataset.v;
-          if(v==='true') v=true; else if(v==='false') v=false;
-          setKey(b.dataset.k, v);
-        };
-      });
-      panel.querySelectorAll('input[data-k]').forEach(inp=>{
-        inp.oninput = ()=> setKey(inp.dataset.k, inp.value);
-      });
-    }
-    function ensurePanel(){
-      if(panel) return panel;
-      panel = document.createElement('div');
-      panel.className = 'tw-panel';
-      panel.innerHTML = '';
-      document.body.appendChild(panel);
-      const style = document.createElement('style');
-      style.textContent = `
-        .tw-panel{ position:fixed; right:18px; bottom:18px; z-index:9999; width:280px; background:#fffbf2; color:#181613; border:2px solid #181613; box-shadow:6px 6px 0 0 #181613; font-family:'JetBrains Mono', monospace; font-size:12px;}
-        .tw-head{ display:flex; align-items:center; justify-content:space-between; padding:10px 14px; border-bottom:2px solid #181613; background:#fbbf24;}
-        .tw-head .serif{ font-family:'Instrument Serif', serif; font-size:22px; }
-        .tw-x{ background:#181613; color:#fffbf2; border:none; width:24px; height:24px; cursor:pointer; font-size:18px; line-height:1; font-family:inherit;}
-        .tw-body{ padding:14px; display:grid; gap:14px; }
-        .tw-row label{ display:block; font-size:10px; letter-spacing:0.1em; text-transform:uppercase; color:var(--muted); margin-bottom:6px;}
-        .tw-seg{ display:flex; flex-wrap:wrap; gap:0; border:1.5px solid #181613;}
-        .tw-seg button{ flex:1; padding:6px 8px; background:#fffbf2; border:none; border-right:1.5px solid #181613; cursor:pointer; font-family:inherit; font-size:11px; text-transform:uppercase;}
-        .tw-seg button:last-child{ border-right:none;}
-        .tw-seg button.on{ background:#181613; color:#fffbf2; }
-        .tw-row input{ width:100%; padding:8px 10px; border:1.5px solid #181613; background:#faf6ee; font-family:inherit; font-size:12px;}
-        .tw-toggle{ padding:6px 12px; border:1.5px solid #181613; background:#faf6ee; cursor:pointer; font-family:inherit; font-size:11px; }
-        .tw-toggle.on{ background:#7aa15a; color:#fff; }
-      `;
-      document.head.appendChild(style);
-      renderPanel();
-      return panel;
-    }
-
-    window.addEventListener('message', (e)=>{
-      const d = e.data || {};
-      if(d.type === '__activate_edit_mode'){ ensurePanel().style.display=''; renderPanel(); }
-      if(d.type === '__deactivate_edit_mode'){ if(panel) panel.style.display='none'; }
-    });
-    try{ window.parent.postMessage({type:'__edit_mode_available'}, '*'); }catch(e){}
-  })();
-  </script>
   <script src="/assets/ticker-controls.js" defer></script>
 </body>
 </html>

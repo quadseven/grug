@@ -110,7 +110,7 @@ certificate - see the Roles Anywhere section below.
 | An async deep review never appeared after a GitHub brownout | the deep `post_review` failed after the reasoner call finished | self-heals: the review was stored (`elder_deep_publish_retry_queued`) and the `grug-poller` CronJob retries it every 15m with backoff, never posting it twice (ADR-0025). `elder_deep_publish_retry_abandoned` means it gave up after 8 retries; the row stays in `grug_kv` under pk `PUBLISH_RETRY` until its 7-day TTL |
 | A PR still carries the `grug:reviewing` label hours after the review ended | a removal path was missed (the run crashed, the head moved) | self-heals: the consumer's sweep removes any `grug:reviewing` label whose head has no in-progress Elder check, every ~10 min; the label is only a sign - the Elder check run is the truth |
 | `/grug improve` answered "Grug's GitHub budget is spent" | the installation's hourly GitHub budget was exhausted | the command was KEPT: it re-runs when the budget resets (`not_before` = the reset epoch). Nothing is dropped - check `interactive_elder_rerun_deferred` in the webhook log for the reset time. If the queue itself refuses the deferred job, the command answers "Comment `/grug improve` again" instead of vanishing |
-| `/grug improve` answered "Elder is already reviewing <sha>. Grug queued this command" | a review was already in flight on that head | the command is queued behind it (#1430): the consumer logs `rerun_command_held_behind_review` every 60s until the check ends, then runs it; a run in progress past the stuck-run cutoff (60 min, #1447) is closed as abandoned (`rerun_command_superseded_abandoned_run`) and the command runs at once; a hold that reaches the same cap is answered on the PR as not run (`rerun_command_hold_cap_reached`); or logs `rerun_command_coalesced` when a later command-triggered run of the same head already served it |
+| `/grug resume` or `/grug review` answered "Elder is already reviewing <sha>. Grug queued this command" (or `/grug improve` got only an `eyes` reaction with no reply) | a review was already in flight on that head | the command is queued behind it (#1430): `/grug improve` acknowledges with an `eyes` reaction only (no queued comment reply), while `/grug resume` and `/grug review` post the queued reply comment. The consumer logs `rerun_command_held_behind_review` every 60s until the check ends, then runs it; a run in progress past the stuck-run cutoff (60 min, #1447) is closed as abandoned (`rerun_command_superseded_abandoned_run`) and the command runs at once; a hold that reaches the same cap is answered on the PR as not run (`rerun_command_hold_cap_reached`); or logs `rerun_command_coalesced` when a later command-triggered run of the same head already served it |
 | `/grug improve` answered "Grug could not queue this command" or "could not read this PR" | the rerun queue send or the PR fetch failed | nothing was queued; comment the command again. Check `interactive_enqueue_failed` / `recheck_pr_fetch_failed` in the webhook logs |
 
 ### GitHub API error rate
@@ -436,7 +436,7 @@ The #389 retirement REMOVED the static key, the reserve Secret, and the
   no loss) until fixed or rolled back.
 - **"Untrusted certificate. Insufficient certificate"** from Roles
   Anywhere = the leaf lost the `digital signature` usage (the
-  infra#1318 gotcha). Check `kubectl -n grug get certificate
+  private-tracker gotcha). Check `kubectl -n grug get certificate
   grug-pki -o yaml` usages; `test_pki_manifests.py` pins them in CI.
 - **Deploy failed AFTER the seed step** (ARN lookup/sed/apply): the
   cluster is in the split-secret half-state - grug-secrets is keyless,
@@ -599,9 +599,16 @@ reach the rerun DLQ.
   message for visibility redrive; persistent failures land in the rerun DLQ and
   page through the owned queue monitors. A diff fetch GitHub answers
   with 406 and error code `too_large` (the PR is past its diff size limit)
-  is not retried: it completes
-  with a neutral `diff_too_large` check telling the author to split the PR
-  (#1047). Other 4xx on the diff fetch still redrive.
+  is not retried: it completes with a `diff_too_large` check telling the author
+  to split the PR (#1047) — concluding `failure` in `BLOCK` mode (failing
+  closed so a required check cannot pass unreviewed) and `neutral` only in
+  `WARN` mode. Other 4xx on the diff fetch still redrive.
+- `consumer_review_deadline_exceeded` means an Elder worker exceeded
+  `GRUG_REVIEW_JOB_TIMEOUT_S`. Before restarting, the watchdog spends up to
+  20 seconds closing pending Elder checks for the expired jobs with a
+  `review_timeout` summary. The SQS messages remain eligible for redelivery.
+  Look for `elder_review_timeout_publish_failed` or
+  `consumer_review_timeout_publish_budget_exceeded` if a check stays pending.
 - **`[grug-webhook] Elder fallback failed`** (P2): the cave fallback is LIVE
   (ADR-0005, #310/#316/#313). A one-cloud failure is visible as a provisional
   partial review and is retried rather than marked complete.
@@ -1102,7 +1109,7 @@ Observed 2026-07-18 (the numbers to beat next time):
   serving.
 - Three pods sat Pending for the whole outage window (the drill's real
   findings): grugthink and owntone are pinned by node-bound local-path
-  PVCs (grug#603, infra#1842), and wispr cascades from owntone via a
+  PVCs (grug#603), and wispr cascades from owntone via a
   required pod-affinity. All three recovered on uncordon without help.
 - kubectl client-side throttling slowed this ~17-pod drain's eviction
   ECHOES (the "Waited before sending request" lines) by a few seconds

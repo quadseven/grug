@@ -143,17 +143,10 @@ describe("shared WCAG token stylesheet (web/public/grug-tokens.css)", () => {
     );
   });
 
-  it("updates landing preview badge, warm legal overrides, and accent presets to WCAG AA values", async () => {
+  it("keeps landing and legal pages free of legacy low-contrast hex values and preserves warm legal overrides", async () => {
     const indexHtml = await readWebFile("public", "index.html");
-    expect(indexHtml).toMatch(/\.cap\.preview\s*\{\s*background:\s*var\(--preview-bg\);/);
+    expect(indexHtml).not.toMatch(/:root\s*\{/);
     expect(indexHtml).not.toMatch(/#7a7064|#e0502a|#d97706|#b5820a/i);
-
-    const amberPreset = indexHtml.match(/amber:\s*\{\s*'--amber':'([^']+)',\s*'--amber-deep':'([^']+)'\s*\}/);
-    const tomatoPreset = indexHtml.match(/tomato:\s*\{\s*'--amber':'([^']+)',\s*'--amber-deep':'([^']+)'\s*\}/);
-    expect(amberPreset).not.toBeNull();
-    expect(tomatoPreset).not.toBeNull();
-    expect(contrastRatio(amberPreset![2], "#f3ecdb")).toBeGreaterThanOrEqual(WCAG_AA_NORMAL_TEXT);
-    expect(contrastRatio("#ffffff", tomatoPreset![1])).toBeGreaterThanOrEqual(WCAG_AA_NORMAL_TEXT);
 
     for (const legal of ["Privacy.html", "Terms.html"]) {
       const html = await readWebFile("public", legal);

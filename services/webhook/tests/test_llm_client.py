@@ -258,11 +258,13 @@ def test_large_review_keeps_success_when_one_cohort_is_unparseable(monkeypatch) 
 
     assert out.kind == "reviewed"
     assert [finding.rule for finding in out.findings] == ["test-bug"]
-    assert out.error == "partial review: cohorts [1] failed"
+    # cohort_risk_key orders larger diffs first: tests/test_x.py (4125 chars)
+    # runs as cohort 1 and src/x.py (4124 chars, unparseable) as cohort 2.
+    assert out.error == "partial review: cohorts [2] failed"
     assert out.coverage is not None
     assert out.coverage.total_cohorts == 2
     assert out.coverage.completed_cohorts == 1
-    assert out.coverage.failed_cohorts == (1,)
+    assert out.coverage.failed_cohorts == (2,)
     assert out.coverage.complete is False
 
 
@@ -6401,7 +6403,7 @@ def test_low_confidence_cohort_does_not_starve_the_next_cohort(monkeypatch) -> N
     monkeypatch.setenv("GRUG_REVIEW_COHORT_CHARS", "16000")
     paid = _pin_deepseek_primary(monkeypatch)
     hunks = [
-        _hunk("src/x.py", "@@ -1 +1 @@\n+SRC_CHANGE\n" + "s" * 9000),
+        _hunk("src/x.py", "@@ -1 +1 @@\n+SRC_CHANGE\n" + "s" * 9002),
         _hunk("tests/test_x.py", "@@ -1 +1 @@\n+TEST_CHANGE\n" + "t" * 9000),
     ]
     src_primary_calls = 0
@@ -6494,9 +6496,11 @@ def _run_low_confidence_multifile_review(monkeypatch, staged, child_result):
     with patch.object(httpx, "post", side_effect=review_reply):
         out = review_diff(assemble_evidence(hunks), installation_id=1)
 
-    expected_calls = [("FIRST_CHANGE", "SECOND_CHANGE")]
-    if staged:
-        expected_calls.append(("OTHER_CHANGE",))
+    # cohort_risk_key runs the larger 9026-char OTHER_CHANGE cohort before
+    # the 8456-char FIRST_CHANGE+SECOND_CHANGE cohort; both run before file splits.
+    expected_calls = [("OTHER_CHANGE",), ("FIRST_CHANGE", "SECOND_CHANGE")] if staged else [
+        ("FIRST_CHANGE", "SECOND_CHANGE"),
+    ]
     if child_result != "large":
         expected_calls.extend((("FIRST_CHANGE",), ("SECOND_CHANGE",)))
     assert calls == expected_calls

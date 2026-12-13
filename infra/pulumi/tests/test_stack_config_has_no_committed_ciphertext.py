@@ -1,4 +1,4 @@
-"""Guard: no `secure:` values in committed stack config (infra#2358).
+"""Guard: no `secure:` values in committed stack config (the private tracker).
 
 `grug/prod` is on `awskms://alias/pulumi-secrets`, so a `secure:`
 ciphertext in `Pulumi.prod.yaml` is currently inert to anyone without an
