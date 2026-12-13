@@ -4734,7 +4734,7 @@ class _SparkTimes:
     """Seconds the Sparks spent on the chunks of one review.
 
     Every schedule in the review shares it, so a file split starts from what
-    the cohort pass measured (#1974)."""
+    the cohort pass measured (grug#1974)."""
 
     spent: float = 0.0
     ran: int = 0
@@ -4755,7 +4755,7 @@ class _SparkPace:
     `times` carries the measurement from one schedule of a review to the next.
     A file split used to start with none, so its first file chunk asked the
     Sparks the cohort pass had already found too slow, ran to the deadline,
-    and left the other file chunks never attempted (#1974)."""
+    and left the other file chunks never attempted (grug#1974)."""
 
     def __init__(
         self,
