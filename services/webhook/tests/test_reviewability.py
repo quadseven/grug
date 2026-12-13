@@ -258,3 +258,28 @@ def test_empty_diff_is_reviewable_and_trivially_partitionable() -> None:
     assert assessment.partitionable is True
     assert assessment.decision == "pass"
     assert len(assessment.suggested_cohorts) == 0
+
+
+def test_assess_reviewability_retains_high_risk_cohorts_under_cap() -> None:
+    """High-risk cohorts placed past index 9 in diff order survive a
+    max_cohorts=10 cap in assess_reviewability and appear first in
+    suggested_cohorts."""
+    hunks = [
+        _Hunk(f"area{i}/mod.py", f"+def f{i}():\n" + "+    pass\n" * 6)
+        for i in range(10)
+    ] + [
+        _Hunk("area10/schema.py", "+class Contract:\n" + "+    x: int = 1\n" * 4),
+        _Hunk("area11/billing.py", "+def charge():\n+    return 1\n" * 2),
+        _Hunk("area11/test_billing.py", "+def test_charge():\n+    assert True\n"),
+    ]
+    assessment = assess_reviewability(
+        hunks,
+        max_cohort_chars=100,
+        max_cohorts=10,
+    )
+    suggested_labels = [cohort.label for cohort in assessment.suggested_cohorts]
+    assert len(suggested_labels) == 10
+    assert "area10" in suggested_labels
+    assert "billing" in suggested_labels
+    assert set(suggested_labels[:2]) == {"area10", "billing"}
+

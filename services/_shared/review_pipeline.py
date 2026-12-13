@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence
 
 
 DEFAULT_MAX_COHORT_CHARS = 48_000
@@ -461,12 +461,23 @@ def _pack_areas(
     return tuple(packing.cohorts)
 
 
+def cohort_risk_key(cohort: ReviewCohort) -> tuple[int, int, str]:
+    """Order high-risk cohorts first, then largest diff, then label."""
+    layers = set(cohort.layers)
+    high_risk = (
+        "contract" in layers
+        or {"implementation", "verification"}.issubset(layers)
+    )
+    return (0 if high_risk else 1, -cohort.diff_chars, cohort.label)
+
+
 def plan_review(
     hunks: Sequence[ReviewHunk],
     *,
     max_cohort_chars: int = DEFAULT_MAX_COHORT_CHARS,
     max_cohort_paths: int = DEFAULT_MAX_COHORT_PATHS,
     max_cohorts: int | None = None,
+    order_key: Callable[[ReviewCohort], Any] | None = None,
 ) -> ReviewPlan:
     """Group a large diff by top-level area, splitting oversized areas.
 
@@ -508,6 +519,8 @@ def plan_review(
     frozen_cohorts = _pack_areas(
         hunks, max_chars=max_cohort_chars, max_paths=max_cohort_paths
     )
+    if order_key is not None:
+        frozen_cohorts = tuple(sorted(frozen_cohorts, key=order_key))
     kept, dropped = frozen_cohorts, ()
     if max_cohorts is not None and len(frozen_cohorts) > max_cohorts:
         kept, dropped = frozen_cohorts[:max_cohorts], frozen_cohorts[max_cohorts:]
