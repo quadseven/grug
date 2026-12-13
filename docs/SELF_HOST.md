@@ -93,7 +93,7 @@ Repository variables:
 | --- | --- | --- | --- |
 | `GRUG_AWS_REGION` | no | all deploy workflows, `scripts/deploy_config.sh` | AWS region. Falls back to `aws:region` in `infra/pulumi/Pulumi.prod.yaml` (the hosted stack file; edit it or set the variable). |
 | `GRUG_DOMAIN` | no | all deploy workflows, `infra/cloudflare/*.sh`, Makefile `smoke`, api pods | Public apex domain. Falls back to `grug:domain` in the same stack file. It becomes the smoke URLs, the Worker routes, the SPA's `VITE_API_BASE`, and the api pods' `GRUG_DOMAIN` (OAuth return URL and CORS origin). |
-| `GRUG_ALLOWED_APP_BOT_LOGINS` | no | `deploy.k8s.yml` | Comma separated App bot logins allowed to run Elder re-run commands. Written to the `grug-webhook-config` ConfigMap each deploy. Unset on a fresh cluster means empty, which turns the feature off. |
+| `GRUG_ALLOWED_APP_BOT_LOGINS` | no | `deploy.k8s.yml` | Comma separated App bot logins allowed to run Elder re-run commands and `/grug recheck`. Written to the `grug-webhook-config` ConfigMap each deploy. Unset on a fresh cluster means empty, which turns the feature off. |
 | `DEPLOY_REGISTRY_HOST` | yes | `deploy.k8s.yml`, `preview.yml`, `grugthink.deploy.yml`, `check.image-build.yml` | Hostname of the image registry the deploy pushes to and pulls from. |
 | `K8S_API_PROXY` | no | `deploy.k8s.yml`, `preview.yml`, `grugthink.deploy.yml`, `deploy.rollback.yml` | Tailnet hostname of a cluster API proxy. When set and reachable the kubeconfig points at it. Empty uses the endpoint in the kubeconfig. |
 | `GRUG_DATADOG_ENABLED` | no | `web.deploy.yml` | `true` turns the web app's RUM on. Off by default. |

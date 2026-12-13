@@ -21,8 +21,9 @@ Each part of the review is a persona with its own check run, named
 
 Also on by default:
 
-- **Teller** (`Grug - Teller`) writes a walkthrough of the change into its
-  check run and the PR's board comment.
+- **Teller** (`Grug - Teller`) is enabled on repositories by default, but
+  requires per-PR opt-in via `/grug walkthrough` or the `grug:walkthrough`
+  label to write a walkthrough into its check run and the PR's board comment.
 - **Haunt** comments once when a PR closes over an unresolved critical
   finding.
 
@@ -44,9 +45,9 @@ the bot is `grug-tribe[bot]`, and the at-sign handle belongs to someone else.
 `/grug review`, `/grug resume` and `/grug test-gaps` (Smasher) also end
 with +1 on the command for a verdict, or -1 when none was posted.
 
-The full list, including `test-gaps`, `learnings` and `accept-removal`, is
-at the top of
-[`services/webhook/grug_commands.py`](services/webhook/grug_commands.py).
+The full command reference — including `test-gaps`, `learnings`,
+`accept-removal`, `walkthrough`, `docstrings`, `tests`, authorization gates,
+and PR label triggers — is in [`docs/COMMANDS.md`](docs/COMMANDS.md).
 
 ## Quick start
 
@@ -297,6 +298,7 @@ baseline live. Exit codes: 0 observed, 1 missing, 2 unverifiable.
 | [`docs/SELF_HOST.md`](docs/SELF_HOST.md) | Running your own Grug |
 | [`docs/HITL_PREREQUISITES.md`](docs/HITL_PREREQUISITES.md) | Registering the GitHub App |
 | [`docs/NETWORK-TOPOLOGY.md`](docs/NETWORK-TOPOLOGY.md) | Request flows, placement, trust boundaries |
+| [`docs/COMMANDS.md`](docs/COMMANDS.md) | Slash commands, authorization gates, and PR label triggers |
 | [`docs/REPO_CONFIG.md`](docs/REPO_CONFIG.md) | `.grug.yaml` reference |
 | [`docs/adr/`](docs/adr/) | Architecture decision records |
 
