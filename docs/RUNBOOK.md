@@ -570,8 +570,9 @@ aws sqs receive-message --queue-url <dlq-url>
 
 Check `kubectl -n grug logs deploy/grug-consumer | grep queue_depth_probe_failed`
 for botocore error `code` values (`AccessDenied` means the `ra-grug` IAM grant
-regressed) and `kubectl -n grug get pods -l app=grug-consumer` if queues are
-not draining.
+regressed) and `kubectl -n grug get pods -l app=grug-consumer` (or with
+`--field-selector status.phase!=Running` to surface evicted/unhealthy replicas)
+if queues are not draining.
 
 Off the webhook ACK path (#272, k8s mechanics #368): the sync handler ACKs
 GitHub in under 10 seconds after writing a snapshot-scoped `kind=review`

@@ -410,20 +410,39 @@ def _check_disabled_backends(
     return failures
 
 
+_REQUIRED_MANIFESTS = (
+    API_MANIFEST_REL,
+    WEBHOOK_MANIFEST_REL,
+    CONSUMER_MANIFEST_REL,
+    POLLER_MANIFEST_REL,
+)
+
+
+def _read_required_files(
+    root: Path, rels: tuple[str, ...]
+) -> tuple[dict[str, str], list[str]]:
+    contents: dict[str, str] = {}
+    missing: list[str] = []
+    for rel in rels:
+        path = root / rel
+        if not path.is_file():
+            missing.append(f"FAIL: missing required file: {rel}")
+            continue
+        contents[rel] = path.read_text(encoding="utf-8")
+    return contents, missing
+
+
 def check_repo(root: Path = REPO_ROOT) -> list[str]:
     """Run all ops-docs sync checks against `root` and return failure messages."""
-    docs = {rel: (root / rel).read_text(encoding="utf-8") for rel in OPS_DOCS}
-    makefile_targets = extract_makefile_targets(
-        (root / MAKEFILE_REL).read_text(encoding="utf-8")
-    )
+    required = (*OPS_DOCS, MAKEFILE_REL, *_REQUIRED_MANIFESTS)
+    files, missing = _read_required_files(root, required)
+    if missing:
+        return missing
+
+    docs = {rel: files[rel] for rel in OPS_DOCS}
+    makefile_targets = extract_makefile_targets(files[MAKEFILE_REL])
     manifests = {
-        rel: parse_k8s_manifest((root / rel).read_text(encoding="utf-8"), rel)
-        for rel in (
-            API_MANIFEST_REL,
-            WEBHOOK_MANIFEST_REL,
-            CONSUMER_MANIFEST_REL,
-            POLLER_MANIFEST_REL,
-        )
+        rel: parse_k8s_manifest(files[rel], rel) for rel in _REQUIRED_MANIFESTS
     }
 
     failures: list[str] = []

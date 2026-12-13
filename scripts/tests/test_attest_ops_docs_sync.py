@@ -13,7 +13,6 @@ import runpy
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -261,24 +260,31 @@ def test_rejects_api_disabled_backends_drift(tmp_path: Path):
 def test_extract_cited_make_targets_handles_flags_and_avoids_backtracking():
     """Make target extraction skips -C/short flags and stays linear on pathological input."""
     doc = (
-        "Run `make -C ../.. review-latency` or `make -s -k webhook-test`.\n"
+        "Run `make -C ../.. target-a` or `make -s -k target-b`.\n"
         "```bash\n"
-        "make elder-eval && make -C services/api api-test\n"
+        "make target-c && make -C services/api target-d\n"
         "```\n"
     )
     assert EXTRACT_CITED_MAKE_TARGETS(doc) == {
-        "review-latency",
-        "webhook-test",
-        "elder-eval",
-        "api-test",
+        "target-a",
+        "target-b",
+        "target-c",
+        "target-d",
     }
 
-    # Regression for CodeQL py/redos alert on repeated '-C -A ' tokens.
+    # Regression for CodeQL py/redos alert on repeated '-C -A ' tokens;
+    # n=50 would hang exponentially with the old regex.
     pathological = "`make " + "-C -A " * 50 + "!`"
-    start = time.perf_counter()
     assert EXTRACT_CITED_MAKE_TARGETS(pathological) == set()
-    elapsed = time.perf_counter() - start
-    assert elapsed < 0.5, f"expected linear-time parsing, took {elapsed:.3f}s"
+
+
+@pytest.mark.parametrize("missing_rel", ("docs/RUNBOOK.md", "k8s/webhook-deployment.yaml"))
+def test_reports_missing_required_file_cleanly(tmp_path: Path, missing_rel: str):
+    """Missing ops docs or manifests return a clean FAIL message without crashing."""
+    root = _copy_minimal_repo(tmp_path)
+    (root / missing_rel).unlink()
+    failures = CHECK_REPO(root)
+    assert any("missing required file" in f and missing_rel in f for f in failures), failures
 
 
 @pytest.mark.parametrize(
