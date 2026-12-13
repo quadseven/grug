@@ -527,9 +527,14 @@ routable from it. `scripts/guard_sast_planted_local.py` stood in: the same
 `guard_sast_counts.measure` (same corpus, `scan_candidates`, judge prompt,
 redaction and parsing) on a tree whose `services/` is byte-identical to build
 commit `8b2ab25f` (`git diff 8b2ab25f HEAD -- services/` empty), the
-Dockerfile-pinned opengrep 1.27.1 (asset sha256-verified against the
-Dockerfile), Python 3.13 (the image base is `python:3.13-slim`), and the
-consumer's judge env (`GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool`).
+Dockerfile-pinned opengrep `1.27.1`, Python `3.13` (the image base is
+`python:3.13-slim`), and the consumer's judge env
+(`GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool`). The merged
+script verifies that reconstruction itself before it runs — the engine's
+reported `--version` and the binary's sha256 against the `services/Dockerfile`
+pins, and the interpreter's major.minor against the image base — and refuses
+to run otherwise; the recorded run predates that in-script check, and its
+report JSON carries the engine's `opengrep_version` for comparison.
 The deployed SaaS refusal fired exactly as in production
 (`judge_backend_failed backend=poolside kind=BackendDisabledError`, before any
 network request) and the shipped #2064 Cave fallback carried the

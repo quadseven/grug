@@ -8,9 +8,12 @@ in-cluster gateway not routable from where the run has to happen), this script
 reconstructs the image's execution surface from the source tree instead:
 
 - the same service code (run from a tree whose `services/` is byte-identical
-  to the deployed build commit — verify with `git diff <deployed-commit> -- services/`),
-- the same pinned opengrep binary (version + sha256 from `services/Dockerfile`),
-- the same Python major.minor as the image (`python:3.13-slim`),
+  to the deployed build commit — verified before the run),
+- the same pinned opengrep binary (the binary on PATH must report the
+  `services/Dockerfile` version and hash to the Dockerfile's pinned asset
+  sha256 — verified before the run),
+- the same Python major.minor as the image (`python:3.13-slim` — any other
+  interpreter is refused),
 - the same judge configuration environment as `k8s/consumer-deployment.yaml`.
 
 It wraps `guard_sast_counts.measure()` unchanged — same corpus, same
@@ -48,20 +51,121 @@ Environment:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import platform
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SERVICE_DIR = REPO_ROOT / "services" / "webhook"
 SHARED_DIR = REPO_ROOT / "services" / "_shared"
+DOCKERFILE = REPO_ROOT / "services" / "Dockerfile"
 
 
 def _fail(message: str) -> None:
     print(f"local planted-corpus run refused: {message}", file=sys.stderr)
     sys.exit(1)
+
+
+def _dockerfile_pins(dockerfile: Path) -> dict:
+    """The opengrep and interpreter pins the deployed image builds with.
+
+    Read from `services/Dockerfile` instead of restated here, so a pin bump
+    cannot leave this runner verifying a stale value. The two asset digests
+    are the same ones the image's `opengrep-fetch` stage checks the download
+    against, selected by this host's architecture."""
+    version: str | None = None
+    sha_by_arch: dict[str, str] = {}
+    python_base: tuple[int, int] | None = None
+    for raw in dockerfile.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if m := re.fullmatch(r"ARG OPENGREP_VERSION=(\S+)", line):
+            version = m.group(1)
+        if m := re.fullmatch(r"ARG OPENGREP_SHA256_(AARCH64|X86)=([0-9a-f]{64})", line):
+            sha_by_arch[{"AARCH64": "aarch64", "X86": "x86_64"}[m.group(1)]] = m.group(2)
+        if m := re.fullmatch(r"FROM python:(\d+)\.(\d+)-slim AS runtime", line):
+            python_base = (int(m.group(1)), int(m.group(2)))
+    missing = [name for name, value in (
+        ("ARG OPENGREP_VERSION", version),
+        ("ARG OPENGREP_SHA256_AARCH64", sha_by_arch.get("aarch64")),
+        ("ARG OPENGREP_SHA256_X86", sha_by_arch.get("x86_64")),
+        ("FROM python:<major>.<minor>-slim AS runtime", python_base),
+    ) if value is None]
+    if missing:
+        _fail(f"could not read the image pins from {dockerfile}: {', '.join(missing)}")
+    machine = platform.machine().lower()
+    arch = {"arm64": "aarch64", "aarch64": "aarch64",
+            "amd64": "x86_64", "x86_64": "x86_64"}.get(machine)
+    if arch is None:
+        _fail(f"no Dockerfile opengrep asset pin for this architecture ({machine})")
+    return {
+        "opengrep_version": version,
+        "opengrep_sha256": sha_by_arch[arch],
+        "python": python_base,
+    }
+
+
+def _verify_engine_pins(
+    pins: dict,
+    *,
+    interpreter: tuple[int, int] | None = None,
+    version_report: str | None = None,
+    binary: str | None = None,
+) -> None:
+    """Refuse to run unless this host's interpreter and engine match the image
+    pins. The docstring's reconstruction claims are checked here, not taken on
+    the operator's word: the keyword arguments are the test seams (the live
+    check derives every value from this host)."""
+    python_base = interpreter if interpreter is not None else (sys.version_info[0], sys.version_info[1])
+    if python_base != pins["python"]:
+        _fail(
+            f"interpreter {python_base[0]}.{python_base[1]} does not match the image base "
+            f"python:{pins['python'][0]}.{pins['python'][1]}-slim - run under that major.minor"
+        )
+    binary_path = binary if binary is not None else shutil.which("opengrep")
+    if binary_path is None:
+        _fail("opengrep not on PATH - install the Dockerfile-pinned binary first")
+    if version_report is None:
+        try:
+            with tempfile.TemporaryDirectory(prefix="grug-sast-version-") as home:
+                proc = subprocess.run(
+                    ["opengrep", "--version"],
+                    capture_output=True, text=True, check=False, timeout=120,
+                    env={
+                        **os.environ,
+                        "HOME": home,
+                        "XDG_CACHE_HOME": os.path.join(home, ".cache"),
+                        "PYTHONUTF8": "1", "LANG": "C.UTF-8",
+                    },
+                )
+        except (OSError, subprocess.SubprocessError) as exc:
+            _fail(f"opengrep --version could not run: {exc}")
+        if proc.returncode != 0:
+            _fail(f"opengrep --version failed (exit {proc.returncode})")
+        version_report = (proc.stdout or "") + (proc.stderr or "")
+    reported = {token for line in version_report.splitlines() for token in line.split()}
+    if pins["opengrep_version"] not in reported:
+        _fail(
+            f"opengrep on PATH does not report the Dockerfile-pinned version "
+            f"{pins['opengrep_version']} - a measurement from another engine build "
+            f"is not comparable with the recorded baseline"
+        )
+    try:
+        digest = hashlib.sha256(Path(binary_path).read_bytes()).hexdigest()
+    except OSError as exc:
+        _fail(f"could not read the opengrep binary at {binary_path}: {exc}")
+    if digest != pins["opengrep_sha256"]:
+        _fail(
+            f"opengrep binary at {binary_path} hashes {digest}, not the Dockerfile-pinned "
+            f"asset sha256 - install the pinned release asset "
+            f"(services/Dockerfile, opengrep-fetch stage)"
+        )
 
 
 def _check_environment() -> None:
@@ -75,8 +179,7 @@ def _check_environment() -> None:
     if local_url and not (os.getenv("GRUG_LOCAL_JUDGE_MODEL", "").strip()
                           and os.getenv("GRUG_LOCAL_JUDGE_KEY", "").strip()):
         _fail("GRUG_LOCAL_JUDGE_URL needs GRUG_LOCAL_JUDGE_MODEL and GRUG_LOCAL_JUDGE_KEY")
-    if subprocess.run(["sh", "-c", "command -v opengrep >/dev/null"], check=False).returncode != 0:
-        _fail("opengrep not on PATH - install the Dockerfile-pinned binary first")
+    _verify_engine_pins(_dockerfile_pins(DOCKERFILE))
     if not (SERVICE_DIR / "guard_sast_counts.py").is_file():
         _fail(f"harness not found at {SERVICE_DIR / 'guard_sast_counts.py'}")
 
