@@ -2213,15 +2213,9 @@ def test_list_check_verdicts_sql_verdict_filter_matches_review_types_and_limits(
     assert store.list_check_verdicts(42, limit=1, verdict="block")[0]["head_sha"] == "sha2"
 
 
-def test_list_learnings_sql_status_and_query_match_cave_drawings(pg):
-    """SQL status, query, and LIMIT pushdown in list_learnings/list_all_learnings
-    must match cave_drawings.effective_status and cave_drawings.matches_query."""
+def _seed_learning_parity_rows(pg, now: datetime) -> None:
     from datetime import timedelta
 
-    import cave_drawings as cd
-    from adapters import pg_install_store as store
-
-    now = datetime.now(timezone.utc)
     future_ttl = int((now + timedelta(days=180)).timestamp())
     fresh = (now - timedelta(hours=1)).isoformat()
     old = (now - timedelta(days=120)).isoformat()
@@ -2249,28 +2243,42 @@ def test_list_learnings_sql_status_and_query_match_cave_drawings(pg):
             ("LEARN#o/a", "LEARNING#exp1", pg.encode_attrs({"text": "ttl expired", "repo": "o/a", "status": "active", "created_at": fresh}), 1),
         )
 
+
+def _learning_ids(rows, predicate=None) -> list[str]:
+    if predicate is None:
+        return [r["id"] for r in rows]
+    return [r["id"] for r in rows if predicate(dict(r))]
+
+
+def test_list_learnings_sql_status_and_query_match_cave_drawings(pg):
+    """SQL status, query, and LIMIT pushdown in list_learnings/list_all_learnings
+    must match cave_drawings.effective_status and cave_drawings.matches_query."""
+    import cave_drawings as cd
+    from adapters import pg_install_store as store
+
+    now = datetime.now(timezone.utc)
+    _seed_learning_parity_rows(pg, now)
+
     all_a = store.list_learnings("o/a", include_inactive=True)
     all_global = store.list_all_learnings(include_inactive=True)
-    assert len(all_a) == 10 and len(all_global) == 11
+    assert len(all_a) == 10
+    assert len(all_global) == 11
 
     for st in cd.STATUSES:
-        exp_a = [r["id"] for r in all_a if cd.effective_status(dict(r), now=now) == st]
-        got_a = [r["id"] for r in store.list_learnings("o/a", include_inactive=True, status=st)]
-        assert got_a == exp_a
-        exp_g = [r["id"] for r in all_global if cd.effective_status(dict(r), now=now) == st]
-        got_g = [r["id"] for r in store.list_all_learnings(include_inactive=True, status=st)]
-        assert got_g == exp_g
+        is_status = lambda row, target=st: cd.effective_status(row, now=now) == target
+        assert _learning_ids(store.list_learnings("o/a", include_inactive=True, status=st)) == _learning_ids(all_a, is_status)
+        assert _learning_ids(store.list_all_learnings(include_inactive=True, status=st)) == _learning_ids(all_global, is_status)
 
     # Default include_inactive=False returns only effective active rows.
-    assert [r["id"] for r in store.list_learnings("o/a")] == [
-        r["id"] for r in all_a if cd.effective_status(dict(r), now=now) == cd.STATUS_ACTIVE
-    ]
+    assert _learning_ids(store.list_learnings("o/a")) == _learning_ids(
+        all_a, lambda row: cd.effective_status(row, now=now) == cd.STATUS_ACTIVE
+    )
 
     # Query parity including LIKE metacharacters (% and _), case, and cross-field match.
     for q in ("ALICE", "src/*.py", "100%", "literal_match", "o/b", "  "):
-        exp_g = [r["id"] for r in all_global if cd.matches_query(dict(r), q)]
-        got_g = [r["id"] for r in store.list_all_learnings(include_inactive=True, query=q)]
-        assert got_g == exp_g
+        assert _learning_ids(store.list_all_learnings(include_inactive=True, query=q)) == _learning_ids(
+            all_global, lambda row, query=q: cd.matches_query(row, query)
+        )
 
     # SQL LIMIT applies after status and query filtering.
     capped = store.list_all_learnings(limit=2, include_inactive=True, status=cd.STATUS_ACTIVE)
@@ -2354,18 +2362,20 @@ def test_grug_kv_targeted_indexes_exist_and_avoid_seq_scans(pg):
             )
         conn.execute("ANALYZE grug_kv")
 
-        ttl = pg.TTL_LIVE
+        from psycopg import sql as pg_sql
+
+        ttl = pg_sql.SQL(pg.TTL_LIVE)
         queries = [
-            (f"SELECT pk, sk, data FROM grug_kv WHERE pk = %s AND sk LIKE 'ACT#%%' AND {ttl} ORDER BY (data->>'created_at') COLLATE \"C\" DESC LIMIT 20", ("INST#1",)),  # noqa: S608 - fixed TTL_LIVE constant
-            (f"SELECT pk, sk, data FROM grug_kv WHERE pk COLLATE \"C\" = %s AND sk LIKE 'LEARNING#%%' AND {ttl} ORDER BY COALESCE(data->>'reinforced_at', data->>'created_at') COLLATE \"C\" ASC, sk COLLATE \"C\" ASC LIMIT 20", ("LEARN#o/r0",)),  # noqa: S608 - fixed TTL_LIVE constant
-            (f"SELECT pk, sk, data FROM grug_kv WHERE pk LIKE 'LEARN#%%' AND sk LIKE 'LEARNING#%%' AND {ttl} ORDER BY pk COLLATE \"C\" ASC, COALESCE(data->>'reinforced_at', data->>'created_at') COLLATE \"C\" ASC, sk COLLATE \"C\" ASC LIMIT 20", {}),  # noqa: S608 - fixed TTL_LIVE constant
-            (f"SELECT pk, sk, data FROM grug_kv WHERE pk = %s AND sk LIKE 'LEARNING#%%' AND data->>'source_comment_id' = %s AND {ttl} LIMIT 1", ("LEARN#o/r0", "5000")),  # noqa: S608 - fixed TTL_LIVE constant
-            (f"SELECT pk FROM grug_kv WHERE sk = 'META' AND pk LIKE 'INST#%' AND {ttl}", None),  # noqa: S608 - fixed TTL_LIVE constant
-            (f"SELECT DISTINCT pk FROM grug_kv WHERE pk LIKE 'LEARN#%' AND sk LIKE 'LEARNING#%' AND {ttl}", None),  # noqa: S608 - fixed TTL_LIVE constant
+            (pg_sql.SQL("SELECT pk, sk, data FROM grug_kv WHERE pk = %s AND sk LIKE 'ACT#%%' AND {ttl} ORDER BY (data->>'created_at') COLLATE \"C\" DESC LIMIT 20").format(ttl=ttl), ("INST#1",)),
+            (pg_sql.SQL("SELECT pk, sk, data FROM grug_kv WHERE pk COLLATE \"C\" = %s AND sk LIKE 'LEARNING#%%' AND {ttl} ORDER BY COALESCE(data->>'reinforced_at', data->>'created_at') COLLATE \"C\" ASC, sk COLLATE \"C\" ASC LIMIT 20").format(ttl=ttl), ("LEARN#o/r0",)),
+            (pg_sql.SQL("SELECT pk, sk, data FROM grug_kv WHERE pk LIKE 'LEARN#%%' AND sk LIKE 'LEARNING#%%' AND {ttl} ORDER BY pk COLLATE \"C\" ASC, COALESCE(data->>'reinforced_at', data->>'created_at') COLLATE \"C\" ASC, sk COLLATE \"C\" ASC LIMIT 20").format(ttl=ttl), {}),
+            (pg_sql.SQL("SELECT pk, sk, data FROM grug_kv WHERE pk = %s AND sk LIKE 'LEARNING#%%' AND data->>'source_comment_id' = %s AND {ttl} LIMIT 1").format(ttl=ttl), ("LEARN#o/r0", "5000")),
+            (pg_sql.SQL("SELECT pk FROM grug_kv WHERE sk = 'META' AND pk LIKE 'INST#%' AND {ttl}").format(ttl=ttl), None),
+            (pg_sql.SQL("SELECT DISTINCT pk FROM grug_kv WHERE pk LIKE 'LEARN#%' AND sk LIKE 'LEARNING#%' AND {ttl}").format(ttl=ttl), None),
         ]
-        for sql, params in queries:
+        for query, params in queries:
             plan = "\n".join(
-                r[0] for r in conn.execute(f"EXPLAIN (FORMAT TEXT) {sql}", params).fetchall()
+                r[0] for r in conn.execute(pg_sql.SQL("EXPLAIN (FORMAT TEXT) {q}").format(q=query), params).fetchall()
             )
             assert "Seq Scan" not in plan, f"Unexpected Seq Scan:\n{plan}"
 

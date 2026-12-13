@@ -25,6 +25,7 @@ from datetime import date, datetime, timezone
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, NotRequired, Optional, TypedDict, cast
 
+from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from adapters import pg_base
@@ -165,7 +166,9 @@ def list_all_install_ids() -> list[int]:
     against `list_app_installations()` to find)."""
     with get_pool().connection() as conn:
         rows = conn.execute(
-            f"SELECT pk FROM grug_kv WHERE sk = 'META' AND pk LIKE 'INST#%' AND {TTL_LIVE}",  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
+            sql.SQL(
+                "SELECT pk FROM grug_kv WHERE sk = 'META' AND pk LIKE 'INST#%' AND {ttl}"
+            ).format(ttl=sql.SQL(TTL_LIVE)),
         ).fetchall()
     install_ids: list[int] = []
     for (pk,) in rows:
@@ -903,24 +906,32 @@ def list_check_verdicts(
     """An install's Check verdicts, newest-first. Sorting, optional `verdict`
     filtering (derived from raw columns per ADR-0003), and `limit` run in SQL
     so reads stay bounded by `limit` instead of the full 90-day partition."""
-    verdict_sql = "" if verdict is None else f"AND ({_DERIVED_VERDICT_SQL}) = %(verdict)s"
-    limit_sql = "" if limit is None else "LIMIT %(limit)s"
+    verdict_clause = (
+        sql.SQL("")
+        if verdict is None
+        else sql.SQL("AND ({derived}) = %(verdict)s").format(
+            derived=sql.SQL(_DERIVED_VERDICT_SQL)
+        )
+    )
+    limit_clause = sql.SQL("") if limit is None else sql.SQL("LIMIT %(limit)s")
     params: dict[str, Any] = {
         "pk": _inst_pk(install_id),
         "verdict": verdict,
         "limit": None if limit is None else max(0, int(limit)),
     }
+    query_sql = sql.SQL(
+        "SELECT pk, sk, data FROM grug_kv "
+        "WHERE pk = %(pk)s AND sk LIKE 'ACT#%%' AND {ttl} "
+        "{verdict_clause} "
+        "ORDER BY (data->>'created_at') COLLATE \"C\" DESC "
+        "{limit_clause}"
+    ).format(
+        ttl=sql.SQL(TTL_LIVE),
+        verdict_clause=verdict_clause,
+        limit_clause=limit_clause,
+    )
     with get_pool().connection() as conn:
-        rows = conn.execute(
-            f"""
-            SELECT pk, sk, data FROM grug_kv
-            WHERE pk = %(pk)s AND sk LIKE 'ACT#%%' AND {TTL_LIVE}
-            {verdict_sql}
-            ORDER BY (data->>'created_at') COLLATE "C" DESC
-            {limit_sql}
-            """,  # noqa: S608 - only fixed internal SQL fragments interpolated
-            params,
-        ).fetchall()
+        rows = conn.execute(query_sql, params).fetchall()
     out: list[CheckVerdictRecord] = []
     for pk, sk, data in rows:
         item = decode_item(pk, sk, data)
@@ -1845,37 +1856,46 @@ def _query_learnings(
     status: str | None,
     query: str | None,
 ) -> list[Learning]:
-    clauses = [where_scope, TTL_LIVE]
+    clauses: list[sql.Composable] = [sql.SQL(where_scope), sql.SQL(TTL_LIVE)]
     params: dict[str, Any] = {**scope_params}
     need_now = False
     if not include_inactive:
-        clauses.append(f"({_LEARNING_EFFECTIVE_STATUS_SQL}) = 'active'")
+        clauses.append(
+            sql.SQL("({status_sql}) = 'active'").format(
+                status_sql=sql.SQL(_LEARNING_EFFECTIVE_STATUS_SQL)
+            )
+        )
         need_now = True
     if status:
-        clauses.append(f"({_LEARNING_EFFECTIVE_STATUS_SQL}) = %(status)s")
+        clauses.append(
+            sql.SQL("({status_sql}) = %(status)s").format(
+                status_sql=sql.SQL(_LEARNING_EFFECTIVE_STATUS_SQL)
+            )
+        )
         params["status"] = status
         need_now = True
     if need_now:
         params["now"] = datetime.now(timezone.utc)
     normalized_q = (query or "").strip().lower()
     if normalized_q:
-        clauses.append(_LEARNING_QUERY_SQL)
+        clauses.append(sql.SQL(_LEARNING_QUERY_SQL))
         params["query"] = normalized_q
-    limit_sql = ""
+    limit_clause = sql.SQL("")
     if limit is not None:
-        limit_sql = "LIMIT %(limit)s"
+        limit_clause = sql.SQL("LIMIT %(limit)s")
         params["limit"] = max(0, int(limit))
-    where_sql = " AND ".join(clauses)
+    query_sql = sql.SQL(
+        "SELECT pk, sk, data FROM grug_kv "
+        "WHERE {where} "
+        "ORDER BY {order} "
+        "{limit}"
+    ).format(
+        where=sql.SQL(" AND ").join(clauses),
+        order=sql.SQL(order_by),
+        limit=limit_clause,
+    )
     with get_pool().connection() as conn:
-        rows = conn.execute(
-            f"""
-            SELECT pk, sk, data FROM grug_kv
-            WHERE {where_sql}
-            ORDER BY {order_by}
-            {limit_sql}
-            """,  # noqa: S608 - only fixed internal SQL fragments interpolated
-            params,
-        ).fetchall()
+        rows = conn.execute(query_sql, params).fetchall()
     return [_decode_learning(pk, sk, data) for pk, sk, data in rows]
 
 
@@ -1959,13 +1979,13 @@ def get_learning_by_source_comment(
     # already classified, and must not be classified again.
     with get_pool().connection() as conn:
         row = conn.execute(
-            f"""
-            SELECT pk, sk, data FROM grug_kv
-            WHERE pk = %s AND sk LIKE 'LEARNING#%%'
-              AND data->>'source_comment_id' = %s
-              AND {TTL_LIVE}
-            LIMIT 1
-            """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
+            sql.SQL(
+                "SELECT pk, sk, data FROM grug_kv "
+                "WHERE pk = %s AND sk LIKE 'LEARNING#%%' "
+                "AND data->>'source_comment_id' = %s "
+                "AND {ttl} "
+                "LIMIT 1"
+            ).format(ttl=sql.SQL(TTL_LIVE)),
             (_learning_pk(repo), str(int(source_comment_id))),
         ).fetchone()
     if row is None:
@@ -2064,10 +2084,10 @@ def list_learning_repos() -> list[str]:
     """Every repository that holds at least one live learning, sorted."""
     with get_pool().connection() as conn:
         rows = conn.execute(
-            f"""
-            SELECT DISTINCT pk FROM grug_kv
-            WHERE pk LIKE 'LEARN#%' AND sk LIKE 'LEARNING#%' AND {TTL_LIVE}
-            """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
+            sql.SQL(
+                "SELECT DISTINCT pk FROM grug_kv "
+                "WHERE pk LIKE 'LEARN#%' AND sk LIKE 'LEARNING#%' AND {ttl}"
+            ).format(ttl=sql.SQL(TTL_LIVE)),
         ).fetchall()
     return sorted(pk.split("#", 1)[1] for (pk,) in rows)
 
