@@ -111,6 +111,64 @@ def _dockerfile_pins(dockerfile: Path) -> dict:
     }
 
 
+def _opengrep_binary_path(binary: str | None) -> str:
+    """The engine binary to verify: the given path, else opengrep on PATH."""
+    path = binary if binary is not None else shutil.which("opengrep")
+    if path is None:
+        _fail("opengrep not on PATH - install the Dockerfile-pinned binary first")
+    return path
+
+
+def _report_engine_version() -> str:
+    """The `opengrep --version` output (stdout and stderr), or refuse.
+
+    A private writable HOME: the bundled-interpreter binary dies on a
+    read-only or missing one, and the process env must not decide whether
+    the pin check runs (same setup as `guard_sast_counts._engine_version`)."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="grug-sast-version-") as home:
+            proc = subprocess.run(
+                ["opengrep", "--version"],
+                capture_output=True, text=True, check=False, timeout=120,
+                env={
+                    **os.environ,
+                    "HOME": home,
+                    "XDG_CACHE_HOME": os.path.join(home, ".cache"),
+                    "PYTHONUTF8": "1", "LANG": "C.UTF-8",
+                },
+            )
+    except (OSError, subprocess.SubprocessError) as exc:
+        _fail(f"opengrep --version could not run: {exc}")
+    if proc.returncode != 0:
+        _fail(f"opengrep --version failed (exit {proc.returncode})")
+    return (proc.stdout or "") + (proc.stderr or "")
+
+
+def _verify_version_pin(version_report: str, pinned: str) -> None:
+    """The report must carry the pinned version as a whole token, so 9.9.90
+    does not pass for 9.9.9."""
+    reported = {token for line in version_report.splitlines() for token in line.split()}
+    if pinned not in reported:
+        _fail(
+            f"opengrep on PATH does not report the Dockerfile-pinned version "
+            f"{pinned} - a measurement from another engine build "
+            f"is not comparable with the recorded baseline"
+        )
+
+
+def _verify_binary_digest(binary_path: str, pinned_sha256: str) -> None:
+    try:
+        digest = hashlib.sha256(Path(binary_path).read_bytes()).hexdigest()
+    except OSError as exc:
+        _fail(f"could not read the opengrep binary at {binary_path}: {exc}")
+    if digest != pinned_sha256:
+        _fail(
+            f"opengrep binary at {binary_path} hashes {digest}, not the Dockerfile-pinned "
+            f"asset sha256 - install the pinned release asset "
+            f"(services/Dockerfile, opengrep-fetch stage)"
+        )
+
+
 def _verify_engine_pins(
     pins: dict,
     *,
@@ -128,44 +186,12 @@ def _verify_engine_pins(
             f"interpreter {python_base[0]}.{python_base[1]} does not match the image base "
             f"python:{pins['python'][0]}.{pins['python'][1]}-slim - run under that major.minor"
         )
-    binary_path = binary if binary is not None else shutil.which("opengrep")
-    if binary_path is None:
-        _fail("opengrep not on PATH - install the Dockerfile-pinned binary first")
-    if version_report is None:
-        try:
-            with tempfile.TemporaryDirectory(prefix="grug-sast-version-") as home:
-                proc = subprocess.run(
-                    ["opengrep", "--version"],
-                    capture_output=True, text=True, check=False, timeout=120,
-                    env={
-                        **os.environ,
-                        "HOME": home,
-                        "XDG_CACHE_HOME": os.path.join(home, ".cache"),
-                        "PYTHONUTF8": "1", "LANG": "C.UTF-8",
-                    },
-                )
-        except (OSError, subprocess.SubprocessError) as exc:
-            _fail(f"opengrep --version could not run: {exc}")
-        if proc.returncode != 0:
-            _fail(f"opengrep --version failed (exit {proc.returncode})")
-        version_report = (proc.stdout or "") + (proc.stderr or "")
-    reported = {token for line in version_report.splitlines() for token in line.split()}
-    if pins["opengrep_version"] not in reported:
-        _fail(
-            f"opengrep on PATH does not report the Dockerfile-pinned version "
-            f"{pins['opengrep_version']} - a measurement from another engine build "
-            f"is not comparable with the recorded baseline"
-        )
-    try:
-        digest = hashlib.sha256(Path(binary_path).read_bytes()).hexdigest()
-    except OSError as exc:
-        _fail(f"could not read the opengrep binary at {binary_path}: {exc}")
-    if digest != pins["opengrep_sha256"]:
-        _fail(
-            f"opengrep binary at {binary_path} hashes {digest}, not the Dockerfile-pinned "
-            f"asset sha256 - install the pinned release asset "
-            f"(services/Dockerfile, opengrep-fetch stage)"
-        )
+    binary_path = _opengrep_binary_path(binary)
+    _verify_version_pin(
+        version_report if version_report is not None else _report_engine_version(),
+        pins["opengrep_version"],
+    )
+    _verify_binary_digest(binary_path, pins["opengrep_sha256"])
 
 
 def _check_environment() -> None:
