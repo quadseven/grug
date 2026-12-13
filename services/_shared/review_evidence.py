@@ -40,6 +40,13 @@ if TYPE_CHECKING:
 # snippet (#468).
 MAX_FILE_CONTEXT_LINES = 800
 MAX_FILE_CONTEXT_CHARS = 40_000
+# grug#2225: a file within that budget but longer than this renders only
+# windows of FILE_WINDOW_LINES around its changes, with the signatures of
+# the scopes that enclose them. The whole file was most of a review's
+# prompt on 8 of 10 recorded PRs, while the mitigations the block exists
+# to show (a later `finally`, a cleanup step) sit near the change.
+WHOLE_FILE_MAX_LINES = 200
+FILE_WINDOW_LINES = 40
 MAX_PR_INTENT_TITLE_CHARS = 500
 MAX_PR_INTENT_BODY_CHARS = 12_000
 
@@ -66,7 +73,7 @@ class EvidenceView(NamedTuple):
 
 # A rendered block as (section, text) pieces, so a prompt can say what it is
 # made of (grug#2223). Sections: intent, review_map, hunks, whole_file,
-# signature, column_reads, cross_file, runtime, ci, repo_docs, linked_issue,
+# file_window, signature, column_reads, cross_file, runtime, ci, repo_docs, linked_issue,
 # and framing (the headings, fences and separators around the others).
 _Piece = tuple[str, str]
 
@@ -332,20 +339,105 @@ def _render_enclosing_signature(path: str, content: str | None, body: str) -> st
     )
 
 
+def _new_side_span(body: str) -> tuple[int, int] | None:
+    """First and last new-side line a hunk covers, or None when its header
+    does not parse."""
+    lines = body.splitlines()
+    m = _HUNK_NEW_START_RE.match(lines[0]) if lines else None
+    if m is None:
+        return None
+    start = int(m.group(1))
+    count = sum(1 for ln in lines[1:] if not ln.startswith(("-", "\\")))
+    return start, max(start, start + count - 1)
+
+
+def _windows(bodies: Iterable[str], total: int) -> list[tuple[int, int]]:
+    """Merged 1-based line ranges, FILE_WINDOW_LINES either side of each
+    hunk's new-side span, clipped to the file."""
+    spans = sorted(
+        (max(1, a - FILE_WINDOW_LINES), min(total, b + FILE_WINDOW_LINES))
+        for a, b in filter(None, map(_new_side_span, bodies))
+    )
+    merged: list[tuple[int, int]] = []
+    for a, b in spans:
+        if merged and a <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def _signatures_above(path: str, content: str, body: str, floor: int) -> list[str]:
+    """Numbered signature lines of the Python scopes enclosing a hunk that
+    start above `floor`, the first line its window shows (#1227)."""
+    if not path.endswith((".py", ".pyi")):
+        return []
+    line = _first_changed_new_line(body)
+    m = _HUNK_NEW_START_RE.match(body)
+    if line is None or m is None:
+        return []
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError):
+        return []
+    src = content.splitlines()
+    hunk_start = int(m.group(1))
+    return [
+        rendered
+        for node in _scope_chain(tree, line)
+        if node.lineno < floor and not isinstance(node, ast.ClassDef)
+        for rendered in _signature_lines(node, src, min(hunk_start, floor))
+    ]
+
+
+def _render_file_windows(path: str, content: str, bodies: Sequence[str]) -> str:
+    """Numbered windows of the current file around every hunk of `path`,
+    each led by the signatures of the defs that enclose it from above."""
+    src = content.splitlines()
+    windows = _windows(bodies, len(src))
+    if not windows:
+        return ""
+    parts: list[str] = []
+    for a, b in windows:
+        inside = [body for body in bodies if (span := _new_side_span(body)) and a <= span[0] <= b]
+        signature = list(dict.fromkeys(
+            line for body in inside for line in _signatures_above(path, content, body, a)
+        ))
+        if signature:
+            parts.append("\n".join(signature) + "\n...")
+        parts.append("\n".join(f"{i}: {src[i - 1]}" for i in range(a, b + 1)))
+    shown = ", ".join(f"{a}-{b}" for a, b in windows)
+    return (
+        f"FILE CONTEXT (current content, lines {shown} of {len(src)} around the "
+        "changes, with the signatures of the defs that enclose them; flag only "
+        "diff additions; the rest of the file is not shown):\n```\n"
+        + "\n...\n".join(parts) + "\n```\n"
+    )
+
+
 def _render_hunk_context(
     path: str, content: str | None, body: str, shown: dict[str, bool],
-) -> str:
-    """Per-hunk context prefix: the full-file block on a path's first hunk,
-    else - when the file is too large for that block - the enclosing
-    signature of THIS hunk (#1227)."""
+    path_bodies: Sequence[str] = (),
+) -> tuple[str, str]:
+    """Per-hunk context prefix and its section. On a path's first hunk: the
+    whole file when it is short, else windows around all of the path's
+    hunks (grug#2225). A file over the whole-file budget gets the enclosing
+    signature of each hunk instead (#1227)."""
     if path not in shown:
+        if content and _within_file_budget(content) and (
+            len(content.splitlines()) > WHOLE_FILE_MAX_LINES
+        ):
+            block = _render_file_windows(path, content, path_bodies or (body,))
+            shown[path] = bool(block)
+            if block:
+                return block, "file_window"
         block = _render_file_block(path, content)
         shown[path] = bool(block)
         if block:
-            return block
+            return block, "whole_file"
     if shown[path]:
-        return ""
-    return _render_enclosing_signature(path, content, body)
+        return "", "signature"
+    return _render_enclosing_signature(path, content, body), "signature"
 
 
 def _pr_intent_scope(pr_context: PrContext) -> tuple[str, str]:
@@ -486,9 +578,10 @@ class ElderEvidence:
         shown: dict[str, bool] = {}
         blocks: list[list[_Piece]] = []
         for h in self.hunks:
-            first = h.path not in shown
-            ctx = _render_hunk_context(h.path, self.file_contents.get(h.path), h.body, shown)
-            context_section = "whole_file" if first and shown[h.path] else "signature"
+            ctx, context_section = _render_hunk_context(
+                h.path, self.file_contents.get(h.path), h.body, shown,
+                [x.body for x in self.hunks if x.path == h.path],
+            )
             blocks.append([
                 ("framing", f"### {h.path}\n"), (context_section, ctx),
                 ("framing", "```diff\n"), ("hunks", h.body), ("framing", "\n```"),

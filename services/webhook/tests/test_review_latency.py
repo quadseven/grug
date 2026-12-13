@@ -378,7 +378,9 @@ def test_real_fixtures_count_and_size_spread():
     fixtures = real_fixtures()
     assert 8 <= len(fixtures) <= 12
     sizes = sorted(f.prompt_chars for f in fixtures)
-    assert sizes[-1] > 1.5 * sizes[0], "real fixtures should span a spread of sizes"
+    # grug#2225: windows around the changes replaced most whole-file blocks,
+    # which narrowed the spread from about 1.8x to about 1.5x.
+    assert sizes[-1] > 1.4 * sizes[0], "real fixtures should span a spread of sizes"
 
 
 def test_real_fixtures_rebuild_through_elder_path_and_beat_synthetic_diff():
