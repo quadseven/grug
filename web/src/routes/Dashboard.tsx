@@ -88,15 +88,15 @@ interface PersonaDef {
 }
 
 const PERSONAS: readonly PersonaDef[] = [
-  { id: "smasher", code: "F-01", name: "Smasher", img: "grug_smasher.png", desc: "Hunt bugs that hide. Mutate markings, run the tribe's own tests, name what still lives.", meta: ["mutation trial", "diff-scoped"], modes: ["warn", "off"], flags: { enabled: "smasher_enabled" } },
-  { id: "guard", code: "F-02", name: "Guard", img: "grug_guard.png", desc: "Watch the cave mouth. Secrets, sick deps, weak IaC, SAST. Evil shall not pass.", meta: ["SCA + secrets", "SAST on diff"], modes: ["block", "warn", "off"], flags: { enabled: "guard_enabled", blocking: "guard_blocking" } },
-  { id: "elder", code: "F-03", name: "Elder", img: "grug_elder.png", desc: "Read markings one line at a time. Name the bad omen before it bite. Lore + Omen fused.", meta: ["Cave review", "Markings Board"], modes: ["block", "warn", "off"], flags: { enabled: "code_reviewer_enabled", blocking: "code_reviewer_blocking" } },
-  { id: "chief", code: "F-04", name: "Chief", img: "grug_chief.png", desc: "Before the hunt, Chief ask: plan have name? meat counted? path home known?", meta: ["plan checks", "strict mode"], modes: ["block", "warn", "off"], unwired: "Mode not configurable yet. Chief runs while the repo is GUARDED (Repositories panel)." },
-  { id: "teller", code: "F-05", name: "Teller", img: "grug_smile.png", desc: "Tell the tale of the hunt before Elder judge. Walkthrough, map, effort chip.", meta: ["walkthrough", "mermaid"], modes: [], info: "comment-only" },
-  { id: "warder", code: "F-06", name: "Warder", img: "grug_mystic.png", desc: "Shaman at the gate. Changelog scroll, semver hint, ward bad release from tribe.", meta: ["release scroll", "SLO gate"], modes: ["block", "warn", "off"], flags: { enabled: "warder_enabled", blocking: "warder_gate_blocking" } },
-  { id: "pulse", code: "F-07", name: "Pulse", img: "grug_mullet.png", desc: "Walk the camp at night. Poke sleeping hunts Chief already blessed.", meta: ["stale nudge", "scheduled"], modes: [], info: "scheduled" },
-  { id: "sentinel", code: "F-08", name: "Sentinel", img: "grug_guard.png", desc: "Watch hunts that end wrong. Name markings left unanswered when PR close or merge.", meta: ["abandoned findings", "safety net"], modes: [], info: "comment-only" },
-  { id: "pulse_comment_nudge", code: "F-09", name: "Pulse Nudge", img: "grug_mullet.png", desc: "Whisper fixes into stale threads. One suggested-fix reply per unanswered review thread.", meta: ["thread nudge", "scheduled"], modes: [], info: "scheduled" },
+  { id: "smasher", code: "F-01", name: "Smasher", img: "/assets/thumb/grug_smasher.webp", desc: "Hunt bugs that hide. Mutate markings, run the tribe's own tests, name what still lives.", meta: ["mutation trial", "diff-scoped"], modes: ["warn", "off"], flags: { enabled: "smasher_enabled" } },
+  { id: "guard", code: "F-02", name: "Guard", img: "/assets/thumb/grug_guard.webp", desc: "Watch the cave mouth. Secrets, sick deps, weak IaC, SAST. Evil shall not pass.", meta: ["SCA + secrets", "SAST on diff"], modes: ["block", "warn", "off"], flags: { enabled: "guard_enabled", blocking: "guard_blocking" } },
+  { id: "elder", code: "F-03", name: "Elder", img: "/assets/thumb/grug_elder.webp", desc: "Read markings one line at a time. Name the bad omen before it bite. Lore + Omen fused.", meta: ["Cave review", "Markings Board"], modes: ["block", "warn", "off"], flags: { enabled: "code_reviewer_enabled", blocking: "code_reviewer_blocking" } },
+  { id: "chief", code: "F-04", name: "Chief", img: "/assets/thumb/grug_chief.webp", desc: "Before the hunt, Chief ask: plan have name? meat counted? path home known?", meta: ["plan checks", "strict mode"], modes: ["block", "warn", "off"], unwired: "Mode not configurable yet. Chief runs while the repo is GUARDED (Repositories panel)." },
+  { id: "teller", code: "F-05", name: "Teller", img: "/assets/thumb/grug_smile.webp", desc: "Tell the tale of the hunt before Elder judge. Walkthrough, map, effort chip.", meta: ["walkthrough", "mermaid"], modes: [], info: "comment-only" },
+  { id: "warder", code: "F-06", name: "Warder", img: "/assets/thumb/grug_mystic.webp", desc: "Shaman at the gate. Changelog scroll, semver hint, ward bad release from tribe.", meta: ["release scroll", "SLO gate"], modes: ["block", "warn", "off"], flags: { enabled: "warder_enabled", blocking: "warder_gate_blocking" } },
+  { id: "pulse", code: "F-07", name: "Pulse", img: "/assets/thumb/grug_mullet.webp", desc: "Walk the camp at night. Poke sleeping hunts Chief already blessed.", meta: ["stale nudge", "scheduled"], modes: [], info: "scheduled" },
+  { id: "sentinel", code: "F-08", name: "Sentinel", img: "/assets/thumb/grug_guard.webp", desc: "Watch hunts that end wrong. Name markings left unanswered when PR close or merge.", meta: ["abandoned findings", "safety net"], modes: [], info: "comment-only" },
+  { id: "pulse_comment_nudge", code: "F-09", name: "Pulse Nudge", img: "/assets/thumb/grug_mullet.webp", desc: "Whisper fixes into stale threads. One suggested-fix reply per unanswered review thread.", meta: ["thread nudge", "scheduled"], modes: [], info: "scheduled" },
 ];
 
 // A persona's current mode, read from the repo's stored config.
@@ -115,11 +115,11 @@ function patchForMode(flags: PersonaFlags, mode: PMode): RepoConfigPatch {
 }
 
 export const SKINS = [
-  { id: "classic", cap: "Classic", img: "grug-angry.png" },
-  { id: "pro", cap: "Professional", img: "grug_professional.png" },
-  { id: "mullet", cap: "Mullet", img: "grug_mullet.png" },
-  { id: "smile", cap: "Smile", img: "grug_smile.png" },
-  { id: "byog", cap: "BYOG", img: "grug_byog.png" },
+  { id: "classic", cap: "Classic", img: "/assets/thumb/grug-angry.webp" },
+  { id: "pro", cap: "Professional", img: "/assets/thumb/grug_professional.webp" },
+  { id: "mullet", cap: "Mullet", img: "/assets/thumb/grug_mullet.webp" },
+  { id: "smile", cap: "Smile", img: "/assets/thumb/grug_smile.webp" },
+  { id: "byog", cap: "BYOG", img: "/assets/thumb/grug_byog.webp" },
 ];
 
 export const NOTIF = [
@@ -242,7 +242,7 @@ export function Dashboard() {
       userChip={
         <div className="userchip">
           <div className="who"><b>@{me.data.login}</b><span>{me.data.role}</span></div>
-          <span className="av"><img src="/assets/grug-angry.png" alt="" /></span>
+          <span className="av"><img src="/assets/thumb/grug-angry.webp" alt="" decoding="async" /></span>
           <SignOutButton />
         </div>
       }
@@ -280,13 +280,23 @@ export function Dashboard() {
         </aside>
 
         <div className="main">
-          <ReposPanel show={panel === "repos"} installId={installId} reposLoading={installs.isLoading} fireToast={fireToast} />
-          <PersonasPanel show={panel === "personas"} installId={installId} fireToast={fireToast} />
-          <AppearancePanel show={panel === "appearance"} local={local} setLocal={setLocal} fireToast={fireToast} />
-          <UsagePanel show={panel === "usage"} />
-          <NotificationsPanel show={panel === "notifications"} notif={local.notif} toggle={(id) => setLocal({ notif: { ...local.notif, [id]: !local.notif[id] } })} />
-          <AccountPanel show={panel === "account"} me={{ login: me.data.login ?? "you", role: me.data.role ?? "user" }} />
-          <ActivityPanel show={panel === "activity"} installId={installId} />
+          {panel === "repos" && (
+            <ReposPanel installId={installId} reposLoading={installs.isLoading} fireToast={fireToast} />
+          )}
+          {panel === "personas" && (
+            <PersonasPanel installId={installId} fireToast={fireToast} />
+          )}
+          {panel === "appearance" && (
+            <AppearancePanel local={local} setLocal={setLocal} fireToast={fireToast} />
+          )}
+          {panel === "usage" && <UsagePanel />}
+          {panel === "notifications" && (
+            <NotificationsPanel notif={local.notif} toggle={(id) => setLocal({ notif: { ...local.notif, [id]: !local.notif[id] } })} />
+          )}
+          {panel === "account" && (
+            <AccountPanel me={{ login: me.data.login ?? "you", role: me.data.role ?? "user" }} />
+          )}
+          {panel === "activity" && <ActivityPanel installId={installId} />}
         </div>
       </div>
 
@@ -332,7 +342,7 @@ function StatStrip({ installId }: { installId?: number }) {
   );
 }
 
-function ReposPanel({ show, installId, reposLoading, fireToast }: { show: boolean; installId?: number; reposLoading: boolean; fireToast: (h: string) => void }) {
+function ReposPanel({ installId, reposLoading, fireToast }: { installId?: number; reposLoading: boolean; fireToast: (h: string) => void }) {
   const repos = useInstallRepos(installId);
   const setConfig = useSetRepoConfig(installId ?? 0);
   const fixEnforcement = useFixEnforcement(installId ?? 0);
@@ -342,7 +352,7 @@ function ReposPanel({ show, installId, reposLoading, fireToast }: { show: boolea
   const filtered = useMemo(() => list.filter((r) => r.full_name.toLowerCase().includes(q.toLowerCase())), [list, q]);
 
   return (
-    <section className={`panel${show ? " show" : ""}`}>
+    <section className="panel">
       <div className="panel-head">
         <h2>Repositories <em>Grug guard</em>.</h2>
         <p className="note">// Flip a repo on and Grug posts Check Runs on every PR. Off means Grug sleep.</p>
@@ -434,7 +444,7 @@ function RepoRow({ repo, installId, onToggle, onGuardToggle, onDepWatchToggle, o
   );
 }
 
-function PersonasPanel({ show, installId, fireToast }: { show: boolean; installId?: number; fireToast: (h: string) => void }) {
+function PersonasPanel({ installId, fireToast }: { installId?: number; fireToast: (h: string) => void }) {
   // grug#1206: modes are per repo (the backend setting is), so the panel
   // edits ONE selected repo - the same scope as the Repositories panel's
   // switches - and shows what that repo's stored config says.
@@ -461,7 +471,7 @@ function PersonasPanel({ show, installId, fireToast }: { show: boolean; installI
   };
 
   return (
-    <section className={`panel${show ? " show" : ""}`}>
+    <section className="panel">
       <div className="panel-head">
         <h2>Many Grugs. <em>One cave.</em></h2>
         <p className="note">// Each persona is its own Check Run. Set it to BLOCK merge, WARN only, or OFF, per repo.</p>
@@ -488,7 +498,7 @@ function PersonasPanel({ show, installId, fireToast }: { show: boolean; installI
             const busy = saving === p.id;
             return (
               <div key={p.id} className={`pcard${p.modes.length > 0 && !flags ? " soon" : ""}`}>
-                <div className="portrait"><img src={`/assets/${p.img}`} alt="" /></div>
+                <div className="portrait"><img src={p.img} alt="" loading="lazy" decoding="async" /></div>
                 <div className="body">
                   <div className="row1"><span className="tag">{p.code} · {p.name.toUpperCase()}</span></div>
                   <h3>{p.name}</h3>
@@ -521,7 +531,7 @@ function PersonasPanel({ show, installId, fireToast }: { show: boolean; installI
   );
 }
 
-function AppearancePanel({ show, local, setLocal, fireToast }: { show: boolean; local: ReturnType<typeof loadLocal>; setLocal: (p: Partial<ReturnType<typeof loadLocal>>) => void; fireToast: (h: string) => void }) {
+function AppearancePanel({ local, setLocal, fireToast }: { local: ReturnType<typeof loadLocal>; setLocal: (p: Partial<ReturnType<typeof loadLocal>>) => void; fireToast: (h: string) => void }) {
   const tones: Record<string, string[]> = {
     caveman: ['<span class="to">×</span> guard · CVE-2026-1144 in lodash@4.17.20', '<span class="am">grug</span> "Lodash have hole. Hole let bad man in cave.', '       Grug not let bad man in cave. Grug block."'],
     professional: ['<span class="to">×</span> guard · CVE-2026-1144 in lodash@4.17.20', '<span class="am">grug</span> Vulnerable dependency detected (CVSS 8.8).', '       Merge blocked pending upgrade to 4.17.21+.'],
@@ -530,7 +540,7 @@ function AppearancePanel({ show, local, setLocal, fireToast }: { show: boolean; 
   };
   const preview = `<span class="mo"># ${esc(local.mood)}</span>\n` + (tones[local.tone] || tones.caveman).join("\n");
   return (
-    <section className={`panel${show ? " show" : ""}`}>
+    <section className="panel">
       <div className="panel-head">
         <h2>How Grug <em>look</em> and <em>talk</em>.</h2>
         <p className="note">// Pick the skin that shows on Check Runs and the tone Grug uses when he block your bad PR.</p>
@@ -579,12 +589,12 @@ function AppearancePanel({ show, local, setLocal, fireToast }: { show: boolean; 
   );
 }
 
-function UsagePanel({ show }: { show: boolean }) {
+function UsagePanel() {
   // "no lies": there is no usage-metering or billing backend yet, so this panel
   // shows nothing invented — no fake "19/50 checks", no fake "$72/mo". An
   // honest placeholder stands in until the usage counter + billing land.
   return (
-    <section className={`panel${show ? " show" : ""}`}>
+    <section className="panel">
       <div className="panel-head">
         <h2>Usage &amp; <em>budget</em>.</h2>
         <p className="note">// Grug cost money to run. One day you cap the daily checks so Grug not eat your whole AWS bill.</p>
@@ -603,9 +613,9 @@ function UsagePanel({ show }: { show: boolean }) {
   );
 }
 
-function NotificationsPanel({ show, notif, toggle }: { show: boolean; notif: Record<string, boolean>; toggle: (id: string) => void }) {
+function NotificationsPanel({ notif, toggle }: { notif: Record<string, boolean>; toggle: (id: string) => void }) {
   return (
-    <section className={`panel${show ? " show" : ""}`}>
+    <section className="panel">
       <div className="panel-head">
         <h2>When Grug <em>shout</em>.</h2>
         <p className="note">// Grug never spam PR comments. Pick where the noise goes instead.</p>
@@ -631,11 +641,11 @@ function NotificationsPanel({ show, notif, toggle }: { show: boolean; notif: Rec
   );
 }
 
-function AccountPanel({ show, me }: { show: boolean; me: { login: string; role: string } }) {
+function AccountPanel({ me }: { me: { login: string; role: string } }) {
   const nav = useNavigate();
   const [revoking, setRevoking] = useState(false);
   return (
-    <section className={`panel${show ? " show" : ""}`}>
+    <section className="panel">
       <div className="panel-head">
         <h2>Account &amp; <em>org</em>.</h2>
         <p className="note">// Your GitHub connection and the dangerous buttons. Grug warned you.</p>
@@ -724,14 +734,14 @@ const _PERSONA_LABEL: Record<string, string> = {
 };
 const _VERDICT_SYM: Record<string, string> = { block: "×", warn: "!", pass: "✓", errored: "‼" };
 
-function ActivityPanel({ show, installId }: { show: boolean; installId?: number }) {
+function ActivityPanel({ installId }: { installId?: number }) {
   const [filter, setFilter] = useState("all");
   // Real Check-verdict feed (PRD #301 / S2). The `verdict` badge is derived
   // server-side; we render it verbatim. "No lies": real rows or an honest
-  // empty state - never fabricated. Defer the fetch until the Activity tab is
-  // shown so landing on Repositories does not trigger an unused full-partition
-  // activity scan on the API.
-  const activity = useActivity(show ? installId : undefined, filter);
+  // empty state - never fabricated. ActivityPanel mounts only when the
+  // Activity tab is active so landing on Repositories does not trigger an
+  // unused full-partition activity scan on the API.
+  const activity = useActivity(installId, filter);
   const rows = activity.data?.activity ?? [];
   // #305: re-run an errored row. Track which rows are mid-re-run so the ↻
   // becomes RE-RUNNING until the feed refreshes with the healed verdict.
@@ -755,7 +765,7 @@ function ActivityPanel({ show, installId }: { show: boolean; installId?: number 
     rerunAll.mutate();
   };
   return (
-    <section className={`panel${show ? " show" : ""}`}>
+    <section className="panel">
       <div className="panel-head">
         <h2>What Grug <em>did</em>.</h2>
         <p className="note">// Live feed of Check Runs across guarded repos. Newest first. Grug never forget.</p>

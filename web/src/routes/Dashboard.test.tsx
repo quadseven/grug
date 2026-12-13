@@ -512,18 +512,27 @@ describe("ARIA live regions for toasts and status messages (WCAG 2.2 SC 4.1.3)",
     await screen.findByRole("heading", { name: /Repositories/i });
 
     const reposPanel = panelSection(/Repositories/i);
-    const personasPanel = panelSection(/Many Grugs/i);
-
     await waitFor(() => {
       expect(within(reposPanel).getByRole("status").textContent).toContain("loading repos");
+    });
+
+    await openPersonas();
+    const personasPanel = panelSection(/Many Grugs/i);
+    await waitFor(() => {
       expect(within(personasPanel).getByRole("status").textContent).toContain("loading repos");
     });
 
     // Empty install list -> both panels expose role="status" empty notices.
     resolveRepos(json({ repos: [] }));
     await waitFor(() => {
-      expect(within(reposPanel).getByRole("status").textContent).toContain("No repo match");
       expect(within(personasPanel).getByRole("status").textContent).toContain("No repo installed");
+    });
+
+    const reposRail = screen.getByText("Repositories", { selector: ".lbl" });
+    fireEvent.click(reposRail.closest("button")!);
+    const reposPanelAfter = panelSection(/Repositories/i);
+    await waitFor(() => {
+      expect(within(reposPanelAfter).getByRole("status").textContent).toContain("No repo match");
     });
 
     first.unmount();
@@ -535,13 +544,13 @@ describe("ARIA live regions for toasts and status messages (WCAG 2.2 SC 4.1.3)",
     await screen.findByRole("switch", { name: "Toggle Grug guard for acme/app" });
 
     const reposPanel2 = panelSection(/Repositories/i);
-    const personasPanel2 = panelSection(/Many Grugs/i);
-
-    expect(within(personasPanel2).getByRole("status").textContent).toContain("PAUSED");
-
     const searchInput = screen.getByLabelText("Search repositories");
     fireEvent.change(searchInput, { target: { value: "does-not-exist" } });
     expect(within(reposPanel2).getByRole("status").textContent).toContain("No repo match");
+
+    await openPersonas();
+    const personasPanel2 = panelSection(/Many Grugs/i);
+    expect(within(personasPanel2).getByRole("status").textContent).toContain("PAUSED");
   });
 
   it("exposes role='alert' when repository loading fails in ReposPanel and PersonasPanel", async () => {
@@ -560,10 +569,13 @@ describe("ARIA live regions for toasts and status messages (WCAG 2.2 SC 4.1.3)",
     await screen.findByRole("heading", { name: /Repositories/i });
 
     const reposPanel = panelSection(/Repositories/i);
-    const personasPanel = panelSection(/Many Grugs/i);
-
     await waitFor(() => {
       expect(within(reposPanel).getByRole("alert").textContent).toContain("failed to load repos");
+    });
+
+    await openPersonas();
+    const personasPanel = panelSection(/Many Grugs/i);
+    await waitFor(() => {
       expect(within(personasPanel).getByRole("alert").textContent).toContain("failed to load repos");
     });
   });
@@ -741,5 +753,55 @@ describe("Dashboard PageShell landmarks and dynamic document.title (WCAG 2.2 SC 
     const reposRail = screen.getByText("Repositories", { selector: ".lbl" });
     fireEvent.click(reposRail.closest("button")!);
     expect(document.title).toBe("Dashboard - Grug");
+  });
+});
+
+// Conditional panel mounting and WebP thumbnails: initial /dashboard render
+// mounts only ReposPanel and loads only the single navbar WebP thumbnail,
+// deferring PersonasPanel and AppearancePanel images until their tabs open.
+describe("Conditional panel mounting and WebP thumbnails", () => {
+  it("mounts only ReposPanel initially and defers PersonasPanel and AppearancePanel images until tab click", async () => {
+    const { container } = mount();
+    await screen.findByRole("heading", { name: /Repositories/i });
+
+    // Only the active ReposPanel is mounted; hidden panels are absent from the DOM.
+    const initialPanels = container.querySelectorAll("section.panel");
+    expect(initialPanels).toHaveLength(1);
+    expect(screen.queryByRole("heading", { name: /Many Grugs/i })).toBeNull();
+    expect(screen.queryByRole("heading", { name: /How Grug/i })).toBeNull();
+
+    // Only the two navbar <img> elements (brand mark + user chip) exist on initial render,
+    // both pointing to the single shared WebP thumbnail with async decoding.
+    const initialImgs = Array.from(container.querySelectorAll("img"));
+    expect(initialImgs).toHaveLength(2);
+    for (const img of initialImgs) {
+      expect(img.getAttribute("src")).toBe("/assets/thumb/grug-angry.webp");
+      expect(img.getAttribute("decoding")).toBe("async");
+    }
+
+    // Opening Personas mounts PersonasPanel (unmounting ReposPanel) with lazy WebP portraits.
+    await openPersonas();
+    expect(container.querySelectorAll("section.panel")).toHaveLength(1);
+    expect(screen.queryByRole("heading", { name: /Repositories/i })).toBeNull();
+    const personaImgs = Array.from(container.querySelectorAll("section.panel .portrait img"));
+    expect(personaImgs.length).toBeGreaterThan(0);
+    for (const img of personaImgs) {
+      expect(img.getAttribute("src")).toMatch(/^\/assets\/thumb\/[a-z0-9_-]+\.webp$/);
+      expect(img.getAttribute("loading")).toBe("lazy");
+      expect(img.getAttribute("decoding")).toBe("async");
+    }
+
+    // Opening Appearance mounts AppearancePanel with lazy WebP skin thumbnails.
+    const appearanceRail = screen.getByText("Appearance", { selector: ".lbl" });
+    fireEvent.click(appearanceRail.closest("button")!);
+    expect(container.querySelectorAll("section.panel")).toHaveLength(1);
+    expect(screen.queryByRole("heading", { name: /Many Grugs/i })).toBeNull();
+    const skinImgs = Array.from(container.querySelectorAll("section.panel .skin .art img"));
+    expect(skinImgs).toHaveLength(SKINS.length);
+    for (const img of skinImgs) {
+      expect(img.getAttribute("src")).toMatch(/^\/assets\/thumb\/[a-z0-9_-]+\.webp$/);
+      expect(img.getAttribute("loading")).toBe("lazy");
+      expect(img.getAttribute("decoding")).toBe("async");
+    }
   });
 });
