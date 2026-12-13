@@ -242,6 +242,34 @@ describe("SkinRadioGroup (WCAG 2.1.1 / 4.1.2 roving tabindex)", () => {
     expect(radios[1].tabIndex).toBe(-1);
     expect(radios[2].tabIndex).toBe(-1);
   });
+
+  it("allows safe asset basenames and /assets/thumb paths while rejecting external URLs and path traversal", () => {
+    const options: readonly SkinOption[] = [
+      { id: "bare", cap: "Bare", img: "grug-angry.png" },
+      { id: "thumb", cap: "Thumb", img: "/assets/thumb/grug_professional.webp" },
+      { id: "protoRel", cap: "ProtoRel", img: "//evil.example/track.png" },
+      { id: "external", cap: "External", img: "https://evil.example/track.png" },
+      { id: "traversal", cap: "Traversal", img: "../secret.png" },
+      { id: "nestedTraversal", cap: "NestedTraversal", img: "/assets/thumb/../../secret.png" },
+      { id: "outsideRoot", cap: "OutsideRoot", img: "/api/logout" },
+    ];
+    const { container } = render(
+      <SkinRadioGroup options={options} value="bare" onChange={vi.fn()} />,
+    );
+
+    const srcs = Array.from(container.querySelectorAll("img")).map((img) =>
+      img.getAttribute("src"),
+    );
+    expect(srcs).toEqual([
+      "/assets/grug-angry.png",
+      "/assets/thumb/grug_professional.webp",
+      "/assets/thumb/grug-angry.webp",
+      "/assets/thumb/grug-angry.webp",
+      "/assets/thumb/grug-angry.webp",
+      "/assets/thumb/grug-angry.webp",
+      "/assets/thumb/grug-angry.webp",
+    ]);
+  });
 });
 
 describe("NavActionButton (WCAG 2.1.1 / 4.1.2)", () => {
