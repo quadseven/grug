@@ -970,6 +970,7 @@ def subscription_status(config: BackendConfig | None) -> Literal["unavailable", 
 
 def prepare_call(
     config: BackendConfig, *, public: bool, cancel_event: threading.Event | None,
+    deadline: float | None = None,
 ) -> GoFloorSlot | None:
     """Check admission and reserve allowance before credentials or network I/O.
     Returns the OpenCode Go floor slot the call holds, if any: the caller
@@ -977,7 +978,9 @@ def prepare_call(
     fails before it is billed."""
     _refuse_unusable_backend(config, public=public)
     if config.backend == Backend.OPENROUTER and is_free_tier_model(config.model):
-        outcome = acquire_free_tier_slot(config.model, cancel_event=cancel_event)
+        outcome = acquire_free_tier_slot(
+            config.model, cancel_event=cancel_event, deadline=deadline,
+        )
         if not outcome.admitted:
             raise RateLimitTimeoutError(
                 "openrouter free-tier limiter exhausted its queue wait "
