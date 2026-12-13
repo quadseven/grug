@@ -2890,7 +2890,8 @@ def _review_pass(
     merge - instead of completing for a retry that is already queued. The
     retried reasons wait in WARN mode too (grug#818), so no author reads
     "Grug could not review" before the retries run out; the partial and
-    low-confidence ones wait only on a blocking repo (`_hold_for_rerun`).
+    low-confidence ones wait in both modes only when
+    `outage_advisory.classify` returns `"outage"` (`_hold_for_rerun`).
     Never set for the last scheduled attempt.
     """
     check_review_job_cancelled()
@@ -2970,7 +2971,7 @@ def _review_pass(
     if assessment.model_response.kind == "all_failed":
         _enqueue_review_fallback(run, diff.hunks)
     evaluation = assessment.evaluation
-    if rerun_pending and _hold_for_rerun(evaluation, blocking):
+    if rerun_pending and _hold_for_rerun(evaluation):
         return _publish_rerun_pending(
             run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
             str(evaluation.degraded_reason), blocking=blocking,
@@ -7106,7 +7107,7 @@ def _async_deep_append_if_needed(
     return combined
 
 
-def _hold_for_rerun(evaluation: CodeReviewEvaluation, blocking: bool) -> bool:
+def _hold_for_rerun(evaluation: CodeReviewEvaluation) -> bool:
     """Should this degraded review leave the check pending for the scheduled
     re-run instead of publishing now?
 
@@ -7120,11 +7121,11 @@ def _hold_for_rerun(evaluation: CodeReviewEvaluation, blocking: bool) -> bool:
     low-confidence review publish real findings, and wait only when the
     pass found nothing blocking: a blocking finding is a real verdict,
     which a full review would publish too, so it fails now and nothing is
-    re-run. On a blocking repo they always wait (#1212: their degraded
-    check would fail closed). In WARN mode they wait only when a failing
-    backend caused them (`outage_advisory.classify` says `outage`), the
-    transient case a re-run can repair; a partial review of a diff too big
-    for the budget is not transient, so it publishes at once, as before.
+    re-run. Publishable degradations wait in both modes only when
+    `outage_advisory.classify` returns `"outage"`, the transient backend
+    failure case a re-run can repair; a partial review of a diff too big
+    for the budget or capped is not transient, so it publishes at once
+    (failing closed in BLOCK mode per ADR-0023, neutral in WARN mode).
     Either way the degraded notice goes out once, on the last scheduled
     delivery, never ahead of a re-run that is still owed (grug#818)."""
     reason = evaluation.degraded_reason
@@ -7132,7 +7133,7 @@ def _hold_for_rerun(evaluation: CodeReviewEvaluation, blocking: bool) -> bool:
         return True
     if reason not in PUBLISHABLE_DEGRADATIONS or evaluation.conclusion == "failure":
         return False
-    return blocking or _classify_outage(reason, evaluation.coverage) == "outage"
+    return _classify_outage(reason, evaluation.coverage) == "outage"
 
 
 def _alert_if_no_review(evaluation: CodeReviewEvaluation, pr: str) -> None:
