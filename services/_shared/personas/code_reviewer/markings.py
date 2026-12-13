@@ -26,7 +26,9 @@ from typing import Any, Literal
 from model_family import ReviewFamilies
 from code_review_prompt import RULES
 from github_checks_client import CheckConclusion
-from github_reviews_client import InlineComment, ReviewEvent, ReviewResult, SpanComment
+from github_reviews_client import (
+    InlineComment, ReviewEvent, ReviewResult, SpanComment, truncate_review_body,
+)
 from llm_client import PrContext
 from review_types import EFFORTS, SEVERITIES
 from personas.review_publish import (
@@ -58,7 +60,7 @@ from personas.code_reviewer.repo_config import (
 from personas.code_reviewer.linked_issue import (
     RULE_CATEGORIES as _LINKED_ISSUE_RULE_CATEGORIES,
 )
-from personas.code_reviewer.pinned_review import pin_line, pin_review
+from personas.code_reviewer.pinned_review import pin_line, pin_review, withheld_line
 from personas.code_reviewer.persona import CodeReviewEvaluation, Finding
 from personas.code_reviewer.verify_only import should_demote_inline
 from personas.code_reviewer.degraded_gate import (
@@ -1010,9 +1012,12 @@ def _inline_comment_body(
     # blank-line commit (FLINT finding on #558).
     stripped_suggestion = f.suggestion.strip("\n\r") if f.suggestion else ""
     if span is not None and committable:
+        where = (
+            f"line {span.start_line}" if span.start_line == span.end_line
+            else f"lines {span.start_line}-{span.end_line}"
+        )
         body = (
-            f"{head}\n\n{fold}\n\n**Fix** (one-click, lines "
-            f"{span.start_line}-{span.end_line}):\n"
+            f"{head}\n\n{fold}\n\n**Fix** (one-click, {where}):\n"
             f"```suggestion\n{span.text}\n```"
         )
     elif (
@@ -1348,6 +1353,7 @@ def _review_stack_body(
     linked_issues: tuple[int, ...] = (),
     muted: dict[str, ClassPrecision] | None = None,
     held_note: str = "",
+    withheld: str = "",
 ) -> str:
     """PR-timeline review stack comment (Markings v2 / FLINT-style shell).
 
@@ -1469,7 +1475,7 @@ def _review_stack_body(
     )
     section = pin_review(
         "\n".join(parts), evaluation,
-        head_sha=head_sha, linked_issues=linked_issues,
+        head_sha=head_sha, linked_issues=linked_issues, withheld=withheld,
     )
     return board.upsert_section(body, "elder", section)
 
@@ -1530,6 +1536,13 @@ def _checked_inline_comment(
         return InlineComment(
             path=f.file, line=f.line,
             body=_checked_comment_body(f, file_text, precedent_note, hunks),
+        )
+    if span.start_line == span.end_line:
+        # A one-line statement: SpanComment needs start_line < line, so the
+        # block that replaces it anchors that one line (#2132).
+        return InlineComment(
+            path=f.file, line=span.end_line,
+            body=_inline_comment_body(f, precedent_note, span=span),
         )
     return SpanComment(
         path=f.file, line=span.end_line, start_line=span.start_line,
@@ -1625,23 +1638,96 @@ def _tags(persona: str, run_started_at: datetime | None) -> str:
     return tag + (f"\n{run_marker(run_started_at)}" if run_started_at else "")
 
 
+def _withheld_note(event: ReviewEvent, withheld: str) -> str:
+    """The review-body paragraph saying why a clean head is not approved."""
+    return f"\n\n{withheld_line(withheld)}" if withheld and event == "COMMENT" else ""
+
+
 def _verdict_only_review(
     head_sha: str, event: ReviewEvent, persona: str, run_started_at: datetime | None,
+    withheld: str = "", blocks: tuple[str, int] = ("", 0),
 ) -> ReviewResult:
     """A verdict review with no inline comment (#1758): the head's formal
     state when every finding is already posted, or there is none. Carries
-    the persona tag, so dismissal and replay detection find it."""
+    the persona tag, so dismissal and replay detection find it.
+
+    `blocks` is `_blocking_reasons`' (paragraph, finding count): what a
+    REQUEST_CHANGES stands on, so the body never reads "0 finding(s)" with
+    no reason (grug#2160)."""
+    note, count = blocks
     return ReviewResult(
         commit_id=head_sha,
         event=event,
-        body=(
+        body=truncate_review_body(
             f'<img src="{_PERSONA_PORTRAIT}" width="46" align="left" alt="Grug {_PERSONA}" />'
-            f"\n\n{_review_verdict_line(head_sha, event, 0)}"
+            f"\n\n{_review_verdict_line(head_sha, event, count)}"
             + (f"\n\n{pin_line(head_sha)}" if head_sha else "")
+            + _withheld_note(event, withheld)
+            + (f"\n\n{note}" if note else "")
             + _tags(persona, run_started_at)
         ),
         comments=(),
     )
+
+
+_BLOCKING_SEVERITIES = frozenset({"high", "critical"})
+_MAX_INLINE_COMMENTS = 50
+_SEVERITY_RANK: dict[str, int] = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+
+def _cap_inline_findings(findings: tuple[Finding, ...]) -> tuple[Finding, ...]:
+    """Prioritize higher-severity findings and cap inline comments at `_MAX_INLINE_COMMENTS`."""
+    if len(findings) <= _MAX_INLINE_COMMENTS:
+        return findings
+    ordered = sorted(findings, key=lambda f: _SEVERITY_RANK.get(f.severity, 99))
+    return tuple(ordered[:_MAX_INLINE_COMMENTS])
+
+
+def _blocking_reasons(
+    evaluation: CodeReviewEvaluation, posted: tuple[Finding, ...],
+) -> tuple[str, int]:
+    """(paragraph, count): every reason a REQUEST_CHANGES stands on that
+    this review's inline comments do not carry (grug#2160).
+
+    A blocking finding already posted on the head, outside the diff or held
+    back gets no new inline comment, so a body-only block read "changes
+    requested · 0 finding(s)" and named nothing. A PR-level gate (the
+    reviewability policy) has no line to sit on at all. `count` is the
+    blocking findings listed, for the verdict line."""
+    shown = {finding_key(f.file, f.line, f.rule_name) for f in posted}
+    standing = tuple(
+        f for f in evaluation.findings
+        if f.severity in _BLOCKING_SEVERITIES
+        and finding_key(f.file, f.line, f.rule_name) not in shown
+    )
+    lines: list[str] = []
+    if standing:
+        lines.append(
+            f"Changes requested for {len(standing)} blocking finding(s) this "
+            "review does not post inline again (already posted on this head, "
+            "outside the diff, or held back):"
+        )
+        lines.extend(
+            f"- {severity_chip(f.severity)} `{_md_code_span(f.rule_name)}` at "
+            f"`{_md_code_span(f.file)}:{f.line}` - {_one_liner(f)}"
+            for f in standing[:_REVIEW_TABLE_ROWS]
+        )
+        if len(standing) > _REVIEW_TABLE_ROWS:
+            lines.append(f"- ... and {len(standing) - _REVIEW_TABLE_ROWS} more")
+    if evaluation.reviewability_blocking:
+        coverage = evaluation.coverage
+        kinds = ", ".join(
+            f"`{_md_code_span(kind)}`"
+            for kind in dict.fromkeys(c.kind for c in (coverage.concerns if coverage else ()))
+        )
+        lines.append(
+            ("\n" if lines else "")
+            + "Changes requested by the pull-request reviewability gate"
+            + (f" ({kinds})" if kinds else "")
+            + ": this change is poorly bounded for review. Split it as the "
+            "check summary's reviewability assessment suggests."
+        )
+    return "\n".join(lines), len(standing)
 
 
 def build_review_result(
@@ -1656,8 +1742,14 @@ def build_review_result(
     posts_verdict: bool = False,
     run_started_at: datetime | None = None,
     diff_text: str = "",
+    withheld: str = "",
 ) -> tuple[ReviewResult | None, tuple[Finding, ...]]:
     """Build the ReviewResult, or (None, ()) if nothing NEW to post.
+
+    `withheld` (with `posts_verdict` and a `COMMENT` event) is why a head
+    with nothing blocking is not approved. The review says so, and is
+    posted even with no new inline comment: a passing check with no
+    approval and no word on why reads to the author as a go.
 
     `run_started_at` (Elder) is written into the body as the run marker, so
     later runs order verdicts by run start (`review_run_started`).
@@ -1728,9 +1820,18 @@ def build_review_result(
             f for f in new_findings
             if finding_key(f.file, f.line, f.rule_name) not in held_back
         )
+    new_findings = _cap_inline_findings(new_findings)
+    if not posts_verdict:
+        withheld = ""
+    blocks = (
+        _blocking_reasons(evaluation, new_findings)
+        if posts_verdict and event == "REQUEST_CHANGES" else ("", 0)
+    )
     if not new_findings:
-        if posts_verdict and event != "COMMENT":
-            return _verdict_only_review(head_sha, event, persona, run_started_at), ()
+        if posts_verdict and (event != "COMMENT" or withheld):
+            return _verdict_only_review(
+                head_sha, event, persona, run_started_at, withheld, blocks,
+            ), ()
         return None, ()
     notes = precedent_notes or {}
     texts = file_contents or {}
@@ -1743,7 +1844,7 @@ def build_review_result(
         )
         for f in new_findings
     )
-    verdict_line = _review_verdict_line(head_sha, event, len(comments))
+    verdict_line = _review_verdict_line(head_sha, event, len(comments) + blocks[1])
     folds = "\n\n".join(
         _finding_fold(
             f, notes.get(finding_key(f.file, f.line, f.rule_name), ""),
@@ -1753,12 +1854,14 @@ def build_review_result(
     return ReviewResult(
         commit_id=head_sha,
         event=event,
-        body=(
+        body=truncate_review_body(
             f'<img src="{_PERSONA_PORTRAIT}" width="46" align="left" alt="Grug {_PERSONA}" />'
             f"\n\n{verdict_line}"
             + (f"\n\n{pin_line(head_sha)}" if head_sha else "")
+            + _withheld_note(event, withheld)
             + f"\n\n{_review_findings_table(new_findings)}"
             + f"\n\n{folds}"
+            + (f"\n\n{blocks[0]}" if blocks[0] else "")
             + _tags(persona, run_started_at)
         ),
         comments=comments,
@@ -1804,6 +1907,9 @@ class FinishedPass:
     posts_verdict: bool
     # When this Elder run started: the run marker later runs order by.
     run_started_at: datetime | None
+    # Why a head with nothing blocking is still not approved, or "". The
+    # review then says so, even with no new finding to post.
+    withheld: str
 
 
 @dataclass(frozen=True)
@@ -1842,6 +1948,7 @@ def project(finished: FinishedPass) -> Markings:
         posts_verdict=finished.posts_verdict,
         run_started_at=finished.run_started_at,
         diff_text=finished.diff_text,
+        withheld=finished.withheld,
     )
     stack_body: str | None = None
     stack_error = ""
@@ -1861,6 +1968,7 @@ def project(finished: FinishedPass) -> Markings:
             linked_issues=finished.linked_issues,
             muted=finished.muted,
             held_note=finished.held_note,
+            withheld=finished.withheld,
         )
     except Exception as error:  # noqa: BLE001 - stack is cosmetic UX
         stack_error = type(error).__name__

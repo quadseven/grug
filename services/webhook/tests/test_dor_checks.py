@@ -184,13 +184,13 @@ def test_loom_footer_passes_not_skipped_for_non_loom_pr():
     assert r.passed and not r.skipped
 
 
-def test_run_all_returns_11():
+def test_run_all_returns_12():
     results = run_all("")
-    assert len(results) == 11
+    assert len(results) == 12
     assert {r.name for r in results} == {
         "why", "acceptance", "estimate", "scope-fence", "issue-link",
         "loom-footer", "linked-issue-completeness", "linked-issue-epic",
-        "in-scope", "operator-hold", "plan",
+        "in-scope", "operator-hold", "plan", "ticket-evidence",
     }
 
 

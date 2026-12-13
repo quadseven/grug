@@ -495,3 +495,36 @@ def test_probe_needs_nothing_without_a_launcher(monkeypatch):
     monkeypatch.setattr(sb, "_state", None)
     st = sb.sandbox_state()
     assert (st.required, st.available) == (False, True)
+
+
+def test_run_analyzers_skips_with_budget_when_shared_deadline_is_nearly_spent():
+    """Shared deadline below _MIN_RUN_S (5.0s) skips engines with reason 'budget'."""
+    t = 100.0
+    result = run_analyzers(
+        hunks=(),
+        file_contents={"app.py": "x = 1\n"},
+        engines=("ruff",),
+        deadline=t + 3.0,
+        clock=lambda: t,
+    )
+    assert result.ran == ()
+    assert result.skipped == (("ruff", "budget"),)
+
+
+def test_ruff_hits_enforces_timeout_budget():
+    """ruff_hits raises AnalyzerSkip('budget') below 5.0s and clamps timeout_s otherwise."""
+    with patch("subprocess.run") as mock_run:
+        with pytest.raises(AnalyzerSkip, match="budget"):
+            lint_mod.ruff_hits({"app.py": "x = 1\n"}, timeout_s=4.9)
+    mock_run.assert_not_called()
+
+    seen_timeouts: list[float] = []
+
+    def fake_run(argv, **kw):
+        seen_timeouts.append(kw["timeout"])
+        return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+    with patch("subprocess.run", side_effect=fake_run):
+        assert lint_mod.ruff_hits({"app.py": "x = 1\n"}, timeout_s=12.0) == ()
+    assert seen_timeouts == [12.0]
+

@@ -1974,6 +1974,8 @@ def _handle_check_run(payload: dict[str, Any]) -> dict[str, Any]:
     second mechanism.
     """
     action = payload.get("action", "")
+    if action == "completed":
+        return _handle_check_run_completed(payload)
     if action != "rerequested":
         return {"status": "no_op", "reason": f"check_run action={action} not gated"}
 
@@ -2003,6 +2005,74 @@ def _handle_check_run(payload: dict[str, Any]) -> dict[str, Any]:
     ]
     return {"status": "dispatched", "trigger": "check_run_rerequested",
             "persona": target.key, "results": results}
+
+
+def _handle_check_run_completed(payload: dict[str, Any]) -> dict[str, Any]:
+    """`check_run.completed` (grug#2075): a required check that goes red
+    after Elder approved the head withdraws that approval, because a merge
+    gate trusts it. Elder usually finishes before CI does, so the check it
+    read before approving was still running.
+
+    GitHub sends `completed` for every app's check runs to an app
+    subscribed to `check_run`, so this filters on the payload alone (a red
+    conclusion, a check that is not Grug's) before any API call: a green
+    or Grug-owned completion costs nothing."""
+    check_run = payload.get("check_run") or {}
+    red = _red_completion(check_run)
+    if isinstance(red, dict):
+        return red
+    name, head_sha = red
+    pull_requests = check_run.get("pull_requests") or []
+    resolved = _resolve_rerequest_target(payload, pull_requests)
+    if isinstance(resolved, dict):
+        return resolved
+    installation_id, owner, repo_name, _repo_id = resolved
+    results = [
+        _withdraw_for_red_check(installation_id, owner, repo_name, pr_ref, name, head_sha)
+        for pr_ref in pull_requests
+    ]
+    return {"status": "handled", "trigger": "check_run_red", "check": name,
+            "results": results}
+
+
+def _red_completion(check_run: dict[str, Any]) -> tuple[str, str] | dict[str, Any]:
+    """(name, head_sha) for a red, non-Grug check run; otherwise the
+    handler's no-op response. Reads the payload only."""
+    from personas.code_reviewer.red_ci import RED_CONCLUSIONS, is_grug_check
+
+    name = str(check_run.get("name") or "")
+    conclusion = str(check_run.get("conclusion") or "").lower()
+    head_sha = str(check_run.get("head_sha") or "")
+    if conclusion in RED_CONCLUSIONS and name and head_sha and not is_grug_check(name):
+        return name, head_sha
+    return {
+        "status": "no_op",
+        "reason": f"check_run action=completed not gated ({conclusion or 'no conclusion'})",
+    }
+
+
+def _withdraw_for_red_check(
+    installation_id: int, owner: str, repo_name: str, pr_ref: dict[str, Any],
+    name: str, head_sha: str,
+) -> dict[str, Any]:
+    """Withdraw Elder's approvals of `head_sha` on one linked pull request
+    when `name` is required on its base branch (grug#2075)."""
+    from personas.code_reviewer import dispatch as cr_dispatch
+
+    number = pr_ref.get("number")
+    pr_head = str((pr_ref.get("head") or {}).get("sha") or "")
+    if not number or (pr_head and pr_head != head_sha):
+        return {"pr": number, "status": "skip", "reason": "not this head"}
+    base_ref = str((pr_ref.get("base") or {}).get("ref") or "")
+    required = cr_dispatch._required_checks_for_pr(
+        installation_id, owner, repo_name, int(number), base_ref=base_ref,
+    )
+    if required is not None and name not in required:
+        return {"pr": number, "status": "skip", "reason": "check not required"}
+    dismissed = cr_dispatch.withdraw_approvals_over_red_check(
+        installation_id, owner, repo_name, int(number), head_sha, name,
+    )
+    return {"pr": number, "status": "ok", "dismissed": dismissed}
 
 
 def _handle_check_suite(payload: dict[str, Any]) -> dict[str, Any]:

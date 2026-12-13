@@ -209,7 +209,7 @@ def is_fixture_data_path(path: str) -> bool:
     parts = path.split("/")
     try:
         fixtures_idx = parts.index("fixtures")
-        return "files" in parts[fixtures_idx + 1:]
+        return "files" in parts[fixtures_idx + 1:-1]
     except ValueError:
         return False
 

@@ -365,3 +365,61 @@ def test_list_reviews_paginates_until_a_short_page():
     assert len(out) == 101
     assert mock_get.call_count == 2
     assert mock_get.call_args.args[0].endswith("/repos/o/r/pulls/5/reviews")
+
+
+def test_truncate_review_body_noop_when_within_limit():
+    """Ordinary review bodies at or below the 65,536-char GitHub limit return byte-identical."""
+    from github_reviews_client import truncate_review_body
+
+    plain = "Grug review: 1 finding on src/x.py:10"
+    assert truncate_review_body(plain) == plain
+    tagged = (
+        "Summary body"
+        "\n\n<!-- grug:review persona=elder -->"
+        "\n<!-- grug:elder-run started=2026-01-01T00:00:00+00:00 -->"
+    )
+    assert truncate_review_body(tagged) == tagged
+    at_limit = "a" * 65536
+    assert truncate_review_body(at_limit) == at_limit
+
+
+def test_truncate_review_body_preserves_tags_under_limit():
+    """Oversized bodies truncate prose while preserving trailing machine-read tags
+    and publish key markers within max_chars."""
+    from github_reviews_client import truncate_review_body
+
+    tags = (
+        "\n\n<!-- grug:review persona=elder -->"
+        "\n<!-- grug:elder-run started=2026-01-01T00:00:00+00:00 -->"
+        "\n\n<!-- grug-publish:0123456789abcdef0123456789abcdef -->"
+    )
+    oversized = ("x" * 70000) + tags
+    out = truncate_review_body(oversized)
+    assert len(out) <= 65536
+    assert out.endswith(tags)
+    assert "\n\n...(review body truncated)" in out
+    assert out.index("\n\n...(review body truncated)") < out.index("<!-- grug:review persona=elder -->")
+
+    # Without any tags, truncates from the end and appends the truncation marker.
+    no_tags = "y" * 200
+    out_plain = truncate_review_body(no_tags, max_chars=80)
+    assert len(out_plain) <= 80
+    assert out_plain.endswith("\n\n...(review body truncated)")
+
+
+def test_post_review_accepts_custom_timeout():
+    """post_review forwards caller-specified timeout to httpx.post."""
+    result = ReviewResult(
+        commit_id="abc123def456",
+        event="REQUEST_CHANGES",
+        body="Grug review: 10 findings",
+        comments=(),
+    )
+    with patch("httpx.post", return_value=_ok_response()) as mock_post:
+        post_review(
+            "tok-123", "myorg", "myrepo",
+            pull_number=42, result=result, timeout=30.0,
+        )
+
+    mock_post.assert_called_once()
+    assert mock_post.call_args.kwargs["timeout"] == 30.0

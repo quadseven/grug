@@ -34,7 +34,17 @@ def test_dispatch_attestation_accepts_the_staged_pass():
         ("conclusion=plan.conclusion,\n        title=plan.title,", 'conclusion="success",\n        title=plan.title,', "CheckRunResult(conclusion=)"),
         ("        event=plan.event,\n", '        event="COMMENT",\n', "FinishedPass(event=)"),
         ("        return _PostedCheck(failed=True)", "        return _PostedCheck()", "check-run except"),
-        ("        return _PostedReview(failed=not permanent, rejected=permanent)", "        return _PostedReview()", "review except"),
+        (
+            "        return _PostedReview(\n"
+            "            response=recovered,\n"
+            "            failed=failed,\n"
+            "            rejected=rejected,\n"
+            "            comments_dropped=comments_dropped,\n"
+            "            posted_body=marked_result.body if recovered is not None else \"\",\n"
+            "        )",
+            "        return _PostedReview()",
+            "review except",
+        ),
         ("        review_publish_failed=review.failed,\n", "", "review_publish_failed"),
         ("    check = _post_tier1_check(run, plan)\n", "", "never calls `_post_tier1_check`"),
         ("return _review_pass(", "return _other_pass(", "return _review_pass"),
