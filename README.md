@@ -141,7 +141,8 @@ make pg-test
 
 Without `GRUG_TEST_DATABASE_URL` the store tests skip, and without
 `opengrep` or `semgrep` on your PATH the SAST rule tests skip; CI has both.
-`make test` runs the first three targets in one go.
+`make test` runs the first three targets in one go. `scripts-test` ends with
+`make review-lint`, Elder's own lint rules on the lines you added.
 
 The web app, as `check.web.yml` runs it:
 
