@@ -67,6 +67,8 @@ from llm_client import (
     LlmReviewResponse,
     JUDGE_BATCH_SIZE,
     PrContext,
+    _MIN_DEADLINE_COHORT_SECONDS,
+    _REVIEW_DEADLINE,
     _review_deadline,
     _staged_review_budget_s,
     decide_deep_escalation,
@@ -974,9 +976,16 @@ _CLAIM_HINT_RE = re.compile(
 )
 
 
+def _effective_review_deadline(started: float) -> float:
+    """Shared review deadline: earlier of any active outer deadline and local staged budget."""
+    local = started + _staged_review_budget_s()
+    outer = _REVIEW_DEADLINE.get()
+    return local if outer is None else min(outer, local)
+
+
 def _merge_lint_evidence(
     evaluation, hunks, file_contents, ruff_policy=None, policy_dropped=None,
-    *, semgrepignore=None, skipped=None, engines=None,
+    *, semgrepignore=None, skipped=None, engines=None, deadline=None,
 ):
     """Fold the configured OSS analyzers' findings into the evaluation
     (#681 / #1254, epic #707).
@@ -1003,6 +1012,7 @@ def _merge_lint_evidence(
         run = run_analyzers(
             hunks, file_contents or {}, engines,
             RepoAnalyzerConfig(ruff_policy=ruff_policy, semgrepignore=semgrepignore),
+            deadline=deadline,
         )
     except Exception:  # noqa: BLE001 - lint evidence must never break a review
         log.warning("code_review_lint_scan_failed", exc_info=True)
@@ -2409,6 +2419,7 @@ def _deferred_rule_codes(
 def _measure_deferred_ruff(
     evaluation: CodeReviewEvaluation, hunks: tuple[DiffHunk, ...],
     file_contents: dict[str, str], pr_context: PrContext,
+    *, deadline: float | None = None,
 ) -> tuple[CodeReviewEvaluation, list[str]]:
     """The evaluation with each named rule still firing, and what stopped
     the measurement from covering everything the tickets name."""
@@ -2427,13 +2438,19 @@ def _measure_deferred_ruff(
                 token, owner, repo_name, missing, head_sha, only_404_skips=True,
             ),
         ) or {})
-    found = unmet_findings(named, ruff_hits(contents), hunks)
+    hits = (
+        ruff_hits(contents)
+        if deadline is None
+        else ruff_hits(contents, timeout_s=deadline - time.monotonic())
+    )
+    found = unmet_findings(named, hits, hunks)
     return with_extra_findings(evaluation, found), unfinished
 
 
 def _merge_deferred_ruff(
     evaluation: CodeReviewEvaluation, hunks: tuple[DiffHunk, ...],
     file_contents: dict[str, str], pr_context: PrContext,
+    *, deadline: float | None = None,
 ) -> CodeReviewEvaluation:
     """Measure the ruff findings the linked tickets defer, at the head
     (#1477). A file the PR did not change is read here. Anything that stops
@@ -2444,7 +2461,7 @@ def _merge_deferred_ruff(
         return evaluation
     try:
         evaluation, more = _measure_deferred_ruff(
-            evaluation, hunks, file_contents, pr_context,
+            evaluation, hunks, file_contents, pr_context, deadline=deadline,
         )
         unfinished += more
     except Exception as e:  # noqa: BLE001 - degrades, never passes
@@ -2563,6 +2580,7 @@ def _merge_lane_work_for_pass(
     pr_context: PrContext, *, living_range: str, base_sha: str,
     correctness_only: bool, action: str = "",
     skipped: list[tuple[str, str]] | None = None,
+    deadline: float | None = None,
 ) -> CodeReviewEvaluation:
     """Merge the lane-work findings for one review pass. A full review
     judges the diff it reviewed; a living delta hides callers and the
@@ -2621,7 +2639,9 @@ def _merge_lane_work_for_pass(
             extra={"pr": f"{owner}/{repo_name}#{pull_number}", "kind": type(e).__name__},
         )
     evaluation = _merge_open_merge_holds(evaluation, hunks, pr_context)
-    return _merge_deferred_ruff(evaluation, hunks, contents, pr_context)
+    return _merge_deferred_ruff(
+        evaluation, hunks, contents, pr_context, deadline=deadline,
+    )
 
 
 def _filter_checked_shell_commands(
@@ -3938,6 +3958,7 @@ def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) 
     policy_base = str(run.pr_context.get("pr_base_sha") or "")
     ruff_policy = _load_repo_ruff_policy(run.installation_id, run.owner, run.repo_name, policy_base)
     analyzer_engines = configured_engines()
+    deadline = _effective_review_deadline(run.timing.started)
     if not correctness_only and analyzer_engines:
         evaluation = _merge_lint_evidence(
             evaluation, diff.hunks, inputs.file_contents, ruff_policy, ruff_policy_dropped,
@@ -3945,7 +3966,7 @@ def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) 
                 _load_repo_semgrepignore(run.installation_id, run.owner, run.repo_name, policy_base)
                 if "opengrep" in analyzer_engines else None
             ),
-            skipped=analyzer_skips, engines=analyzer_engines,
+            skipped=analyzer_skips, engines=analyzer_engines, deadline=deadline,
         )
 
     evaluation = _review_documented_claims(run, diff, inputs.file_contents, evaluation)
@@ -3967,13 +3988,14 @@ def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) 
     # Deterministic lane-work checks (#1179, #1363): a new function nothing
     # calls, linked criteria no hunk can satisfy, a file mostly deleted that
     # nobody named. They judge the WHOLE pull request on every pass (#1343).
-    evaluation = _merge_lane_work_for_pass(
-        evaluation,
-        _LaneWorkInputs(diff.text, diff.parsed_hunks, inputs.file_contents, inputs.base_file_contents),
-        run.pr_context, living_range=diff.living.range, base_sha=run.base_sha,
-        correctness_only=correctness_only,
-        action=run.action, skipped=analyzer_skips,
-    )
+    with _review_deadline(deadline):
+        evaluation = _merge_lane_work_for_pass(
+            evaluation,
+            _LaneWorkInputs(diff.text, diff.parsed_hunks, inputs.file_contents, inputs.base_file_contents),
+            run.pr_context, living_range=diff.living.range, base_sha=run.base_sha,
+            correctness_only=correctness_only,
+            action=run.action, skipped=analyzer_skips, deadline=deadline,
+        )
     evaluation, review_threads = _filter_resolved_findings(run, evaluation)
     return _ReviewAssessment(
         inputs=inputs, model_response=model_response, funnel=funnel,
@@ -6690,6 +6712,76 @@ def _submit_deep_evals(
         )
 
 
+def _run_deep_arm(
+    *,
+    evidence: ElderEvidence,
+    hunks: tuple[DiffHunk, ...],
+    installation_id: int,
+    voice: VoiceSelection,
+    cancel_event: threading.Event | None,
+    pr_context: PrContext,
+    owner: str,
+    repo_name: str,
+    pull_number: int,
+    head_sha: str,
+    deadline: float,
+) -> tuple[
+    LlmReviewResponse,
+    CodeReviewEvaluation | None,
+    tuple[Finding, ...],
+    tuple[Any, ...],
+    int,
+]:
+    """Run deep reasoner inference and grading under the shared review deadline."""
+    if deadline - time.monotonic() < _MIN_DEADLINE_COHORT_SECONDS:
+        deep_llm = LlmReviewResponse(kind="all_failed", error="deep_budget_exhausted")
+    else:
+        with _review_deadline(deadline):
+            deep_llm = review_reasoner_diff(
+                evidence,
+                installation_id=installation_id,
+                voice=voice,
+                cancel_event=cancel_event,
+            )
+            if deep_llm.kind == "reviewed":
+                deep_eval, deep_graded, deep_verdicts, deep_suppressed_count = (
+                    _grade_deep_response(
+                        deep_llm,
+                        hunks,
+                        evidence,
+                        installation_id,
+                        pr_context=pr_context,
+                        owner=owner,
+                        repo_name=repo_name,
+                        pull_number=pull_number,
+                        head_sha=head_sha,
+                    )
+                )
+                return (
+                    deep_llm, deep_eval, deep_graded, deep_verdicts, deep_suppressed_count,
+                )
+
+    log.info(
+        "elder_async_deep_arm_empty",
+        extra={
+            "pr": f"{owner}/{repo_name}#{pull_number}",
+            "kind": deep_llm.kind,
+            "error": deep_llm.error,
+        },
+    )
+    if not is_blackout(deep_llm.kind):
+        # `no_diff`: nothing for the reasoner to look at is not a
+        # failure to look (BENIGN_DEGRADATIONS) - nothing to qualify.
+        return deep_llm, None, (), (), 0
+    # grug#848: the reasoner did NOT run (transport, parse, or budget failure).
+    # Build the deep arm's evaluation directly so `with_degradation` folds it
+    # into Tier-1 and publishes an explicit degraded or rerun-pending check.
+    deep_eval = evaluate_diff(
+        hunks, deep_llm, cross_file_contents=evidence.cross_file_contents,
+    )
+    return deep_llm, deep_eval, (), (), 0
+
+
 def _async_deep_append_if_needed(
     *,
     installation_id: int,
@@ -6768,57 +6860,25 @@ def _async_deep_append_if_needed(
         return None
 
     timing.advance("model")
-    deep_llm = review_reasoner_diff(
-        evidence,
-        installation_id=installation_id,
-        voice=voice,
-        cancel_event=cancel_event,
-    )
-    arm_ran = deep_llm.kind == "reviewed"
-    if not arm_ran:
-        log.info(
-            "elder_async_deep_arm_empty",
-            extra={
-                "pr": f"{owner}/{repo_name}#{pull_number}",
-                "kind": deep_llm.kind,
-                "error": deep_llm.error,
-            },
-        )
-        if not is_blackout(deep_llm.kind):
-            # `no_diff`: nothing for the reasoner to look at is not a
-            # failure to look (BENIGN_DEGRADATIONS) - nothing to qualify.
-            timing.advance("post", completed=False)
-            return evaluation
-        # grug#848: the reasoner did NOT run (transport or parse failure).
-        # This used to `return` here, leaving Tier-1's already-published
-        # `success` standing over a promise its own check-run text made
-        # ("reasoner may append later if escalated") and never kept - the
-        # author could not tell "the reasoner looked and agreed" from "the
-        # reasoner never looked". Nothing to grade, so build the deep
-        # arm's evaluation directly: `evaluate_diff` turns a failed
-        # response into an empty pass carrying `degraded_reason=kind`, and
-        # `with_degradation` below folds that into Tier-1 through the same
-        # `_derive_conclusion` seam #844 established for partial coverage.
-        # The deep check-run then completes `neutral`, naming the arm that
-        # never ran, in place of the unqualified Tier-1 `success`.
-        deep_eval = evaluate_diff(
-            hunks, deep_llm, cross_file_contents=evidence.cross_file_contents,
-        )
-        deep_graded: tuple[Finding, ...] = ()
-        deep_verdicts: tuple[Any, ...] = ()
-        deep_suppressed_count = 0
-    else:
-        deep_eval, deep_graded, deep_verdicts, deep_suppressed_count = _grade_deep_response(
-            deep_llm,
-            hunks,
-            evidence,
-            installation_id,
+    deep_llm, deep_eval, deep_graded, deep_verdicts, deep_suppressed_count = (
+        _run_deep_arm(
+            evidence=evidence,
+            hunks=hunks,
+            installation_id=installation_id,
+            voice=voice,
+            cancel_event=cancel_event,
             pr_context=pr_context,
             owner=owner,
             repo_name=repo_name,
             pull_number=pull_number,
             head_sha=head_sha,
+            deadline=_effective_review_deadline(timing.started),
         )
+    )
+    if deep_eval is None:
+        timing.advance("post", completed=False)
+        return evaluation
+    arm_ran = deep_llm.kind == "reviewed"
     timing.advance("post", completed=arm_ran)
 
     # Supersession after long reasoner/judge work (#646 FLINT).

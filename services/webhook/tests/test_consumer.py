@@ -1739,3 +1739,54 @@ def test_startup_check_probes_the_analyzer_sandbox_without_failing(monkeypatch):
     monkeypatch.setattr(sb, "sandbox_state", lambda: calls.append(1) or sb.SandboxState(True, False, "x"))
     consumer._startup_check()  # an unavailable sandbox must not stop the consumer
     assert calls
+
+
+def test_poll_once_sets_shared_review_deadline_below_watchdog(monkeypatch):
+    """Durable review jobs set _REVIEW_DEADLINE 40s below deadline_at and always reset it."""
+    import llm_client
+
+    started_at = 1_000.0
+    monkeypatch.setenv("GRUG_REVIEW_JOB_TIMEOUT_S", "800")
+    monkeypatch.setattr(consumer.time, "monotonic", lambda: started_at)
+    monkeypatch.setattr(
+        consumer, "_start_review_visibility_heartbeat", lambda *a, **kw: None,
+    )
+    seen_deadlines: list[float | None] = []
+
+    def handler(_event):
+        seen_deadlines.append(llm_client._REVIEW_DEADLINE.get())
+
+    with (
+        patch.object(
+            consumer._sqs, "receive_message", return_value={"Messages": [_REVIEW_MSG]},
+        ),
+        patch.object(consumer._sqs, "delete_message"),
+    ):
+        n = consumer._poll_once(
+            _spec(False, handler, kind="rerun-jobs"), "https://q", "arn",
+        )
+
+    assert n == 1
+    assert len(seen_deadlines) == 1
+    assert seen_deadlines[0] == pytest.approx(
+        started_at + 800.0 - consumer._REVIEW_PUBLISH_RESERVE_S,
+    )
+    assert llm_client._REVIEW_DEADLINE.get() is None
+
+    def failing_handler(_event):
+        seen_deadlines.append(llm_client._REVIEW_DEADLINE.get())
+        raise RuntimeError("boom")
+
+    with (
+        patch.object(
+            consumer._sqs, "receive_message", return_value={"Messages": [_REVIEW_MSG]},
+        ),
+        patch.object(consumer._sqs, "delete_message"),
+    ):
+        consumer._poll_once(
+            _spec(False, failing_handler, kind="rerun-jobs"), "https://q", "arn",
+        )
+
+    assert len(seen_deadlines) == 2
+    assert llm_client._REVIEW_DEADLINE.get() is None
+

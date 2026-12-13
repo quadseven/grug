@@ -4105,6 +4105,20 @@ def _is_retryable_cohort_failure(response: LlmReviewResponse) -> bool:
     return not (response.error or "").startswith(_OVERSIZED_COHORT_ERROR)
 
 
+def _remaining_staged_budget_s(
+    started_at: float,
+    budget_seconds: float,
+    now: Callable[[], float] | None = None,
+) -> float:
+    """Seconds left in the staged budget, clamped to any active outer deadline."""
+    current = (time.monotonic if now is None else now)()
+    local_left = budget_seconds - (current - started_at)
+    outer = _REVIEW_DEADLINE.get()
+    if outer is None:
+        return local_left
+    return min(local_left, outer - current)
+
+
 def _run_staged_cohorts(
     *,
     cohort_count: int,
@@ -4137,7 +4151,7 @@ def _run_staged_cohorts(
         cancelled = cancel_event is not None and cancel_event.is_set()
         out_of_budget = (
             cohort_index > 0
-            and now() - started_at + reserve_seconds > budget_seconds
+            and _remaining_staged_budget_s(started_at, budget_seconds, now) < reserve_seconds
         )
         if cancelled or out_of_budget:
             reason = _SKIPPED_COHORT_PREFIX + (
@@ -4163,7 +4177,7 @@ def _run_staged_cohorts(
                 break
             if cancel_event is not None and cancel_event.is_set():
                 break
-            if now() - started_at + reserve_seconds > budget_seconds:
+            if _remaining_staged_budget_s(started_at, budget_seconds, now) < reserve_seconds:
                 log.warning(
                     "llm_staged_review_retry_skipped",
                     extra={
@@ -4285,9 +4299,10 @@ def review_reasoner_diff(
         max_cohorts=_review_max_cohorts(),
     )
     if not plan.staged:
-        return _review_reasoner_diff_once(
-            evidence, installation_id, voice, cancel_event,
-        )
+        with _review_deadline(time.monotonic() + _staged_review_budget_s()):
+            return _review_reasoner_diff_once(
+                evidence, installation_id, voice, cancel_event,
+            )
 
     review_map = render_review_map(plan)
     ctx = pr_context or {}
@@ -4331,13 +4346,14 @@ def review_reasoner_diff(
             cohort_evidence, installation_id, voice, cancel_event, review_map,
         )
 
-    responses = _run_staged_cohorts(
-        cohort_count=len(plan.cohorts),
-        run_cohort=run_cohort,
-        budget_seconds=_staged_review_budget_s(),
-        reserve_seconds=_review_llm_timeout_s(),
-        cancel_event=cancel_event,
-    )
+    with _review_deadline(time.monotonic() + _staged_review_budget_s()):
+        responses = _run_staged_cohorts(
+            cohort_count=len(plan.cohorts),
+            run_cohort=run_cohort,
+            budget_seconds=_staged_review_budget_s(),
+            reserve_seconds=_review_llm_timeout_s(),
+            cancel_event=cancel_event,
+        )
     return _merge_cohort_responses(responses, installation_id, pr_context, plan)
 
 
@@ -4914,9 +4930,9 @@ class _Tier1Review:
         return self.cancel_event is not None and self.cancel_event.is_set()
 
     def _can_retry(self) -> bool:
-        elapsed = time.monotonic() - self.started_at
         return not self._cancelled() and (
-            elapsed + self.reserve_s() <= _staged_review_budget_s()
+            _remaining_staged_budget_s(self.started_at, _staged_review_budget_s())
+            >= self.reserve_s()
         )
 
     def run_staged(self, plan: ReviewPlan) -> LlmReviewResponse:
@@ -4957,7 +4973,7 @@ class _Tier1Review:
         """Seconds left for a file split, or None when it cannot afford one."""
         if self._cancelled():
             return None
-        remaining = _staged_review_budget_s() - (time.monotonic() - self.started_at)
+        remaining = _remaining_staged_budget_s(self.started_at, _staged_review_budget_s())
         return remaining if remaining > self.reserve_s() else None
 
     def _file_split(

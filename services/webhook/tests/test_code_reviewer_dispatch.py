@@ -5474,3 +5474,104 @@ def test_tier1_projection_value_error_falls_back_to_verdict_only(monkeypatch, ca
     assert posted[0].event == "REQUEST_CHANGES"
     assert posted[0].comments == ()
     assert any(r.message == "code_review_review_projection_failed" for r in caplog.records)
+
+
+def test_async_deep_append_skips_reasoner_when_remaining_budget_below_floor(monkeypatch):
+    """Deep append skips review_reasoner_diff below _MIN_DEADLINE_COHORT_SECONDS and publishes degraded."""
+    import time as _time
+    import llm_client
+
+    monkeypatch.setenv("GRUG_REVIEW_DEPTH", "tiered")
+    monkeypatch.setenv("GRUG_DEEP_ASYNC", "1")
+    monkeypatch.setenv("GRUG_DEEP_SAMPLE_RATE", "0")
+    monkeypatch.setenv("GRUG_DEEP_DIFF_LINES", "1")
+
+    reasoner_called = False
+
+    def fake_reasoner(*_args, **_kwargs):
+        nonlocal reasoner_called
+        reasoner_called = True
+        return LlmReviewResponse(kind="reviewed", findings=())
+
+    tier1 = LlmReviewResponse(
+        kind="reviewed",
+        findings=(),
+        backend_used=Backend.CAVE,
+        model_name="coder",
+        backends_used=(Backend.CAVE,),
+        models_used=("coder",),
+    )
+    posted_checks: list[dict] = []
+
+    def fake_post_check(_token, _owner, _repo, result, external_id=None):
+        posted_checks.append({
+            "title": result.title,
+            "conclusion": result.conclusion,
+            "summary": result.summary,
+        })
+        return {"id": len(posted_checks)}
+
+    monkeypatch.setattr(cr_dispatch, "review_diff", lambda *a, **kw: tier1)
+    monkeypatch.setattr(cr_dispatch, "review_reasoner_diff", fake_reasoner)
+    monkeypatch.setattr(cr_dispatch, "post_check_run", fake_post_check)
+    monkeypatch.setattr(cr_dispatch, "post_review", lambda *a, **kw: {"id": 1})
+    monkeypatch.setattr(cr_dispatch, "list_reviews", lambda *a, **kw: [])
+    monkeypatch.setattr(cr_dispatch, "_newer_elder_verdict_on_head", lambda **kw: False)
+
+    payload = _payload()
+    payload["pull_request"]["body"] = "deep-review please"
+    with (
+        patch("httpx.get", return_value=_diff_response()),
+        llm_client._review_deadline(_time.monotonic() + 10.0),
+    ):
+        cr_dispatch.dispatch_code_review(payload, blocking=True)
+
+    assert reasoner_called is False
+    deep_checks = [c for c in posted_checks if "(deep append)" in c["title"]]
+    assert len(deep_checks) == 1
+    assert deep_checks[0]["conclusion"] in ("failure", "neutral")
+    assert "did not run" in deep_checks[0]["summary"]
+
+
+def test_assess_review_propagates_shared_deadline_to_analyzers_and_lane_work(monkeypatch):
+    """_assess_review passes the effective outer deadline to run_analyzers and wraps lane work."""
+    import time as _time
+    import llm_client
+    from personas.code_reviewer import analyzers as an
+
+    outer_deadline = _time.monotonic() + 120.0
+    seen_analyzer_deadline: list[float | None] = []
+    seen_lane_work_context: list[tuple[float | None, float | None]] = []
+
+    def fake_run_analyzers(*_args, **kwargs):
+        seen_analyzer_deadline.append(kwargs.get("deadline"))
+        return an.AnalyzerRun(findings=(), ran=(), skipped=(), policy_dropped=0)
+
+    real_lane_work = cr_dispatch._merge_lane_work_for_pass
+
+    def fake_lane_work(evaluation, this_pass, pr_context, **kwargs):
+        seen_lane_work_context.append((
+            llm_client._REVIEW_DEADLINE.get(),
+            kwargs.get("deadline"),
+        ))
+        return real_lane_work(evaluation, this_pass, pr_context, **kwargs)
+
+    monkeypatch.setattr(cr_dispatch, "configured_engines", lambda: ("ruff",))
+    monkeypatch.setattr(cr_dispatch, "run_analyzers", fake_run_analyzers)
+    monkeypatch.setattr(cr_dispatch, "_merge_lane_work_for_pass", fake_lane_work)
+    monkeypatch.setattr(
+        cr_dispatch, "review_diff",
+        lambda *a, **kw: LlmReviewResponse(kind="reviewed", findings=()),
+    )
+    monkeypatch.setattr(cr_dispatch, "post_check_run", lambda *a, **kw: {"id": 1})
+    monkeypatch.setattr(cr_dispatch, "post_review", lambda *a, **kw: {"id": 1})
+
+    with (
+        patch("httpx.get", return_value=_diff_response()),
+        llm_client._review_deadline(outer_deadline),
+    ):
+        cr_dispatch.dispatch_code_review(_payload(), blocking=False)
+
+    assert seen_analyzer_deadline == [outer_deadline]
+    assert seen_lane_work_context == [(outer_deadline, outer_deadline)]
+
