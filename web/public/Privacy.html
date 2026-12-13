@@ -62,6 +62,31 @@
     .mono{font-family:'JetBrains Mono', ui-monospace, monospace;}
     .serif{font-family:'Instrument Serif', serif; font-weight:400; letter-spacing:-0.01em;}
 
+    .skip-link{
+      position:fixed;
+      top:12px;
+      left:-9999px;
+      z-index:200;
+      padding:10px 16px;
+      background:var(--amber);
+      color:var(--ink);
+      border:2px solid var(--ink);
+      box-shadow:var(--shadow-sm);
+      font-family:'JetBrains Mono', ui-monospace, monospace;
+      font-size:12px;
+      font-weight:700;
+      letter-spacing:0.06em;
+      text-transform:uppercase;
+      text-decoration:none;
+    }
+    .skip-link:focus,
+    .skip-link:focus-visible{
+      left:12px;
+      outline:3px solid var(--ink);
+      outline-offset:2px;
+      box-shadow:0 0 0 2px var(--paper), var(--shadow-sm);
+    }
+
     .tape{ background:var(--ink); color:var(--bg); font-family:'JetBrains Mono', monospace; font-size:12px; min-height:40px; padding:8px 0; overflow:hidden; white-space:nowrap; border-bottom:2px solid var(--ink); position:relative; display:flex; align-items:center; }
     .tape-track{ display:inline-block; padding-left:100%; animation:scroll 40s linear infinite; }
     .tape.paused .tape-track{ animation:none; animation-play-state:paused; padding-left:0; }
@@ -136,8 +161,8 @@
       padding:14px 0 14px;
       border-bottom:2px solid var(--ink);
       display:flex; align-items:center; gap:10px;
-      font-family:'JetBrains Mono', monospace; font-size:11px; letter-spacing:0.12em; text-transform:uppercase;
-      margin-bottom:36px;
+      font-family:'JetBrains Mono', monospace; font-size:11px; font-weight:400; letter-spacing:0.12em; text-transform:uppercase;
+      margin:0 0 36px;
     }
     .col-header .dot{ width:8px; height:8px; background:var(--ink); border-radius:50%; }
     .col-header.grug-h .dot{ background:var(--amber-deep); }
@@ -180,7 +205,9 @@
   </style>
 </head>
 <body>
-  <div class="tape">
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <div class="tape" role="region" aria-label="Announcements">
     <div class="tape-track">
       <span>GRUG NOT SELL YOU.</span><span class="dot">●</span>
       <span>GRUG NOT EAT COOKIE.</span><span class="dot">●</span>
@@ -199,7 +226,7 @@
         <span class="brand-mark"><img src="assets/grug-angry.png" alt=""></span>
         <span>grug</span>
       </a>
-      <nav class="links">
+      <nav class="links" aria-label="Primary">
         <a href="/#features">What Grug do</a>
         <a href="/#skills">Skills</a>
         <a href="/#dashboard">Dashboard</a>
@@ -210,7 +237,7 @@
     </div>
   </header>
 
-  <main>
+  <main id="main-content" tabindex="-1">
     <section class="page-head">
       <div>
         <span class="eyebrow"><span class="blob"></span> Privacy · plain talk</span>
@@ -226,7 +253,7 @@
 
     <section class="doc">
       <div class="doc-grug">
-        <div class="col-header grug-h"><span class="dot"></span> Grug speak</div>
+        <h2 class="col-header grug-h"><span class="dot"></span> Grug speak</h2>
         <div class="stack">
           <div>
             <div class="num">01 · what grug take</div>
@@ -277,7 +304,7 @@
       </div>
 
       <div class="doc-human">
-        <div class="col-header human-h"><span class="dot"></span> Human speak</div>
+        <h2 class="col-header human-h"><span class="dot"></span> Human speak</h2>
         <div class="stack">
           <div>
             <div class="num">01 · what we collect</div>
@@ -336,7 +363,7 @@
           </div>
         </div>
 
-        <pre class="ascii">// summary
+        <pre class="ascii" tabindex="0" role="region" aria-label="Privacy summary">// summary
 data_collected   :: minimum required for service
 data_sold        :: never
 data_for_training:: never

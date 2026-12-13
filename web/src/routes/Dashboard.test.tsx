@@ -252,12 +252,12 @@ describe("Activity panel lazy fetch", () => {
 describe("Accessible button-based controls (WCAG 2.1.1 / 4.1.2)", () => {
   it("renders header panel switchers and sign-out as native buttons with aria-current", async () => {
     mount();
-    const header = (await screen.findByRole("banner"));
-    const nav = within(header).getByRole("navigation");
+    const signOutBtn = await screen.findByRole("button", { name: "Sign out" });
+    const header = screen.getByRole("banner");
+    const nav = within(header).getByRole("navigation", { name: "Primary" });
 
     const dashBtn = within(nav).getByRole("button", { name: "Dashboard" });
     const actBtn = within(nav).getByRole("button", { name: "Activity" });
-    const signOutBtn = within(header).getByRole("button", { name: "Sign out" });
 
     expect(dashBtn.getAttribute("type")).toBe("button");
     expect(dashBtn.getAttribute("aria-current")).toBe("page");
@@ -676,5 +676,64 @@ describe("ARIA live regions for toasts and status messages (WCAG 2.2 SC 4.1.3)",
     fireEvent.click(dismissBtn);
     expect(document.querySelector(".tape")).toBeNull();
     expect(localStorage.getItem("grug_tape_dismissed")).toBe("1");
+  });
+});
+
+// WCAG 2.2 SC 2.4.1 (Bypass Blocks), SC 2.4.2 (Page Titled / G88), and
+// SC 1.3.1 (Info and Relationships / ARIA11 / ARIA13): Dashboard renders
+// inside PageShell during loading and loaded states with one <main>, labeled
+// navigation/complementary landmarks, and panel-aware document.title.
+describe("Dashboard PageShell landmarks and dynamic document.title (WCAG 2.2 SC 2.4.1 / 2.4.2 / 1.3.1)", () => {
+  it("keeps PageShell landmarks, skip link, and document.title rendered while me.isLoading", () => {
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => {})));
+
+    mount();
+
+    expect(document.title).toBe("Dashboard - Grug");
+    expect(screen.getByRole("link", { name: "Skip to main content" }).getAttribute("href")).toBe("#main-content");
+    expect(screen.getByRole("banner")).toBeTruthy();
+    expect(screen.getByRole("navigation", { name: "Primary" })).toBeTruthy();
+    const mains = screen.getAllByRole("main");
+    expect(mains).toHaveLength(1);
+    expect(mains[0].id).toBe("main-content");
+    expect(within(mains[0]).getByRole("status").textContent).toContain("loading");
+    expect(screen.getByRole("contentinfo")).toBeTruthy();
+  });
+
+  it("renders a single main landmark, labeled rail landmarks, and updates document.title on panel switch", async () => {
+    mount();
+    await screen.findByRole("heading", { level: 1 });
+
+    expect(document.title).toBe("Dashboard - Grug");
+    expect(screen.getByRole("link", { name: "Skip to main content" }).getAttribute("href")).toBe("#main-content");
+    expect(screen.getByRole("region", { name: "Announcements" })).toBeTruthy();
+    expect(screen.getByRole("navigation", { name: "Primary" })).toBeTruthy();
+
+    const mains = screen.getAllByRole("main");
+    expect(mains).toHaveLength(1);
+    expect(mains[0].id).toBe("main-content");
+    expect(mains[0].getAttribute("tabindex")).toBe("-1");
+    expect(mains[0].querySelector(".pagehead")).not.toBeNull();
+    expect(mains[0].querySelector(".statstrip")).not.toBeNull();
+    expect(mains[0].querySelector(".layout")).not.toBeNull();
+    expect(mains[0].querySelector("main")).toBeNull();
+
+    const railAside = within(mains[0]).getByRole("complementary", { name: "Dashboard sections" });
+    expect(within(railAside).getByRole("navigation", { name: "Dashboard sections" })).toBeTruthy();
+
+    const footer = screen.getByRole("contentinfo");
+    expect(within(footer).getByRole("link", { name: "Privacy" }).getAttribute("href")).toBe("/privacy");
+    expect(within(footer).getByRole("link", { name: "Terms" }).getAttribute("href")).toBe("/terms");
+
+    await openPersonas();
+    expect(document.title).toBe("Personas - Dashboard - Grug");
+
+    const actRail = screen.getByText("Activity", { selector: ".lbl" });
+    fireEvent.click(actRail.closest("button")!);
+    expect(document.title).toBe("Activity - Dashboard - Grug");
+
+    const reposRail = screen.getByText("Repositories", { selector: ".lbl" });
+    fireEvent.click(reposRail.closest("button")!);
+    expect(document.title).toBe("Dashboard - Grug");
   });
 });
