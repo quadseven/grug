@@ -59,7 +59,7 @@ from github_checks_client import (
 from direction_claims import is_direction_claim
 from github_reviews_client import (  # noqa: F401 - InlineComment, ReviewResult re-exported
     InlineComment, ReviewEvent, ReviewResult, dismiss_review, get_review_comments,
-    list_reviews, post_review, update_review_body,
+    list_reviews, post_review, truncate_review_body, update_review_body,
 )
 from llm_client import (
     DeepEscalationDecision,
@@ -2799,6 +2799,8 @@ class _PostedReview:
     response: dict[str, Any] | None = None
     failed: bool = False
     rejected: bool = False
+    comments_dropped: bool = False
+    posted_body: str = ""
 
 
 def dispatch_code_review(
@@ -2925,23 +2927,7 @@ def _review_pass(
         carry_request, fetch_pr_diff=full_pr_diff, timing=run.timing,
     )
     if carried is not None:
-        check_id = carried.pop("check_id", None)
-        if carried.get("result") == "pass" and not is_grug(run.author_login):
-            # The re-review withdrew Elder's older approvals before the
-            # carry, so a carried pass approves the head itself; otherwise
-            # the merge gate never sees a grug APPROVE on it. Only a vouched
-            # pass stores a carryable patch-id (`passed_diff_id`), and the
-            # app never approves its own PR (`_own_pr_event`).
-            _post_deferred_approval(
-                installation_id=run.installation_id, owner=run.owner,
-                repo_name=run.repo_name, pull_number=run.pull_number,
-                head_sha=run.head_sha, run_started_at=run.run_started_at,
-                own_check_ids=frozenset({int(check_id)}) if check_id is not None else frozenset(),
-                vouched=True,
-                note=carry_verdict.carried_note(str(carried["carried_from"])),
-            )
-        run.publish_timing()
-        return carried
+        return _finish_carried_verdict(run, carried)
 
     try:
         diff_text, living = _fetch_review_diff(run, living, full_pr_diff)
@@ -2977,11 +2963,15 @@ def _review_pass(
     check = _post_tier1_check(run, plan)
     try:
         comments = _read_prior_comments(run, comments)
-        markings = _project_tier1(run, diff, assessment, comments, plan)
-        review = _post_tier1_review(run, _with_body_note(_with_red_ci_note(
-            markings.review, plan.red_checks,
-            head_sha=run.head_sha, run_started_at=run.run_started_at,
-        ), plan.carried_note))
+        try:
+            markings = _project_tier1(run, diff, assessment, comments, plan)
+            review_result = _with_body_note(_with_red_ci_note(
+                markings.review, plan.red_checks,
+                head_sha=run.head_sha, run_started_at=run.run_started_at,
+            ), plan.carried_note)
+        except ValueError as e:
+            markings, review_result = _fallback_tier1_markings(run, plan, e)
+        review = _post_tier1_review(run, review_result)
         plan = _recheck_tier1_approval(run, plan, review)
         _record_tier1_publication(run, diff, assessment, plan, check, review, markings)
         outcome = _record_dispatch_outcome(run, assessment, plan, check, review, comments)
@@ -4284,7 +4274,54 @@ def _with_body_note(review: ReviewResult | None, note: str) -> ReviewResult | No
     at = body.find(tag)
     para = f"\n\n{note}"
     body = body + para if at < 0 else body[:at] + para + body[at:]
-    return replace(review, body=body)
+    return replace(review, body=truncate_review_body(body))
+
+
+def _finish_carried_verdict(run: _ReviewRun, carried: dict[str, Any]) -> dict[str, str]:
+    """Complete a carried-verdict pass, approving the head when a carried pass requires it."""
+    check_id = carried.pop("check_id", None)
+    if carried.get("result") == "pass" and not is_grug(run.author_login):
+        # The re-review withdrew Elder's older approvals before the
+        # carry, so a carried pass approves the head itself; otherwise
+        # the merge gate never sees a grug APPROVE on it. Only a vouched
+        # pass stores a carryable patch-id (`passed_diff_id`), and the
+        # app never approves its own PR (`_own_pr_event`).
+        _post_deferred_approval(
+            installation_id=run.installation_id, owner=run.owner,
+            repo_name=run.repo_name, pull_number=run.pull_number,
+            head_sha=run.head_sha, run_started_at=run.run_started_at,
+            own_check_ids=frozenset({int(check_id)}) if check_id is not None else frozenset(),
+            vouched=True,
+            note=carry_verdict.carried_note(str(carried["carried_from"])),
+        )
+    run.publish_timing()
+    return carried
+
+
+def _fallback_tier1_markings(
+    run: _ReviewRun, plan: _Tier1Publication, error: ValueError,
+) -> tuple[Markings, ReviewResult]:
+    """Fall back to a verdict-only review when projection or body-note construction fails."""
+    log.error(
+        "code_review_review_projection_failed",
+        extra={
+            "installation_id": run.installation_id,
+            "pr": run.pr_name,
+            "error": str(error),
+        },
+    )
+    fallback_review = _verdict_only_review(
+        run.head_sha, plan.event, "elder", run.run_started_at,
+        withheld=plan.withheld,
+    )
+    markings = Markings(
+        review=fallback_review,
+        posted_findings=(),
+        stack_body=None,
+        stack_create_if_absent=False,
+        stack_error=type(error).__name__,
+    )
+    return markings, fallback_review
 
 
 def _post_tier1_check(run: _ReviewRun, plan: _Tier1Publication) -> _PostedCheck:
@@ -4370,37 +4407,133 @@ def _project_tier1(
     ))
 
 
+def _recover_tier1_review_error(
+    run: _ReviewRun,
+    marked_result: ReviewResult,
+    key: str,
+    error: Exception,
+) -> tuple[dict[str, Any] | None, bool, Exception | None]:
+    """Attempt body-only fallback on HTTP 422 or idempotency adoption on timeout.
+
+    Returns `(response, comments_dropped, remaining_error)`. When `response` is
+    not None, `remaining_error` is None and the review succeeded.
+    """
+    if (
+        isinstance(error, httpx.HTTPStatusError)
+        and error.response.status_code == 422
+        and marked_result.comments
+    ):
+        body_only = replace(marked_result, comments=())
+        try:
+            resp = with_install_token_retry(
+                run.installation_id,
+                lambda token: post_review(
+                    token, run.owner, run.repo_name,
+                    pull_number=run.pull_number, result=body_only, timeout=10.0,
+                ),
+            )
+            log.warning(
+                "code_review_review_fallback_body_only",
+                extra={
+                    "installation_id": run.installation_id,
+                    "pr": run.pr_name,
+                    "dropped_comments": len(marked_result.comments),
+                    **_http_error_detail(error),
+                },
+            )
+            return resp, True, None
+        except (httpx.HTTPStatusError, httpx.RequestError) as fallback_err:
+            return None, False, fallback_err
+    if isinstance(error, httpx.TimeoutException):
+        try:
+            reviews = with_install_token_retry(
+                run.installation_id,
+                lambda token: list_reviews(
+                    token, run.owner, run.repo_name, pull_number=run.pull_number,
+                ),
+            )
+        except (httpx.HTTPStatusError, httpx.RequestError) as list_err:
+            log.warning(
+                "code_review_timeout_recovery_list_failed",
+                extra={
+                    "installation_id": run.installation_id,
+                    "pr": run.pr_name,
+                    "kind": type(list_err).__name__,
+                },
+            )
+            return None, False, error
+        existing = review_carrying_key(reviews, key)
+        if existing is not None:
+            log.info(
+                "code_review_review_adopted_after_timeout",
+                extra={
+                    "installation_id": run.installation_id,
+                    "pr": run.pr_name,
+                    "review_id": existing.get("id"),
+                    "key": key,
+                },
+            )
+            return existing, False, None
+    return None, False, error
+
+
 def _post_tier1_review(run: _ReviewRun, review_result: ReviewResult | None) -> _PostedReview:
     if review_result is None:
         return _PostedReview()
+    key = publication_key(
+        review_result,
+        installation_id=run.installation_id,
+        owner=run.owner,
+        repo_name=run.repo_name,
+        pull_number=run.pull_number,
+    )
+    marked_result = with_publish_marker(review_result, key)
+    timeout = 30.0 if review_result.comments else 10.0
     try:
         response = with_install_token_retry(
             run.installation_id,
             lambda token: post_review(
                 token, run.owner, run.repo_name,
-                pull_number=run.pull_number, result=review_result,
+                pull_number=run.pull_number, result=marked_result, timeout=timeout,
             ),
         )
-        return _PostedReview(response=response)
+        return _PostedReview(response=response, posted_body=marked_result.body)
     except (httpx.HTTPStatusError, httpx.RequestError) as e:
         # #770: a deterministic 4xx (422 on an out-of-diff comment) is
         # NOT a publish failure to redrive - the same payload gets the
-        # same answer. Only wire/5xx/429 failures reach the retry lane.
+        # same answer. First try a body-only fallback on 422 so the verdict
+        # still lands, or check the publish key on timeout before failing.
         # The status + GitHub's error body ride on the log line so the
         # DLQ runbook can name the cause from one record (grug#891).
-        permanent = _is_permanent_rejection(e)
-        log.error(
-            "code_review_review_publish_failed",
-            extra={
-                "installation_id": run.installation_id,
-                "pr": run.pr_name,
-                "kind": type(e).__name__,
-                "permanent": permanent,
-                "inline_comments": len(review_result.comments),
-                **_http_error_detail(e),
-            },
+        recovered, comments_dropped, final_err = _recover_tier1_review_error(
+            run, marked_result, key, e,
         )
-        return _PostedReview(failed=not permanent, rejected=permanent)
+        if recovered is not None:
+            failed = False
+            rejected = False
+        else:
+            err = final_err or e
+            permanent = _is_permanent_rejection(err)
+            failed = not permanent
+            rejected = permanent
+            log.error(
+                "code_review_review_publish_failed",
+                extra={
+                    "installation_id": run.installation_id,
+                    "pr": run.pr_name,
+                    "kind": type(err).__name__,
+                    "permanent": permanent,
+                    "inline_comments": len(review_result.comments),
+                    **_http_error_detail(err),
+                },
+            )
+        return _PostedReview(
+            response=recovered,
+            failed=failed,
+            rejected=rejected,
+            comments_dropped=comments_dropped,
+            posted_body=marked_result.body if recovered is not None else "",
+        )
 
 
 def _dismiss_tier1_superseded_reviews(
@@ -4461,7 +4594,7 @@ def _record_tier1_publication(
     review_resp = review.response
     review_id = review_resp.get("id") if review_resp else None
     comment_ids: hunt_link.CommentIds = {}
-    if review_id is not None:
+    if review_id is not None and not review.comments_dropped:
         comment_ids = _capture_review_comments(
             installation_id=run.installation_id,
             owner=run.owner,
@@ -4685,11 +4818,12 @@ def _note_resolved_threads(
                 ),
             )
         elif isinstance(review_id, int):
+            base_body = review.posted_body or review_result.body
             with_install_token_retry(
                 run.installation_id,
                 lambda token: update_review_body(
                     token, run.owner, run.repo_name, pull_number=run.pull_number,
-                    review_id=review_id, body=f"{review_result.body}\n\n{note}",
+                    review_id=review_id, body=truncate_review_body(f"{base_body}\n\n{note}"),
                 ),
             )
     except Exception as e:  # noqa: BLE001 - the review is already complete

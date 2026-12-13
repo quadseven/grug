@@ -93,7 +93,7 @@ class _FakeGitHub:
         self.stack_bodies: list[str] = []
         self.captured: list[dict] = []
 
-    def post_review(self, token, owner, repo, *, pull_number, result):
+    def post_review(self, token, owner, repo, *, pull_number, result, timeout=10.0):
         if self.post_failures:
             raise self.post_failures.pop(0)
         review = {"id": 900 + len(self.reviews), "body": result.body}
