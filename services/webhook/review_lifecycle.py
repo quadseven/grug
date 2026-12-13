@@ -24,6 +24,7 @@ from typing import Any
 from personas.code_reviewer.dispatch import (
     DIFF_TOO_LARGE,
     RETRIED_DEGRADATIONS,
+    SUPERSEDED_BY_LATER_RUN,
 )
 from personas.code_reviewer.removed_files import REMOVED_REFERENCE_CHECK_FAILED
 from personas.review_publish import LOW_CONFIDENCE
@@ -84,6 +85,9 @@ RETRIED_FAIL_OPEN_REASONS = frozenset({"freshness_check_failed", "partial_review
 #
 # REMOVED_REFERENCE_CHECK_FAILED (grug#1401) publishes its own degraded check
 # for a deletion-only diff, naming the guard findings it did make.
+#
+# SUPERSEDED_BY_LATER_RUN (grug#2160): a later-started run already posted the
+# head's check and verdict, and a fail-open neutral would overwrite them.
 SELF_COMPLETING_SKIP_REASONS = frozenset({
     "no_diff",
     "fail_open_freshness",
@@ -91,6 +95,7 @@ SELF_COMPLETING_SKIP_REASONS = frozenset({
     LOW_CONFIDENCE,
     DIFF_TOO_LARGE,
     REMOVED_REFERENCE_CHECK_FAILED,
+    SUPERSEDED_BY_LATER_RUN,
 })
 
 # Results that are a finished review, so the job completes.

@@ -14,7 +14,11 @@ import pytest
 
 from personas.code_reviewer.diff_parser import DiffHunk
 from personas.code_reviewer.persona import Finding
-from personas.code_reviewer.verify import CheckEvidence, verify_findings
+from personas.code_reviewer.verify import (
+    CheckEvidence,
+    downgrade_unresolved_symbols,
+    verify_findings,
+)
 
 
 def _finding(**kw) -> Finding:
@@ -1371,3 +1375,251 @@ def test_any_other_assertion_in_the_test_keeps_the_claim(extra):
 def test_other_markings_are_left_alone(finding):
     kept, _ = _verify_brief(finding)
     assert len(kept) == 1
+
+
+# --- unresolved-symbol downgrade (grug#2040): the live finding in a private tracker
+# named `paces_by_engine(c)` and a ledger key `pace_by_engine` that exist
+# nowhere in the head or base tree. It also named the real, resolving
+# `scale_spec(c, paces)` as context, anchored on unrelated code, and suggested
+# a call to the absent function. It still publishes, as a non-blocking note. --
+
+_INCIDENT_PATH = "path/to/herd-worker"
+_INCIDENT_HEAD = (
+    "def model_is_private(model):\n"
+    "    return model.startswith('spark/')\n"
+)
+_INCIDENT_CONTEXT_PATH = "path/to/lead"
+_INCIDENT_CONTEXT = (
+    "def scale_spec(c, paces):\n"
+    "    return paces, c\n"
+)
+
+_UNRESOLVED_PATH = "services/lead/lead.py"
+_UNRESOLVED_HEAD = (
+    "def home(root):\n"
+    "    root.mkdir(parents=True, exist_ok=True)\n"
+    "    return root\n"
+)
+
+
+def _incident_finding(**kw) -> Finding:
+    base = dict(
+        file=_INCIDENT_PATH,
+        line=1187,
+        severity="high",
+        rule_name="mock-vs-real-divergence",
+        message=(
+            "Grug see a guard that keys on a name the real ledger never writes. "
+            "`scale_spec(c, paces)` calls `paces_by_engine(c)` and expects a "
+            "dict keyed by engine name, but the ledger emits `pace_by_engine` "
+            "under key `pace_by_engine`, not `paces`. Rename the ledger key or "
+            "the read so both sides name the same stone."
+        ),
+    )
+    base.update(kw)
+    return _finding(**base)
+
+
+def _unresolved_finding(**kw) -> Finding:
+    base = dict(
+        file=_UNRESOLVED_PATH,
+        line=2,
+        severity="high",
+        rule_name="mock-vs-real-divergence",
+        message=(
+            "`paces_by_engine(c)` diverges from the mock, whose ledger key "
+            "`pace_by_engine` is never written. Call `pace_by_engine(c)` here."
+        ),
+    )
+    base.update(kw)
+    return _finding(**base)
+
+
+def test_the_infra_9591_finding_is_downgraded_despite_resolving_context():
+    f = _incident_finding()
+    kept, downgraded = downgrade_unresolved_symbols(
+        (f,),
+        {_INCIDENT_PATH: _INCIDENT_HEAD, _INCIDENT_CONTEXT_PATH: _INCIDENT_CONTEXT},
+    )
+    assert len(kept) == 1
+    assert kept[0].severity == "low"
+    assert "Downgraded" in kept[0].message
+    assert downgraded[0].names == ("paces_by_engine",)
+    assert downgraded[0].finding is f
+
+
+def test_a_blocking_finding_naming_only_absent_symbols_is_downgraded():
+    f = _unresolved_finding()
+    kept, downgraded = downgrade_unresolved_symbols(
+        (f,), {_UNRESOLVED_PATH: _UNRESOLVED_HEAD},
+    )
+    assert len(kept) == 1
+    assert kept[0].severity == "low"
+    assert "Downgraded" in kept[0].message
+    assert downgraded[0].names == ("paces_by_engine", "pace_by_engine")
+    assert downgraded[0].finding is f
+
+
+def test_a_cross_file_symbol_resolving_without_local_grounding_is_kept():
+    f = _incident_finding(message="`scale_spec(c, paces)` keys the wrong dict")
+    kept, downgraded = downgrade_unresolved_symbols(
+        (f,),
+        {_INCIDENT_PATH: _INCIDENT_HEAD, _INCIDENT_CONTEXT_PATH: _INCIDENT_CONTEXT},
+    )
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_a_named_symbol_the_head_file_has_keeps_the_finding():
+    f = _unresolved_finding(message="`home(root)` is called twice")
+    kept, downgraded = downgrade_unresolved_symbols(
+        (f,), {_UNRESOLVED_PATH: _UNRESOLVED_HEAD},
+    )
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_a_symbol_only_the_base_file_has_still_resolves():
+    f = _unresolved_finding(message="`legacy_home()` was the old entry point")
+    kept, downgraded = downgrade_unresolved_symbols(
+        (f,), {_UNRESOLVED_PATH: _UNRESOLVED_HEAD},
+        {_UNRESOLVED_PATH: "def legacy_home():\n    return None\n"},
+    )
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_one_resolving_symbol_keeps_the_finding():
+    f = _unresolved_finding(message="`paces_by_engine(c)` bypasses `home(root)`")
+    kept, downgraded = downgrade_unresolved_symbols(
+        (f,), {_UNRESOLVED_PATH: _UNRESOLVED_HEAD},
+    )
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_a_low_severity_finding_is_left_alone():
+    f = _unresolved_finding(severity="low")
+    kept, downgraded = downgrade_unresolved_symbols(
+        (f,), {_UNRESOLVED_PATH: _UNRESOLVED_HEAD},
+    )
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_a_prose_file_is_out_of_scope_for_unresolved_symbols():
+    f = _unresolved_finding(file="docs/RUNBOOK.md")
+    kept, downgraded = downgrade_unresolved_symbols(
+        (f,), {"docs/RUNBOOK.md": "# Runbook\n\nNothing here.\n"},
+    )
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_a_file_with_no_head_text_is_not_judged():
+    f = _unresolved_finding()
+    kept, downgraded = downgrade_unresolved_symbols((f,), {})
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+# --- grug#2179: a helper copied from a past finding ---------------------------
+#
+# Shape of the 2026-12-13 instance: a blocking race-condition finding copied
+# from another pull request's accepted finding. It names one private helper
+# the head does not hold, as a bare backticked name, beside plain words
+# (`once`, `claim`, `done`) the anchored file does use.
+
+_ECHO_PATH = "tools/preflight.py"
+_ECHO_HEAD = (
+    "import os\n"
+    "\n"
+    "def once(claim, done):\n"
+    "    # claim the work once, then mark it done\n"
+    "    fd = os.open(claim, os.O_CREAT | os.O_EXCL)\n"
+    "    os.close(fd)\n"
+    "    return done\n"
+)
+_ECHO_MESSAGE = (
+    "Grug see two hunters claim the same stone at once. `once` creates the "
+    "claim with O_EXCL; when `FileExistsError` it waits for the done file. "
+    "But on line 6 `_await_marker` reads `claim` and `done` without holding "
+    "any lock, so a second caller returns a verdict it never produced."
+)
+
+
+def _echo_finding(**kw) -> Finding:
+    base = dict(
+        file=_ECHO_PATH, line=6, severity="high", rule_name="race-condition",
+        message=_ECHO_MESSAGE,
+    )
+    base.update(kw)
+    return _finding(**base)
+
+
+def test_a_finding_naming_an_absent_private_function_is_not_blocking():
+    f = _echo_finding()
+    kept, downgraded = downgrade_unresolved_symbols((f,), {_ECHO_PATH: _ECHO_HEAD})
+    assert kept[0].severity not in ("high", "critical")
+    assert "Downgraded" in kept[0].message
+    assert downgraded[0].names == ("_await_marker",)
+
+
+def test_an_absent_snake_case_function_is_not_blocking():
+    f = _echo_finding(message=_ECHO_MESSAGE.replace("_await_marker", "wait_for_marker"))
+    kept, downgraded = downgrade_unresolved_symbols((f,), {_ECHO_PATH: _ECHO_HEAD})
+    assert kept[0].severity == "low"
+    assert downgraded[0].names == ("wait_for_marker",)
+
+
+def test_a_bare_private_name_the_head_file_holds_keeps_the_finding():
+    head = _ECHO_HEAD + "\n\ndef _await_marker(claim, done):\n    return done\n"
+    f = _echo_finding()
+    kept, downgraded = downgrade_unresolved_symbols((f,), {_ECHO_PATH: head})
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_an_absence_claim_security_finding_stays_blocking():
+    f = _echo_finding(
+        rule_name="unvalidated-external-input", category="security",
+        message="`validate_input` is missing, so the endpoint accepts raw input.",
+    )
+    kept, downgraded = downgrade_unresolved_symbols((f,), {_ECHO_PATH: _ECHO_HEAD})
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_a_security_finding_is_never_demoted_on_a_bare_name_alone():
+    f = _echo_finding(
+        rule_name="auth-bypass", category="security",
+        message="`check_token_scope` accepts any token, so a read key can write.",
+    )
+    kept, downgraded = downgrade_unresolved_symbols((f,), {_ECHO_PATH: _ECHO_HEAD})
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+@pytest.mark.parametrize("message", [
+    "`validate_input` is missing, so the endpoint accepts raw input.",
+    "Add `verify_signature` before the body is trusted.",
+    "The handler should call `verify_signature` first.",
+    "`verify_signature` is not defined anywhere in the module.",
+    "`validate_input` lacks a caller, so raw input passes.",
+    "`validate_input` misses the lock on the shared map.",
+    "`validate_input` needs a guard before the write.",
+    "`validate_input` suggests adding a retry here.",
+])
+def test_a_name_the_finding_says_is_absent_or_proposes_is_kept(message):
+    f = _echo_finding(rule_name="missing-error-handling", message=message)
+    kept, downgraded = downgrade_unresolved_symbols((f,), {_ECHO_PATH: _ECHO_HEAD})
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_plain_words_and_stdlib_names_alone_are_still_not_judged():
+    message = "`once` races: `FileExistsError` is caught but `done` is read unlocked."
+    f = _echo_finding(message=message)
+    kept, downgraded = downgrade_unresolved_symbols((f,), {_ECHO_PATH: _ECHO_HEAD})
+    assert kept == (f,)
+    assert downgraded == ()

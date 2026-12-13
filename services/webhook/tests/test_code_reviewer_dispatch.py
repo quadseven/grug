@@ -5,6 +5,7 @@ LLM → evaluate → publish check-run + inline review. Mocks every
 downstream call; no real network or DDB."""
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -21,7 +22,7 @@ from personas import review_publish
 from personas.code_reviewer import dispatch as cr_dispatch
 from personas.code_reviewer.judge import RefuteOutcome
 from personas.review_publish import plan_publish
-from review_evidence import ElderEvidence
+from review_evidence import ElderEvidence, assemble_evidence
 from review_pipeline import ReviewCoverage, ReviewabilityConcern
 
 
@@ -81,6 +82,46 @@ def _diff_response(diff: str = _DIFF):
     r.raise_for_status = MagicMock()
     r.text = diff
     return r
+
+
+def _review_context_with_unreviewed_paths(paths):
+    run = SimpleNamespace(
+        installation_id=11, owner="myorg", repo_name="myrepo",
+        pr_context={"pr_base_sha": "base"}, labels=(),
+    )
+    diff = SimpleNamespace(
+        hunks=(), repo_config=object(), unreviewed_paths=paths,
+    )
+    return cr_dispatch._review_docs_and_intent(run, diff, paths)
+
+
+def test_review_context_names_withheld_oversized_paths(monkeypatch):
+    path = "data/oversized.json"
+    monkeypatch.setattr(cr_dispatch, "_load_repo_docs", lambda *args: "Base repo docs")
+    monkeypatch.setattr(cr_dispatch, "with_instructions", lambda context, *args: context)
+    monkeypatch.setattr(cr_dispatch, "_attach_linked_issue_context", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cr_dispatch, "_note_engine_private", lambda *args, **kwargs: None)
+
+    context = _review_context_with_unreviewed_paths((path,))
+    evidence = assemble_evidence((), repo_docs_context=context)
+
+    assert evidence.repo_docs_context is not None
+    assert '"data/oversized.json"' in evidence.repo_docs_context
+    assert "REVIEW COVERAGE" in evidence.repo_docs_context
+    assert "Do not report `unsupported-claim` solely" in evidence.repo_docs_context
+    assert "it says nothing about the paths' contents" in evidence.repo_docs_context
+
+
+def test_review_context_is_unchanged_when_all_paths_are_reviewed(monkeypatch):
+    monkeypatch.setattr(cr_dispatch, "_load_repo_docs", lambda *args: "Base repo docs")
+    monkeypatch.setattr(cr_dispatch, "with_instructions", lambda context, *args: context)
+    monkeypatch.setattr(cr_dispatch, "_attach_linked_issue_context", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cr_dispatch, "_note_engine_private", lambda *args, **kwargs: None)
+
+    context = _review_context_with_unreviewed_paths(())
+    evidence = assemble_evidence((), repo_docs_context=context)
+
+    assert evidence.repo_docs_context == "Base repo docs"
 
 
 @pytest.mark.parametrize(("value", "kept"), [
@@ -155,7 +196,7 @@ def test_dispatch_advisory_mode_posts_neutral_check_and_approve_review(monkeypat
         posted_check.append({"owner": owner, "repo": repo, "result": result})
         return {"id": 1}
 
-    def _fake_post_review(install_token, owner, repo, *, pull_number, result):
+    def _fake_post_review(install_token, owner, repo, *, pull_number, result, timeout=10.0):
         posted_review.append({"pull_number": pull_number, "result": result})
         return {"id": 2}
 
@@ -201,7 +242,6 @@ def test_dispatch_synchronize_dedups_already_commented_finding(monkeypatch):
         cr_dispatch, "post_review",
         lambda *a, **kw: posted_review.append(kw["result"]) or {},
     )
-
     # The diff GET and the prior-comments GET both go through httpx.get;
     # route by URL.
     prior_comment = {
@@ -221,8 +261,11 @@ def test_dispatch_synchronize_dedups_already_commented_finding(monkeypatch):
     with patch("httpx.get", side_effect=staged_get):
         out = cr_dispatch.dispatch_code_review(_payload(action="synchronize"), blocking=False)
 
-    # The single finding was already commented → no inline review posted.
-    assert posted_review == []
+    # The single finding was already commented → no inline comment posted.
+    # (Earlier threads cannot be listed here, so the only review is the
+    # body-only COMMENT saying why the head is not approved.)
+    assert [r.comments for r in posted_review] == [()]
+    assert all(r.event == "COMMENT" for r in posted_review)
     # Check-run still ran (the bug is still there) — result reflects it.
     assert out["result"] == "pass"
 
@@ -1225,6 +1268,43 @@ def test_dispatch_judge_grades_against_the_reviewers_own_evidence(monkeypatch):
     assert graded[0] is reviewed[0]
 
 
+def test_dispatch_judge_runs_under_the_review_deadline(monkeypatch):
+    """A slow judge after a full-length review outlived the consumer's job
+    deadline and the watchdog restarted the process. The judge now shares
+    the review's deadline, so a model call clamps to it."""
+    import llm_client
+
+    llm = LlmReviewResponse(
+        kind="reviewed",
+        findings=(LlmFinding(
+            path="src/x.py", line=2, rule="r", severity="medium", message="m",  # type: ignore[arg-type]
+        ),),
+        backend_used=Backend.POOLSIDE,
+        review_span_context={"span_id": "rs1"},
+    )
+    seen: list = []
+
+    def _fake_grade(evaluation, evidence, installation_id, *a, **kw):
+        seen.append(llm_client._REVIEW_DEADLINE.get())
+        return (FindingJudgement(0, True, "real", 0.9),)
+
+    monkeypatch.setattr(cr_dispatch, "review_diff", lambda evidence, *a, **kw: llm)
+    monkeypatch.setattr(cr_dispatch, "grade_findings", _fake_grade)
+    monkeypatch.setattr(cr_dispatch, "submit_evals", lambda *a, **kw: None)
+    monkeypatch.setattr(cr_dispatch, "post_check_run", lambda *a, **kw: {})
+    monkeypatch.setattr(cr_dispatch, "post_review", lambda *a, **kw: {})
+
+    import time as _time
+
+    before = _time.monotonic()
+    with patch("httpx.get", return_value=_diff_response()):
+        cr_dispatch.dispatch_code_review(_payload(), blocking=False)
+
+    assert len(seen) == 1 and seen[0] is not None
+    assert seen[0] <= _time.monotonic() + llm_client._staged_review_budget_s()
+    assert seen[0] >= before
+
+
 def test_dispatch_passes_identity_and_intent_to_review_diff(monkeypatch):
     """The review receives both trace coordinates and author intent."""
     captured = []
@@ -1253,6 +1333,12 @@ def test_dispatch_passes_identity_and_intent_to_review_diff(monkeypatch):
         "body": "Reviewer should understand the requested behavior.",
         "incremental_diff": False,
         "sensitive_review": False,
+        # The engine:private read (box 3 of quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work) always
+        # writes its verdict: False here, the body has no ticket link.
+        "engine_private": False,
+        # grug#2156: the lane-work pass records the whole-PR rules it
+        # re-measured; a first review reads no fresh body, so none.
+        "lane_work_measured": frozenset(),
     }
 
 
@@ -1306,6 +1392,8 @@ def test_stacked_pr_reads_steering_files_from_the_default_branch(monkeypatch):
     assert contexts[0]["pr_base_sha"] == "mainhead9999"
     # The diff still starts at the PR's own base.
     assert contexts[0]["base_sha"] == "base5678ijkl"
+    # grug#2142: the lane checks learn that the diff omits its base's work.
+    assert contexts[0]["stacked_base"] is True
     assert sum(url.endswith("/git/ref/heads/main") for url, _ in gets) == 1
     config_refs = [p["ref"] for url, p in gets if url.endswith("/contents/.grug.yaml")]
     assert config_refs == ["mainhead9999"]
@@ -2680,7 +2768,7 @@ def test_dispatch_suggestion_survives_pipe_to_inline_comment(monkeypatch):
         kind="reviewed",
         findings=(LlmFinding(
             path="src/x.py", line=2, rule="inverted-logic",
-            severity="medium", message="The gate inverts the enabled flag",  # type: ignore[arg-type]
+            severity="medium", message="The gate inverts the enabled flag: `allowed = not enabled`",  # type: ignore[arg-type]
             suggestion="allowed = enabled", effort="quick-win",
         ),),
         backend_used=Backend.POOLSIDE,
@@ -2693,7 +2781,7 @@ def test_dispatch_suggestion_survives_pipe_to_inline_comment(monkeypatch):
                         lambda *a, **k: {"id": 1})
     monkeypatch.setattr(
         cr_dispatch, "post_review",
-        lambda t, o, r, *, pull_number, result: posted_review.append(result) or {"id": 2},
+        lambda t, o, r, *, pull_number, result, timeout=10.0: posted_review.append(result) or {"id": 2},
     )
     # The suggestion gate compares the diff with raw Python at the head ref.
     head_text = "def allowed_to_run(enabled):\n    allowed = not enabled\n    return allowed\n"
@@ -2797,17 +2885,23 @@ def test_summary_markdown_escapes_hostile_finding_fields():
 
 
 def test_inline_comment_body_defuses_tilde_fences_in_message():
-    """A model message with ~~~ must not open a GFM fence in unfenced prose."""
+    """A model message with ~~~ must not open a GFM fence in rendered prose,
+    wherever the prose sits (grug#2045 folded it inside <details>)."""
     from personas.code_reviewer.persona import Finding
     f = Finding(
         file="x.py", line=1, severity="high", rule_name="null-deref",
         message="~~~\nsecret\n~~~", suggestion=None,
     )
     body = cr_dispatch._inline_comment_body(f)
-    # Prose head (before agent-prompt details) must not carry a live fence.
+    # The one-liner head (before the first fold) must not carry a live fence.
     head = body.split("<details>", 1)[0]
     assert "~~~" not in head
-    assert "**Where:**" in head
+    # The folded prose renders as markdown when expanded, so it must carry
+    # the defused message, the where-line, and no live fence either.
+    fold = body.split("<details>", 1)[1].split("</details>", 1)[0]
+    assert "~~~" not in fold
+    assert "**What Elder sees**" in fold
+    assert "**Where:**" in fold
     assert "<!-- grug-rule:null-deref -->" in body
 
 
@@ -2876,7 +2970,7 @@ def test_dispatch_refute_gate_kills_confidently_refuted_high_finding(monkeypatch
         findings=(
             LlmFinding(
                 path="src/x.py", line=2, rule="inverted-logic",
-                severity="high", message="condition reads backwards",  # type: ignore[arg-type]
+                severity="high", message="condition `y > 2` reads backwards",  # type: ignore[arg-type]
             ),
             LlmFinding(
                 path="src/x.py", line=3, rule="nit",
@@ -2894,7 +2988,7 @@ def test_dispatch_refute_gate_kills_confidently_refuted_high_finding(monkeypatch
     )
     monkeypatch.setattr(
         cr_dispatch, "fetch_file_contents",
-        lambda token, owner, repo, paths, sha: {"src/x.py": "x = 1\ny = 2\nz = 3\n"},
+        lambda token, owner, repo, paths, sha: {"src/x.py": "x = 1\nif y > 2:\nz = 3\n"},
     )
     refute_calls = []
 
@@ -3842,7 +3936,9 @@ def test_dispatch_review_publish_422_is_rejected_not_publish_failed(monkeypatch,
         )
 
     assert out["result"] == "review_rejected"
-    assert attempts == 1
+    # Attempt 1 posts inline comments (422); attempt 2 retries body-only (also 422)
+    # and stops without looping.
+    assert attempts == 2
     records = [
         r for r in caplog.records
         if r.message == "code_review_review_publish_failed"
@@ -4388,7 +4484,9 @@ def test_clean_rereview_dismisses_only_elders_own_stale_block(monkeypatch):
         _review(6, state="COMMENTED"),                               # not a block
     ]
     listed, dismissed = _run_dismiss(monkeypatch, llm, reviews=reviews)
-    assert listed == [7, 7, 7]  # #1781: approvals at start and end, plus the block
+    # #1781: approvals at start and end, plus the block; grug#2160: the
+    # later-run check before publishing.
+    assert listed == [7, 7, 7, 7]
     assert dismissed == [1]
 
 
@@ -4445,7 +4543,9 @@ def test_carried_open_finding_keeps_the_block(monkeypatch):
     listed, dismissed = _run_dismiss(
         monkeypatch, llm, reviews=[_review(1)], carried_conclusion="failure",
     )
-    assert listed == [7, 7]  # #1781: only the approval withdrawals, start and end
+    # #1781, #2130: only the approval withdrawals, at the start, on the block
+    # and at the end; the block itself is never withdrawn.
+    assert listed == [7, 7, 7, 7]  # grug#2160: plus the later-run check
     assert dismissed == []
 
 
@@ -4468,7 +4568,9 @@ def test_failing_review_keeps_the_block(monkeypatch):
         backend_used=Backend.POOLSIDE,
     )
     listed, dismissed = _run_dismiss(monkeypatch, llm, reviews=[_review(1)])
-    assert listed == [7, 7]  # #1781: only the approval withdrawals, start and end
+    # #1781, #2130: only the approval withdrawals, at the start, on the block
+    # and at the end; the block itself is never withdrawn.
+    assert listed == [7, 7, 7, 7]  # grug#2160: plus the later-run check
     assert dismissed == []
 
 
@@ -4539,7 +4641,9 @@ def test_failing_improve_rerun_keeps_the_block(monkeypatch):
     listed, dismissed = _run_dismiss(
         monkeypatch, llm, reviews=reviews, action="rerun",
     )
-    assert listed == [7, 7]  # #1781: only the approval withdrawals, start and end
+    # #1781, #2130: only the approval withdrawals, at the start, on the block
+    # and at the end; the block itself is never withdrawn.
+    assert listed == [7, 7, 7, 7]  # grug#2160: plus the later-run check
     assert dismissed == []
 
 
@@ -4552,7 +4656,9 @@ def test_advisory_clean_review_approves_and_withdraws_the_block(monkeypatch):
     listed, dismissed = _run_dismiss(
         monkeypatch, llm, reviews=reviews, action="synchronize", blocking=False,
     )
-    assert listed == [7, 7, 7]  # #1781: approvals at start and end, plus the block
+    # #1781: approvals at start and end, plus the block; grug#2160: the
+    # later-run check before publishing.
+    assert listed == [7, 7, 7, 7]
     assert dismissed == [1]
 
 
@@ -4580,7 +4686,9 @@ def test_clean_improve_rerun_never_touches_a_human_block(monkeypatch):
     listed, dismissed = _run_dismiss(
         monkeypatch, llm, reviews=reviews, action="rerun",
     )
-    assert listed == [7, 7, 7]  # #1781: approvals at start and end, plus the block
+    # #1781: approvals at start and end, plus the block; grug#2160: the
+    # later-run check before publishing.
+    assert listed == [7, 7, 7, 7]
     assert dismissed == []
 
 
@@ -4982,7 +5090,7 @@ def _run_rerun_dedup(
     )
     monkeypatch.setattr(
         cr_dispatch, "post_review",
-        lambda _tok, _o, _r, *, pull_number, result: posted_reviews.append(result) or {"id": 99},
+        lambda _tok, _o, _r, *, pull_number, result, timeout=10.0: posted_reviews.append(result) or {"id": 99},
     )
     monkeypatch.setattr(cr_dispatch, "list_reviews", lambda *a, **kw: [])
     monkeypatch.setattr(
@@ -5110,3 +5218,360 @@ def test_rerun_posts_finding_that_was_never_commented(monkeypatch):
     assert len(inline_comments) == 1
     assert inline_comments[0].path == "src/x.py"
     assert inline_comments[0].line == 2
+
+
+# --- grug#2160: no review after a merge; a later run's verdict stands -------
+
+
+def _publish_spies(monkeypatch):
+    review = MagicMock(return_value=_llm_with_span())
+    post_check = MagicMock(return_value={"id": 1})
+    post_review = MagicMock(return_value={"id": 2})
+    monkeypatch.setattr(cr_dispatch, "review_diff", review)
+    monkeypatch.setattr(cr_dispatch, "post_check_run", post_check)
+    monkeypatch.setattr(cr_dispatch, "post_review", post_review)
+    monkeypatch.setattr(cr_dispatch, "list_reviews", lambda *a, **kw: [])
+    return review, post_check, post_review
+
+
+def test_a_command_rerun_of_a_merged_pr_never_runs_elder(monkeypatch):
+    """`/grug improve` (action `rerun`) skipped the closed-PR gate, so a
+    command dequeued after the merge reviewed the merged PR."""
+    review, post_check, post_review = _publish_spies(monkeypatch)
+    monkeypatch.setattr(
+        cr_dispatch, "_fetch_current_review_snapshot",
+        lambda *a: ("snap", "abcd1234efgh", "closed", False),
+    )
+    with patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(action="rerun"), blocking=True)
+    assert out["degraded_reason"] == "pr_ineligible"
+    review.assert_not_called()
+    post_check.assert_not_called()
+    post_review.assert_not_called()
+
+
+def test_a_command_rerun_whose_pr_merges_mid_run_posts_nothing(monkeypatch):
+    """The incident's first command: open when its run started, merged
+    while the models ran, then it posted a block after the merge."""
+    review, post_check, post_review = _publish_spies(monkeypatch)
+    states = iter(("open", "closed"))
+    monkeypatch.setattr(
+        cr_dispatch, "_fetch_current_review_snapshot",
+        lambda *a: ("snap", "abcd1234efgh", next(states), False),
+    )
+    with patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(action="rerun"), blocking=True)
+    assert out["degraded_reason"] == "pr_ineligible"
+    review.assert_called_once()
+    post_check.assert_not_called()
+    post_review.assert_not_called()
+
+
+def test_a_command_rerun_on_an_open_draft_still_reviews(monkeypatch):
+    """A command may review a draft; only the durable gate refuses one."""
+    _, post_check, post_review = _publish_spies(monkeypatch)
+    monkeypatch.setattr(
+        cr_dispatch, "_fetch_current_review_snapshot",
+        lambda *a: ("snap", "abcd1234efgh", "open", True),
+    )
+    with patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(action="rerun"), blocking=True)
+    assert "degraded_reason" not in out
+    post_check.assert_called()
+    post_review.assert_called()
+
+
+def _marked_verdict(started: str, *, state: str) -> dict:
+    from datetime import datetime
+
+    from personas.code_reviewer.markings import run_marker
+
+    marker = run_marker(datetime.fromisoformat(started.replace("Z", "+00:00")))
+    return _review(9, state=state, commit=_HEAD, body=f"{_ELDER_TAG}\n{marker}")
+
+
+@pytest.mark.parametrize("state", ["APPROVED", "CHANGES_REQUESTED"])
+def test_a_run_stands_down_when_a_later_started_run_posted_the_verdict(monkeypatch, state):
+    """The incident's flip: a run started at 18:22 published its block at
+    18:32, over the approval of a run that started at 18:25. Verdicts on a
+    head are ordered by run start, so the earlier run posts nothing."""
+    _, post_check, post_review = _publish_spies(monkeypatch)
+    monkeypatch.setattr(
+        cr_dispatch, "list_reviews",
+        lambda *a, **kw: [_marked_verdict(_AFTER_RUN, state=state)],
+    )
+    with patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+    assert out == {
+        "persona": "code_reviewer", "result": "skipped",
+        "degraded_reason": cr_dispatch.SUPERSEDED_BY_LATER_RUN,
+    }
+    post_check.assert_not_called()
+    post_review.assert_not_called()
+
+
+def test_an_earlier_started_verdict_does_not_stop_a_run(monkeypatch):
+    _, post_check, post_review = _publish_spies(monkeypatch)
+    monkeypatch.setattr(
+        cr_dispatch, "list_reviews",
+        lambda *a, **kw: [_marked_verdict(_BEFORE_RUN, state="APPROVED")],
+    )
+    with patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+    assert out["result"] in ("pass", "fail")
+    post_check.assert_called()
+    post_review.assert_called()
+
+
+def test_a_failed_review_listing_does_not_stop_a_run(monkeypatch):
+    _, post_check, _ = _publish_spies(monkeypatch)
+
+    def _boom(*a, **kw):
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(cr_dispatch, "list_reviews", _boom)
+    with patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+    assert out["result"] in ("pass", "fail")
+    post_check.assert_called()
+
+
+def _blocking_finding_llm() -> LlmReviewResponse:
+    return LlmReviewResponse(
+        kind="reviewed",
+        findings=(
+            LlmFinding(
+                path="src/x.py",
+                line=2,
+                rule="null-deref",
+                severity="high",  # type: ignore[arg-type]
+                message="value may be None here",
+            ),
+        ),
+        backend_used=Backend.POOLSIDE,
+        model_name="laguna",
+    )
+
+
+def test_tier1_review_422_falls_back_to_body_only_verdict(monkeypatch, caplog):
+    """When GitHub 422s a Tier-1 review with inline comments, retry once body-only
+    so REQUEST_CHANGES still publishes, log the fallback, and skip comment capture."""
+    monkeypatch.setattr(cr_dispatch, "review_diff", lambda *a, **kw: _blocking_finding_llm())
+    monkeypatch.setattr(cr_dispatch, "post_check_run", lambda *a, **kw: {"id": 1})
+    capture_called: list[int] = []
+    monkeypatch.setattr(
+        cr_dispatch, "_capture_review_comments",
+        lambda **kw: capture_called.append(1) or {},
+    )
+    attempts: list[tuple[cr_dispatch.ReviewResult, float]] = []
+
+    def _post(token, owner, repo, *, pull_number, result, timeout=10.0):
+        attempts.append((result, timeout))
+        if len(attempts) == 1:
+            raise _review_status_error(
+                422, '{"message":"Unprocessable Entity","errors":["line not in diff"]}',
+            )
+        return {"id": 88, "state": "CHANGES_REQUESTED"}
+
+    monkeypatch.setattr(cr_dispatch, "post_review", _post)
+    with caplog.at_level("WARNING"), patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+
+    assert out["result"] == "fail"
+    assert len(attempts) == 2
+    first_result, first_timeout = attempts[0]
+    second_result, second_timeout = attempts[1]
+    assert len(first_result.comments) == 1
+    assert first_timeout == 30.0
+    assert second_result.event == "REQUEST_CHANGES"
+    assert second_result.comments == ()
+    assert second_timeout == 10.0
+    assert capture_called == []
+    assert any(r.message == "code_review_review_fallback_body_only" for r in caplog.records)
+
+
+def test_tier1_review_timeout_adopts_existing_review_by_publish_key(monkeypatch, caplog):
+    """On httpx.TimeoutException, list_reviews checks for an already-committed review
+    carrying the publish key and adopts it instead of reporting publish_failed."""
+    monkeypatch.setattr(cr_dispatch, "review_diff", lambda *a, **kw: _blocking_finding_llm())
+    monkeypatch.setattr(cr_dispatch, "post_check_run", lambda *a, **kw: {"id": 1})
+    monkeypatch.setattr(cr_dispatch, "get_review_comments", lambda *a, **kw: [])
+    posted_bodies: list[str] = []
+
+    def _timeout_post(token, owner, repo, *, pull_number, result, timeout=10.0):
+        posted_bodies.append(result.body)
+        raise httpx.ReadTimeout("timed out waiting for GitHub")
+
+    monkeypatch.setattr(cr_dispatch, "post_review", _timeout_post)
+    monkeypatch.setattr(
+        cr_dispatch, "list_reviews",
+        lambda token, owner, repo, *, pull_number: (
+            [{"id": 505, "body": posted_bodies[0], "state": "CHANGES_REQUESTED"}]
+            if posted_bodies else []
+        ),
+    )
+    with caplog.at_level("INFO"), patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+
+    assert out["result"] == "fail"
+    assert any(r.message == "code_review_review_adopted_after_timeout" for r in caplog.records)
+
+
+def test_tier1_review_timeout_returns_publish_failed_when_list_reviews_fails(monkeypatch, caplog):
+    """If list_reviews fails during timeout recovery, log a warning and return publish_failed."""
+    monkeypatch.setattr(cr_dispatch, "review_diff", lambda *a, **kw: _blocking_finding_llm())
+    monkeypatch.setattr(cr_dispatch, "post_check_run", lambda *a, **kw: {"id": 1})
+
+    def _timeout_post(*a, **kw):
+        raise httpx.ReadTimeout("timed out")
+
+    def _list_boom(*a, **kw):
+        raise httpx.ConnectError("list failed")
+
+    monkeypatch.setattr(cr_dispatch, "post_review", _timeout_post)
+    monkeypatch.setattr(cr_dispatch, "list_reviews", _list_boom)
+    with caplog.at_level("WARNING"), patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+
+    assert out["result"] == "publish_failed"
+    assert any(r.message == "code_review_timeout_recovery_list_failed" for r in caplog.records)
+
+
+def test_with_body_note_truncates_at_max_body_chars():
+    """Appending a body note to a near-limit ReviewResult truncates to <= 65,536 chars
+    without raising ValueError and preserves the trailing persona tag."""
+    tag = "\n\n<!-- grug:review persona=elder -->"
+    near_limit = ("x" * (65536 - len(tag) - 10)) + tag
+    review = cr_dispatch.ReviewResult(
+        commit_id="abcd1234efgh", event="REQUEST_CHANGES", body=near_limit, comments=(),
+    )
+    updated = cr_dispatch._with_body_note(review, "Carried finding note " * 20)
+    assert updated is not None
+    assert len(updated.body) <= 65536
+    assert updated.body.endswith(tag)
+    assert "\n\n...(review body truncated)" in updated.body
+
+
+def test_tier1_projection_value_error_falls_back_to_verdict_only(monkeypatch, caplog):
+    """If _project_tier1 raises ValueError, dispatch logs code_review_review_projection_failed
+    and still posts a verdict-only review instead of crashing."""
+    monkeypatch.setattr(cr_dispatch, "review_diff", lambda *a, **kw: _blocking_finding_llm())
+    monkeypatch.setattr(cr_dispatch, "post_check_run", lambda *a, **kw: {"id": 1})
+    monkeypatch.setattr(
+        cr_dispatch, "_project_tier1",
+        lambda *a, **kw: (_ for _ in ()).throw(ValueError("body too large")),
+    )
+    posted: list[cr_dispatch.ReviewResult] = []
+    monkeypatch.setattr(
+        cr_dispatch, "post_review",
+        lambda token, owner, repo, *, pull_number, result, timeout=10.0: posted.append(result) or {"id": 91},
+    )
+    with caplog.at_level("ERROR"), patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+
+    assert out["result"] == "fail"
+    assert len(posted) == 1
+    assert posted[0].event == "REQUEST_CHANGES"
+    assert posted[0].comments == ()
+    assert any(r.message == "code_review_review_projection_failed" for r in caplog.records)
+
+
+def test_async_deep_append_skips_reasoner_when_remaining_budget_below_floor(monkeypatch):
+    """Deep append skips review_reasoner_diff below _MIN_DEADLINE_COHORT_SECONDS and publishes degraded."""
+    import time as _time
+    import llm_client
+
+    monkeypatch.setenv("GRUG_REVIEW_DEPTH", "tiered")
+    monkeypatch.setenv("GRUG_DEEP_ASYNC", "1")
+    monkeypatch.setenv("GRUG_DEEP_SAMPLE_RATE", "0")
+    monkeypatch.setenv("GRUG_DEEP_DIFF_LINES", "1")
+
+    reasoner_called = False
+
+    def fake_reasoner(*_args, **_kwargs):
+        nonlocal reasoner_called
+        reasoner_called = True
+        return LlmReviewResponse(kind="reviewed", findings=())
+
+    tier1 = LlmReviewResponse(
+        kind="reviewed",
+        findings=(),
+        backend_used=Backend.CAVE,
+        model_name="coder",
+        backends_used=(Backend.CAVE,),
+        models_used=("coder",),
+    )
+    posted_checks: list[dict] = []
+
+    def fake_post_check(_token, _owner, _repo, result, external_id=None):
+        posted_checks.append({
+            "title": result.title,
+            "conclusion": result.conclusion,
+            "summary": result.summary,
+        })
+        return {"id": len(posted_checks)}
+
+    monkeypatch.setattr(cr_dispatch, "review_diff", lambda *a, **kw: tier1)
+    monkeypatch.setattr(cr_dispatch, "review_reasoner_diff", fake_reasoner)
+    monkeypatch.setattr(cr_dispatch, "post_check_run", fake_post_check)
+    monkeypatch.setattr(cr_dispatch, "post_review", lambda *a, **kw: {"id": 1})
+    monkeypatch.setattr(cr_dispatch, "list_reviews", lambda *a, **kw: [])
+    monkeypatch.setattr(cr_dispatch, "_newer_elder_verdict_on_head", lambda **kw: False)
+
+    payload = _payload()
+    payload["pull_request"]["body"] = "deep-review please"
+    with (
+        patch("httpx.get", return_value=_diff_response()),
+        llm_client._review_deadline(_time.monotonic() + 10.0),
+    ):
+        cr_dispatch.dispatch_code_review(payload, blocking=True)
+
+    assert reasoner_called is False
+    deep_checks = [c for c in posted_checks if "(deep append)" in c["title"]]
+    assert len(deep_checks) == 1
+    assert deep_checks[0]["conclusion"] in ("failure", "neutral")
+    assert "did not run" in deep_checks[0]["summary"]
+
+
+def test_assess_review_propagates_shared_deadline_to_analyzers_and_lane_work(monkeypatch):
+    """_assess_review passes the effective outer deadline to run_analyzers and wraps lane work."""
+    import time as _time
+    import llm_client
+    from personas.code_reviewer import analyzers as an
+
+    outer_deadline = _time.monotonic() + 120.0
+    seen_analyzer_deadline: list[float | None] = []
+    seen_lane_work_context: list[tuple[float | None, float | None]] = []
+
+    def fake_run_analyzers(*_args, **kwargs):
+        seen_analyzer_deadline.append(kwargs.get("deadline"))
+        return an.AnalyzerRun(findings=(), ran=(), skipped=(), policy_dropped=0)
+
+    real_lane_work = cr_dispatch._merge_lane_work_for_pass
+
+    def fake_lane_work(evaluation, this_pass, pr_context, **kwargs):
+        seen_lane_work_context.append((
+            llm_client._REVIEW_DEADLINE.get(),
+            kwargs.get("deadline"),
+        ))
+        return real_lane_work(evaluation, this_pass, pr_context, **kwargs)
+
+    monkeypatch.setattr(cr_dispatch, "configured_engines", lambda: ("ruff",))
+    monkeypatch.setattr(cr_dispatch, "run_analyzers", fake_run_analyzers)
+    monkeypatch.setattr(cr_dispatch, "_merge_lane_work_for_pass", fake_lane_work)
+    monkeypatch.setattr(
+        cr_dispatch, "review_diff",
+        lambda *a, **kw: LlmReviewResponse(kind="reviewed", findings=()),
+    )
+    monkeypatch.setattr(cr_dispatch, "post_check_run", lambda *a, **kw: {"id": 1})
+    monkeypatch.setattr(cr_dispatch, "post_review", lambda *a, **kw: {"id": 1})
+
+    with (
+        patch("httpx.get", return_value=_diff_response()),
+        llm_client._review_deadline(outer_deadline),
+    ):
+        cr_dispatch.dispatch_code_review(_payload(), blocking=False)
+
+    assert seen_analyzer_deadline == [outer_deadline]
+    assert seen_lane_work_context == [(outer_deadline, outer_deadline)]
+

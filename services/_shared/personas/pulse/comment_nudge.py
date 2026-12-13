@@ -45,7 +45,7 @@ def _headers(token: str) -> dict[str, str]:
 
 
 def _parse_ts(ts: str) -> datetime:
-    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    return datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
 
 
 def find_stale_threads(

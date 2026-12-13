@@ -921,7 +921,9 @@ def test_a_lane_answer_with_findings_does_not_log_an_empty(monkeypatch, caplog) 
     assert "elder_subscription_lane_empty" not in caplog.messages
 
 
-def test_a_private_repo_is_not_reviewed_lane_first(monkeypatch) -> None:
+def test_a_private_repo_walks_the_sparks_then_the_lane_then_go(monkeypatch) -> None:
+    """Private code: free cloud may not read it, so the Sparks go first, the
+    subscription lane next, and the paid Go plan last."""
     private = dict(_PUBLIC_PR, repo_private=True)
     resp, recorder = _lane_first(
         monkeypatch,
@@ -929,8 +931,9 @@ def test_a_private_repo_is_not_reviewed_lane_first(monkeypatch) -> None:
         pr=private,
     )
 
-    assert resp.backend_used == Backend.OPENCODE_GO
-    assert not any("subscription" in url for url in recorder.called_urls)
+    assert resp.backend_used == Backend.SUBSCRIPTION
+    assert "subscription" not in recorder.called_urls[0]
+    assert not any("opencode" in url for url in recorder.called_urls)
 
 
 def test_the_lane_hears_the_data_class(monkeypatch) -> None:
@@ -1219,3 +1222,36 @@ def test_a_bad_standby_entry_is_skipped_and_never_logged_whole(monkeypatch, capl
     assert caplog.records
     assert all("fake-token" not in r.getMessage() and "fake-token" not in str(r.__dict__)
                for r in caplog.records)
+
+
+def test_a_lane_refusal_holds_the_lane_and_frees_the_cohort_reserve(monkeypatch) -> None:
+    """Every model behind the lane refused (paced out): the lane is held for
+    its Retry-After, capped, is not asked again, and no cohort keeps time back
+    for it, so the Sparks get the whole share."""
+    refusal = httpx.Response(429, headers={"Retry-After": "40000"}, text="limit")
+    resp, _ = _lane_first(monkeypatch, {"subscription": refusal, "opencode": _finding_body()})
+
+    assert resp.backend_used == Backend.OPENCODE_GO
+    assert availability.subscription_status(lc._subscription_fallback_config()) == "unavailable"
+    assert not lc._subscription_lane_can_answer()
+    left = availability._provider_blocked_until[("subscription", "subscription")] - availability.time.time()
+    assert availability._SUBSCRIPTION_HOLD_MAX_SECONDS - 5 < left <= availability._SUBSCRIPTION_HOLD_MAX_SECONDS
+
+    _, again = _lane_first(monkeypatch, {"opencode": _finding_body()})
+    assert not any("subscription" in url for url in again.called_urls)
+
+
+def test_a_lane_refusal_without_retry_after_holds_for_the_default(monkeypatch) -> None:
+    _lane_first(monkeypatch, {"subscription": httpx.Response(429, text="limit"), "opencode": _finding_body()})
+    left = availability._provider_blocked_until[("subscription", "subscription")] - availability.time.time()
+    assert availability._SUBSCRIPTION_HOLD_DEFAULT_SECONDS - 5 < left <= availability._SUBSCRIPTION_HOLD_DEFAULT_SECONDS
+
+
+def test_a_deepseek_seven_token_empty_is_no_pass(monkeypatch) -> None:
+    """The Go model's 7-token empty falls through: alone it is low confidence,
+    never a clean review."""
+    resp, _ = _lane_first(monkeypatch, {
+        "subscription": httpx.Response(429, text="limit"),
+        "opencode": _lane_answer(_NO_FINDINGS, "deepseek-v4.1-flash", 7),
+    })
+    assert resp.error.startswith(lc._LOW_CONFIDENCE_PREFIX)

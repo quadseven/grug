@@ -26,15 +26,24 @@ import os
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
 
 import boto3
 import httpx
 
-from adapters.install_store import get_repo_config, is_elder_paused  # type: ignore
-from github_app_auth import get_app_id, is_github_permission_denied, with_install_token_retry
+from adapters.install_store import (
+    get_repo_config,
+    is_elder_paused,
+    is_install_allowlisted,
+)  # type: ignore
+from github_app_auth import (
+    get_app_id,
+    is_github_permission_denied,
+    primary_rate_limit_reset_epoch,
+    with_install_token_retry,
+)
 from github_budget import count_review_calls
 from check_run_reconciler import _STUCK_IN_PROGRESS_MAX_AGE_MINUTES
 from github_checks_client import (
@@ -46,12 +55,14 @@ from github_checks_client import (
 from personas import board_client
 from personas.code_reviewer.dispatch import (
     RETRIED_DEGRADATIONS,
+    SUPERSEDED_BY_LATER_RUN,
     _REVIEW_PERSONA_TAG,
     dispatch_code_review,
 )
 from github_reviews_client import list_reviews
 from personas.code_reviewer.thread_resolver import is_grug
 from personas.code_reviewer.degraded_gate import (
+    RERUN_SCHEDULED_MARKER,
     alert_operator_could_not_review,
     could_not_review_sentence,
     could_not_review_title,
@@ -64,12 +75,15 @@ from personas.code_reviewer.elder_review import (
     ReviewClaimLease,
     Transition,
     _MAX_ELDER_SETTLE_SECONDS,
+    check_review_job_cancelled,
     decide_redrive,
+    review_job_cancellation,
     review_snapshot_id,
     review_snapshot_id_from_pr,
     start_staleness_watch,
     stop_staleness_watch,
 )
+from personas.code_reviewer.markings import review_run_started
 from personas.guard.dispatch import dispatch_guard_review
 from personas.smasher.dispatch import dispatch_smasher_review
 from personas.walkthrough.dispatch import dispatch_walkthrough_review
@@ -91,12 +105,14 @@ from review_lifecycle import (
     rerun_pending,
 )
 from rerun_queue import (
+    KIND_ACTION,
     KIND_ASK,
     KIND_LEARN,
     KIND_REVIEW,
     InvalidJob,
     JobNotDue,
     decode_job,
+    encode_action,
     encode_ask,
     encode_learn,
     encode_rerun,
@@ -338,7 +354,10 @@ def _parse_github_time(value: Any) -> float | None:
     if not text:
         return None
     try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
     except ValueError:
         return None
 
@@ -380,6 +399,32 @@ def _settled_elder_check(
     return None
 
 
+def _rerun_scheduled_elder_check(
+    runs: list[dict[str, Any]], *, owner: str, repo_name: str,
+    pr_number: int, head_sha: str, since: float,
+) -> bool:
+    """#2120: this job's own pending check says a queue re-run is owed.
+
+    Only Elder's own marked `grug-cr:` run counts, so another app or an
+    ordinary pending placeholder cannot make a replay review twice."""
+    review_external_id = f"grug-cr:{owner}/{repo_name}#{pr_number}:{head_sha}"
+    for run in runs:
+        if str(run.get("name") or "") not in _ELDER_CHECK_NAMES:
+            continue
+        if str(run.get("status") or "") != "in_progress":
+            continue
+        if str(run.get("external_id") or "") != review_external_id:
+            continue
+        if not is_grug(str((run.get("app") or {}).get("slug") or "")):
+            continue
+        summary = str((run.get("output") or {}).get("summary") or "")
+        started_at = _parse_github_time(run.get("started_at"))
+        if RERUN_SCHEDULED_MARKER in summary and started_at is not None \
+                and started_at >= since:
+            return True
+    return False
+
+
 def _posted_elder_review(
     reviews: list[dict[str, Any]], *, head_sha: str, since: float,
 ) -> dict[str, Any] | None:
@@ -402,6 +447,26 @@ def _posted_elder_review(
         if submitted_at is not None and submitted_at >= since:
             return review
     return None
+
+
+def _replay_conclusion(state: str) -> tuple[str, str, str]:
+    """The check `(conclusion, title, summary sentence)` a replay concludes
+    from the review state Elder already posted on the head (grug#2017).
+
+    Under ADR-0028 Elder posts `APPROVED` only from a read-and-clean run
+    that was not degraded, on the current head, so an approval concludes
+    `success`, as a live run on that head would. `CHANGES_REQUESTED` is a
+    blocking finding and concludes `failure`. Anything else (`COMMENTED`
+    for a degraded, superseded or empty run, or a `DISMISSED` review) is
+    not a verdict and stays `neutral`."""
+    if state == "APPROVED":
+        return (
+            "success", "Elder clear - review posted before restart",
+            "It approved this commit.",
+        )
+    if state == "CHANGES_REQUESTED":
+        return "failure", "Elder requested changes", "It requested changes."
+    return "neutral", "Elder review posted", "It requested no changes."
 
 
 def _replayed_review_status(
@@ -440,6 +505,11 @@ def _replayed_review_status(
         install_id,
         lambda token: list_check_runs_for_ref(token, owner, repo_name, head_sha),
     )
+    if _rerun_scheduled_elder_check(
+        runs, owner=owner, repo_name=repo_name, pr_number=pr_number,
+        head_sha=head_sha, since=first_received_at,
+    ):
+        return None
     settled = _settled_elder_check(
         runs, owner=owner, repo_name=repo_name, pr_number=pr_number,
         head_sha=head_sha, since=first_received_at,
@@ -465,7 +535,7 @@ def _replayed_review_status(
     )
     if review is None:
         return None
-    changes_requested = str(review.get("state") or "") == "CHANGES_REQUESTED"
+    conclusion, title, outcome = _replay_conclusion(str(review.get("state") or ""))
     review_url = str(review.get("html_url") or "")
     posted = _complete_elder_check_open(
         install_id=install_id,
@@ -473,21 +543,15 @@ def _replayed_review_status(
         repo_name=repo_name,
         pr_number=pr_number,
         head_sha=head_sha,
-        title=(
-            "Elder requested changes"
-            if changes_requested else "Elder review posted"
-        ),
+        title=title,
         summary=(
             "Elder's review of this commit was posted before its consumer "
             "restarted, so this check is concluded from that review instead "
             "of posting a second one"
             + (f": {review_url}" if review_url else ".")
-            + (
-                " It requested changes."
-                if changes_requested else " It requested no changes."
-            )
+            + f" {outcome}"
         ),
-        conclusion="failure" if changes_requested else "neutral",
+        conclusion=conclusion,
     )
     if not posted:
         raise RuntimeError("Elder replay check completion did not land")
@@ -713,6 +777,42 @@ def enqueue_ask(*, install_id: int, repo: str, pr_number: int, comment_id: int, 
                                     "pr": pr_number, "comment_id": comment_id})
 
 
+def enqueue_action(
+    *,
+    verb: str,
+    install_id: int,
+    repo: str,
+    pr_number: int,
+    comment_id: int,
+    head_sha: str,
+) -> None:
+    """Enqueue a mutating slash command (`/grug fix`, `/grug docstrings`,
+    `/grug tests`) so LLM generation and git commits run in the consumer,
+    NOT inline in the webhook ACK path. Dedup keys on comment_id and
+    serializes per PR in the dedicated `action-pr` FIFO group."""
+    if not _RERUN_QUEUE_URL:
+        raise RuntimeError("GRUG_RERUN_QUEUE_URL not configured")
+    encoded = encode_action(
+        verb=verb,
+        install_id=install_id,
+        repo=repo,
+        pr_number=pr_number,
+        comment_id=comment_id,
+        head_sha=head_sha,
+    )
+    _sqs.send_message(QueueUrl=_RERUN_QUEUE_URL, **encoded.message_kwargs())
+    log.info(
+        "action_enqueued",
+        extra={
+            "verb": verb,
+            "install_id": install_id,
+            "repo": repo,
+            "pr": pr_number,
+            "comment_id": comment_id,
+        },
+    )
+
+
 def enqueue_learn(
     *, install_id: int, repo: str, pr_number: int, comment_id: int,
     parent_comment_id: int, reply_text: str, author: str = "",
@@ -831,8 +931,13 @@ _COMMAND_DONE_RESULTS = frozenset({"pass", "fail", "review_rejected"})
 
 
 def _command_done(result: Any) -> bool:
-    """True when a persona dispatch result is a finished command."""
-    return isinstance(result, dict) and str(result.get("result", "")) in _COMMAND_DONE_RESULTS
+    """True when a persona dispatch result is a finished command. A run that
+    stood down for a later run's verdict on the head was answered by that
+    verdict (grug#2160)."""
+    return isinstance(result, dict) and (
+        str(result.get("result", "")) in _COMMAND_DONE_RESULTS
+        or result.get("degraded_reason") == SUPERSEDED_BY_LATER_RUN
+    )
 
 
 def _settle_command_reaction(
@@ -891,13 +996,30 @@ def _run_one(
     install_id = decoded.install_id
     repo_full = decoded.repo  # "owner/name"
     pr_number = decoded.pr_number
+    if not is_install_allowlisted(install_id):
+        log.info(
+            "rerun_skipped_not_allowlisted",
+            extra={
+                "install_id": install_id,
+                "kind": decoded.kind,
+                "persona": decoded.persona,
+                "repo": repo_full,
+                "pr": pr_number,
+                "message_id": message_id,
+            },
+        )
+        return "skipped_not_allowlisted"
     if decoded.kind == KIND_ASK:
-        # Imported here: ask_job and learn_job import rerun's GitHub helpers
-        # and enqueue_learn, so a top-level import would be a cycle (#1592).
-        import ask_job  # noqa: PLC0415
+        # Imported here: ask_job, learn_job, and action_job import rerun's
+        # GitHub helpers and enqueue functions, so a top-level import would
+        # be a cycle (#1592).
+        import ask_job  # noqa: PLC0415 - avoid circular import with rerun helpers
         return ask_job.run_ask_job(job)
+    if decoded.kind == KIND_ACTION:
+        import action_job  # noqa: PLC0415 - avoid circular import with rerun helpers
+        return action_job.run_action_job(job)
     if decoded.kind == KIND_LEARN:
-        import learn_job  # noqa: PLC0415
+        import learn_job  # noqa: PLC0415 - avoid circular import with rerun helpers
         return learn_job.run_learn_job(
             job, receive_count=receive_count, message_id=message_id,
         )
@@ -929,6 +1051,9 @@ def _run_one(
     try:
         pr = _fetch_current_pr(install_id, owner, repo_name, pr_number)
     except httpx.HTTPStatusError as error:
+        # An exhausted budget holds every persona until the reset (grug#2020),
+        # not only the hot review: a raise here redrove the job to the DLQ.
+        _hold_until_budget_reset(error)
         if persona not in _CODE_REVIEWER:
             raise
         head_sha = str(job.get("requested_head_sha") or "")
@@ -976,6 +1101,19 @@ def _run_one(
         # grug#1430: a command job waits behind a review in flight, and a
         # command an earlier run already served completes as coalesced.
         head_sha = str((pr.get("head") or {}).get("sha") or "")
+        if str(pr.get("state") or "open") != "open":
+            # grug#2160: a command queued before a merge or close reviews
+            # nothing: its review would only email a verdict nobody can act on.
+            log.info(
+                "rerun_skipped_pr_closed",
+                extra={"repo": repo_full, "pr": pr_number, "head_sha": head_sha[:8],
+                       "merged": bool(pr.get("merged"))},
+            )
+            _settle_command_reaction(
+                job, install_id=install_id, owner=owner, repo_name=repo_name,
+                done=False,
+            )
+            return "rerun_skipped_pr_closed"
         queued = _command_queue_status(
             job, install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, head_sha=head_sha, message_id=message_id,
@@ -1322,9 +1460,55 @@ def _command_already_served(
             extra={"repo": repo_full, "pr": pr_number, "kind": type(error).__name__},
         )
         return False
-    return bool(
-        last and last["head_sha"] == head_sha and last["started_at"] >= queued_at
+    if last and last["head_sha"] == head_sha and last["started_at"] >= queued_at:
+        return True
+    return _verdict_since_command(
+        install_id=install_id, repo_full=repo_full, pr_number=pr_number,
+        head_sha=head_sha, queued_at=queued_at,
     )
+
+
+_VERDICT_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED"})
+
+
+def _verdict_since_command(
+    *, install_id: int, repo_full: str, pr_number: int, head_sha: str,
+    queued_at: float,
+) -> bool:
+    """True when an Elder verdict review stands on `head_sha` from a run that
+    started at or after `queued_at`, whatever started that run (grug#2160).
+
+    The command store records only command-triggered runs, so a review a
+    body or ticket edit started after the command was queued did not count,
+    and the command ran a second review of the same head and inputs. The run
+    start comes from the review's marker (#1764), never its post time. A
+    failed listing is NOT served: a repeat review beats a lost one."""
+    owner, _, repo_name = repo_full.partition("/")
+    try:
+        reviews = with_install_token_retry(
+            install_id,
+            lambda token: list_reviews(token, owner, repo_name, pull_number=pr_number),
+        )
+    except Exception as error:  # noqa: BLE001 - not served on a read error
+        log.warning(
+            "rerun_command_verdict_lookup_failed",
+            extra={"repo": repo_full, "pr": pr_number, "kind": type(error).__name__},
+        )
+        return False
+    tag = _REVIEW_PERSONA_TAG.format("elder")
+    for review in reviews or ():
+        if (
+            not isinstance(review, dict)
+            or review.get("state") not in _VERDICT_STATES
+            or str(review.get("commit_id") or "") != head_sha
+            or not is_grug(str((review.get("user") or {}).get("login") or ""))
+            or tag not in str(review.get("body") or "")
+        ):
+            continue
+        started = review_run_started(review.get("body"))
+        if started is not None and started.timestamp() >= queued_at:
+            return True
+    return False
 
 
 def _command_queue_status(
@@ -1334,7 +1518,8 @@ def _command_queue_status(
     """Coalesce or hold a COMMAND job (grug#1430), or None to run it now.
 
     - coalesced: a command-triggered run of this head that started after the
-      command was queued already served it; the job completes without a
+      command was queued already served it, or any Elder run that did so
+      posted a verdict on the head (grug#2160); the job completes without a
       second review.
     - held: an Elder review is in flight on this head. The job goes back on
       the queue (its own group, so it stays behind the in-flight work) with
@@ -1992,6 +2177,30 @@ def _redrive_review(decision: Decision, *, repo_full: str, pr_number: int) -> Ru
     return RuntimeError(decision.status)
 
 
+# Seconds past the budget's reset stamp before a held review is due again,
+# so the first read after the hold lands in the new window.
+_BUDGET_RESET_SLACK_S = 15
+
+
+def _hold_until_budget_reset(error: httpx.HTTPStatusError) -> None:
+    """Hold a review whose PR read the exhausted hourly budget refused.
+
+    Every call fails until the window resets, so running the review sooner
+    only spends a receive. Raising into the queue's redrive instead waited
+    out the visibility timeout (up to fifteen minutes past the reset) and
+    dead-lettered reviews that met the wall a few times. Returns when the
+    refusal is not a primary rate limit."""
+    reset = primary_rate_limit_reset_epoch(error.response)
+    remaining = reset - _now()
+    if reset <= 0 or remaining <= 0:
+        return
+    log.warning(
+        "elder_review_held_for_budget_reset",
+        extra={"reset_epoch": reset, "hold_s": int(remaining) + _BUDGET_RESET_SLACK_S},
+    )
+    raise JobNotDue(remaining + _BUDGET_RESET_SLACK_S) from error
+
+
 def _run_hot_review(
     job: dict[str, Any], install_id: int, repo_full: str, pr_number: int,
     receive_count: int = 0, first_received_at: float = 0.0,
@@ -2024,10 +2233,14 @@ def _run_hot_review(
     if not sep or not owner or not repo_name:
         raise ValueError(f"invalid repo coordinate: {repo_full!r}")
     where = {"repo_full": repo_full, "pr_number": pr_number}
+    cancellation = review_job_cancellation.get()
 
+    check_review_job_cancelled()
     try:
         before = _fetch_current_pr(install_id, owner, repo_name, pr_number)
     except httpx.HTTPStatusError as error:
+        check_review_job_cancelled()
+        _hold_until_budget_reset(error)
         if not _complete_forbidden_pr_read(
             error, install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, head_sha=str(job.get("requested_head_sha") or ""),
@@ -2035,6 +2248,7 @@ def _run_hot_review(
             raise
         forbidden = decide_review(job, None)
         return _review_step(forbidden.step, forbidden.status, **where)
+    check_review_job_cancelled()
     head_sha = str((before.get("head") or {}).get("sha") or "")
     if not head_sha:
         raise ValueError("current PR has no head SHA")
@@ -2120,6 +2334,7 @@ def _run_hot_review(
     # the finally runs on every in-process exit (normal, abort, raise), so the
     # shutdown sweep only ever sees claims whose handler was killed mid-flight.
     try:
+        check_review_job_cancelled()
         settle_seconds = min(
             _MAX_ELDER_SETTLE_SECONDS,
             max(0, int(job.get("settle_seconds", 0))),
@@ -2135,9 +2350,14 @@ def _run_hot_review(
                     "settle_seconds": settle_seconds,
                 },
             )
-            time.sleep(settle_seconds)
+            if cancellation is None:
+                time.sleep(settle_seconds)
+            else:
+                cancellation.deadline.wait(settle_seconds)
+            check_review_job_cancelled()
 
         after = _fetch_current_pr(install_id, owner, repo_name, pr_number)
+        check_review_job_cancelled()
         current_head = str((after.get("head") or {}).get("sha") or "")
         current_snapshot_id = review_snapshot_id_from_pr(after)
         settled = decide_review(
@@ -2198,6 +2418,7 @@ def _run_hot_review(
             lease.settle(Transition.COMPLETE, "after replayed review")
             return _review_step(NextStep.COMPLETE, replayed, **where)
 
+        check_review_job_cancelled()
         cfg = get_repo_config(install_id, repo_id)
         # The Elder mode is read ONCE and frozen for this pass: the review
         # and every degraded terminal check below conclude under the same
@@ -2230,17 +2451,23 @@ def _run_hot_review(
                 install_id, owner, repo_name, pr_number,
                 str((after.get("head") or {}).get("sha") or ""),
                 fetch_pr_if_changed=_fetch_pr_if_changed,
+                cancel=cancellation.inference if cancellation is not None else None,
             )
             try:
                 with count_review_calls(repo_full, pr_number):
                     result = dispatch_code_review(
-                        _review_payload(
-                            install_id=install_id,
-                            owner=owner,
-                            repo_name=repo_name,
-                            pr_number=pr_number,
-                            pr=after,
-                        ),
+                        {
+                            **_review_payload(
+                                install_id=install_id,
+                                owner=owner,
+                                repo_name=repo_name,
+                                pr_number=pr_number,
+                                pr=after,
+                            ),
+                            # grug#2119: every delivery after the first follows
+                            # a pass that did not settle.
+                            "prior_degraded_passes": max(receive_count - 1, 0),
+                        },
                         blocking=elder_blocking,
                         cancel_event=watch.cancel,
                         rerun_pending=rerun_pending(receive_count),
@@ -2428,6 +2655,8 @@ def handle_rerun_jobs(event: dict[str, Any]) -> dict[str, int]:
                 "draft_skipped", "pr_ineligible", "pr_read_forbidden", "superseded_at_entry",
                 "intent_drift_exhausted", "replay_already_reviewed",
                 "replay_review_posted", "rejected_invalid",
+                "rerun_skipped_pr_closed", "skipped_not_allowlisted",
+                "skipped_action_verb",
             }
         ),
     }

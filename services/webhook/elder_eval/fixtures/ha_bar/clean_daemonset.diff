@@ -1,0 +1,22 @@
+diff --git a/k8s/clean_daemonset.yaml b/k8s/clean_daemonset.yaml
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/k8s/clean_daemonset.yaml
+@@ -0,0 +1,16 @@
++apiVersion: apps/v1
++kind: DaemonSet
++metadata:
++  name: agent
++spec:
++  selector:
++    matchLabels:
++      app: agent
++  template:
++    metadata:
++      labels:
++        app: agent
++    spec:
++      containers:
++        - name: agent
++          image: registry.example/agent:1.0

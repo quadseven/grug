@@ -509,7 +509,12 @@ with `@event:judge_verdicts_unparseable`. Recall/precision baseline lives at
 `services/webhook/sast_benchmark/baseline.json` (re-record via the
 `benchmark.sast` workflow, record mode).
 
-**Guard planted-corpus measurement:** Run `python guard_sast_counts.py --image-digest sha256:<full deployed consumer image digest> --output /tmp/guard-sast.json` as the command of a one-off Job pinned to that same consumer image digest. Give the Job the consumer's normal judge configuration and service identity; collect its JSON from stdout or the output file. The image includes the planted Python, YAML, and Swift fixtures from `tests/test_sast_rules.py`. This command uses Guard's scanner and exploitability judge, checks `paths.scanned` for every planted file, and exits without a report if the scan or any judge batch is incomplete. Record the image digest, per-language `planted`, `candidates`, and `guard_findings` counts, and all `swift_paths_scanned` in the deployment verification record. Use a Job, not an exec into the running consumer pod.
+**Guard planted-corpus measurement:** Run `python guard_sast_counts.py --image-digest sha256:<full deployed consumer image digest> --output /tmp/guard-sast.json` as the command of a one-off Job pinned to that same consumer image digest. Give the Job the consumer's normal judge configuration and service identity; collect its JSON from stdout or the output file. The image includes the planted Python, YAML, and Swift fixtures from `services/webhook/sast_planted_corpus.py`. This command uses Guard's scanner and exploitability judge, checks `paths.scanned` for every planted file, and exits without a report if the scan or any judge batch is incomplete. Record the image digest, per-language `planted`, `candidates`, and `guard_findings` counts, and all `swift_paths_scanned` in the recorded-measurements list below. Use a Job, not an exec into the running consumer pod. The packaged way to run it is `scripts/measure_guard_sast.py`, from any environment holding the k8s-prod binding (the same one `deploy.k8s.yml` runs under): it reads the consumer's pinned image ref from the live Deployment, renders the one-off Job from the Deployment's OWN pod template pinned to that digest — service account, envFrom, volumes, and securityContext inherited verbatim, so there is no second env copy in this repo to drift — applies it, waits, collects the JSON report from the Job logs, prints it, and deletes the Job. No kubectl exec; the only writes are one Job create and its deletion (on failure the Job is left for evidence and `ttlSecondsAfterFinished` cleans it within an hour). Pass `--output FILE` to keep the report for comparison.
+
+Recorded measurements (compare a rule change by running `scripts/measure_guard_sast.py --output <new-report>.json` again and diffing the new report against the previous one; every report carries its `opengrep_version`, and counts are only comparable within one engine version):
+
+- 2026-12-12, scan gate only (pre-judge, source mode from a repo checkout — NOT the deployed image): opengrep `1.27.1` (the Dockerfile-pinned engine build) over all 11 planted fixtures through `scan_candidates` — python 2/2 planted files produced candidates, yaml 3/3, swift 6/6; every planted path appeared in `paths.scanned`, all six Swift paths (`Sources/AuthService.swift`, `Sources/Cache.swift`, `Sources/Files.swift`, `Sources/Hasher.swift`, `Sources/Runner.swift`, `Sources/Session.swift`); zero `sast_opengrep_files_not_scanned` / `sast_opengrep_files_unscanned` lines. Reproduce from `services/webhook` with the pinned engine on PATH: `python guard_sast_counts.py --scan-only`. The engine-backed `test_scan_gate_through_the_real_engine_matches_the_recorded_numbers` pins these numbers and fails when a rule, runner or engine change moves them, pointing here.
+- Deployed-image judge-gated counts: none recorded yet. Judge-gated counts recorded from a repo-side fallback (same harness and corpus; the judge carried by the shipped #2064 Cave fallback pointed at an operator-supplied endpoint, a deviation its report names) exist on the ticket — but a run ON the deployed digest itself is still pending: one-off Jobs pinned to consumer digest `sha256:ae70192913015b1ed4eb266533e07580c9564c799001e24eae337f642ed5ca08` (2026-12-08, no exec) completed the scan gate — every planted file reached `paths.scanned` — but the exploitability judge refused every batch (`judge_backend_failed`: the SaaS pick is switched off in production, #2047). A refused judge is not a zero, so no counts are recorded from those runs. Once a judge backend is usable (or the fallback endpoint is supplied to an in-cluster run), run `scripts/measure_guard_sast.py` and record its report's digest, per-language `planted`/`candidates`/`guard_findings`, and `swift_paths_scanned` here.
 
 ### Elder async offload + self-recovery
 
@@ -1312,11 +1317,22 @@ unlisted models. If the catalog is empty or unavailable, Elder keeps the
 configured Go models in order, skipping names that end in `-free`.
 `opencode_go_review_served` logs the model that served a review.
 
-`GRUG_OPENCODE_GO_DAILY_CAP` bounds paid OpenCode Go calls per UTC day across
-every pod, counted in `grug_kv`. At the cap grug logs
-`opencode_go_daily_cap_reached` and holds paid Go until the next UTC day, and
-the review moves to the next tier. Free Go models are not counted. Unset means
-no cap; a value that is not a number admits no paid call.
+Paid OpenCode Go calls follow the account's usage meter
+(`https://opencode.ai/inference/go/v1/usage`), the same meter and pace line
+the fleet's other agents on the key read, so they share one budget. Paid Go
+runs while the weekly and monthly windows are both under their pace line
+(elapsed share plus 25 points, capped at 90% until the final day). Each pod
+reads the meter at most every 5 minutes and logs `opencode_go_pace_read`; an
+unreadable meter logs `opencode_go_pace_unreadable` and counts as at the line.
+At or over the line, paid Go still runs for `GRUG_OPENCODE_GO_DAILY_FLOOR`
+calls per UTC day across every pod. Each call reserves its slot in `grug_kv`
+atomically before the request, so concurrent reviews never pass the floor. A
+call that cannot have been billed (no connection, no key, a 4xx or 429
+refusal) gives its slot back; a timeout or a 5xx keeps it, since the provider
+may have billed it. Past the floor grug logs `opencode_go_paced`, holds
+paid Go for 5 minutes, and the review moves to the next tier. Free Go models
+are never gated. Unset means no gate; a value that is not a number leaves only
+the meter.
 
 Without the switch, the provider breaker limits the waste. A 401, a 402, or a
 refusal whose body says a limit is spent (`total limit`, credits,

@@ -301,7 +301,7 @@ class GrugThinkApp {
             return;
         }
         
-        container.innerHTML = bots.map(bot => this.renderBotCard(bot)).join('');
+        container.replaceChildren(...bots.map(bot => this.renderBotCard(bot)));
         this.initializeLucideIcons();
     }
     
@@ -309,50 +309,51 @@ class GrugThinkApp {
         const statusColor = bot.status === 'running' ? 'success' : 'danger';
         const statusIcon = bot.status === 'running' ? 'circle-check' : 'circle-x';
         const lastActivity = this.timeAgo(bot.last_activity || new Date());
-        
-        return `
-            <div class="card hover:scale-105 transition-transform">
-                <div class="card-body">
-                    <div class="flex items-start justify-between mb-3">
-                        <div class="flex items-center gap-3">
-                            <div class="w-10 h-10 bg-accent-primary/20 rounded-lg flex items-center justify-center">
-                                <span class="text-lg">${this.getBotEmoji(bot.personality)}</span>
-                            </div>
-                            <div>
-                                <h3 class="font-medium text-primary">${this.escapeHtml(bot.name)}</h3>
-                                <p class="text-xs text-muted">${this.escapeHtml(bot.personality || 'Default')}</p>
-                            </div>
-                        </div>
-                        <span class="badge badge-${statusColor}">
-                            <i data-lucide="${statusIcon}" class="w-3 h-3"></i>
-                            ${bot.status}
-                        </span>
-                    </div>
-                    
-                    <div class="space-y-2 text-sm">
-                        <div class="flex justify-between">
-                            <span class="text-muted">Servers:</span>
-                            <span class="text-primary">${bot.guild_count || 0}</span>
-                        </div>
-                        <div class="flex justify-between">
-                            <span class="text-muted">Messages:</span>
-                            <span class="text-primary">${this.formatNumber(bot.message_count || 0)}</span>
-                        </div>
-                        <div class="flex justify-between">
-                            <span class="text-muted">Last active:</span>
-                            <span class="text-primary">${lastActivity}</span>
-                        </div>
-                    </div>
-                    
-                    <div class="flex gap-2 mt-4">
-                        <button class="btn btn-ghost flex-1 text-xs" onclick="app.viewBotLogs('${bot.bot_id}')">
-                            <i data-lucide="file-text" class="w-3 h-3"></i>
-                            Logs
-                        </button>
-                    </div>
-                </div>
-            </div>
-        `;
+
+        const card = this.createElement('div', 'card hover:scale-105 transition-transform');
+        const body = this.createElement('div', 'card-body');
+
+        const header = this.createElement('div', 'flex items-start justify-between mb-3');
+        const identity = this.createElement('div', 'flex items-center gap-3');
+        const avatar = this.createElement('div', 'w-10 h-10 bg-accent-primary/20 rounded-lg flex items-center justify-center');
+        avatar.append(this.createElement('span', 'text-lg', this.getBotEmoji(bot.personality)));
+
+        const titleWrap = document.createElement('div');
+        titleWrap.append(
+            this.createElement('h3', 'font-medium text-primary', bot.name ?? ''),
+            this.createElement('p', 'text-xs text-muted', bot.personality || 'Default'),
+        );
+        identity.append(avatar, titleWrap);
+
+        const badge = this.createElement('span', `badge badge-${statusColor}`);
+        badge.append(this.createLucideIcon(statusIcon, 'w-3 h-3'), document.createTextNode(` ${bot.status ?? ''}`));
+        header.append(identity, badge);
+
+        const stats = this.createElement('div', 'space-y-2 text-sm');
+        const rows = [
+            ['Servers:', String(bot.guild_count || 0)],
+            ['Messages:', this.formatNumber(bot.message_count || 0)],
+            ['Last active:', lastActivity],
+        ];
+        rows.forEach(([label, value]) => {
+            const row = this.createElement('div', 'flex justify-between');
+            row.append(
+                this.createElement('span', 'text-muted', label),
+                this.createElement('span', 'text-primary', value),
+            );
+            stats.append(row);
+        });
+
+        const actions = this.createElement('div', 'flex gap-2 mt-4');
+        const logsBtn = this.createElement('button', 'btn btn-ghost flex-1 text-xs');
+        logsBtn.type = 'button';
+        logsBtn.append(this.createLucideIcon('file-text', 'w-3 h-3'), document.createTextNode(' Logs'));
+        logsBtn.addEventListener('click', () => this.viewBotLogs(bot.bot_id));
+        actions.append(logsBtn);
+
+        body.append(header, stats, actions);
+        card.append(body);
+        return card;
     }
     
     // ==========================================================================
@@ -557,9 +558,26 @@ class GrugThinkApp {
     }
     
     escapeHtml(text) {
-        const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
+        return String(text ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    createElement(tag, className = '', text = null) {
+        const el = document.createElement(tag);
+        if (className) el.className = className;
+        if (text !== null && text !== undefined) el.textContent = String(text);
+        return el;
+    }
+
+    createLucideIcon(name, className = '') {
+        const icon = document.createElement('i');
+        icon.setAttribute('data-lucide', name);
+        if (className) icon.className = className;
+        return icon;
     }
     
     animatePageLoad() {
@@ -856,7 +874,7 @@ class GrugThinkApp {
         // Store original bot data for filtering
         this.allBots = bots;
         
-        container.innerHTML = bots.map(bot => this.renderBotInstanceCard(bot)).join('');
+        container.replaceChildren(...bots.map(bot => this.renderBotInstanceCard(bot)));
         this.initializeLucideIcons();
         
         // Add staggered animation
@@ -900,7 +918,7 @@ class GrugThinkApp {
                 </div>
             `;
         } else {
-            container.innerHTML = filteredBots.map(bot => this.renderBotInstanceCard(bot)).join('');
+            container.replaceChildren(...filteredBots.map(bot => this.renderBotInstanceCard(bot)));
             this.animateElementsIn(container.children);
         }
         
@@ -924,61 +942,63 @@ class GrugThinkApp {
         const statusColor = this.getBotStatusColor(bot.status);
         const statusIcon = this.getBotStatusIcon(bot.status);
         const lastActivity = this.timeAgo(bot.last_activity || new Date());
-        
-        return `
-            <div class="card hover:scale-105 transition-transform">
-                <div class="card-header">
-                    <div class="flex items-start justify-between">
-                        <div class="flex items-center gap-3">
-                            <div class="w-12 h-12 bg-accent-primary/20 rounded-xl flex items-center justify-center">
-                                <span class="text-xl">${this.getBotEmoji(bot.personality)}</span>
-                            </div>
-                            <div>
-                                <h3 class="font-semibold text-primary">${this.escapeHtml(bot.name)}</h3>
-                                <p class="text-sm text-muted">${this.escapeHtml(bot.personality || 'Default')}</p>
-                                <p class="text-xs text-muted">ID: ${this.escapeHtml(bot.bot_id)}</p>
-                            </div>
-                        </div>
-                        <span class="badge badge-${statusColor}">
-                            <i data-lucide="${statusIcon}" class="w-3 h-3"></i>
-                            ${bot.status}
-                        </span>
-                    </div>
-                </div>
-                
-                <div class="card-body">
-                    <div class="grid grid-cols-2 gap-4 text-sm mb-4">
-                        <div>
-                            <span class="text-muted">Servers:</span>
-                            <span class="text-primary font-medium">${bot.guild_count || 0}</span>
-                        </div>
-                        <div>
-                            <span class="text-muted">Messages:</span>
-                            <span class="text-primary font-medium">${this.formatNumber(bot.message_count || 0)}</span>
-                        </div>
-                        <div>
-                            <span class="text-muted">Uptime:</span>
-                            <span class="text-primary font-medium">${bot.uptime || '0m'}</span>
-                        </div>
-                        <div>
-                            <span class="text-muted">Last Active:</span>
-                            <span class="text-primary font-medium">${lastActivity}</span>
-                        </div>
-                    </div>
-                    
-                    <div class="flex gap-2">
-                        <button class="btn btn-secondary flex-1 text-sm" onclick="app.toggleBot('${bot.bot_id}', '${bot.status}')">
-                            <i data-lucide="${bot.status === 'running' ? 'stop-circle' : 'play-circle'}" class="w-4 h-4"></i>
-                            ${bot.status === 'running' ? 'Stop' : 'Start'}
-                        </button>
-                        <button class="btn btn-ghost text-sm" onclick="app.viewBotLogs('${bot.bot_id}')">
-                            <i data-lucide="file-text" class="w-4 h-4"></i>
-                            Logs
-                        </button>
-                    </div>
-                </div>
-            </div>
-        `;
+
+        const card = this.createElement('div', 'card hover:scale-105 transition-transform');
+
+        const header = this.createElement('div', 'card-header');
+        const headerRow = this.createElement('div', 'flex items-start justify-between');
+        const identity = this.createElement('div', 'flex items-center gap-3');
+        const avatar = this.createElement('div', 'w-12 h-12 bg-accent-primary/20 rounded-xl flex items-center justify-center');
+        avatar.append(this.createElement('span', 'text-xl', this.getBotEmoji(bot.personality)));
+
+        const titleWrap = document.createElement('div');
+        titleWrap.append(
+            this.createElement('h3', 'font-semibold text-primary', bot.name ?? ''),
+            this.createElement('p', 'text-sm text-muted', bot.personality || 'Default'),
+            this.createElement('p', 'text-xs text-muted', `ID: ${bot.bot_id ?? ''}`),
+        );
+        identity.append(avatar, titleWrap);
+
+        const badge = this.createElement('span', `badge badge-${statusColor}`);
+        badge.append(this.createLucideIcon(statusIcon, 'w-3 h-3'), document.createTextNode(` ${bot.status ?? ''}`));
+        headerRow.append(identity, badge);
+        header.append(headerRow);
+
+        const body = this.createElement('div', 'card-body');
+        const grid = this.createElement('div', 'grid grid-cols-2 gap-4 text-sm mb-4');
+        const metrics = [
+            ['Servers:', String(bot.guild_count || 0)],
+            ['Messages:', this.formatNumber(bot.message_count || 0)],
+            ['Uptime:', bot.uptime || '0m'],
+            ['Last Active:', lastActivity],
+        ];
+        metrics.forEach(([label, value]) => {
+            const cell = document.createElement('div');
+            cell.append(
+                this.createElement('span', 'text-muted', `${label} `),
+                this.createElement('span', 'text-primary font-medium', value),
+            );
+            grid.append(cell);
+        });
+
+        const actions = this.createElement('div', 'flex gap-2');
+        const toggleBtn = this.createElement('button', 'btn btn-secondary flex-1 text-sm');
+        toggleBtn.type = 'button';
+        toggleBtn.append(
+            this.createLucideIcon(bot.status === 'running' ? 'stop-circle' : 'play-circle', 'w-4 h-4'),
+            document.createTextNode(bot.status === 'running' ? ' Stop' : ' Start'),
+        );
+        toggleBtn.addEventListener('click', () => this.toggleBot(bot.bot_id, bot.status));
+
+        const logsBtn = this.createElement('button', 'btn btn-ghost text-sm');
+        logsBtn.type = 'button';
+        logsBtn.append(this.createLucideIcon('file-text', 'w-4 h-4'), document.createTextNode(' Logs'));
+        logsBtn.addEventListener('click', () => this.viewBotLogs(bot.bot_id));
+
+        actions.append(toggleBtn, logsBtn);
+        body.append(grid, actions);
+        card.append(header, body);
+        return card;
     }
     
     showEmptyBotInstances() {
@@ -1093,62 +1113,63 @@ class GrugThinkApp {
             return;
         }
         
-        container.innerHTML = templates.map(template => this.renderTemplateCard(template)).join('');
+        container.replaceChildren(...templates.map(template => this.renderTemplateCard(template)));
         this.initializeLucideIcons();
         this.animateElementsIn(container.children);
     }
     
     renderTemplateCard(template) {
-        return `
-            <div class="card hover:scale-105 transition-transform">
-                <div class="card-header">
-                    <div class="flex items-center gap-3 mb-3">
-                        <div class="w-12 h-12 bg-accent-primary/20 rounded-xl flex items-center justify-center">
-                            <span class="text-xl">${template.emoji}</span>
-                        </div>
-                        <div class="flex-1">
-                            <h3 class="font-semibold text-primary">${this.escapeHtml(template.name)}</h3>
-                            <p class="text-xs text-muted">${template.usage_count} instances created</p>
-                        </div>
-                        <span class="badge badge-primary">${this.escapeHtml(template.personality)}</span>
-                    </div>
-                    <p class="text-sm text-secondary">${this.escapeHtml(template.description)}</p>
-                </div>
-                
-                <div class="card-body">
-                    <div class="mb-4">
-                        <h4 class="text-sm font-medium text-primary mb-2">Features:</h4>
-                        <div class="flex flex-wrap gap-1">
-                            ${template.features.map(feature => `
-                                <span class="badge badge-secondary text-xs">${this.escapeHtml(feature)}</span>
-                            `).join('')}
-                        </div>
-                    </div>
-                    
-                    <div class="grid grid-cols-2 gap-2 text-xs mb-4">
-                        <div class="flex items-center gap-1">
-                            <i data-lucide="${template.default_gemini_key ? 'check' : 'x'}" class="w-3 h-3 ${template.default_gemini_key ? 'text-success' : 'text-muted'}"></i>
-                            <span class="text-muted">Gemini AI</span>
-                        </div>
-                        <div class="flex items-center gap-1">
-                            <i data-lucide="${template.default_google_search ? 'check' : 'x'}" class="w-3 h-3 ${template.default_google_search ? 'text-success' : 'text-muted'}"></i>
-                            <span class="text-muted">Web Search</span>
-                        </div>
-                        <div class="flex items-center gap-1">
-                            <i data-lucide="${template.load_embedder ? 'check' : 'x'}" class="w-3 h-3 ${template.load_embedder ? 'text-success' : 'text-muted'}"></i>
-                            <span class="text-muted">ML Features</span>
-                        </div>
-                    </div>
-                    
-                    <div class="flex gap-2">
-                        <button class="btn btn-primary flex-1 text-sm" onclick="app.createBotFromTemplate('${template.id}')">
-                            <i data-lucide="plus-circle" class="w-4 h-4"></i>
-                            Create Bot
-                        </button>
-                    </div>
-                </div>
-            </div>
-        `;
+        const card = this.createElement('div', 'card hover:scale-105 transition-transform');
+
+        const header = this.createElement('div', 'card-header');
+        const headerRow = this.createElement('div', 'flex items-center gap-3 mb-3');
+        const avatar = this.createElement('div', 'w-12 h-12 bg-accent-primary/20 rounded-xl flex items-center justify-center');
+        avatar.append(this.createElement('span', 'text-xl', template.emoji || '🤖'));
+
+        const titleWrap = this.createElement('div', 'flex-1');
+        titleWrap.append(
+            this.createElement('h3', 'font-semibold text-primary', template.name ?? ''),
+            this.createElement('p', 'text-xs text-muted', `${template.usage_count ?? 0} instances created`),
+        );
+
+        const personalityBadge = this.createElement('span', 'badge badge-primary', template.personality ?? '');
+        headerRow.append(avatar, titleWrap, personalityBadge);
+        header.append(headerRow, this.createElement('p', 'text-sm text-secondary', template.description ?? ''));
+
+        const body = this.createElement('div', 'card-body');
+        const featuresSection = this.createElement('div', 'mb-4');
+        featuresSection.append(this.createElement('h4', 'text-sm font-medium text-primary mb-2', 'Features:'));
+        const featuresList = this.createElement('div', 'flex flex-wrap gap-1');
+        (template.features || []).forEach(feature => {
+            featuresList.append(this.createElement('span', 'badge badge-secondary text-xs', feature));
+        });
+        featuresSection.append(featuresList);
+
+        const flagsGrid = this.createElement('div', 'grid grid-cols-2 gap-2 text-xs mb-4');
+        const flags = [
+            [Boolean(template.default_gemini_key), 'Gemini AI'],
+            [Boolean(template.default_google_search), 'Web Search'],
+            [Boolean(template.load_embedder), 'ML Features'],
+        ];
+        flags.forEach(([enabled, label]) => {
+            const flagItem = this.createElement('div', 'flex items-center gap-1');
+            flagItem.append(
+                this.createLucideIcon(enabled ? 'check' : 'x', `w-3 h-3 ${enabled ? 'text-success' : 'text-muted'}`),
+                this.createElement('span', 'text-muted', label),
+            );
+            flagsGrid.append(flagItem);
+        });
+
+        const actions = this.createElement('div', 'flex gap-2');
+        const createBtn = this.createElement('button', 'btn btn-primary flex-1 text-sm');
+        createBtn.type = 'button';
+        createBtn.append(this.createLucideIcon('plus-circle', 'w-4 h-4'), document.createTextNode(' Create Bot'));
+        createBtn.addEventListener('click', () => this.createBotFromTemplate(template.id));
+        actions.append(createBtn);
+
+        body.append(featuresSection, flagsGrid, actions);
+        card.append(header, body);
+        return card;
     }
     
     showEmptyTemplates() {
@@ -1306,29 +1327,39 @@ class GrugThinkApp {
         const statusContainer = document.getElementById('ollama-servers-status');
         if (!statusContainer) return;
 
-        const servers = urls.split(',').map(url => url.trim()).filter(url => url);
+        const servers = String(urls || '').split(',').map(url => url.trim()).filter(url => url);
         if (servers.length === 0) {
-            statusContainer.innerHTML = '';
+            statusContainer.replaceChildren();
             return;
         }
 
-        statusContainer.innerHTML = servers.map((url, index) => `
-            <div class="p-3 border border-border rounded-lg flex items-center justify-between">
-                <div class="flex items-center gap-3 flex-1">
-                    <div id="server-status-${index}" class="w-3 h-3 rounded-full bg-gray-400 animate-pulse"></div>
-                    <div class="flex-1">
-                        <div class="text-sm font-medium text-primary">${index === 0 ? 'Primary' : 'Backup #' + index}</div>
-                        <div class="text-xs text-muted font-mono">${url}</div>
-                    </div>
-                </div>
-                <button
-                    onclick="app.testOllamaServer('${url}', ${index})"
-                    class="px-3 py-1 text-xs font-medium text-primary border border-border rounded-md hover:bg-card-hover transition-colors"
-                >
-                    Test
-                </button>
-            </div>
-        `).join('');
+        const rows = servers.map((url, index) => {
+            const row = this.createElement('div', 'p-3 border border-border rounded-lg flex items-center justify-between');
+            const infoWrap = this.createElement('div', 'flex items-center gap-3 flex-1');
+
+            const statusDot = this.createElement('div', 'w-3 h-3 rounded-full bg-gray-400 animate-pulse');
+            statusDot.id = `server-status-${index}`;
+
+            const details = this.createElement('div', 'flex-1');
+            details.append(
+                this.createElement('div', 'text-sm font-medium text-primary', index === 0 ? 'Primary' : `Backup #${index}`),
+                this.createElement('div', 'text-xs text-muted font-mono', url),
+            );
+            infoWrap.append(statusDot, details);
+
+            const testBtn = this.createElement(
+                'button',
+                'px-3 py-1 text-xs font-medium text-primary border border-border rounded-md hover:bg-card-hover transition-colors',
+                'Test',
+            );
+            testBtn.type = 'button';
+            testBtn.addEventListener('click', () => this.testOllamaServer(url, index));
+
+            row.append(infoWrap, testBtn);
+            return row;
+        });
+
+        statusContainer.replaceChildren(...rows);
 
         // Auto-test all servers
         servers.forEach((url, index) => this.testOllamaServer(url, index));
@@ -1417,7 +1448,7 @@ class GrugThinkApp {
 
         // Populate Ollama settings FIRST (before provider change triggers model population)
         if (settings.ollama) {
-            if (settings.ollama.urls) {
+            if (settings.ollama.urls !== undefined) {
                 const ollamaUrls = document.getElementById('setting-ollama-urls');
                 if (ollamaUrls) {
                     ollamaUrls.value = settings.ollama.urls;
@@ -1558,7 +1589,7 @@ class GrugThinkApp {
 
             // Ollama settings
             const ollamaUrls = document.getElementById('setting-ollama-urls')?.value;
-            if (ollamaUrls) {
+            if (ollamaUrls !== undefined) {
                 settings.ollama.urls = ollamaUrls;
             }
             const ollamaModels = document.getElementById('setting-ollama-models')?.value;
@@ -1727,33 +1758,43 @@ class GrugThinkApp {
             return;
         }
         
-        container.innerHTML = tokens.map(token => this.renderTokenCard(token)).join('');
+        container.replaceChildren(...tokens.map(token => this.renderTokenCard(token)));
         this.initializeLucideIcons();
     }
     
     renderTokenCard(token) {
-        const maskedToken = `${token.value.substring(0, 8)}...${token.value.substring(token.value.length - 8)}`;
-        return `
-            <div class="flex items-center justify-between p-4 border border-border rounded-lg mb-3">
-                <div class="flex items-center gap-3">
-                    <div class="w-10 h-10 bg-accent-primary/20 rounded-lg flex items-center justify-center">
-                        <i data-lucide="bot" class="w-5 h-5 text-accent-primary"></i>
-                    </div>
-                    <div>
-                        <h3 class="font-medium text-primary">${this.escapeHtml(token.name)}</h3>
-                        <p class="text-sm text-muted font-mono">${maskedToken}</p>
-                    </div>
-                </div>
-                <div class="flex items-center gap-2">
-                    <span class="badge ${token.status === 'active' ? 'badge-success' : 'badge-danger'}">
-                        ${token.status}
-                    </span>
-                    <button class="btn btn-ghost btn-sm text-danger" onclick="app.deleteToken('${token.id}')">
-                        <i data-lucide="trash-2" class="w-4 h-4"></i>
-                    </button>
-                </div>
-            </div>
-        `;
+        const maskedToken = typeof token.value === 'string' && token.value.length > 0
+            ? `${token.value.substring(0, 8)}...${token.value.substring(token.value.length - 8)}`
+            : '***REDACTED***';
+
+        const card = this.createElement('div', 'flex items-center justify-between p-4 border border-border rounded-lg mb-3');
+
+        const left = this.createElement('div', 'flex items-center gap-3');
+        const iconWrap = this.createElement('div', 'w-10 h-10 bg-accent-primary/20 rounded-lg flex items-center justify-center');
+        iconWrap.append(this.createLucideIcon('bot', 'w-5 h-5 text-accent-primary'));
+
+        const info = document.createElement('div');
+        info.append(
+            this.createElement('h3', 'font-medium text-primary', token.name ?? ''),
+            this.createElement('p', 'text-sm text-muted font-mono', maskedToken),
+        );
+        left.append(iconWrap, info);
+
+        const right = this.createElement('div', 'flex items-center gap-2');
+        const statusBadge = this.createElement(
+            'span',
+            `badge ${token.status === 'active' ? 'badge-success' : 'badge-danger'}`,
+            token.status ?? '',
+        );
+
+        const deleteBtn = this.createElement('button', 'btn btn-ghost btn-sm text-danger');
+        deleteBtn.type = 'button';
+        deleteBtn.append(this.createLucideIcon('trash-2', 'w-4 h-4'));
+        deleteBtn.addEventListener('click', () => this.deleteToken(token.id));
+
+        right.append(statusBadge, deleteBtn);
+        card.append(left, right);
+        return card;
     }
     
     renderEmptyTokens() {

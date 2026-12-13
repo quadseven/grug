@@ -2453,6 +2453,28 @@ def test_redact_secrets_strips_aws_github_pem_env_patterns() -> None:
     assert "[REDACTED:pem-private-key]" in out
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        # A string that holds `token=value` lost its closing quote, so Elder
+        # read valid code as an unclosed string literal.
+        ('self.assertIn("token=ghs_free", gh.stdout)',
+         'self.assertIn("token=[REDACTED:env-secret]", gh.stdout)'),
+        ("token='hunter22hunter22'", "token='[REDACTED:env-secret]'"),
+        ('PASSWORD="supersecretvalue12345"', 'PASSWORD="[REDACTED:env-secret]"'),
+        ("TOKEN=abcdefgh12 next", "TOKEN=[REDACTED:env-secret] next"),
+        # An opening quote whose close was cut off upstream still redacts.
+        ('secret="abcdefgh12', 'secret="[REDACTED:env-secret]'),
+    ],
+)
+def test_redact_secrets_keeps_the_delimiters_around_an_env_secret(raw, expected) -> None:
+    """The env-secret sweep masks the value only: every quote around it
+    survives, so the redacted code still parses the way the original did."""
+    out = lc._redact_secrets(raw)
+    assert out == expected
+    assert out.count('"') == raw.count('"') and out.count("'") == raw.count("'")
+
+
 def test_redact_payload_walks_message_list_structure() -> None:
     """The OpenAI-compat `messages` payload is `list[dict[str, str]]`.
     Redaction must walk the structure — not just stringify it — so
@@ -6412,6 +6434,106 @@ def test_low_confidence_cohort_does_not_starve_the_next_cohort(monkeypatch) -> N
     assert evaluation.degraded_reason == "low_confidence_review"
 
 
+def _cohort_reply(model, *, findings=(), finish_reason="stop"):
+    reply = _openai_json_response(json.dumps({"findings": findings}))
+    reply["choices"][0]["finish_reason"] = finish_reason
+    reply["usage"] = {"prompt_tokens": 22_000, "completion_tokens": 64 if findings else 9}
+    reply["model"] = model
+    return httpx.Response(200, json=reply)
+
+
+def _script_cohort_replies(model, child_result, calls):
+    empty = _cohort_reply(model)
+    replies = {
+        ("FIRST_CHANGE", "SECOND_CHANGE"): empty,
+        ("FIRST_CHANGE",): empty,
+        ("SECOND_CHANGE",): _cohort_reply(
+            "unlisted-coder" if child_result == "untrusted" else model,
+            finish_reason="length" if child_result == "truncated" else "stop",
+        ),
+        ("OTHER_CHANGE",): _cohort_reply(model, findings=[{
+            "path": "tests/test_other.py", "line": 1, "rule": "logic-error", "severity": "medium",
+            "message": "Other finding",
+        }]),
+    }
+
+    def review_reply(url, **kwargs):
+        assert url == "http://cave.test/v1/chat/completions"
+        request = kwargs["json"]
+        assert request["model"] == model
+        prompt = request["messages"][1]["content"]
+        scope = tuple(
+            marker for marker in ("FIRST_CHANGE", "SECOND_CHANGE", "OTHER_CHANGE") if marker in prompt
+        )
+        calls.append(scope)
+        return replies[scope]
+
+    return review_reply
+
+
+def _run_low_confidence_multifile_review(monkeypatch, staged, child_result):
+    model = "fixture-coder"
+    monkeypatch.setenv("GRUG_CAVE_REVIEW_MODEL", model)
+    monkeypatch.setenv("GRUG_CAVE_TRUSTED_EMPTY_MODELS", model)
+    monkeypatch.setenv("GRUG_REVIEW_BACKEND_PRIORITY", "cave")
+    monkeypatch.setenv("GRUG_REVIEW_DEPTH", "tiered")
+    monkeypatch.setenv("GRUG_REVIEW_COHORT_CHARS", "16000")
+    monkeypatch.setenv(
+        "GRUG_DISABLED_BACKENDS", "cave-reasoner,free-pool,opencode-go,openrouter,poolside,subscription",
+    )
+    second_size = 8400 if child_result == "large" else 4200
+    hunks = [
+        _hunk("src/first.py", "@@ -1 +1 @@\n+FIRST_CHANGE\n" + "a" * 4200),
+        _hunk("src/second.py", "@@ -1 +1 @@\n+SECOND_CHANGE\n" + "b" * second_size),
+    ]
+    if staged:
+        hunks.append(_hunk("tests/test_other.py", "@@ -1 +1 @@\n+OTHER_CHANGE\n" + "c" * 9000))
+    calls = []
+
+    review_reply = _script_cohort_replies(model, child_result, calls)
+    with patch.object(httpx, "post", side_effect=review_reply):
+        out = review_diff(assemble_evidence(hunks), installation_id=1)
+
+    expected_calls = [("FIRST_CHANGE", "SECOND_CHANGE")]
+    if staged:
+        expected_calls.append(("OTHER_CHANGE",))
+    if child_result != "large":
+        expected_calls.extend((("FIRST_CHANGE",), ("SECOND_CHANGE",)))
+    assert calls == expected_calls
+    assert out.kind == "reviewed"
+    assert [finding.path for finding in out.findings] == (["tests/test_other.py"] if staged else [])
+    return out, {hunk.path for hunk in hunks}
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_low_confidence_multifile_review_checks_each_file_after_original_cohorts(
+    monkeypatch, staged,
+) -> None:
+    out, paths = _run_low_confidence_multifile_review(monkeypatch, staged, "complete")
+
+    assert out.error == ""
+    assert out.coverage is not None and out.coverage.complete
+    assert set(out.coverage.reviewed_paths) == paths
+
+
+@pytest.mark.parametrize(
+    ("staged", "child_result", "reason"),
+    [
+        (True, "untrusted", "low_confidence_review"),
+        (True, "truncated", "partial_review"),
+        (False, "large", "low_confidence_review"),
+    ],
+)
+def test_low_confidence_multifile_review_stays_degraded_when_recheck_cannot_cover_files(
+    monkeypatch, staged, child_result, reason,
+) -> None:
+    out, _ = _run_low_confidence_multifile_review(monkeypatch, staged, child_result)
+
+    if reason == "low_confidence_review":
+        assert out.error.startswith("low confidence:")
+    assert evaluate_diff((), out).degraded_reason == reason
+
+
 def test_deepseek_degenerate_then_a_garbled_cave_reaches_the_subscription_lane(
     monkeypatch,
 ) -> None:
@@ -6528,6 +6650,139 @@ def test_small_diff_empty_answer_ends_the_cloud_chain_at_its_first_tier(monkeypa
     assert out.kind == "reviewed"
     assert out.backend_used == Backend.OPENCODE_GO
     assert not (out.error or "").startswith("low confidence:")
+
+
+# --- grug#2041: a mechanical diff's short empty answer is a verdict ---
+
+_CONTEXT_LINES = (
+    "  annotations: { team: review, tier: production, region: us-east-1 }\n"
+    "  owner: platform-review\n"
+)
+
+
+def _version_bump_hunks(count: int = 40) -> list[Hunk]:
+    """`count` hunks in one file that each move one version string and
+    nothing else. One file keeps the diff in one review cohort, so the
+    #1642 size rule sees the whole diff, as it did in the incident."""
+    return [
+        _hunk(
+            path="deploy/values.yaml",
+            body=(
+                f"@@ -{i * 10 + 1},6 +{i * 10 + 1},6 @@\n"
+                f" service-{i:02d}:\n"
+                f"   name: service-{i:02d}\n"
+                f"{_CONTEXT_LINES}"
+                f"-    image: registry.example.com/app:v1.2.3\n"
+                f"+    image: registry.example.com/app:v1.2.4\n"
+                f"   replicas: 2\n"
+            ),
+        )
+        for i in range(count)
+    ]
+
+
+def _logic_hunks(count: int = 40) -> list[Hunk]:
+    """The same file, shape and size, but every hunk carries a different
+    multi-token edit."""
+    return [
+        _hunk(
+            path="src/handlers.py",
+            body=(
+                f"@@ -{i * 10 + 1},6 +{i * 10 + 1},6 @@\n"
+                f" def handler_{i}(value):\n"
+                f"     total = value * {i}\n"
+                f"{_CONTEXT_LINES}"
+                f"-    return total\n"
+                f"+    return compute_{i}(total, limit={i})\n"
+                f" \n"
+            ),
+        )
+        for i in range(count)
+    ]
+
+
+def _repeated(old: str, new: str, count: int = 12) -> list[str]:
+    """One edit repeated in `count` hunks."""
+    return [f"@@ -{i},1 +{i},1 @@\n-{old}\n+{new}" for i in range(count)]
+
+
+def _changed_chars(hunks: list[Hunk]) -> int:
+    return sum(len(hunk.body) for hunk in hunks)
+
+
+def test_mechanical_diff_classifier() -> None:
+    mechanical = review_ladder.is_mechanical_diff
+    assert mechanical([h.body for h in _version_bump_hunks(5)])
+    assert mechanical(_repeated("version = '1.2.3'", "version = '1.3.0'"))
+    assert mechanical(_repeated("image: app@sha256:3f2a9c1e", "image: app@sha256:7b4d0e88"))
+    assert mechanical(_repeated("ref: v2.1", "ref: v2.2-rc.1"))
+    assert not mechanical([h.body for h in _logic_hunks(5)])
+    # Pure additions are not a substitution, however repetitive.
+    assert not mechanical([_large_hunk().body])
+    # One substitution is below the floor.
+    assert not mechanical(["@@ -1 +1 @@\n-app:v1.2.3\n+app:v1.2.4"])
+    assert not mechanical([])
+
+
+def test_repeated_logic_edit_is_never_mechanical() -> None:
+    """The classifier's strict side: an edit repeated in many hunks still
+    carries logic unless all it moves is a version string."""
+    mechanical = review_ladder.is_mechanical_diff
+    for old, new in [
+        ("    check_auth(user)", "    pass"),
+        ("    return True", "    return False"),
+        ("    if count > limit:", "    if count >= limit:"),
+        ("    retries = 5", "    retries = 6"),
+        ("    timeout = 1.5", "    timeout = 2.5"),
+        ("    window_us = 3000000", "    window_us = 6000000"),
+        ("    api: v1", "    api: v2"),
+        ("    mode: defaced", "    mode: effaced"),
+        ("    image: app:v1.2.3", "    image: evil:v1.2.4"),
+        ("    image: app:v1.2.3  # pinned", "    image: app:v1.2.4  # unpinned"),
+    ]:
+        assert not mechanical(_repeated(old, new)), (old, new)
+    # A version bump beside a removed line is not a pure bump.
+    assert not mechanical(
+        _repeated("app:v1.2.3", "app:v1.2.4")
+        + ["@@ -90,2 +90,1 @@\n-app:v1.2.3\n-    check_auth(user)\n+app:v1.2.4"]
+    )
+    # Many unrelated bumps are not one mechanical change.
+    assert not mechanical(
+        [f"@@ -{i},1 +{i},1 @@\n-lib{i}==1.0.{i}\n+lib{i}==1.1.{i}" for i in range(12)]
+    )
+
+
+def test_mechanical_diff_short_empty_answer_is_a_trusted_verdict(monkeypatch) -> None:
+    """grug#2041: a mechanical version bump got three low-confidence passes in
+    a row, so its PR could never be approved. An empty answer on it is the
+    review."""
+    hunks = _version_bump_hunks()
+    assert _changed_chars(hunks) >= review_ladder._DEGENERATE_MIN_DIFF_CHARS
+    lanes, respond = _only_the_lane_answers(monkeypatch, 23_000)
+    with patch.object(httpx, "post", side_effect=respond):
+        out = review_diff(assemble_evidence(hunks), installation_id=1)
+
+    assert lanes
+    assert out.kind == "reviewed"
+    assert out.findings == ()
+    assert not (out.error or "").startswith("low confidence:")
+    assert evaluate_diff((), out).degraded_reason is None
+
+
+def test_logic_diff_of_the_same_size_is_still_low_confidence(monkeypatch) -> None:
+    """The classifier's conservative side: a diff of the same size whose
+    hunks carry real logic keeps the strict rule."""
+    hunks = _logic_hunks()
+    assert _changed_chars(hunks) >= review_ladder._DEGENERATE_MIN_DIFF_CHARS
+    lanes, respond = _only_the_lane_answers(monkeypatch, 23_000)
+    with patch.object(httpx, "post", side_effect=respond):
+        out = review_diff(assemble_evidence(hunks), installation_id=1)
+
+    assert lanes
+    assert out.kind == "reviewed"
+    assert out.findings == ()
+    assert out.error.startswith("low confidence:")
+    assert evaluate_diff((), out).degraded_reason == "low_confidence_review"
 
 
 def test_coerce_finding_validates_category_and_degrades_to_general() -> None:

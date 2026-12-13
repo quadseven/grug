@@ -16,6 +16,20 @@ import pytest
 from personas.code_reviewer import reactions as cr_reactions
 
 
+def _graphql_response(status=200, **kwargs):
+    return httpx.Response(
+        status, request=httpx.Request("POST", "https://api.github.com/graphql"), **kwargs,
+    )
+
+
+@pytest.fixture(autouse=True)
+def graphql_post(monkeypatch):
+    """Keep the existing REST fixtures offline and on the fallback path."""
+    post = MagicMock(return_value=_graphql_response(json={"data": {}}))
+    monkeypatch.setattr(cr_reactions.httpx, "post", post)
+    return post
+
+
 def _record(comment_id=1, last_verdict=None, span={"trace_id": "t", "span_id": "s"}):
     return {
         "comment_id": comment_id,
@@ -129,6 +143,165 @@ def _patch_annotate(monkeypatch):
         lambda **kw: submitted.append(kw),
     )
     return submitted
+
+
+def _graphql_group(content, *actors, has_next_page=False, total_count=None):
+    return {
+        "content": content,
+        "reactors": {
+            "nodes": actors,
+            "pageInfo": {"hasNextPage": has_next_page},
+            "totalCount": len(actors) if total_count is None else total_count,
+        },
+    }
+
+
+def _graphql_comment(comment_id, *groups):
+    return {"fullDatabaseId": str(comment_id), "reactionGroups": groups}
+
+
+def _graphql_reactions(*comments):
+    return {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [
+        {"comments": {"nodes": comments}},
+    ]}}}}}
+
+
+def _graphql_actor(login, actor_type="User"):
+    return {"login": login, "__typename": actor_type}
+
+
+def test_poll_batches_due_records_by_pr(monkeypatch, graphql_post, _patch_store, caplog):
+    _patch_annotate(monkeypatch)
+    big_id = 2**40 + 1
+    other_pr = {**_record(13), "pr_number": 8}
+    graphql_post.side_effect = [
+        _graphql_response(json=_graphql_reactions(
+            _graphql_comment(big_id, _graphql_group("THUMBS_UP", _graphql_actor("writer"))),
+            _graphql_comment(12),
+        )),
+        _graphql_response(json=_graphql_reactions(_graphql_comment(13))),
+    ]
+    rest = MagicMock(side_effect=AssertionError("REST read for a covered comment"))
+    monkeypatch.setattr(cr_reactions, "poll_comment_reactions", rest)
+
+    with caplog.at_level("INFO"):
+        assert cr_reactions.poll_and_annotate(
+            [_record(big_id), other_pr, _record(12)], install_id=1, fetch_token=lambda: "tok",
+        ) == 1
+
+    assert [call.kwargs["json"]["variables"] for call in graphql_post.call_args_list] == [
+        {"owner": "o", "repo": "r", "pr": 7}, {"owner": "o", "repo": "r", "pr": 8},
+    ]
+    assert graphql_post.call_args.args == ("https://api.github.com/graphql",)
+    assert graphql_post.call_args.kwargs["headers"]["Authorization"] == "Bearer tok"
+    assert _patch_store == [{"install_id": 1, "comment_id": big_id, "verdict": "confirmed"}]
+    rest.assert_not_called()
+    cycle = next(record for record in caplog.records if record.message == "reaction_poll_cycle")
+    assert cycle.graphql_reaction_queries == 2
+    assert cycle.graphql_reaction_records == 3
+    assert cycle.rest_reaction_reads == 0
+
+
+def test_poll_falls_back_only_for_uncovered_comments(
+    monkeypatch, graphql_post, _patch_store, caplog,
+):
+    _patch_annotate(monkeypatch)
+    writer = _graphql_actor("writer")
+    graphql_post.return_value = _graphql_response(json=_graphql_reactions(
+        _graphql_comment(1),
+        _graphql_comment(3, _graphql_group("THUMBS_UP", writer, has_next_page=True)),
+        _graphql_comment(4, _graphql_group("THUMBS_UP", writer, total_count=2)),
+        _graphql_comment(5, _graphql_group("THUMBS_UP", None)),
+    ))
+    rest = MagicMock(return_value=[{"content": "-1"}])
+    monkeypatch.setattr(cr_reactions, "poll_comment_reactions", rest)
+
+    with caplog.at_level("INFO"):
+        assert cr_reactions.poll_and_annotate(
+            [_record(comment_id) for comment_id in range(1, 6)],
+            install_id=1, fetch_token=lambda: "tok",
+        ) == 4
+
+    graphql_post.assert_called_once()
+    assert [call.args[3] for call in rest.call_args_list] == [2, 3, 4, 5]
+    assert [update["verdict"] for update in _patch_store] == ["false_positive"] * 4
+    cycle = next(record for record in caplog.records if record.message == "reaction_poll_cycle")
+    assert cycle.graphql_reaction_records == 1
+    assert cycle.rest_reaction_reads == 4
+
+
+@pytest.mark.parametrize("failure", ["timeout", "http", "graphql", "invalid-json"])
+def test_poll_falls_back_for_failed_graphql_batch(monkeypatch, graphql_post, _patch_store, failure):
+    _patch_annotate(monkeypatch)
+    if failure == "timeout":
+        graphql_post.side_effect = httpx.ReadTimeout("synthetic timeout")
+    elif failure == "http":
+        graphql_post.return_value = _graphql_response(status=403)
+    elif failure == "graphql":
+        payload = _graphql_reactions(_graphql_comment(1), _graphql_comment(2))
+        graphql_post.return_value = _graphql_response(json={**payload, "errors": [{"message": "synthetic error"}]})
+    else:
+        graphql_post.return_value = _graphql_response(content=b"invalid json")
+    rest = MagicMock(return_value=[{"content": "+1"}])
+    monkeypatch.setattr(cr_reactions, "poll_comment_reactions", rest)
+
+    assert cr_reactions.poll_and_annotate(
+        [_record(1), _record(2)], install_id=1, fetch_token=lambda: "tok",
+    ) == 2
+    graphql_post.assert_called_once()
+    assert [call.args[3] for call in rest.call_args_list] == [1, 2]
+    assert [update["verdict"] for update in _patch_store] == ["confirmed"] * 2
+
+
+@pytest.mark.parametrize("transport", ["graphql", "rest"])
+@pytest.mark.parametrize("trust_reactors", [True, False])
+def test_batched_and_rest_reactions_preserve_verdict_and_authorization(
+    monkeypatch, graphql_post, _patch_store, transport, trust_reactors,
+):
+    submitted = _patch_annotate(monkeypatch)
+    record = {**_learning_record(), "trust_reactors": trust_reactors}
+    thumbs_down = [
+        _graphql_actor("automation", "Bot"),
+        _graphql_actor("readonly-reviewer"),
+        _graphql_actor("pr-author"),
+        _graphql_actor("pr-committer"),
+    ]
+    if transport == "graphql":
+        graphql_post.return_value = _graphql_response(json=_graphql_reactions(
+            _graphql_comment(
+                1,
+                _graphql_group("THUMBS_DOWN", *thumbs_down),
+                _graphql_group("THUMBS_UP", _graphql_actor("maintainer")),
+            ),
+        ))
+    rest = MagicMock(return_value=[
+        {"content": "-1", "user": {"login": "automation[bot]", "type": "Bot"}},
+        {"content": "-1", "user": {"login": "readonly-reviewer", "type": "User"}},
+        {"content": "-1", "user": {"login": "pr-author", "type": "User"}},
+        {"content": "-1", "user": {"login": "pr-committer", "type": "User"}},
+        {"content": "+1", "user": {"login": "maintainer", "type": "User"}},
+    ])
+    monkeypatch.setattr(cr_reactions, "poll_comment_reactions", rest)
+    permission = MagicMock(side_effect=lambda *args: args[-1] != "readonly-reviewer")
+    pr_commits = MagicMock(return_value=frozenset({"pr-committer"}))
+    monkeypatch.setattr(cr_reactions, "_has_write_permission", permission)
+    monkeypatch.setattr(cr_reactions, "pr_commit_logins", pr_commits)
+    monkeypatch.setattr(cr_reactions, "_record_reaction_learning", lambda *args: False)
+
+    assert cr_reactions.poll_and_annotate(
+        [record], install_id=1, fetch_token=lambda: "tok",
+    ) == 1
+    assert rest.call_count == (transport == "rest")
+    verdict = "confirmed" if trust_reactors else "false_positive"
+    assert submitted[0]["verdict"] == _patch_store[0]["verdict"] == verdict
+    if trust_reactors:
+        assert [call.args[-1] for call in permission.call_args_list] == [
+            "readonly-reviewer", "pr-author", "pr-committer", "maintainer",
+        ]
+        pr_commits.assert_called_once_with(1, "o", "r", 7)
+    else:
+        permission.assert_not_called()
+        pr_commits.assert_not_called()
 
 
 def test_poll_and_annotate_submits_on_new_thumbs_down(monkeypatch, _patch_store, dismissals):

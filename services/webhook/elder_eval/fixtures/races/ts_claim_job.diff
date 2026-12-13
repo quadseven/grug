@@ -1,0 +1,14 @@
+@@ -0,0 +1,13 @@
++import { jobs, Job } from "./store";
++
++export async function claimNext(workerId: string): Promise<Job | null> {
++  const job = await jobs.findOne({ status: "queued" }, { sort: { createdAt: 1 } });
++  if (!job) {
++    return null;
++  }
++  await jobs.updateOne(
++    { _id: job._id },
++    { $set: { status: "running", workerId, startedAt: new Date() } },
++  );
++  return job;
++}

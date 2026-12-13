@@ -15,14 +15,15 @@ Each part of the review is a persona with its own check run, named
 
 | Check | What it looks at | When it fails |
 |---|---|---|
-| `Grug - Chief` | The PR body, read as a Hunt Plan (see Contributing). Runs at once, no LLM. | An operator hold is pending, a required section is missing or empty, the PR is `Size: XL`, or a linked ticket has no epic. |
+| `Grug - Chief` | The PR body, read as a Hunt Plan (see Contributing). Runs at once, no LLM. | An operator hold is pending, a required section is missing or empty, the PR is `Size: XL`, a linked ticket has no epic, or a ticket the PR delivers (`Refs #N`) has a box not quoted with its proof under `## Ticket evidence`. |
 | `Grug - Elder` | The code. An LLM review with whole-file and cross-file context, posted as inline findings plus a findings table in the check summary. | It finds a real problem. A degraded review (model outage, unreadable answer) ends `neutral`, never a block, on a repo where Elder only warns. Where Elder blocks, it fails closed, except that a sustained backend outage (20 minutes by default) publishes a neutral `Elder advisory: review backends down` until the backends return (ADR-0027). |
 | `Grug - Guard` | Security: SAST, secrets on added lines, dependency CVEs, and Terraform, Kubernetes and Dockerfile misconfigs. An LLM judge drops the noise first. | Advisory by default: findings post as `neutral` until the repo turns on Guard blocking. |
 
 Also on by default:
 
-- **Teller** (`Grug - Teller`) writes a walkthrough of the change into its
-  check run and the PR's board comment.
+- **Teller** (`Grug - Teller`) is enabled on repositories by default, but
+  requires per-PR opt-in via `/grug walkthrough` or the `grug:walkthrough`
+  label to write a walkthrough into its check run and the PR's board comment.
 - **Haunt** comments once when a PR closes over an unresolved critical
   finding.
 
@@ -44,9 +45,9 @@ the bot is `grug-tribe[bot]`, and the at-sign handle belongs to someone else.
 `/grug review`, `/grug resume` and `/grug test-gaps` (Smasher) also end
 with +1 on the command for a verdict, or -1 when none was posted.
 
-The full list, including `test-gaps`, `learnings` and `accept-removal`, is
-at the top of
-[`services/webhook/grug_commands.py`](services/webhook/grug_commands.py).
+The full command reference — including `test-gaps`, `learnings`,
+`accept-removal`, `walkthrough`, `docstrings`, `tests`, authorization gates,
+and PR label triggers — is in [`docs/COMMANDS.md`](docs/COMMANDS.md).
 
 ## Quick start
 
@@ -141,7 +142,8 @@ make pg-test
 
 Without `GRUG_TEST_DATABASE_URL` the store tests skip, and without
 `opengrep` or `semgrep` on your PATH the SAST rule tests skip; CI has both.
-`make test` runs the first three targets in one go.
+`make test` runs the first three targets in one go. `scripts-test` ends with
+`make review-lint`, Elder's own lint rules on the lines you added.
 
 The web app, as `check.web.yml` runs it:
 
@@ -203,8 +205,8 @@ Open work is tracked in the goal
 ## Contributing
 
 Changes land through a pull request; direct pushes to `main` are refused.
-The branch rules require `grug python tests` and `Grug - Chief`, and a PR
-merges only once `Grug - Elder` also passes on its head commit.
+The branch rules require `grug python tests`, `Grug - Chief` and
+`Grug - Elder`, and a PR merges only once Elder passes on its head commit.
 Read [`AGENTS.md`](AGENTS.md) first: this repository is public.
 
 Grug reviews its own repo, so fill in the Hunt Plan from the
@@ -218,6 +220,7 @@ Grug reviews its own repo, so fill in the Hunt Plan from the
 | `scope-fence` | `## Out of scope` is not empty | yes |
 | `linked-issue-completeness` | Every ticket closed by a closing keyword has its boxes ticked | yes |
 | `linked-issue-epic` | Every ticket the body names is an epic or belongs to one | yes |
+| `ticket-evidence` | Every unticked box of each `Refs` or closing-keyword ticket is quoted under `## Ticket evidence` with an `Evidence:` or `Proof:` line | yes |
 | `operator-hold` | Every step under `## Operator steps before merge` is checked and no unchecked box says to hold the merge | yes |
 | `issue-link` | The body links a ticket, e.g. `Refs #N` or `Part of #N` | advisory |
 | `loom-footer` | A PR naming a Loom ticket carries the Loom audit footer | advisory |
@@ -295,6 +298,7 @@ baseline live. Exit codes: 0 observed, 1 missing, 2 unverifiable.
 | [`docs/SELF_HOST.md`](docs/SELF_HOST.md) | Running your own Grug |
 | [`docs/HITL_PREREQUISITES.md`](docs/HITL_PREREQUISITES.md) | Registering the GitHub App |
 | [`docs/NETWORK-TOPOLOGY.md`](docs/NETWORK-TOPOLOGY.md) | Request flows, placement, trust boundaries |
+| [`docs/COMMANDS.md`](docs/COMMANDS.md) | Slash commands, authorization gates, and PR label triggers |
 | [`docs/REPO_CONFIG.md`](docs/REPO_CONFIG.md) | `.grug.yaml` reference |
 | [`docs/adr/`](docs/adr/) | Architecture decision records |
 

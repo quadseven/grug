@@ -401,9 +401,9 @@ def _yaml_finding(suggestion: str, line: int) -> Finding:
 
 
 @pytest.mark.parametrize("candidate, line", [
-    ("t=", 2),                                   # infra#8320: a mount became t=
-    ("remove the comment lines entirely", 4),    # infra#8172: an instruction
-    ("path: /run", 4),                           # infra#7722: an unrelated key
+    ("t=", 2),                                   # a mount became t=
+    ("remove the comment lines entirely", 4),    # an instruction
+    ("path: /run", 4),                           # an unrelated key
     ("if addr not in current: pending.pop(addr, None)", 3),  # blank line
 ])
 def test_a_non_python_block_that_is_not_a_rewrite_of_its_line_is_refused(candidate, line):
@@ -450,7 +450,7 @@ def _bin_finding(suggestion: str, line: int) -> Finding:
 
 
 def test_a_statement_beside_the_line_is_refused_on_a_shebang_python_file():
-    """infra#8853: `data = json.loads(raw)` was replaced by the except clause
+    """`data = json.loads(raw)` was replaced by the except clause
     that belongs on the next line, and one click would commit it."""
     clause = "    except (OSError, json.JSONDecodeError):"
     assert checked_suggestion(_bin_finding(clause, 4), 4, _SHEBANG_FILE) is None
@@ -481,13 +481,13 @@ def test_a_real_rewrite_on_a_shebang_python_file_is_still_offered():
 
 
 @pytest.mark.parametrize("text, line, candidate", [
-    # infra#8866: a setting became a comment about itself. The identifiers
+    # a setting became a comment about itself. The identifiers
     # still overlap, so only the first-token test refuses it.
     ('MAX_PER_DAY=24\n', 1, "# Escalation crusher: MAX_PER_DAY raised to 24 overnight"),
-    # infra#8835: a comment became prose that would commit in its place.
+    # a comment became prose that would commit in its place.
     ("# The scan server takes 8080 from the Rex agent pods only\n", 1,
      "verify the target pods carry the labels the NetworkPolicy selects on"),
-    # infra#8835: a mapping key became a list entry.
+    # a mapping key became a list entry.
     ("  path: /run/scanner\n", 1, "  - {name: scanner}"),
 ])
 def test_a_block_that_does_not_start_the_line_does_not_replace_it(text, line, candidate):
@@ -500,3 +500,32 @@ def test_a_comment_still_replaces_a_comment_on_a_file_with_no_parser():
     fix = "# six left queued escalations waiting overnight: raised 6 to 24 on 2026-12-04"
     finding = _finding(suggestion=fix, file="conf/crushers/sol.conf", line=1, rule="x")
     assert checked_suggestion(finding, 1, text) == fix
+
+
+@pytest.mark.parametrize("path, text, fix", [
+    # The whole line is one whitespace-delimited token, so changing the
+    # value changes that token even though the setting is the same.
+    ("conf/limits.conf", "MAX_PER_DAY=24\n", "MAX_PER_DAY=48"),
+    ("bin/retry.sh", "#!/bin/bash\nretries=3\n", "retries=5"),
+    ("src/counter.cpp", "count+=1;\n", "count+=2;"),
+])
+def test_a_no_space_assignment_still_replaces_its_own_line(path, text, fix):
+    line = text.count("\n")
+    finding = _finding(suggestion=fix, file=path, line=line, rule="x")
+    assert checked_suggestion(finding, line, text) == fix
+
+
+@pytest.mark.parametrize("candidate", [
+    # A different setting, even one whose value names the anchored setting.
+    "OTHER_LIMIT=MAX_PER_DAY",
+    # A comparison is not an assignment to the anchored setting.
+    "MAX_PER_DAY==48",
+])
+def test_a_no_space_line_for_another_target_is_refused(candidate):
+    finding = _finding(suggestion=candidate, file="conf/limits.conf", line=1, rule="x")
+    assert checked_suggestion(finding, 1, "MAX_PER_DAY=24\n") is None
+
+
+def test_an_augmented_assignment_is_not_replaced_by_a_plain_one():
+    finding = _finding(suggestion="count=2;", file="src/counter.cpp", line=1, rule="x")
+    assert checked_suggestion(finding, 1, "count+=1;\n") is None

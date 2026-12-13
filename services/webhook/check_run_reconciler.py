@@ -70,6 +70,7 @@ from adapters.install_store import (
     release_stale_neutral_requeue,
 )
 from github_app_auth import with_install_token_retry
+from github_budget import budget_is_low
 from github_checks_client import CheckRunResult, list_check_runs_for_ref, patch_check_run
 from personas import registry as persona_registry
 
@@ -632,6 +633,13 @@ def reconcile_installs(installs: list[int]) -> tuple[int, int]:
     total_swept = 0
     stale_budget = StaleNeutralBudget(_STALE_NEUTRAL_REQUEUE_MAX_PER_TICK)
     for install_id in installs:
+        # A tick reads every open PR's head check-runs, hundreds of charged
+        # calls on a busy installation. Below the non-urgent share of the
+        # budget it waits for a later tick so the reviews keep what is left;
+        # a review it would requeue could not run on an empty budget anyway.
+        if budget_is_low(install_id):
+            log.info("check_run_reconcile_deferred_budget_low", extra={"install_id": install_id})
+            continue
         try:
             repos = list_check_run_reconcile_repos(install_id)
             if not repos:
