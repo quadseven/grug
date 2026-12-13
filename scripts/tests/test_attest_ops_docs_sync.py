@@ -13,6 +13,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,7 @@ REPO = Path(__file__).resolve().parents[2]
 ATTESTER = REPO / "infra/scripts/attest_ops_docs_sync.py"
 _MOD = runpy.run_path(str(ATTESTER))
 CHECK_REPO = _MOD["check_repo"]
+EXTRACT_CITED_MAKE_TARGETS = _MOD["extract_cited_make_targets"]
 PARSE_MANIFEST = _MOD["parse_k8s_manifest"]
 
 _SYNCED_FILES = (
@@ -253,3 +255,26 @@ def test_rejects_api_disabled_backends_drift(tmp_path: Path):
     )
     failures = CHECK_REPO(root)
     assert any("GRUG_DISABLED_BACKENDS" in f and "synthetic-api-backend" in f for f in failures), failures
+
+
+def test_extract_cited_make_targets_handles_flags_and_avoids_backtracking():
+    """Make target extraction skips -C/short flags and stays linear on pathological input."""
+    doc = (
+        "Run `make -C ../.. review-latency` or `make -s -k webhook-test`.\n"
+        "```bash\n"
+        "make elder-eval && make -C services/api api-test\n"
+        "```\n"
+    )
+    assert EXTRACT_CITED_MAKE_TARGETS(doc) == {
+        "review-latency",
+        "webhook-test",
+        "elder-eval",
+        "api-test",
+    }
+
+    # Regression for CodeQL py/redos alert on repeated '-C -A ' tokens.
+    pathological = "`make " + "-C -A " * 50 + "!`"
+    start = time.perf_counter()
+    assert EXTRACT_CITED_MAKE_TARGETS(pathological) == set()
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.5, f"expected linear-time parsing, took {elapsed:.3f}s"

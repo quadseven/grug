@@ -35,9 +35,9 @@ POLLER_MANIFEST_REL = "k8s/poller-cronjob.yaml"
 OPS_DOCS = (RUNBOOK_REL, TOPOLOGY_REL)
 
 _MAKE_TARGET_DEF_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)\s*:(?!=)", re.M)
-_MAKE_INVOCATION_RE = re.compile(
-    r"\bmake\s+(?:-C\s+\S+\s+|-[A-Za-z]+\s+)*([A-Za-z0-9][A-Za-z0-9_.-]*)\b"
-)
+_MAKE_CMD_RE = re.compile(r"\bmake[ \t]+")
+_MAKE_SHORT_FLAG_RE = re.compile(r"^-[A-Za-z]+$")
+_MAKE_TARGET_TOKEN_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)\b")
 _FENCED_BLOCK_RE = re.compile(r"```.*?```", re.S)
 _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 
@@ -148,16 +148,35 @@ def extract_makefile_targets(makefile_text: str) -> set[str]:
     return targets
 
 
+def _extract_make_targets_from_snippet(snippet: str) -> set[str]:
+    targets: set[str] = set()
+    for match in _MAKE_CMD_RE.finditer(snippet):
+        rest = snippet[match.end() :].split("\n", 1)[0]
+        words = rest.split()
+        idx = 0
+        while idx < len(words):
+            word = words[idx]
+            if word == "-C":
+                idx += 2
+                continue
+            if _MAKE_SHORT_FLAG_RE.match(word):
+                idx += 1
+                continue
+            target_match = _MAKE_TARGET_TOKEN_RE.match(word)
+            if target_match:
+                targets.add(target_match.group(1))
+            break
+    return targets
+
+
 def extract_cited_make_targets(doc_text: str) -> set[str]:
     """Return all `make <target>` targets cited in code blocks or inline code."""
     targets: set[str] = set()
     for block in _FENCED_BLOCK_RE.finditer(doc_text):
-        for match in _MAKE_INVOCATION_RE.finditer(block.group(0)):
-            targets.add(match.group(1))
+        targets.update(_extract_make_targets_from_snippet(block.group(0)))
     stripped = _FENCED_BLOCK_RE.sub("", doc_text)
     for inline in _INLINE_CODE_RE.finditer(stripped):
-        for match in _MAKE_INVOCATION_RE.finditer(inline.group(1)):
-            targets.add(match.group(1))
+        targets.update(_extract_make_targets_from_snippet(inline.group(1)))
     return targets
 
 
