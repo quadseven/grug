@@ -230,13 +230,15 @@ def run_analyzers(
     repo: RepoAnalyzerConfig | None = None,
     *,
     budget_s: float = _TOTAL_BUDGET_S,
+    deadline: float | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> AnalyzerRun:
     """Run each configured engine over the changed files in its languages.
 
     Never raises: every failure becomes a skip with a reason."""
     repo = repo or RepoAnalyzerConfig()
-    deadline = clock() + budget_s
+    local_deadline = clock() + budget_s
+    deadline = local_deadline if deadline is None else min(local_deadline, deadline)
     findings: list[Finding] = []
     ran: list[str] = []
     skipped: list[tuple[str, str]] = []
