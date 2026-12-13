@@ -1289,6 +1289,19 @@ backends and since when. It is not an `Elder clear`, and nothing was reviewed.
 - Find advisories: check runs titled `Elder advisory: review backends down`.
   After the outage, re-run any PR that merged on one.
 
+## Elder fast lane (ADR-0029)
+
+- A low-risk PR (docs only, tests only, or at most 50 changed lines across at
+  most 5 files, with no sensitive path) takes the fast lane: one Tier-1 pass,
+  no deep pass, no subscription-lane call, and an advisory check that passes
+  with findings posted as comments. Every Elder summary has a `Review lane:`
+  line naming the lane and the rule.
+- Each review logs `elder_review_lane` (lane, reason, changed lines, files).
+  A skipped subscription call logs `elder_subscription_skipped_fast_lane`.
+- Switch off for one repo with `elder_fast_lane: false` in its `.grug.yaml`.
+  Switch off for the deployment with `GRUG_ELDER_FAST_LANE=0` on webhook and
+  consumer; every review then names `the fast lane is off on this deployment`.
+
 ## Grug could not review (`elder_could_not_review`)
 
 An author reads "Grug could not review this pass ... an operator has been

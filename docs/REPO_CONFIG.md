@@ -94,6 +94,8 @@ Elder puts each pull request in a review lane, decided from the whole base-to-he
 - **fast**: every changed file is documentation, or every changed file is a test, or the diff has at most 50 changed lines (added plus removed) across at most 5 files; and no changed path is sensitive.
 - **full**: everything else. A path is sensitive when it is on the code-only security pass's list (or this file's `security_review_paths`), on the deep-review path markers, a migration, workflow or CI config, a deploy or infrastructure file, a dependency manifest or lock file, or `.grug.yaml` itself. One such path puts the whole PR in the full lane, and a rename counts both its old and new path.
 
+On the fast lane Elder runs one shallow pass, with no deep pass and no call to the capped subscription lane, and its check is advisory: a review that read the code passes, and its findings post as review comments to answer. A fast-lane review that could not read the code is neutral and approves nothing. Chief, Guard and every other check are unchanged.
+
 Every Elder summary names the lane and the rule that decided it. `elder_fast_lane: false` puts every PR in the full lane.
 
 ## Comment budget

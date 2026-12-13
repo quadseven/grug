@@ -186,7 +186,9 @@ def test_lane_line_names_the_lane_and_the_rule():
     fast = decide_lane([_c("src/app.py", added=3)], _DEFAULT, ())
     assert lane_line(fast) == (
         "Review lane: fast (small diff, 3 changed line(s) across 1 file(s), within "
-        "50 lines across 5 files; no sensitive path). See ADR-0029."
+        "50 lines across 5 files; no sensitive path). Elder is advisory on this "
+        "lane: one shallow pass, and its findings post as comments to answer but "
+        "do not fail this check. See ADR-0029."
     )
     full = decide_lane([_c("package.json")], _DEFAULT, ())
     assert lane_line(full) == (
