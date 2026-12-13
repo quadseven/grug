@@ -162,6 +162,9 @@ spec:
             # needs to cover GitHub's normal read-after-write lag before the
             # very first check.
             - {name: GRUG_ELDER_DURABLE_QUEUE, value: "1"}
+            # Route Guard, Teller, and Smasher onto the existing durable SQS
+            # rerun lane (grug-consumer) instead of pod-local daemon threads.
+            - {name: GRUG_SECONDARY_PERSONAS_DURABLE_QUEUE, value: "1"}
             # Base settle; Swift Hunt zeros tiny PRs and caps medium (Steady) at 3s.
             - {name: GRUG_ELDER_SETTLE_SECONDS, value: "5"}
             # Keep review configuration on both Elder-capable workloads. The
