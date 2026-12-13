@@ -31,7 +31,7 @@
   --shadow-brutal-lg: 10px 10px 0 0 #181613;
 
   --animate-tape-scroll: tape-scroll 40s linear infinite;
-  --animate-blink: blink 1.6s ease-in-out infinite;
+  --animate-blink: blink 1.6s ease-in-out 3;
 
   @keyframes tape-scroll {
     from {
@@ -84,5 +84,21 @@
   ::selection {
     background: #fbbf24;
     color: #0a0a0a;
+  }
+}
+
+/* WCAG 2.2 SC 2.2.2 / SC 2.3.3 / Technique C39: stop ticker and indicator
+   animations when the user requests reduced motion. */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --animate-tape-scroll: none;
+    --animate-blink: none;
+  }
+  .tape-track,
+  .eyebrow .blob {
+    animation: none !important;
+  }
+  .tape-track {
+    padding-left: 0 !important;
   }
 }

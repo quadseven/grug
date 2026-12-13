@@ -8,8 +8,18 @@ import {
   type AdminUser,
 } from "../lib/admin";
 import { SignOutButton } from "../components/SignOutButton";
+import { TickerTape } from "../components/TickerTape";
 import { ToggleSwitch } from "../components/ToggleSwitch";
 import "./dashboard-grug.css";
+
+const ADMIN_TAPE_ITEMS = [
+  "GRUG SEE ALL.",
+  "GRUG GUARD THE TRIBE.",
+  "ADMIN IS BIG GRUG.",
+  "GRUG SEE ALL.",
+  "GRUG GUARD THE TRIBE.",
+  "ADMIN IS BIG GRUG.",
+] as const;
 
 export function Admin() {
   const me = useMe();
@@ -29,14 +39,7 @@ export function Admin() {
 
   return (
     <div className="grug-dash">
-      <div className="tape">
-        <div className="tape-track">
-          {["GRUG SEE ALL.", "GRUG GUARD THE TRIBE.", "ADMIN IS BIG GRUG.",
-            "GRUG SEE ALL.", "GRUG GUARD THE TRIBE.", "ADMIN IS BIG GRUG."].map((t, i) => (
-            <span key={i}>{t}<span className="dot"> ● </span></span>
-          ))}
-        </div>
-      </div>
+      <TickerTape items={ADMIN_TAPE_ITEMS} />
 
       <header className="nav">
         <div className="nav-inner">

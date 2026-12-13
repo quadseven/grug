@@ -19,8 +19,22 @@ import { FormField } from "../components/FormField";
 import { NavActionButton } from "../components/NavActionButton";
 import { SignOutButton } from "../components/SignOutButton";
 import { SkinRadioGroup } from "../components/SkinRadioGroup";
+import { TickerTape } from "../components/TickerTape";
 import { ToggleSwitch } from "../components/ToggleSwitch";
 import "./dashboard-grug.css";
+
+const DASHBOARD_TAPE_ITEMS = [
+  "GRUG GUARD THIS REPO.",
+  "GRUG WATCH EVERY PR.",
+  "YOU TOGGLE. GRUG OBEY.",
+  "NO YAML IN CAVE.",
+  "GRUG REMEMBER SETTING.",
+  "GRUG GUARD THIS REPO.",
+  "GRUG WATCH EVERY PR.",
+  "YOU TOGGLE. GRUG OBEY.",
+  "NO YAML IN CAVE.",
+  "GRUG REMEMBER SETTING.",
+] as const;
 
 // ── Grug Caveman Editorial dashboard (design bundle Dashboard.html). The
 // Repositories panel is wired to the real API (installs / tpm toggle /
@@ -168,8 +182,13 @@ export function Dashboard() {
   };
   useEffect(() => () => window.clearTimeout(toastT.current), []);
 
-  const [tapeDismissed, setTapeDismissed] = useState(
-    () => localStorage.getItem("grug_tape_dismissed") === "1");
+  const [tapeDismissed, setTapeDismissed] = useState(() => {
+    try {
+      return localStorage.getItem("grug_tape_dismissed") === "1";
+    } catch {
+      return false;
+    }
+  });
 
   if (me.isLoading) {
     return <div className="grug-dash"><div role="status" style={{ padding: "80px", textAlign: "center", fontFamily: "'JetBrains Mono',monospace", color: "var(--muted)" }}>loading…</div></div>;
@@ -182,15 +201,17 @@ export function Dashboard() {
   return (
     <div className="grug-dash">
       {!tapeDismissed && (
-        <div className="tape">
-          <div className="tape-track">
-            {["GRUG GUARD THIS REPO.", "GRUG WATCH EVERY PR.", "YOU TOGGLE. GRUG OBEY.", "NO YAML IN CAVE.", "GRUG REMEMBER SETTING.",
-              "GRUG GUARD THIS REPO.", "GRUG WATCH EVERY PR.", "YOU TOGGLE. GRUG OBEY.", "NO YAML IN CAVE.", "GRUG REMEMBER SETTING."].map((t, i) => (
-              <span key={i}>{t}<span className="dot"> ● </span></span>
-            ))}
-          </div>
-          <button className="tape-x" title="Dismiss" onClick={() => { setTapeDismissed(true); try { localStorage.setItem("grug_tape_dismissed", "1"); } catch { /* ignore */ } }}>×</button>
-        </div>
+        <TickerTape
+          items={DASHBOARD_TAPE_ITEMS}
+          onDismiss={() => {
+            setTapeDismissed(true);
+            try {
+              localStorage.setItem("grug_tape_dismissed", "1");
+            } catch {
+              /* ignore */
+            }
+          }}
+        />
       )}
 
       <header className="nav">
