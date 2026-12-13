@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass, replace
 from typing import Optional, cast
@@ -74,6 +75,14 @@ def _batch_evidence(
     return evidence.scoped_to(finding["file"] for finding in findings)
 
 
+def _is_cancelled(cancel_event: threading.Event | None) -> bool:
+    return cancel_event is not None and cancel_event.is_set()
+
+
+def _cancel_kwargs(cancel_event: threading.Event | None) -> dict[str, threading.Event]:
+    return {"cancel_event": cancel_event} if cancel_event is not None else {}
+
+
 def _judge_evidence_packet(
     findings: list[JudgeFindingRepr],
     evidence: ElderEvidence,
@@ -81,6 +90,7 @@ def _judge_evidence_packet(
     *,
     refute: bool = False,
     avoid_families: frozenset[str] = frozenset(),
+    cancel_event: threading.Event | None = None,
 ) -> tuple[FindingJudgement, ...]:
     """Grade one evidence packet, trying backends in order until one returns
     a complete verdict set.
@@ -93,9 +103,13 @@ def _judge_evidence_packet(
     at its output cap, is a failed attempt, never a verdict. `avoid_families`
     moves a backend of those model families behind the others, so a different
     lineage answers first when the pool has one (#1567)."""
+    if _is_cancelled(cancel_event):
+        return ()
     expected_indices = set(range(len(findings)))
 
     def attempt(config: BackendConfig | None, *, redact: bool, label: str):
+        if _is_cancelled(cancel_event):
+            return None
         try:
             verdicts = judge_findings(
                 findings,
@@ -104,6 +118,7 @@ def _judge_evidence_packet(
                 config=config,
                 redact=redact,
                 refute=refute,
+                **_cancel_kwargs(cancel_event),
             )
         except Exception as e:  # noqa: BLE001 - bounded fallback below
             log.error(
@@ -141,6 +156,8 @@ def _judge_evidence_packet(
             verdicts = attempt(config, redact=True, label=config.backend.value)
             if verdicts is not None:
                 return verdicts
+            if _is_cancelled(cancel_event):
+                return ()
         if cave_config is not None:
             verdicts = attempt(cave_config, redact=False, label="cave")
             if verdicts is not None:
@@ -151,7 +168,7 @@ def _judge_evidence_packet(
         verdicts = attempt(cave_config, redact=False, label="cave")
         if verdicts is not None:
             return verdicts
-    if private:
+    if private or _is_cancelled(cancel_event):
         # A marked PR's judge stays on the owned arm: never the per-install
         # SaaS pick that answers for everyone else. The empty verdict set is
         # the judge's usual failed-attempt shape; the caller walks on.
@@ -163,6 +180,7 @@ def _judge_evidence_packet(
         config=None,
         redact=True,
         refute=refute,
+        **_cancel_kwargs(cancel_event),
     )
 
 
@@ -235,6 +253,8 @@ def grade_findings(
     evaluation: CodeReviewEvaluation,
     evidence: ElderEvidence,
     installation_id: int,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[FindingJudgement, ...]:
     """Run the judge LLM over the evaluation's findings and return its
     verdicts (#467). Fail-OPEN: an empty finding set or an LLM/parse error
@@ -262,12 +282,15 @@ def grade_findings(
             },
         )
     for start in range(0, len(graded_reprs), JUDGE_BATCH_SIZE):
+        if _is_cancelled(cancel_event):
+            break
         batch = graded_reprs[start:start + JUDGE_BATCH_SIZE]
         try:
             batch_verdicts = _judge_evidence_packet(
                 batch,
                 _batch_evidence(batch, evidence),
                 installation_id=installation_id,
+                **_cancel_kwargs(cancel_event),
             )
         except Exception as e:  # noqa: BLE001 - fail-open per bounded batch
             failed_batches += 1
@@ -463,6 +486,8 @@ def refute_with_outcome(
     findings: tuple[Finding, ...],
     evidence: ElderEvidence,
     installation_id: int,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> RefuteOutcome:
     """Adversarial evidence-check (#714) for the HIGH/CRITICAL findings
     that survived the deterministic verification pass. One refute-framed
@@ -478,6 +503,9 @@ def refute_with_outcome(
     verdicts: list[FindingJudgement] = []
     unavailable: set[int] = set()
     for start in range(0, len(findings), JUDGE_BATCH_SIZE):
+        if _is_cancelled(cancel_event):
+            unavailable.update(range(start, len(findings)))
+            break
         reprs = [
             _finding_to_repr(f) for f in findings[start:start + JUDGE_BATCH_SIZE]
         ]
@@ -487,6 +515,7 @@ def refute_with_outcome(
                 _batch_evidence(reprs, evidence),
                 installation_id=installation_id,
                 refute=True,
+                **_cancel_kwargs(cancel_event),
             )
         except Exception as e:  # noqa: BLE001 - fail-open, mirror grade_findings
             log.error(
@@ -549,6 +578,8 @@ def falsify_with_outcome(
     findings: tuple[Finding, ...],
     evidence: ElderEvidence,
     installation_id: int,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[RefuteOutcome, VerifierCost]:
     """The falsification verifier (#1567): one fresh-context call per
     blocking finding, in the same outcome shape as the batched gate, so the
@@ -558,7 +589,7 @@ def falsify_with_outcome(
     calls = chars = 0
     deadline = time.monotonic() + _VERIFIER_BUDGET_SECONDS
     for index, finding in enumerate(findings):
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= deadline or _is_cancelled(cancel_event):
             unavailable.add(index)
             continue
         packet = _verifier_evidence(finding, evidence)
@@ -569,6 +600,7 @@ def falsify_with_outcome(
                 [_finding_to_repr(finding)], packet,
                 installation_id=installation_id, refute=True,
                 avoid_families=_reviewer_families(finding),
+                **_cancel_kwargs(cancel_event),
             )
         except Exception as e:  # noqa: BLE001 - fail-open, mirror the gate
             log.error(

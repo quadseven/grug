@@ -3832,14 +3832,18 @@ def _review_and_adjudicate_tier1(
     # it. A call the deadline refuses leaves its findings unjudged, and those
     # publish (fail-open).
     with _review_deadline(run.timing.started + _staged_review_budget_s()):
+        cancel_kw = {"cancel_event": run.cancel_event} if run.cancel_event is not None else {}
         funnel = publish_funnel(
             evaluation, file_contents, run.pr_context,
-            grade=lambda current: grade_findings(current, evidence, run.installation_id),
+            grade=lambda current: grade_findings(
+                current, evidence, run.installation_id, **cancel_kw,
+            ),
             verify=_verify_tier1,
             falsify=lambda findings, plain, verdicts: _apply_refute_gate(
                 findings, evidence, run.installation_id, owner=run.owner,
                 repo_name=run.repo_name, pull_number=run.pull_number, arm="tier1",
                 plain_findings=plain, plain_verdicts=verdicts,
+                **cancel_kw,
             ),
             installation_id=run.installation_id,
             pr=run.pr_name,
@@ -5050,6 +5054,7 @@ def _run_quarantined_pass(
                     pr_context=quarantined.pr_context or {}, owner=owner,
                     repo_name=repo_name, pull_number=pull_number,
                     head_sha=head_sha, arm="quarantined",
+                    cancel_event=cancel_event,
                 )
                 submit_evals(
                     judged, verdicts,
@@ -5179,6 +5184,7 @@ def _run_second_lineage_pass(
                     pr_context=fresh.pr_context or {}, owner=owner,
                     repo_name=repo_name, pull_number=pull_number,
                     head_sha=head_sha, arm="second-lineage",
+                    cancel_event=cancel_event,
                 )
                 model_calls += _adjudication_calls(response)
                 submit_evals(
@@ -5355,7 +5361,7 @@ def _verifier_candidates(findings) -> tuple:
 
 def _apply_refute_gate(
     findings, evidence, installation_id, *, owner, repo_name, pull_number, arm,
-    plain_findings=(), plain_verdicts=(),
+    plain_findings=(), plain_verdicts=(), cancel_event=None,
 ):
     """Refute gate (#714): adversarial evidence-check for the HIGH/CRITICAL
     findings that survived deterministic verification - the semantic-
@@ -5374,10 +5380,15 @@ def _apply_refute_gate(
     if not high:
         return findings
     cost = None
+    cancel_kw = {"cancel_event": cancel_event} if cancel_event is not None else {}
     if falsification_verifier_enabled():
-        outcome, cost = falsify_with_outcome(high, evidence, installation_id)
+        outcome, cost = falsify_with_outcome(
+            high, evidence, installation_id, **cancel_kw,
+        )
     else:
-        outcome = refute_with_outcome(high, evidence, installation_id)
+        outcome = refute_with_outcome(
+            high, evidence, installation_id, **cancel_kw,
+        )
     verdicts = outcome.verdicts
     _, refuted = partition_refuted(high, verdicts) if verdicts else ((), ())
     if cost is not None:
@@ -5695,6 +5706,7 @@ def _grade_deep_response(
     pull_number: int,
     head_sha: str = "",
     arm: str = "deep",
+    cancel_event: threading.Event | None = None,
 ) -> tuple[CodeReviewEvaluation, tuple[Finding, ...], tuple[Any, ...], int]:
     deep_eval = evaluate_diff(
         hunks, deep_llm, cross_file_contents=evidence.cross_file_contents,
@@ -5735,14 +5747,18 @@ def _grade_deep_response(
             hunks=hunks,
         )
 
+    cancel_kw = {"cancel_event": cancel_event} if cancel_event is not None else {}
     funnel = publish_funnel(
         deep_eval, file_contents, pr_context,
-        grade=lambda current: grade_findings(current, evidence, installation_id),
+        grade=lambda current: grade_findings(
+            current, evidence, installation_id, **cancel_kw,
+        ),
         verify=_verify_deep,
         falsify=lambda findings, plain, verdicts: _apply_refute_gate(
             findings, evidence, installation_id, owner=owner,
             repo_name=repo_name, pull_number=pull_number, arm=arm,
             plain_findings=plain, plain_verdicts=verdicts,
+            **cancel_kw,
         ),
         installation_id=installation_id,
         pr=f"{owner}/{repo_name}#{pull_number}",
@@ -6797,6 +6813,7 @@ def _run_deep_arm(
                         repo_name=repo_name,
                         pull_number=pull_number,
                         head_sha=head_sha,
+                        cancel_event=cancel_event,
                     )
                 )
                 return (
