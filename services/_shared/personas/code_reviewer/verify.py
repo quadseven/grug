@@ -1803,16 +1803,71 @@ def check_direction_claims(
 # still publishes, as a non-blocking note.
 
 _MIN_SYMBOL = 3
+# grug#2179: a bare backticked snake_case or private name such as
+# `_load_state` is not code-shaped to `_CODE_SHAPE_RE`, so a finding that
+# named a helper from another pull request, beside plain words, named nothing
+# and was never judged. Live instance 2026-12-13: a blocking race-condition
+# finding copied from a past review's few-shot exemplar. An underscore marks
+# a program name rather than an English word, so such a span counts, but only
+# where the message claims the code exists: "`x_y` reads ...", "`x_y` is
+# defined ...". A name the finding says is missing, or proposes adding, is
+# absent by design, and a security finding is never demoted on a bare name.
+_SNAKE_NAME_RE = re.compile(r"_?[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+|_[A-Za-z]\w*")
+_BARE_SPAN_RE = re.compile(r"`\s*([^`\n]+?)\s*`")
+_CLAUSE_END_RE = re.compile(r"[.;:,!?()]")
+# A positive claim: the name is the subject of a present-tense verb.
+_EXISTS_VERB_RE = re.compile(r"(?:is|has|does|[a-z]{3,}s)\b")
+_NEGATION_RE = re.compile(
+    r"\b(?:not|no|nothing|nowhere|miss(?:es)?|needs?|suggests?|requires?|"
+    r"wants?|deserves?|ought|could|would|must)\b",
+    re.IGNORECASE,
+)
 
 
-def _named_symbols(message: str) -> tuple[str, ...]:
-    """Identifiers the message names inside code-shaped spans, in order,
-    deduped, with one- and two-letter names dropped (an argument letter
-    proves nothing either way)."""
+def _claims_presence(message: str, start: int, end: int) -> bool:
+    """Whether the clause holding the span at [start, end) says the named
+    code exists: the next word is a present-tense verb, and neither the
+    clause before the name nor the next few words use absence, removal or
+    suggestion language."""
+    before = _CLAUSE_END_RE.split(message[:start])[-1]
+    after = _CLAUSE_END_RE.split(message[end:])[0].split()[:4]
+    if not after or not _EXISTS_VERB_RE.fullmatch(after[0]):
+        return False
+    window = f"{before} {' '.join(after)}"
+    return not (_REMOVAL_RE.search(window) or _NEGATION_RE.search(window))
+
+
+def _bare_claimed_names(message: str) -> list[str]:
+    names: list[str] = []
+    for m in _BARE_SPAN_RE.finditer(message):
+        name = m.group(1)
+        if len(name) < _MIN_SYMBOL or "[REDACTED" in name or _PATHISH_RE.match(name):
+            continue
+        if _SNAKE_NAME_RE.fullmatch(name) and _claims_presence(message, m.start(), m.end()):
+            names.append(name)
+    return names
+
+
+def _is_security_finding(finding: "Finding") -> bool:
+    return (
+        getattr(finding, "category", "") == "security"
+        or bool(_PRESENCE_CLAIM_RE.search(finding.rule_name))
+    )
+
+
+def _named_symbols(message: str, *, bare: bool = True) -> tuple[str, ...]:
+    """Identifiers the message names inside code-shaped spans, plus, when
+    `bare`, a bare snake_case or private name the message claims exists, in
+    order, deduped, with one- and two-letter names dropped (an argument
+    letter proves nothing either way)."""
     names: list[str] = []
     for span in _quoted_code_spans(message):
         for name in _IDENT_RE.findall(span):
             if len(name) >= _MIN_SYMBOL and name not in names:
+                names.append(name)
+    if bare:
+        for name in _bare_claimed_names(message):
+            if name not in names:
                 names.append(name)
     return tuple(names)
 
@@ -1892,7 +1947,7 @@ def _maybe_unresolved(
         return None
     if finding.file not in head:
         return None
-    names = _named_symbols(finding.message)
+    names = _named_symbols(finding.message, bare=not _is_security_finding(finding))
     if not names:
         return None
     if any(name in local.get(finding.file, ()) for name in names):

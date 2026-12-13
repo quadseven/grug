@@ -9,6 +9,7 @@ from ...config.manager import ConfigManager
 from ...logging_config import get_logger
 from ..dependencies import admin_required, get_config_manager
 from ..redaction import REDACTED, redact_secrets
+from ..validation import validate_ollama_urls
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 log = get_logger(__name__)
@@ -52,6 +53,13 @@ async def get_admin_settings(config_manager: ConfigManager = Depends(get_config_
 async def update_admin_settings(settings: Dict[str, str], config_manager: ConfigManager = Depends(get_config_manager)):
     """Update environment settings."""
     try:
+        ollama_urls = settings.get("OLLAMA_URLS")
+        if ollama_urls is not None and ollama_urls != REDACTED:
+            try:
+                validate_ollama_urls(ollama_urls)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         # Update environment settings in config
         for key, value in settings.items():
             # A form that round-trips the redacted GET must not overwrite the
@@ -62,6 +70,8 @@ async def update_admin_settings(settings: Dict[str, str], config_manager: Config
         log.info("Admin settings updated", extra={"settings_count": len(settings)})
         return {"message": "Settings updated successfully", "updated_count": len(settings)}
 
+    except HTTPException:
+        raise
     except Exception as e:
         log.error("Failed to update admin settings", extra={"error": str(e)})
         raise HTTPException(status_code=500, detail=f"Failed to update settings: {str(e)}")

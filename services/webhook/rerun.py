@@ -33,7 +33,11 @@ from urllib.parse import quote
 import boto3
 import httpx
 
-from adapters.install_store import get_repo_config, is_elder_paused  # type: ignore
+from adapters.install_store import (
+    get_repo_config,
+    is_elder_paused,
+    is_install_allowlisted,
+)  # type: ignore
 from github_app_auth import (
     get_app_id,
     is_github_permission_denied,
@@ -951,6 +955,19 @@ def _run_one(
     install_id = decoded.install_id
     repo_full = decoded.repo  # "owner/name"
     pr_number = decoded.pr_number
+    if not is_install_allowlisted(install_id):
+        log.info(
+            "rerun_skipped_not_allowlisted",
+            extra={
+                "install_id": install_id,
+                "kind": decoded.kind,
+                "persona": decoded.persona,
+                "repo": repo_full,
+                "pr": pr_number,
+                "message_id": message_id,
+            },
+        )
+        return "skipped_not_allowlisted"
     if decoded.kind == KIND_ASK:
         # Imported here: ask_job and learn_job import rerun's GitHub helpers
         # and enqueue_learn, so a top-level import would be a cycle (#1592).
@@ -2593,7 +2610,7 @@ def handle_rerun_jobs(event: dict[str, Any]) -> dict[str, int]:
                 "draft_skipped", "pr_ineligible", "pr_read_forbidden", "superseded_at_entry",
                 "intent_drift_exhausted", "replay_already_reviewed",
                 "replay_review_posted", "rejected_invalid",
-                "rerun_skipped_pr_closed",
+                "rerun_skipped_pr_closed", "skipped_not_allowlisted",
             }
         ),
     }

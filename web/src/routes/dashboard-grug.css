@@ -3,22 +3,6 @@
    admin/signin pages. Fonts are loaded globally in app.html. */
 
 .grug-dash {
-  --bg:#faf6ee;
-  --bg-2:#f3ecdb;
-  --ink:#181613;
-  --ink-2:#3a342c;
-  --muted:#7a7064;
-  --line:#181613;
-  --amber:#7fb0d6;
-  --amber-deep:#2e5d8a;
-  --tomato:#e0502a;
-  --moss:#3f6b3a;
-  --sky:#2e5d8a;
-  --paper:#fffbf2;
-  --shadow: 6px 6px 0 0 var(--ink);
-  --shadow-sm: 3px 3px 0 0 var(--ink);
-  --shadow-lg: 10px 10px 0 0 var(--ink);
-
   background:var(--bg);
   color:var(--ink);
   font-family:'Space Grotesk', system-ui, sans-serif;
@@ -49,12 +33,18 @@
 .grug-dash .brand-mark{ width:36px; height:36px; background:var(--amber); border:2px solid var(--ink); border-radius:50%; overflow:hidden; display:grid; place-items:center; }
 .grug-dash .brand-mark img{ width:36px; height:36px; object-fit:cover; transform:translateY(2px) scale(1.4); }
 .grug-dash nav.links{ display:flex; gap:22px; margin-left:30px; align-items:center; }
-.grug-dash nav.links a{ font-family:'JetBrains Mono', monospace; font-size:13px; font-weight:500; color:var(--ink); text-decoration:none; padding:6px 2px; border-bottom:2px solid transparent; cursor:pointer; background:none; }
-.grug-dash nav.links a:hover{ border-bottom-color:var(--ink); }
-.grug-dash nav.links a.active{ border-bottom-color:var(--ink); font-weight:700; }
+.grug-dash nav.links a,
+.grug-dash nav.links button{ font-family:'JetBrains Mono', monospace; font-size:13px; font-weight:500; color:var(--ink); text-decoration:none; padding:6px 2px; border:none; border-bottom:2px solid transparent; cursor:pointer; background:none; appearance:none; line-height:inherit; }
+.grug-dash nav.links a:hover,
+.grug-dash nav.links button:hover{ border-bottom-color:var(--ink); }
+.grug-dash nav.links a.active,
+.grug-dash nav.links button.active{ border-bottom-color:var(--ink); font-weight:700; }
+.grug-dash nav.links a:focus-visible,
+.grug-dash nav.links button:focus-visible{ outline:2px solid var(--amber-deep); outline-offset:3px; }
 .grug-dash .btn{ display:inline-flex; align-items:center; gap:8px; font-family:'JetBrains Mono', monospace; font-weight:700; font-size:13px; padding:10px 16px; background:var(--ink); color:var(--bg); border:2px solid var(--ink); box-shadow:var(--shadow-sm); cursor:pointer; text-decoration:none; transition: transform .08s, box-shadow .08s; }
 .grug-dash .btn:hover{ transform:translate(-1px,-1px); box-shadow:4px 4px 0 0 var(--ink); }
 .grug-dash .btn:active{ transform:translate(2px,2px); box-shadow:1px 1px 0 0 var(--ink); }
+.grug-dash .btn:focus-visible{ outline:2px solid var(--amber-deep); outline-offset:2px; }
 .grug-dash .btn.primary{ background:var(--amber); color:var(--ink); }
 .grug-dash .btn.ghost{ background:var(--bg); color:var(--ink); }
 .grug-dash .btn.danger{ background:var(--tomato); color:#fff; }
@@ -85,6 +75,7 @@
 .grug-dash .statstrip .v{ font-family:'Instrument Serif', serif; font-size:38px; line-height:1; margin-top:6px; }
 .grug-dash .statstrip .v small{ font-family:'JetBrains Mono', monospace; font-size:12px; color:var(--ink-2); letter-spacing:0; }
 .grug-dash .statstrip .cell.amber{ background:var(--amber); }
+.grug-dash .statstrip .cell.amber .k{ color:var(--ink); }
 .grug-dash .statstrip .cell.ink{ background:var(--ink); color:var(--bg); }
 .grug-dash .statstrip .cell.ink .k{ color:#cdc2ad; }
 
@@ -124,10 +115,12 @@
 .grug-dash .search input{ border:none; outline:none; background:transparent; flex:1; font-family:inherit; font-size:12px; color:var(--ink); }
 .grug-dash .search svg{ width:14px; height:14px; opacity:0.6; }
 
-.grug-dash .sw{ width:42px; height:22px; border:2px solid var(--ink); position:relative; background:var(--bg-2); flex-shrink:0; cursor:pointer; }
+.grug-dash .sw{ width:42px; height:22px; padding:0; margin:0; border:2px solid var(--ink); position:relative; background:var(--bg-2); flex-shrink:0; cursor:pointer; appearance:none; display:inline-block; vertical-align:middle; }
 .grug-dash .sw::after{ content:""; position:absolute; top:1px; left:1px; width:16px; height:16px; background:#fff; border:1px solid var(--ink); transition:left .15s; }
 .grug-dash .sw.on{ background:var(--moss); }
 .grug-dash .sw.on::after{ left:21px; }
+.grug-dash .sw:disabled{ opacity:0.4; cursor:not-allowed; }
+.grug-dash .sw:focus-visible{ outline:2px solid var(--amber-deep); outline-offset:2px; }
 
 .grug-dash .repo{ display:flex; align-items:center; gap:12px; padding:12px 14px; border:2px solid var(--ink); background:var(--paper); margin-bottom:10px; font-family:'JetBrains Mono', monospace; font-size:12px; }
 .grug-dash .repo:last-child{ margin-bottom:0; }
@@ -171,12 +164,13 @@
 .grug-dash .seg button.on[disabled]{ opacity:1; }
 
 .grug-dash .skins{ display:flex; gap:12px; flex-wrap:wrap; }
-.grug-dash .skin{ width:84px; cursor:pointer; border:2px solid var(--ink); background:var(--paper); font-family:'JetBrains Mono', monospace; }
-.grug-dash .skin .art{ aspect-ratio:1/1; overflow:hidden; display:grid; place-items:center; border-bottom:2px solid var(--ink); }
+.grug-dash .skin{ width:84px; padding:0; margin:0; cursor:pointer; border:2px solid var(--ink); background:var(--paper); color:var(--ink); font-family:'JetBrains Mono', monospace; text-align:left; appearance:none; display:block; }
+.grug-dash .skin .art{ width:100%; aspect-ratio:1/1; overflow:hidden; display:grid; place-items:center; border-bottom:2px solid var(--ink); }
 .grug-dash .skin .art img{ width:140%; transform:translateY(8%); }
-.grug-dash .skin .cap{ padding:6px 4px; text-align:center; font-size:9px; letter-spacing:0.06em; text-transform:uppercase; }
+.grug-dash .skin .cap{ display:block; width:100%; padding:6px 4px; text-align:center; font-size:9px; letter-spacing:0.06em; text-transform:uppercase; }
 .grug-dash .skin.act{ outline:3px solid var(--amber); outline-offset:2px; }
 .grug-dash .skin.act .cap{ background:var(--amber); }
+.grug-dash .skin:focus-visible{ outline:3px solid var(--amber-deep); outline-offset:3px; }
 
 .grug-dash .radios{ display:flex; gap:0; flex-wrap:wrap; border:2px solid var(--ink); }
 .grug-dash .radios button{ padding:9px 16px; background:var(--paper); border:none; border-right:2px solid var(--ink); cursor:pointer; font-family:'JetBrains Mono', monospace; font-size:11px; font-weight:700; letter-spacing:0.08em; text-transform:uppercase; color:var(--ink); }
@@ -237,7 +231,7 @@
 
 .grug-dash footer{ background:var(--ink); color:var(--bg); padding:40px 0 26px; border-top:2px solid var(--ink); }
 .grug-dash .foot-inner{ max-width:1400px; margin:0 auto; padding:0 28px; display:flex; align-items:center; justify-content:space-between; gap:18px; flex-wrap:wrap; font-family:'JetBrains Mono', monospace; font-size:11px; color:#cdc2ad; }
-.grug-dash .foot-inner a{ color:var(--amber); text-decoration:none; }
+.grug-dash .foot-inner a{ color:var(--amber); }
 .grug-dash .foot-inner .brand{ font-size:30px; color:var(--bg); }
 
 /* signin interstitial */

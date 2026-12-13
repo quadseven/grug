@@ -1,0 +1,32 @@
+/* Shared WCAG 2.2 Level AA color tokens and inline footer link rules for
+   Grug static pages (index.html, Privacy.html, Terms.html) and the React SPA
+   (.grug-dash). Dependency-free so Cloudflare Pages serves it directly. */
+
+:root,
+.grug-dash {
+  --bg: #faf6ee;
+  --bg-2: #f3ecdb;
+  --ink: #181613;
+  --ink-2: #3a342c;
+  --muted: #595148;
+  --line: #181613;
+  --amber: #7fb0d6;
+  --amber-deep: #2e5d8a;
+  --amber-deep-warm: #9a5204;
+  --tomato: #b83818;
+  --moss: #3f6b3a;
+  --sky: #2e5d8a;
+  --paper: #fffbf2;
+  --preview-bg: #8c6200;
+  --shadow: 6px 6px 0 0 var(--ink);
+  --shadow-sm: 3px 3px 0 0 var(--ink);
+  --shadow-lg: 10px 10px 0 0 var(--ink);
+}
+
+/* WCAG 2.2 SC 1.4.1 (G182 / F73): inline footer links must remain visibly
+   distinguishable without relying on color alone. */
+.foot-bottom a,
+.foot-inner a {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}

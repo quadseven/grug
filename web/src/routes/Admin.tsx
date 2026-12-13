@@ -1,7 +1,5 @@
-import { useState } from "react";
-import { Navigate, Link, useNavigate } from "react-router-dom";
+import { Navigate, Link } from "react-router-dom";
 import { useMe } from "../lib/me";
-import { API_BASE } from "../lib/api";
 import {
   useAdminInstallations,
   useAdminUsers,
@@ -9,6 +7,8 @@ import {
   useRevokeUserSessions,
   type AdminUser,
 } from "../lib/admin";
+import { SignOutButton } from "../components/SignOutButton";
+import { ToggleSwitch } from "../components/ToggleSwitch";
 import "./dashboard-grug.css";
 
 export function Admin() {
@@ -52,7 +52,7 @@ export function Admin() {
           <div className="userchip">
             <div className="who"><b>@{me.data.login}</b><span>admin</span></div>
             <span className="av"><img src="/assets/grug-angry.png" alt="" /></span>
-            <SignOut />
+            <SignOutButton />
           </div>
         </div>
       </header>
@@ -127,18 +127,6 @@ export function Admin() {
   );
 }
 
-function SignOut() {
-  const nav = useNavigate();
-  const [busy, setBusy] = useState(false);
-  return (
-    <a className="btn sm ghost" onClick={async () => {
-      setBusy(true);
-      try { await fetch(`${API_BASE}/api/v1/auth/logout`, { method: "POST", credentials: "include" }); } catch { /* ignore */ }
-      nav("/", { replace: true });
-    }} aria-disabled={busy}>Sign out</a>
-  );
-}
-
 function UserRow({ user, isSelf, pending, revoking, onPatch, onRevoke }: {
   user: AdminUser;
   isSelf: boolean;
@@ -152,19 +140,29 @@ function UserRow({ user, isSelf, pending, revoking, onPatch, onRevoke }: {
       <td><b>{user.login}</b>{isSelf && <span className="pill admin" style={{ marginLeft: 8 }}>YOU</span>}</td>
       <td style={{ color: "var(--muted)" }}>{user.github_user_id}</td>
       <td>
-        <select className="text" style={{ minWidth: 0, padding: "4px 8px" }}
-          value={user.role} disabled={pending || isSelf}
-          onChange={(e) => onPatch({ role: e.target.value as "admin" | "user" })}>
+        <select
+          className="text"
+          style={{ minWidth: 0, padding: "4px 8px" }}
+          aria-label={`Role for ${user.login}`}
+          value={user.role}
+          disabled={pending || isSelf}
+          onChange={(e) => onPatch({ role: e.target.value as "admin" | "user" })}
+        >
           <option value="user">user</option>
           <option value="admin">admin</option>
         </select>
       </td>
       <td>{user.tier}</td>
       <td>
-        <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
-          <div className={`sw${user.allowlisted ? " on" : ""}`} onClick={() => !pending && onPatch({ allowlisted: !user.allowlisted })} role="switch" aria-checked={user.allowlisted} />
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+          <ToggleSwitch
+            checked={user.allowlisted}
+            disabled={pending}
+            onChange={(next) => onPatch({ allowlisted: next })}
+            aria-label={`Toggle allowlist for ${user.login}`}
+          />
           <span style={{ color: "var(--muted)" }}>{user.allowlisted_by ? `by ${user.allowlisted_by}` : "—"}</span>
-        </label>
+        </div>
       </td>
       <td style={{ color: "var(--muted)" }}>{user.last_login_at || "—"}</td>
       <td>
