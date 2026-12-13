@@ -27,6 +27,7 @@ All keys are optional.
 | `security_review_paths` | list of path globs | Replaces the default sensitive-path list of the code-only security pass. An empty list turns the pass off for this repo. See below. |
 | `elder_blocking_cap` | integer, default `5` | Blocking model findings per PR that get an inline comment; `0` means no cap. The rest appear ranked on the board and still fail the check. See below. |
 | `elder_drip_feed` | boolean, default `true` | On a second or later round, hold a new model finding below critical on an unchanged line. See below. |
+| `elder_fast_lane` | boolean, default `true` | Lets a low-risk PR take Elder's fast review lane; `false` puts every PR in the full lane. See below. |
 | `elder_mute_min_labeled` | integer, default `20` | Labeled ledger rows a finding class needs before it can be muted. |
 | `elder_mute_below_precision` | number 0 to 1, default `0.2` | A class with at least `elder_mute_min_labeled` labeled rows and a lower fixed-rate is muted: no inline comment, only the board and check summary, marked "muted: fixed in N of M past findings". A high or critical finding still posts inline and blocks. `muted_classes` and `finding_is_muted` also exempt any class with security history in the ledger and all protected security or SAST findings at any severity, even below high. |
 | `elder_mute_locked_classes` | list of class names | These classes keep their inline comments whatever their precision. |
@@ -85,6 +86,15 @@ When `GRUG_SECOND_LINEAGE_REVIEW` is set on the deployment (default off in code 
 Set the same flag on `grug-poller` to report yield from the live review ledger. The `elder_second_lineage_weekly` log event covers the previous completed UTC week and the trailing four completed weeks. The poller also stores each report under `SECOND_LINEAGE_REPORT` in `grug_kv`, keyed by the Monday that started the reported week. Each report counts second-pass-only blocking findings and reports cost in model calls per incremental blocking finding. The ratio is unset when the count is zero. Findings recorded before timestamps were added are excluded from dated totals.
 
 After four full weeks of collection, use the trailing totals to revisit the path list or the feature if incremental yield is near zero.
+
+## Review lane
+
+Elder puts each pull request in a review lane, decided from the whole base-to-head diff alone (ADR-0029). The PR's title, body and labels never make it fast; a `class:sensitive` label makes it full.
+
+- **fast**: every changed file is documentation, or every changed file is a test, or the diff has at most 50 changed lines (added plus removed) across at most 5 files; and no changed path is sensitive.
+- **full**: everything else. A path is sensitive when it is on the code-only security pass's list (or this file's `security_review_paths`), on the deep-review path markers, a migration, workflow or CI config, a deploy or infrastructure file, a dependency manifest or lock file, or `.grug.yaml` itself. One such path puts the whole PR in the full lane, and a rename counts both its old and new path.
+
+Every Elder summary names the lane and the rule that decided it. `elder_fast_lane: false` puts every PR in the full lane.
 
 ## Comment budget
 

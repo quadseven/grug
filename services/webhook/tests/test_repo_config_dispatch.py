@@ -231,3 +231,30 @@ def test_skip_prs_label_and_title_rules(monkeypatch):
         assert run.checks[0].conclusion == "success"
         assert run.checks[0].summary.endswith(f"({rule})")
         assert run.seen_paths == []
+
+
+# ADR-0029 (grug#2222): every review names its lane.
+
+
+def test_summary_names_the_fast_lane_for_a_small_diff(monkeypatch, caplog):
+    with caplog.at_level("INFO"):
+        run = _Run({}).go(monkeypatch)
+    summary = run.checks[0].summary
+    assert "Review lane: fast (small diff, 6 changed line(s) across 2 file(s), within 50" in summary
+    [record] = [r for r in caplog.records if r.message == "elder_review_lane"]
+    assert (record.lane, record.reason, record.changed_lines, record.files) == (
+        "fast", "small_diff", 6, 2,
+    )
+
+
+def test_summary_names_the_full_lane_when_the_repo_turns_it_off(monkeypatch):
+    run = _Run({_BASE: "elder_fast_lane: false\n"}).go(monkeypatch)
+    assert (
+        "Review lane: full (the repo turned the fast lane off in `.grug.yaml`)"
+        in run.checks[0].summary
+    )
+
+
+def test_a_head_side_config_cannot_turn_the_lane_off(monkeypatch):
+    run = _Run({_HEAD: "elder_fast_lane: false\n"}).go(monkeypatch)
+    assert "Review lane: fast" in run.checks[0].summary

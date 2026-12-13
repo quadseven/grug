@@ -175,6 +175,7 @@ from personas.code_reviewer.judge import (
 from personas.code_reviewer.comment_budget import (
     budget_enabled, drip_fed, held_lines, is_model_blocking, split_for_budget,
 )
+from personas.code_reviewer.review_lane import LaneDecision, decide_lane, lane_line
 from personas.code_reviewer.quarantine import (
     SECOND_LINEAGE_MARK,
     SINGLE_LINEAGE_NOTE,
@@ -2940,6 +2941,9 @@ def _review_pass(
         finally:
             run.publish_timing()
 
+    _record_review_lane(run, _decide_review_lane(
+        run, diff_text, living, fallback_note, full_pr_diff, base_repo_config,
+    ))
     assessment = _assess_review(run, diff, voice)
     run.timing.advance("post")
 
@@ -2994,6 +2998,41 @@ def _review_pass(
     if evaluation.degraded_reason:
         response["degraded_reason"] = evaluation.degraded_reason
     return response
+
+
+def _decide_review_lane(
+    run: _ReviewRun, diff_text: str, living: _LivingRange, fallback_note: str,
+    full_pr_diff: Callable[[], str], config: RepoConfig,
+) -> LaneDecision:
+    """ADR-0029: the lane, from the whole base-to-head PR diff. A Living
+    Hunt delta is not the whole PR, so the full diff is read for it; a diff
+    that cannot be read whole keeps the PR in the full lane."""
+    unread = LaneDecision(
+        "full", "diff_unread", "the whole PR diff could not be read", 0, 0,
+    )
+    if fallback_note:
+        # The diff was too large to fetch whole, so it was rebuilt per file.
+        return unread
+    if living.prior_sha:
+        try:
+            diff_text = full_pr_diff()
+        except httpx.HTTPError as e:
+            log.info("elder_review_lane_diff_unread", extra={
+                "pr": run.pr_name, "kind": type(e).__name__,
+            })
+            return unread
+    return decide_lane(file_changes(diff_text), config, run.labels)
+
+
+def _record_review_lane(run: _ReviewRun, decision: LaneDecision) -> None:
+    run.pr_context["review_lane"] = decision.lane
+    run.pr_context["review_lane_reason"] = decision.reason
+    run.pr_context["review_lane_line"] = lane_line(decision)
+    log.info("elder_review_lane", extra={
+        "pr": run.pr_name, "head_sha": run.head_sha, "lane": decision.lane,
+        "reason": decision.reason, "changed_lines": decision.changed_lines,
+        "files": decision.files,
+    })
 
 
 def _start_review_run(
@@ -4171,6 +4210,9 @@ def _render_tier1_summary(
     summary += _analyzer_skip_note(assessment.analyzer_skips)
     summary += f"\n\n{comments.budget.note}" if comments.budget.note else ""
     summary += assessment.config_note
+    # ADR-0029: every review names its lane and why.
+    lane = str(run.pr_context.get("review_lane_line") or "")
+    summary += f"\n\n{lane}" if lane else ""
     summary += assessment.deletion_note
     summary += assessment.lock_check.note
     summary += _linked_issue_summary_note(

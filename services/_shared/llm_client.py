@@ -293,6 +293,10 @@ class PrContext(TypedDict, total=False):
     incremental_diff: bool
     review_scope: str
     sensitive_review: bool
+    # Elder's review lane, "fast" or "full", and its reason (ADR-0029).
+    review_lane: str
+    review_lane_reason: str
+    review_lane_line: str
     # A quarantined pass reads no text the PR's author could write (grug#1569).
     code_only: bool
     # The falsification verifier's fresh context (grug#1567).
