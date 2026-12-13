@@ -54,7 +54,7 @@ secrets = ssm_secrets.reference_existing(
 
 # Cloudflare: this stack manages NOTHING in CF anymore. Both grug.lol
 # DNS records are hand-owned pending the infra zone migration
-# (infra#239) - the stack token kept Workers perms (deploy.sh) but
+# (the private tracker) - the stack token kept Workers perms (deploy.sh) but
 # lost zone DNS. The Worker scripts themselves deploy via
 # infra/cloudflare/deploy.sh (CF API), not Pulumi.
 
@@ -379,7 +379,7 @@ _rerun_jobs_queue = aws.sqs.Queue(
     # immediately, so an idle consumer bills continuously for nothing.
     # Measured 2026-08-08: the account was ~500k requests over the 1M/month
     # free tier at $0.20/mo, and this was the only short-polling live queue
-    # (infra#819). The DLQs stay at the default - nothing polls them in a
+    # (the private tracker). The DLQs stay at the default - nothing polls them in a
     # loop; they are read on demand during a redrive.
     receive_wait_time_seconds=20,
     # Fallback budget for deep Elder reviews if the consumer's review-only
@@ -414,7 +414,7 @@ _rerun_jobs_queue = aws.sqs.Queue(
 # hand-PATCHed to the tunnel origin with the infra-zone token - and was
 # `pulumi state delete`d from this stack 2026-06-12. The infra stack
 # adopts BOTH grug.lol records (webhook + api) at the zone migration
-# (infra#239). The api record was likewise hand-PATCHed to its tunnel
+# (the private tracker). The api record was likewise hand-PATCHed to its tunnel
 # origin + state-deleted at the api cutover (#1172).
 
 # Datadog: this stack manages NOTHING in Datadog anymore (#1223, epic #1129).

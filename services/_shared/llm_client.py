@@ -77,6 +77,7 @@ from review_pipeline import (
     ReviewCohort,
     ReviewCoverage,
     ReviewPlan,
+    cohort_risk_key,
     plan_review,
     render_review_map,
 )
@@ -101,6 +102,7 @@ from review_ladder import (
     _CloudPrimaryResult,
     _DEGENERATE_MAX_OUTPUT_TOKENS,
     _DEGENERATE_MIN_DIFF_CHARS,
+    _LOW_CONFIDENCE_PREFIX,
     _cave_empty_is_trusted,
     _empty_answers_agree,
     _empty_confirms_nothing,
@@ -421,7 +423,7 @@ _OPENROUTER_FREE_REVIEW_EXTRA_BODY: dict[str, Any] = {
 # slow pass, not just an average one: a large-diff Elder review on the
 # reasoner arm (qwen3.5:122b) was measured at ~318s live on 2026-07-13 —
 # with the old 150s value BOTH arms timed out and every big-diff review
-# degraded to all_failed (infra#1776 follow-up). The value is bounded above
+# degraded to all_failed (the private tracker follow-up). The value is bounded above
 # by the durable-review deadline hierarchy, worst case both arms exhausting
 # sequentially: 2 x 330s = 660s, inside GRUG_REVIEW_JOB_TIMEOUT_S (720s),
 # itself inside the 900s SQS visibility fallback. The clamp ceiling (350)
@@ -566,18 +568,22 @@ _CAVE_JOB_HEADERS: dict[str, Callable[[], str | None]] = {
 
 @contextlib.contextmanager
 def _cohort_share(index: int, count: int) -> Iterator[None]:
-    """Run one cohort under its share of the time left, less the lane's reserve.
+    """Run one cohort under its fair share of the time left, less any lane reserve.
 
-    Time a fast cohort leaves unspent rolls on to the rest. With no deadline,
-    or a lane that cannot answer, there is nothing to reserve."""
+    Time a fast cohort leaves unspent rolls on to the rest. When the
+    subscription lane cannot answer, no lane reserve is held, but the fair
+    per-cohort cap still applies so early cohorts cannot starve later ones."""
     deadline = _REVIEW_DEADLINE.get()
-    if deadline is None or not _subscription_lane_can_answer():
+    if deadline is None:
         yield
         return
     now = time.monotonic()
     share = (deadline - now) / (count - index)
-    rungs_get = max(share - _SUBSCRIPTION_RESERVE_SECONDS, _MIN_RUNG_SECONDS)
-    token = _RUNG_DEADLINE.set(now + rungs_get)
+    lane_reserve = (
+        _SUBSCRIPTION_RESERVE_SECONDS if _subscription_lane_can_answer() else 0.0
+    )
+    rungs_get = max(share - lane_reserve, _MIN_RUNG_SECONDS)
+    token = _RUNG_DEADLINE.set(min(now + rungs_get, deadline))
     try:
         yield
     finally:
@@ -609,6 +615,13 @@ def _lane_reserve_released() -> Iterator[None]:
         yield
     finally:
         _RUNG_DEADLINE.reset(token)
+
+
+def _post_lane_rung_context(lane_could_answer: bool) -> contextlib.AbstractContextManager[None]:
+    """Release the lane reserve only when the subscription lane could answer."""
+    if lane_could_answer:
+        return _lane_reserve_released()
+    return contextlib.nullcontext()
 
 
 def _deadline_passed() -> bool:
@@ -4104,6 +4117,20 @@ def _is_retryable_cohort_failure(response: LlmReviewResponse) -> bool:
     return not (response.error or "").startswith(_OVERSIZED_COHORT_ERROR)
 
 
+def _remaining_staged_budget_s(
+    started_at: float,
+    budget_seconds: float,
+    now: Callable[[], float] | None = None,
+) -> float:
+    """Seconds left in the staged budget, clamped to any active outer deadline."""
+    current = (time.monotonic if now is None else now)()
+    local_left = budget_seconds - (current - started_at)
+    outer = _REVIEW_DEADLINE.get()
+    if outer is None:
+        return local_left
+    return min(local_left, outer - current)
+
+
 def _run_staged_cohorts(
     *,
     cohort_count: int,
@@ -4136,7 +4163,7 @@ def _run_staged_cohorts(
         cancelled = cancel_event is not None and cancel_event.is_set()
         out_of_budget = (
             cohort_index > 0
-            and now() - started_at + reserve_seconds > budget_seconds
+            and _remaining_staged_budget_s(started_at, budget_seconds, now) < reserve_seconds
         )
         if cancelled or out_of_budget:
             reason = _SKIPPED_COHORT_PREFIX + (
@@ -4162,7 +4189,7 @@ def _run_staged_cohorts(
                 break
             if cancel_event is not None and cancel_event.is_set():
                 break
-            if now() - started_at + reserve_seconds > budget_seconds:
+            if _remaining_staged_budget_s(started_at, budget_seconds, now) < reserve_seconds:
                 log.warning(
                     "llm_staged_review_retry_skipped",
                     extra={
@@ -4282,11 +4309,13 @@ def review_reasoner_diff(
         max_cohort_chars=_review_cohort_chars(),
         max_cohort_paths=_review_cohort_paths(),
         max_cohorts=_review_max_cohorts(),
+        order_key=cohort_risk_key,
     )
     if not plan.staged:
-        return _review_reasoner_diff_once(
-            evidence, installation_id, voice, cancel_event,
-        )
+        with _review_deadline(time.monotonic() + _staged_review_budget_s()):
+            return _review_reasoner_diff_once(
+                evidence, installation_id, voice, cancel_event,
+            )
 
     review_map = render_review_map(plan)
     ctx = pr_context or {}
@@ -4330,13 +4359,23 @@ def review_reasoner_diff(
             cohort_evidence, installation_id, voice, cancel_event, review_map,
         )
 
-    responses = _run_staged_cohorts(
-        cohort_count=len(plan.cohorts),
-        run_cohort=run_cohort,
-        budget_seconds=_staged_review_budget_s(),
-        reserve_seconds=_review_llm_timeout_s(),
-        cancel_event=cancel_event,
-    )
+    with (
+        _review_deadline(time.monotonic() + _staged_review_budget_s()),
+        _spark_job_scope(pr_context),
+    ):
+        deadline = _REVIEW_DEADLINE.get()
+        effective_budget = (
+            max(0.0, deadline - time.monotonic())
+            if deadline is not None
+            else _staged_review_budget_s()
+        )
+        responses = _run_staged_cohorts(
+            cohort_count=len(plan.cohorts),
+            run_cohort=run_cohort,
+            budget_seconds=effective_budget,
+            reserve_seconds=_MIN_DEADLINE_COHORT_SECONDS,
+            cancel_event=cancel_event,
+        )
     return _merge_cohort_responses(responses, installation_id, pr_context, plan)
 
 
@@ -4547,6 +4586,35 @@ def _file_split_targets(
     ]
 
 
+_LARGE_COHORT_CHAR_THRESHOLD = 40_000
+
+
+def _split_large_cohorts(plan: ReviewPlan, hunks: Sequence[Hunk]) -> ReviewPlan:
+    """Split cohorts whose diff exceeds the large-cohort threshold and that
+    span multiple files, into one file-level chunk each.
+
+    A cohort exceeding this threshold may not complete within the per-call
+    LLM timeout; breaking it into file-level chunks ensures each invocation
+    finishes within budget. This is a proactive alternative to splitting
+    only after a cohort fails (#1974)."""
+    new_cohorts: list[ReviewCohort] = []
+    for cohort in plan.cohorts:
+        if cohort.diff_chars > _LARGE_COHORT_CHAR_THRESHOLD and len(cohort.paths) > 1:
+            new_cohorts.extend(
+                _file_chunks(cohort, hunks)
+            )
+        else:
+            new_cohorts.append(cohort)
+    if len(new_cohorts) == len(plan.cohorts):
+        return plan
+    return ReviewPlan(
+        cohorts=tuple(new_cohorts),
+        total_diff_chars=plan.total_diff_chars,
+        concerns=plan.concerns,
+        total_cohorts_planned=max(len(new_cohorts), plan.total_cohorts_planned),
+    )
+
+
 def _file_chunks(cohort: ReviewCohort, hunks: Sequence[Hunk]) -> tuple[ReviewCohort, ...]:
     """Re-pack one failed cohort with one file per chunk, indexes into `hunks`."""
     sub_plan = plan_review(
@@ -4677,9 +4745,21 @@ class _RerunStart:
         return start
 
     def apply(self, chunk: ChunkAttempt) -> ChunkAttempt:
+        chunk.rerun_skipped_self_hosted = self.skip_self_hosted and not chunk.skip_self_hosted
         chunk.skip_self_hosted = chunk.skip_self_hosted or self.skip_self_hosted
         chunk.strongest_first = self.strongest_first
         return chunk
+
+
+@dataclass(slots=True)
+class _SparkTimes:
+    """Seconds the Sparks spent on the chunks of one review.
+
+    Every schedule in the review shares it, so a file split starts from what
+    the cohort pass measured (grug#1974)."""
+
+    spent: float = 0.0
+    ran: int = 0
 
 
 class _SparkPace:
@@ -4692,29 +4772,39 @@ class _SparkPace:
     same way (a private-repo review, failed twice). Once the mean time per Spark chunk says the
     chunks left cannot finish in the time left, the rest skip the Sparks on
     their first attempt and go to the next tier. A retry asks the Sparks again,
-    so a chunk the next tier could not serve still gets its chance."""
+    so a chunk the next tier could not serve still gets its chance.
+
+    `times` carries the measurement from one schedule of a review to the next.
+    A file split used to start with none, so its first file chunk asked the
+    Sparks the cohort pass had already found too slow, ran to the deadline,
+    and left the other file chunks never attempted (grug#1974)."""
 
     def __init__(
         self,
         count: int,
         budget_seconds: float,
         rerun: _RerunStart | None = None,
+        times: _SparkTimes | None = None,
     ) -> None:
         self._rerun = rerun or _RerunStart()
         self._count = count
         self._budget_seconds = budget_seconds
         self._started = time.monotonic()
-        self._spent = 0.0
-        self._ran = 0
+        self._times = times if times is not None else _SparkTimes()
         self._asked: set[int] = set()
         self._demoted = False
 
     def route(self, index: int, chunk: ChunkAttempt) -> ChunkAttempt:
         first_attempt = index not in self._asked
         self._asked.add(index)
-        if first_attempt and not self._demoted and self._ran:
-            mean = self._spent / self._ran
-            left = self._budget_seconds - (time.monotonic() - self._started)
+        if first_attempt and not self._demoted and self._times.ran:
+            mean = self._times.spent / self._times.ran
+            now = time.monotonic()
+            left = self._budget_seconds - (now - self._started)
+            deadline = _REVIEW_DEADLINE.get()
+            if deadline is not None:
+                left = min(left, deadline - now)
+            left = max(0.0, left)
             if mean * (self._count - index) > left:
                 self._demoted = True
                 log.warning(
@@ -4731,8 +4821,8 @@ class _SparkPace:
 
     def note(self, chunk: ChunkAttempt, seconds: float) -> None:
         if not chunk.skip_self_hosted:
-            self._spent += seconds
-            self._ran += 1
+            self._times.spent += seconds
+            self._times.ran += 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -4759,6 +4849,7 @@ class _Tier1Review:
     voice: VoiceSelection
     cancel_event: threading.Event | None
     started_at: float = field(default_factory=time.monotonic)
+    spark_times: _SparkTimes = field(default_factory=_SparkTimes)
 
     @staticmethod
     def reserve_s() -> float:
@@ -4824,6 +4915,7 @@ class _Tier1Review:
         ladder = _ChunkLadder(_RETRY_SLEEP)
         pace = _SparkPace(
             len(cohorts), budget_seconds, _RerunStart.of(self.evidence.pr_context),
+            self.spark_times,
         )
 
         def run_in_share(index: int) -> LlmReviewResponse:
@@ -4893,11 +4985,14 @@ class _Tier1Review:
     def _cancelled(self) -> bool:
         return self.cancel_event is not None and self.cancel_event.is_set()
 
+    def _remaining_budget_s(self) -> float:
+        local_deadline = self.started_at + _staged_review_budget_s()
+        outer = _REVIEW_DEADLINE.get()
+        deadline = local_deadline if outer is None else min(local_deadline, outer)
+        return max(0.0, deadline - time.monotonic())
+
     def _can_retry(self) -> bool:
-        elapsed = time.monotonic() - self.started_at
-        return not self._cancelled() and (
-            elapsed + self.reserve_s() <= _staged_review_budget_s()
-        )
+        return not self._cancelled() and self._remaining_budget_s() >= self.reserve_s()
 
     def run_staged(self, plan: ReviewPlan) -> LlmReviewResponse:
         review_map = render_review_map(plan)
@@ -4921,7 +5016,7 @@ class _Tier1Review:
                 lambda index, chunk: self._run_cohort(
                     plan.cohorts[index], index, count, review_map, chunk,
                 ),
-                _staged_review_budget_s(),
+                self._remaining_budget_s(),
             )
             return self._split_and_merge(plan, responses)
 
@@ -4937,7 +5032,7 @@ class _Tier1Review:
         """Seconds left for a file split, or None when it cannot afford one."""
         if self._cancelled():
             return None
-        remaining = _staged_review_budget_s() - (time.monotonic() - self.started_at)
+        remaining = self._remaining_budget_s()
         return remaining if remaining > self.reserve_s() else None
 
     def _file_split(
@@ -5062,6 +5157,7 @@ def review_diff(
         max_cohort_chars=_review_cohort_chars(),
         max_cohort_paths=_review_cohort_paths(),
         max_cohorts=_review_max_cohorts(),
+        order_key=cohort_risk_key,
     )
     # Feed review planning: high-risk cohorts receive context and budget
     # first (staged cohorts run serially, so order is budget order).
@@ -5073,6 +5169,11 @@ def review_diff(
         ordered = [by_label[label] for label in wanted if label in by_label]
         if len(ordered) == len(plan.cohorts):
             plan = replace(plan, cohorts=tuple(ordered))
+
+    # Proactively split large multi-file cohorts so each chunk completes
+    # within the per-call timeout (#1974).
+    plan = _split_large_cohorts(plan, evidence.hunks)
+
     review = _Tier1Review(
         evidence=evidence,
         installation_id=installation_id,
@@ -5172,7 +5273,7 @@ class _ArmOutcome:
 # retried and split, which spent the staged budget and left later cohorts
 # unattempted. `evaluate_diff` maps this prefix to
 # degraded_reason="low_confidence_review", which keeps the check advisory.
-_LOW_CONFIDENCE_PREFIX = "low confidence: "
+# `_LOW_CONFIDENCE_PREFIX` lives in `review_ladder`, which also reads it.
 
 
 def _review_attempt_log_context(pr_tags: dict[str, str]) -> dict[str, str]:
@@ -7027,6 +7128,7 @@ def _review_cave_primary(
         # Only after every self-hosted target and every free provider has failed.
         # Uses headless subscription lanes, never pay-per-token API keys.
         # Bounded by configured daily cap.
+        lane_could_answer = _subscription_lane_can_answer()
         sub_resp = None if (walk.lane_asked or private) else _run_subscription_fallback(
             messages=messages,
             variant=variant,
@@ -7051,7 +7153,7 @@ def _review_cave_primary(
                     "installation_id": installation_id,
                 },
             )
-            with _lane_reserve_released():
+            with _post_lane_rung_context(lane_could_answer):
                 free_resp, free_parse_fail, free_err, free_low_confidence = free_tier()
             if free_resp is not None:
                 return free_resp

@@ -82,14 +82,16 @@ def is_lane_pr(pr_body: str) -> bool:
 
 
 def criteria_in_scope(
-    boxes: Iterable[LinkedBox], pr_body: str,
+    boxes: Iterable[LinkedBox], pr_body: str, *,
+    claimed_states: frozenset[str] = frozenset({"open"}),
 ) -> tuple[LinkedCriterion, ...]:
     """The linked criteria this PR must meet.
 
     Those of an issue the PR closes; every linked criterion of a lane PR,
-    whose ticket the station closes on merge; and, on any other PR, an open
-    box whose text the body repeats or names by number (a claim). A criterion
-    a merged PR on the ticket delivered is none of these (grug#1530)."""
+    whose ticket the station closes on merge; and, on any other PR, a box in
+    `claimed_states` (open by default) whose text the body repeats or names
+    by number (a claim). A criterion a merged PR on the ticket delivered is
+    none of these (grug#1530)."""
     body = pr_body or ""
     boxes = tuple(boxes)
     closed = set(closes_refs(body))
@@ -102,9 +104,18 @@ def criteria_in_scope(
         if state != "delivered"
         and (
             issue in closed or lane
-            or (state == "open" and body_claims_box((issue, number, state, text), body, single))
+            or (
+                state in claimed_states
+                and body_claims_box((issue, number, state, text), body, single)
+            )
         )
     )
+
+
+# grug#2160: what the ticket SAYS about a deleted test does not change when
+# its box is ticked. Reading only open boxes flipped one head's
+# `weakened-test` from medium to high when the boxes it claimed were ticked.
+_SAID_STATES = frozenset({"open", "ticked"})
 
 
 def _open_only(
@@ -233,7 +244,9 @@ def lane_work_findings(
         pr_title=pr_title, hunks=hunks,
     ))
     run("weakened-verification", lambda: scan_weakened_verification(
-        changes, hunks, criteria=criteria, pr_title=pr_title, diff_text=diff_text,
+        changes, hunks,
+        criteria=criteria_in_scope(boxes, pr_body, claimed_states=_SAID_STATES),
+        pr_title=pr_title, diff_text=diff_text,
         file_contents=file_contents,
     ))
     run("sanitizers", lambda: scan_sanitizers(changes, hunks))

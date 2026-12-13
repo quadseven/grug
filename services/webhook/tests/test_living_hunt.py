@@ -98,22 +98,15 @@ def test_fetch_pr_diff_scope_zippie_127_diverged_baseline_falls_back(monkeypatch
     (`GET .../compare/4dbd2011...2a913a31` -> `status: diverged, ahead_by:
     18, behind_by: 2`) rather than a live call, per acceptance criterion 2."""
     responses = [
-        # 1. the diff-media-type compare "succeeds" with a real diff of
-        #    unrelated history - exactly what fooled the caller before this
-        #    fix (it names files nowhere in the actual PR).
-        httpx.Response(
-            200,
-            text="diff --git a/companion-android/x.kt b/companion-android/x.kt\n...",
-            request=httpx.Request("GET", "https://compare-diff"),
-        ),
-        # 2. the JSON-media-type re-check on the SAME range - the recorded
+        # 1. the JSON-media-type preflight check on the range - the recorded
         #    zippie #127 response.
         httpx.Response(
             200,
             json={"status": "diverged", "ahead_by": 18, "behind_by": 2},
             request=httpx.Request("GET", "https://compare-json"),
         ),
-        # 3. fallback: the ordinary mutable PR diff.
+        # 2. fallback directly to the ordinary mutable PR diff without
+        #    downloading the discarded compare diff.
         httpx.Response(
             200, text="the real PR #127 diff",
             request=httpx.Request("GET", "https://pull"),
@@ -136,7 +129,6 @@ def test_fetch_pr_diff_scope_zippie_127_diverged_baseline_falls_back(monkeypatch
     assert used_compare is False   # rejected baseline - never silently trusted
     assert requested_urls == [
         "https://api.github.com/repos/quadseven/zippie/compare/4dbd2011...2a913a31",
-        "https://api.github.com/repos/quadseven/zippie/compare/4dbd2011...2a913a31",
         "https://api.github.com/repos/quadseven/zippie/pulls/127",
     ]
 
@@ -147,27 +139,32 @@ def test_fetch_pr_diff_scope_behind_baseline_falls_back(monkeypatch):
     should never happen for an honest git history but must still degrade
     safely rather than being trusted."""
     responses = [
-        httpx.Response(200, text="wrong diff", request=httpx.Request("GET", "https://compare-diff")),
         httpx.Response(
             200, json={"status": "behind", "ahead_by": 0, "behind_by": 3},
             request=httpx.Request("GET", "https://compare-json"),
         ),
         httpx.Response(200, text="full diff", request=httpx.Request("GET", "https://pull")),
     ]
-    monkeypatch.setattr(cr_dispatch.httpx, "get", lambda url, **kw: responses.pop(0))
+    requested_urls: list[str] = []
+
+    def fake_get(url: str, **_kw):
+        requested_urls.append(url)
+        return responses.pop(0)
+
+    monkeypatch.setattr(cr_dispatch.httpx, "get", fake_get)
 
     diff, used_compare, _rejected = cr_dispatch.fetch_pr_diff_with_scope(
         "token", "owner", "repo", 7, base_sha="abc", head_sha="def",
     )
     assert diff == "full diff"
     assert used_compare is False
+    assert len(requested_urls) == 2
 
 
 def test_fetch_pr_diff_scope_clean_ahead_baseline_uses_compare(monkeypatch):
     """The happy path is unchanged: a genuine ancestor base (status: ahead,
     behind_by: 0) still returns the scoped delta diff, not the full PR."""
     responses = [
-        httpx.Response(200, text="the real delta diff", request=httpx.Request("GET", "https://compare-diff")),
         httpx.Response(
             200,
             json={
@@ -177,6 +174,7 @@ def test_fetch_pr_diff_scope_clean_ahead_baseline_uses_compare(monkeypatch):
             },
             request=httpx.Request("GET", "https://compare-json"),
         ),
+        httpx.Response(200, text="the real delta diff", request=httpx.Request("GET", "https://compare-diff")),
     ]
     monkeypatch.setattr(cr_dispatch.httpx, "get", lambda url, **kw: responses.pop(0))
 
@@ -195,13 +193,8 @@ def test_fetch_pr_diff_scope_merge_from_main_reviews_pr_own_diff(monkeypatch):
     """grug#1092: reviewed SHA -> merge of main -> head. The compare is
     `ahead` with behind_by 0, but its diff carries main's changes. The range
     holds a merge commit, so the PR's own diff must be reviewed instead."""
-    main_only = "diff --git a/walkthrough/related.py b/walkthrough/related.py\n"
     pr_only = "diff --git a/feature.py b/feature.py\n"
     responses = [
-        httpx.Response(
-            200, text=pr_only + main_only,
-            request=httpx.Request("GET", "https://compare-diff"),
-        ),
         httpx.Response(
             200,
             json={
@@ -233,7 +226,10 @@ def test_fetch_pr_diff_scope_merge_from_main_reviews_pr_own_diff(monkeypatch):
     assert "feature.py" in diff
     assert used_compare is False
     assert rejected is True
-    assert urls[-1] == "https://api.github.com/repos/owner/repo/pulls/7"
+    assert urls == [
+        "https://api.github.com/repos/owner/repo/compare/reviewed...h1",
+        "https://api.github.com/repos/owner/repo/pulls/7",
+    ]
 
 
 def test_compare_is_clean_ancestor_rejects_range_with_merge_commit(monkeypatch):
@@ -290,17 +286,18 @@ def test_fetch_pr_diff_scope_diverged_reports_baseline_rejected(monkeypatch):
     responses = [
         httpx.Response(
             200,
-            text="diff --git a/unrelated/x.kt b/unrelated/x.kt\n...",
-            request=httpx.Request("GET", "https://compare-diff"),
-        ),
-        httpx.Response(
-            200,
             json={"status": "diverged", "ahead_by": 18, "behind_by": 2},
             request=httpx.Request("GET", "https://compare-json"),
         ),
         httpx.Response(200, text="full diff", request=httpx.Request("GET", "https://pull")),
     ]
-    monkeypatch.setattr(cr_dispatch.httpx, "get", lambda url, **kw: responses.pop(0))
+    requested_urls: list[str] = []
+
+    def fake_get(url: str, **_kw):
+        requested_urls.append(url)
+        return responses.pop(0)
+
+    monkeypatch.setattr(cr_dispatch.httpx, "get", fake_get)
 
     diff, used_compare, baseline_rejected = cr_dispatch.fetch_pr_diff_with_scope(
         "token",
@@ -313,6 +310,60 @@ def test_fetch_pr_diff_scope_diverged_reports_baseline_rejected(monkeypatch):
     assert diff == "full diff"
     assert used_compare is False
     assert baseline_rejected is True
+    assert len(requested_urls) == 2
+
+
+@pytest.mark.parametrize("status_code", [406, 429, 502])
+def test_fetch_pr_diff_scope_does_not_fallback_on_406_or_5xx(monkeypatch, status_code):
+    """Non-404/422 errors (406, 429, 502) from either the compare JSON preflight
+    or the compare diff GET must raise httpx.HTTPStatusError immediately without
+    issuing a fallback GET to /pulls/{pull_number}."""
+    # Case 1: error returned on the JSON preflight compare call.
+    urls_preflight: list[str] = []
+
+    def fake_get_preflight(url: str, **_kw):
+        urls_preflight.append(url)
+        return httpx.Response(status_code, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(cr_dispatch.httpx, "get", fake_get_preflight)
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        cr_dispatch.fetch_pr_diff_with_scope(
+            "token", "owner", "repo", 7, base_sha="abc", head_sha="def",
+        )
+    assert exc_info.value.response.status_code == status_code
+    assert urls_preflight == [
+        "https://api.github.com/repos/owner/repo/compare/abc...def",
+    ]
+
+    # Case 2: JSON preflight is clean, then compare diff GET returns 406/429/502.
+    urls_diff: list[str] = []
+    responses = [
+        httpx.Response(
+            200,
+            json={
+                "status": "ahead", "ahead_by": 1, "behind_by": 0,
+                "commits": [_commit("c1", "abc")],
+            },
+            request=httpx.Request("GET", "https://compare-json"),
+        ),
+        httpx.Response(
+            status_code,
+            request=httpx.Request("GET", "https://compare-diff"),
+        ),
+    ]
+
+    def fake_get_diff(url: str, **_kw):
+        urls_diff.append(url)
+        return responses.pop(0)
+
+    monkeypatch.setattr(cr_dispatch.httpx, "get", fake_get_diff)
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        cr_dispatch.fetch_pr_diff_with_scope(
+            "token", "owner", "repo", 7, base_sha="abc", head_sha="def",
+        )
+    assert exc_info.value.response.status_code == status_code
+    assert all("/pulls/" not in u for u in urls_diff)
+    assert len(urls_diff) == 2
 
 
 def test_fetch_pr_diff_scope_unavailable_baseline_is_not_rejected(monkeypatch):

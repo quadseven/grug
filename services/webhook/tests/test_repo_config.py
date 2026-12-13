@@ -1,6 +1,11 @@
 """Unit tests for the pure `.grug.yaml` parser (personas/code_reviewer/repo_config)."""
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable
+from pathlib import Path
+
+from personas.code_reviewer import quarantine
 from personas.code_reviewer import repo_config as rc
 
 
@@ -165,3 +170,70 @@ def test_bad_mute_settings_keep_defaults_and_report():
     assert (cfg.elder_mute_min_labeled, cfg.elder_mute_below_precision) == (20, 0.2)
     assert cfg.elder_mute_locked_classes == ()
     assert len(cfg.problems) == 3
+
+
+# --- doc-drift regression checks --------------------------------------------
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_BACKTICK_TOKEN_RE = re.compile(r"`([^`\n]+)`")
+
+
+def _markdown_section(markdown: str, heading: str) -> str:
+    """Return the body of a level-2 markdown section (`## <heading>`)."""
+    pattern = re.compile(
+        rf"^## {re.escape(heading)}\s*$(.*?)(?=^## |\Z)",
+        re.MULTILINE | re.DOTALL,
+    )
+    match = pattern.search(markdown)
+    assert match is not None, f"missing section `## {heading}`"
+    return match.group(1)
+
+
+def _missing_documented_tokens(markdown: str, expected: Iterable[str]) -> set[str]:
+    """Return any expected tokens not documented in backticks within `markdown`."""
+    documented = frozenset(_BACKTICK_TOKEN_RE.findall(markdown))
+    return set(expected) - documented
+
+
+def test_readme_documents_all_known_keys():
+    """Contract: README.md Configuration section documents every key in repo_config._KNOWN_KEYS."""
+    readme = (_REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    section = _markdown_section(readme, "Configuration")
+    missing = _missing_documented_tokens(section, rc._KNOWN_KEYS)
+    assert missing == set(), f"README.md omits _KNOWN_KEYS: {sorted(missing)}"
+
+
+def test_repo_config_doc_documents_all_known_keys():
+    """Contract: docs/REPO_CONFIG.md Keys section documents every key in repo_config._KNOWN_KEYS."""
+    doc = (_REPO_ROOT / "docs/REPO_CONFIG.md").read_text(encoding="utf-8")
+    section = _markdown_section(doc, "Keys")
+    missing = _missing_documented_tokens(section, rc._KNOWN_KEYS)
+    assert missing == set(), f"docs/REPO_CONFIG.md omits _KNOWN_KEYS: {sorted(missing)}"
+
+
+def test_repo_config_doc_documents_all_quarantine_config_globs():
+    """Contract: docs/REPO_CONFIG.md Code-only security pass documents every glob in quarantine._CONFIG_GLOBS."""
+    doc = (_REPO_ROOT / "docs/REPO_CONFIG.md").read_text(encoding="utf-8")
+    section = _markdown_section(doc, "Code-only security pass")
+    missing = _missing_documented_tokens(section, quarantine._CONFIG_GLOBS)
+    assert missing == set(), f"docs/REPO_CONFIG.md omits _CONFIG_GLOBS: {sorted(missing)}"
+
+
+def test_drift_check_fails_when_known_key_is_removed():
+    """Negative test: removing a _KNOWN_KEYS token from parsed doc content reports it as missing."""
+    sample_key = sorted(rc._KNOWN_KEYS)[0]
+    for rel_path, heading in (("README.md", "Configuration"), ("docs/REPO_CONFIG.md", "Keys")):
+        section = _markdown_section((_REPO_ROOT / rel_path).read_text(encoding="utf-8"), heading)
+        mutated = section.replace(f"`{sample_key}`", "")
+        assert _missing_documented_tokens(mutated, rc._KNOWN_KEYS) == {sample_key}
+
+
+def test_drift_check_fails_when_config_glob_is_removed():
+    """Negative test: removing a _CONFIG_GLOBS token from parsed doc content reports it as missing."""
+    sample_glob = quarantine._CONFIG_GLOBS[0]
+    section = _markdown_section(
+        (_REPO_ROOT / "docs/REPO_CONFIG.md").read_text(encoding="utf-8"),
+        "Code-only security pass",
+    )
+    mutated = section.replace(f"`{sample_glob}`", "")
+    assert _missing_documented_tokens(mutated, quarantine._CONFIG_GLOBS) == {sample_glob}

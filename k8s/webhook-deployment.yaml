@@ -69,7 +69,7 @@ spec:
         # sat at 17%. Two OCI zones still give the zone spread above; soft,
         # so a lan node still takes the pod when both OCI nodes are down.
         nodeAffinity:
-          # Never a memory-constrained node (infra#5502). One required term
+          # Never a memory-constrained node (the private tracker). One required term
           # carries arch + the DoesNotExist; if more terms are ever added, EACH
           # needs it (terms are ORed). nodeSelector above stays as-is.
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -281,8 +281,8 @@ spec:
             # paths. It reviews without author text and runs on the same subscription
             # lane and cap as the normal review, so it costs quota, not money.
             - {name: GRUG_QUARANTINED_SECURITY_PASS, value: "1"}
-            # infra#2451/#2454 precedent: the second GPU host's vLLM resident is not a
-            # fixed identity (infra#2452 swapped poolside/Laguna-S-2.1-NVFP4 ->
+            # Private precedent (#2454): the second GPU host's vLLM resident is not a
+            # fixed identity (a private change swapped poolside/Laguna-S-2.1-NVFP4 ->
             # Qwen/Qwen3.8-27B-FP8 same-day). spark_gateway.py's `spark:warm-any`
             # sentinel routes to whichever vLLM target is reachable and rewrites
             # the outgoing model name to what it actually serves, so this stops

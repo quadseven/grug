@@ -100,7 +100,9 @@ class _Run:
         )
         monkeypatch.setattr(
             cr_dispatch, "post_review",
-            lambda tok, o, r, *, pull_number, result: self.reviews.append(result) or {"id": 2},
+            lambda tok, o, r, *, pull_number, result, timeout=10.0: (
+                self.reviews.append(result) or {"id": 2}
+            ),
         )
         with patch("httpx.get", side_effect=self.get):
             cr_dispatch.dispatch_code_review(_payload(), blocking=False)

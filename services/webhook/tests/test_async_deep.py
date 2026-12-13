@@ -111,7 +111,9 @@ def test_async_deep_appends_after_tier1_publish(monkeypatch):
         call_order.append("check")
         return {"id": len(posted_checks)}
 
-    def _fake_post_review(install_token, owner, repo, *, pull_number, result):
+    def _fake_post_review(
+        install_token, owner, repo, *, pull_number, result, timeout=10.0,
+    ):
         posted_reviews.append(result)
         call_order.append("review")
         return {"id": len(posted_reviews)}
@@ -624,7 +626,12 @@ def test_superseded_review_deep_append_never_replaces_a_newer_verdict(
     the open thread carries into the next review's verdict."""
     reviews: list = []
     newer = _marked(98, state="APPROVED", started="2999-01-01T00:00:00+00:00")
-    monkeypatch.setattr(cr_dispatch, "list_reviews", lambda *a, **k: [newer])
+    # The newer verdict lands after Tier-1 published: had it stood before,
+    # Tier-1 would have stood down and no deep pass would run (grug#2160).
+    tier1_lists = iter(([],))
+    monkeypatch.setattr(
+        cr_dispatch, "list_reviews", lambda *a, **k: next(tier1_lists, [newer]),
+    )
     posted = _run_escalated_review(
         monkeypatch, deep=_HIGH_DEEP,
         checks_on_head=[_elder_run(99)],

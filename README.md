@@ -21,8 +21,9 @@ Each part of the review is a persona with its own check run, named
 
 Also on by default:
 
-- **Teller** (`Grug - Teller`) writes a walkthrough of the change into its
-  check run and the PR's board comment.
+- **Teller** (`Grug - Teller`) is enabled on repositories by default, but
+  requires per-PR opt-in via `/grug walkthrough` or the `grug:walkthrough`
+  label to write a walkthrough into its check run and the PR's board comment.
 - **Haunt** comments once when a PR closes over an unresolved critical
   finding.
 
@@ -44,9 +45,9 @@ the bot is `grug-tribe[bot]`, and the at-sign handle belongs to someone else.
 `/grug review`, `/grug resume` and `/grug test-gaps` (Smasher) also end
 with +1 on the command for a verdict, or -1 when none was posted.
 
-The full list, including `test-gaps`, `learnings` and `accept-removal`, is
-at the top of
-[`services/webhook/grug_commands.py`](services/webhook/grug_commands.py).
+The full command reference — including `test-gaps`, `learnings`,
+`accept-removal`, `walkthrough`, `docstrings`, `tests`, authorization gates,
+and PR label triggers — is in [`docs/COMMANDS.md`](docs/COMMANDS.md).
 
 ## Quick start
 
@@ -141,7 +142,8 @@ make pg-test
 
 Without `GRUG_TEST_DATABASE_URL` the store tests skip, and without
 `opengrep` or `semgrep` on your PATH the SAST rule tests skip; CI has both.
-`make test` runs the first three targets in one go.
+`make test` runs the first three targets in one go. `scripts-test` ends with
+`make review-lint`, Elder's own lint rules on the lines you added.
 
 The web app, as `check.web.yml` runs it:
 
@@ -155,16 +157,22 @@ npm run dev        # local server on port 5173
 
 ## Configuration
 
-**Per repo**, an optional `.grug.yaml` at the repo root tunes Elder. Grug
-reads it from the PR's base commit, so a PR cannot loosen its own review.
+**Per repo**, an optional `.grug.yaml` at the repo root tunes Elder. On PRs
+targeting the default branch, Elder reads it from the PR's base commit; on PRs
+targeting any other branch, it reads from the default branch head (falling back
+to the default branch name or an empty ref if lookup fails), so author-writable
+steering files never load and a PR cannot loosen its own review.
 
 | Key | Effect |
 |---|---|
 | `ignore` | Path globs Elder never reviews |
 | `path_instructions` | Extra review instructions for files matching a path |
 | `min_inline_severity` | Findings below this level stay in the summary, with no inline comment |
-| `elder_mute_min_labeled`, `elder_mute_below_precision`, `elder_mute_locked_classes` | A finding class with enough labeled history (default 20) and a fixed-rate below the threshold (default 0.2) stops posting inline and shows on the board and summary as muted; high and critical findings and locked classes still post inline |
 | `skip_prs` | Skip Elder and Teller for PRs matching `authors`, `labels` or `title_patterns` |
+| `security_review_paths` | Path globs that replace the default sensitive-path list for the code-only security pass (an empty list turns the pass off for the repo) |
+| `elder_blocking_cap` | Max blocking model findings per PR that post inline (default `5`; `0` for no cap); requires `GRUG_COMMENT_BUDGET` on the deployment |
+| `elder_drip_feed` | Hold new below-critical model findings on unchanged lines in later review rounds (default `true`); requires `GRUG_COMMENT_BUDGET` on the deployment |
+| `elder_mute_min_labeled`, `elder_mute_below_precision`, `elder_mute_locked_classes` | A finding class with enough labeled history (default 20) and a fixed-rate below the threshold (default 0.2) stops posting inline and shows on the board and summary as muted; high and critical findings, locked classes, and security or SAST findings never mute, even below high severity |
 
 ```yaml
 ignore:
@@ -203,8 +211,8 @@ Open work is tracked in the goal
 ## Contributing
 
 Changes land through a pull request; direct pushes to `main` are refused.
-The branch rules require `grug python tests` and `Grug - Chief`, and a PR
-merges only once `Grug - Elder` also passes on its head commit.
+The branch rules require `grug python tests`, `Grug - Chief` and
+`Grug - Elder`, and a PR merges only once Elder passes on its head commit.
 Read [`AGENTS.md`](AGENTS.md) first: this repository is public.
 
 Grug reviews its own repo, so fill in the Hunt Plan from the
@@ -287,15 +295,24 @@ one count. Each source needs a baseline known to emit in the window; a
 target is `missing` only when two checks 30 seconds apart both see the
 baseline live. Exit codes: 0 observed, 1 missing, 2 unverifiable.
 
+## Troubleshooting
+
+If Grug silently skips a PR, refuses a `/grug` command, blocks a merge with
+`diff_too_large`, defers a rerun on low GitHub API budget, or pauses after
+rapid pushes, see [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) for
+exact symptoms, causes, and recovery steps.
+
 ## Docs
 
 | Doc | What is in it |
 |---|---|
 | [`CONTEXT.md`](CONTEXT.md) | Glossary: every term in the code |
+| [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) | Common PR and slash-command errors, causes, and recovery steps |
 | [`docs/RUNBOOK.md`](docs/RUNBOOK.md) | Operations: first deploy, secret rotation, tear-down and rebuild |
 | [`docs/SELF_HOST.md`](docs/SELF_HOST.md) | Running your own Grug |
 | [`docs/HITL_PREREQUISITES.md`](docs/HITL_PREREQUISITES.md) | Registering the GitHub App |
 | [`docs/NETWORK-TOPOLOGY.md`](docs/NETWORK-TOPOLOGY.md) | Request flows, placement, trust boundaries |
+| [`docs/COMMANDS.md`](docs/COMMANDS.md) | Slash commands, authorization gates, and PR label triggers |
 | [`docs/REPO_CONFIG.md`](docs/REPO_CONFIG.md) | `.grug.yaml` reference |
 | [`docs/adr/`](docs/adr/) | Architecture decision records |
 

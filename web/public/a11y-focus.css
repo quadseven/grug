@@ -1,0 +1,36 @@
+/* Shared WCAG 2.2 Level AA focus indicator and sticky-header scroll offset
+   foundation for Grug static pages (index.html, Privacy.html, Terms.html) and
+   the React SPA (app.html). Dependency-free so Cloudflare Pages serves it
+   directly alongside /grug-tokens.css. */
+
+/* WCAG 2.2 SC 2.4.11 Focus Not Obscured (Minimum) / Technique C43 / Failure F110:
+   offset browser scroll-into-view to clear the 74px-79px sticky header.nav bar. */
+html {
+  scroll-padding-top: 96px;
+}
+
+/* WCAG 2.2 SC 2.4.7 Focus Visible / Techniques C40, C45, G195:
+   two-color focus ring (3px dark ink outline with 2px offset + light paper
+   inner gap and outer halo) so keyboard focus stays clearly visible on both
+   parchment and dark surfaces and remains distinct from var(--amber) active
+   selection outlines (.repo.active, .skin-chip.act, .skin.act). */
+:focus-visible,
+.repo.active:focus-visible,
+.skin-chip.act:focus-visible {
+  outline: 3px solid var(--ink, #181613);
+  outline-offset: 2px;
+  box-shadow:
+    0 0 0 2px var(--paper, #fffbf2),
+    0 0 0 7px var(--paper, #fffbf2);
+}
+
+/* Windows High Contrast Mode (forced-colors: active) strips box-shadow;
+   preserve a system-colored outline so keyboard focus remains visible. */
+@media (forced-colors: active) {
+  :focus-visible,
+  .repo.active:focus-visible,
+  .skin-chip.act:focus-visible {
+    outline: 3px solid Highlight;
+    outline-offset: 2px;
+  }
+}

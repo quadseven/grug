@@ -166,6 +166,7 @@ Several AI brains work this repo beside the operator: Claude Code, Muse, Dot and
 - Leak scan: reads the diff and the PR title and body, and a scan that cannot run is red. It has 9 rules: tailnet hosts, tailnet IPs, private-range IPs, server names, node names, user paths, MAC addresses, the stray mention, and cross-repo refs. A ref of the form `name#N` or `owner/name#N` to any other repo fails, public or not, unless the leak scan's `allowed-repo-refs` input lists that repo. Bare `#N` means this repo. A line with `leak-guard-allow` is exempt and visible in review; use it only for a real false positive.
 - Leak scan commit history: `leak-scan` inspects individual commit patches and messages as well as the PR diff, so clearing a hit introduced in an earlier commit requires amending or rebasing that commit rather than adding a follow-up fix commit.
 - Bare stdlib CI tests: repos with bare stdlib `python3 -m unittest` CI jobs run without third-party virtualenv packages (such as `PyYAML` or `urllib3`), so test stdlib automation modules with bare `python3 -m unittest` before pushing.
+- Runners: this repo is public, so its Actions minutes on GitHub-hosted runners are free, and the self-hosted pools are shared capacity that private repos depend on. Every job runs on a hosted label (`ubuntu-latest`, `ubuntu-24.04-arm`, a hosted macOS or Windows label) unless it needs a private network or cluster, a real device, a secret that must not leave owned machines, or a signing identity held on one. Checks, lint, tests and debug builds never take a self-hosted label here, and a reusable's `runner` input keeps its hosted default.
 - Trust gate: a job on self-hosted workflows that admits collaborators only and can reject an App token. A repo with no self-hosted jobs has none.
 - Other guards, where a repo calls them: workflow hygiene, size ratchet, CI config freshness, and close completeness, which reopens an issue closed with unticked boxes.
 - Agent Apps cannot push `.github/workflows` changes.
@@ -208,9 +209,9 @@ Every agent writes PRs that pass `Grug - Chief` and `Grug - Elder` on the first 
 Every Kubernetes workload that a change adds or alters ships highly available from its first commit. The bar:
 
 - `replicas` of 2 or more.
-- Required pod anti-affinity on `kubernetes.io/hostname`, or a topology spread on that key with `whenUnsatisfiable: DoNotSchedule`.
+- Required pod anti-affinity on the node hostname topology key, or a topology spread on that key with `whenUnsatisfiable: DoNotSchedule`.
 - A PodDisruptionBudget.
-- No hostname pin and no node-local state. State lives in a CNPG cluster or on replicated storage.
+- No hostname pin and no node-local state. State lives in a replicated database cluster or on replicated storage.
 - A single writer runs behind a leader lease, so a second replica waits instead of writing.
 - Acceptance includes a pod-delete continuity probe that sees zero failed requests, and the cluster continuity check (`make continuity-check NODE=<node>` in the infrastructure repo) does not list the workload.
 
@@ -226,14 +227,11 @@ This repo follows the fleet rules, version 1.4.0. Sessions with the fleet plugin
 When a pitfall costs a retry or a wrong turn, add one line under `## Pitfalls` below in the same PR, plus a regression test or check where code can catch it. When this file or `README.md` is wrong, stale or missing a needed step (a wrong name, a dead path, a command that fails, a status no longer true), fix it in the same PR and update its "Last checked against the code" date when it has one. File an improvement outside the task as a ticket under the repo's epic.
 <!-- END fleet-rules -->
 
-
-## This repo
+## Layout
 
 `grug` is an AGPL-3.0 GitHub App that reviews pull requests. Each persona posts its own result: Chief checks the plan, Elder reviews the code by LLM, Guard scans for security problems. It reviews this repo too, using the deployed version, so a change to a persona does not apply to its own PR.
 
 Write American English spelling: enroll, color, behavior, canceled, organize, not enrol, colour, behaviour, cancelled, organise.
-
-Layout:
 
 - `services/webhook/`: `grug-webhook`, `grug-consumer` (Elder from SQS) and `grug-poller`. Slash commands are in `grug_commands.py`.
 - `services/api/`: `grug-api`: GitHub sign-in and the dashboard's reads and writes.
@@ -244,9 +242,12 @@ Layout:
 - `grugthink/`: a separate Discord bot with its own image, tests and deploy.
 - `CONTEXT.md`: the glossary. `specs/DESIGN.md`: domain notes. `docs/adr/`: decisions. `docs/RUNBOOK.md`: operations. `docs/agents/issue-tracker.md`: how to file issues.
 
-Commands, with Python 3.13 and uv:
+## Commands
 
-- Pre-PR check, as `.loom/validation.conf` runs it: `AWS_DEFAULT_REGION=us-east-1 AWS_ACCESS_KEY_ID=testing AWS_SECRET_ACCESS_KEY=testing make test`, then `python3 infra/scripts/attest_elder_evaluation_purity.py`. It takes about 90 seconds.
+With Python 3.13 and uv:
+
+- Pre-PR check, as `.loom/validation.conf` runs it: `AWS_DEFAULT_REGION=us-east-1 AWS_ACCESS_KEY_ID=testing AWS_SECRET_ACCESS_KEY=testing make test`, then `python3 infra/scripts/attest_elder_evaluation_purity.py`. On a laptop it takes several minutes.
+- `make review-lint` runs Elder's own ruff selection (S, B, ASYNC, read from `lint.py`) on the lines you added against `origin/main`; `scripts-test` ends with it, so CI runs it too.
 - `make test` runs `webhook-test`, `api-test` and `scripts-test`. Without `GRUG_TEST_DATABASE_URL` the store tests skip, and without `opengrep` or `semgrep` the SAST rule tests skip. CI has both, so a local pass does not cover those.
 - `make pg-test` needs `GRUG_TEST_DATABASE_URL`.
 - All attesters: `for f in infra/scripts/attest_*.py; do python3 "$f" || echo "FAIL $f"; done`.
@@ -254,22 +255,23 @@ Commands, with Python 3.13 and uv:
 - Web, on Node 20: `cd web && npm ci && npm test && npm run build`.
 - `grugthink`: see `check.grugthink.yml`. It uses Python 3.12 and a pgvector Postgres.
 - PR body: `make chief-check REPO=quadseven/grug BODY=pr.md`. Exit 1 means Chief would hold it.
-- Leak check before a commit: `git config core.hooksPath .githooks` once per clone. The hook runs `scripts/check_private_leaks.py --staged`.
+- Leak check before a commit: `git config core.hooksPath .githooks` once per clone. The hook runs `scripts/check_private_leaks.py --staged`, which lacks the cross-repo-ref and signature rules CI applies; see Pitfalls for the full check.
 
-Checks:
+## Checks
 
 | Check | Source | Status |
 |---|---|---|
-| `grug python tests` | `check.python.yml`, with Postgres and `opengrep` | Required. |
-| `Grug - Chief` | the review bot | Required. |
-| `Grug - Elder` | the review bot | Not in a ruleset. Binds through the merge gate. |
+| `grug python tests` | `check.python.yml`, with Postgres and `opengrep` | Required by the ruleset. |
+| `Grug - Chief` | the review bot | Required by the ruleset. |
+| `Grug - Elder` | the review bot | Required by the ruleset. The merge gate also wants success on the head, not neutral. |
 | leak scan | `guard.private-leaks.yml` | Not in a ruleset. Must be green. |
 | `infra-test` | `iac.deploy.yml` | Not in a ruleset. Must be green. |
 | web, attesters, `grugthink`, image build, workflow hygiene | `check.*.yml` | Not in a ruleset. Each runs on its paths and must be green. |
+| ticket evidence | `ticket-evidence.yml` | Not a PR check. Ticks quoted boxes on merge. |
 
-Rulesets also require a PR, refuse force pushes and branch deletion, and dismiss stale approvals on push. They ask for 0 approvals. `guard.private-leaks-full-tree.yml` sweeps main every Monday, and `guard.issue-close-completeness.yml` reopens an issue closed with unticked boxes.
+Read the live list with `gh api repos/quadseven/grug/rules/branches/main`. Rulesets also require a PR, refuse force pushes and branch deletion, and dismiss stale approvals on push. They ask for 0 approvals. `guard.private-leaks-full-tree.yml` sweeps main every Monday, and `guard.issue-close-completeness.yml` reopens an issue closed with unticked boxes.
 
-Traps:
+## Traps
 
 - This repo's leak scan also reads the private deny-list, which catches names no shape rule can. A fork PR fails it for lack of credentials; reopen the change from a branch here.
 - `attest_no_vendor_names.py` fails on a competitor's product name. Use the codeword.
@@ -278,15 +280,24 @@ Traps:
 - `opengrep` is pinned in `services/Dockerfile` and `check.python.yml`. `test_supply_chain_pins.py` fails if the two differ.
 - `make pulumi-preview` and `make pulumi-up` target stack `dev`; CI deploys `prod`. `make tear-down` and `make rebuild` destroy infrastructure and are for people only.
 - A new issue needs an epic link and the shape in `docs/agents/issue-tracker.md`.
-- Edit `AGENTS.md` and `CLAUDE.md` only below the repo-specific marker. `sync.public-repo-docs.yml` replaces the text above it from `quadseven/infra-public`.
+- Edit `AGENTS.md` and `CLAUDE.md` only below the repo-specific marker. `sync.public-repo-docs.yml` replaces the text above it from `quadseven/infra-public`, and the fleet-rules block below the marker is rewritten by provisioning.
+- Elder runs as action `review` from the durable queue and as `rerun` from `/grug improve`. A gate keyed on `run.action == "review"` misses every command run: that is how command runs reviewed merged pull requests (#2160).
 
-Deploy runs from pushes to main:
+## Deploy
+
+Deploys run from pushes to main:
 
 - `deploy.k8s.yml` on `services/**`, `k8s/**` and its rollout scripts. It promotes the PR's `pr-<n>` image digest when ADR-0016's checks pass and rebuilds otherwise. `deploy.rollback.yml` re-applies the last good digests.
 - `iac.deploy.yml` runs `pulumi up` on stack `prod` on every push, then a smoke test.
 - `web.deploy.yml` publishes the dashboard on every push.
 - `grugthink.deploy.yml` on `grugthink/**`.
 - The `preview` label on a PR builds a throwaway environment (ADR-0018).
+
+## Ownership
+
+- The operator owns the repo, its App registration and its credentials. Agents never create, rotate or enter a credential here.
+- Open work sits under the goal #1143. File new work there with the shape in `docs/agents/issue-tracker.md`.
+- Agents claim a ticket and its PR with their own `claim:<name>` label and merge only through the gated merge path once Elder approves the head.
 
 ## Notes on the shared section
 
@@ -298,3 +309,16 @@ The section `How work moves here` above is synced. These lines are where this re
 ## Pitfalls
 
 One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
+
+- A test whose expected value is copied from the code's own output: Elder raises `unsourced-test-oracle`; write the expected value from the ticket or the rule, and name that source in the test's docstring.
+- A ticket box proven by a command run rather than a diff hunk: Elder raises `partial-delivery`; quote the box with its `Evidence:` line under `## Ticket evidence` and answer the thread with the run link.
+- A broad `except Exception` around an HTTP read: Elder raises `broad-except-masks-bug`; catch the exceptions the call can raise, such as `httpx.HTTPError` and `ValueError`.
+- A Chief or Elder behavior change without its README line: Elder raises `doc-code-claim-drift` on the README; update the Contributing check table in the same PR.
+- A hand copy of the synced block: it drifts from the template and the next sync PR rewrites it; copy the block above the marker byte for byte from `templates/public-repo/AGENTS.md` in `quadseven/infra-public`.
+- A cross-repo ref such as `owner/name#N`, or a signature comment carrying `host=` or `session=`, in a PR body or diff: the commit hook passes it, then CI's leak scan fails `[private-issue-ref]` (24 runs on 14 PRs, #1949, #2030, #2123) or `[private-provenance]` (17 runs on 9 PRs, #2035, #2050, #2116); cite another repo only as a bare `name#N` listed in `allowed-repo-refs`, or by its shape, and run the shared scanner from a `quadseven/infra-public` checkout before pushing: `python3 <checkout>/.github/scripts/check_private_leaks.py --text-file pr.md`, then `--diff origin/main...HEAD`.
+- A claim in the PR body, a docstring or a comment that no hunk delivers: Elder raises `unsupported-claim` (26 findings on 16 PRs, #1940, #1952, #2065); point each claim at the hunk or test that proves it, and say plainly what the PR did not do, such as a baseline it did not re-record.
+- A new function over cyclomatic 15 or cognitive 25, or code the linter's security and bug rules reject: Elder raises `high-complexity` (14 findings on 13 PRs, #1949, #2063, #2081) or `lint-security` and `lint-bug` (14 findings on 5 PRs, #1952, #2007, #2042); `make review-lint` (also the last step of `scripts-test`) fails on the security, bug and async findings on the lines you added, and on a suppression with no reason (`# noqa: B904 - reason`); for complexity run `git diff --name-only --diff-filter=AM origin/main -- '*.py' | xargs -r uvx --from 'ruff>=0.16,<0.17' ruff check --isolated --output-format concise --select C901 --config 'lint.mccabe.max-complexity = 15'`. It scores cyclomatic only, so split a long nested function anyway.
+- A read, then a write of shared state outside the lock, or across pods without a conditional write: Elder raises `race-condition` (7 findings on 7 PRs, #1954, #2007, #2081); hold the lock across the write, or make the write conditional on the value read.
+- A new function whose only callers are tests: Elder raises `dead-code` (14 findings on 4 PRs, #1952, #1967, #2063); call it from the shipped path in the same PR, or name its entry point in the PR body.
+- A deleted test or assertion with no named replacement: Elder raises `weakened-test` (5 findings on 5 PRs, #1948, #2029, #2056); name in the PR body the test that now covers the behavior, or the ticket line that removes it.
+- A text sanitizer with no test that ordinary text survives: Elder raises `sanitizer-missing-negative-test` (5 findings on 4 PRs, #1973, #2069, #2158); add a case asserting plain text comes back unchanged.

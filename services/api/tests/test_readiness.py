@@ -148,7 +148,7 @@ def test_postgres_probe_uses_a_bounded_separate_connection(monkeypatch):
 
 
 def test_readiness_probe_never_decrypts(monkeypatch):
-    """infra#2431: the KMS free tier is 20,000 requests a MONTH. This probe runs
+    """Private tracker: the KMS free tier is 20,000 requests a MONTH. This probe runs
     on every kubelet tick on every pod, so decrypting here cost ~11x the entire
     monthly allowance and no cache TTL could fit inside it. If anyone restores
     WithDecryption=True, the bill silently leaves the free tier again - so pin

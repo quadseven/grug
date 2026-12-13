@@ -169,6 +169,68 @@ def test_a_partial_review_not_caused_by_a_backend_is_not_held_in_warn_mode(elder
     assert [(c.status, c.conclusion) for c in posted] == [("completed", "neutral")]
 
 
+def test_a_budget_exhausted_partial_review_is_not_held_in_blocking_mode(elder) -> None:
+    """Budget-exhausted partial reviews classify as `other`, not `outage`, so
+    blocking mode publishes the fail-closed check immediately (ADR-0023)
+    instead of holding for SQS redrive."""
+    budget_partial = LlmReviewResponse(
+        kind="reviewed",
+        error="partial review: cohorts [2] failed",
+        backend_used=Backend.POOLSIDE,
+        coverage=ReviewCoverage(
+            total_cohorts=2, completed_cohorts=1, failed_cohorts=(2,),
+            unattempted_cohorts=(2,), cohort_labels=("a", "b"),
+        ),
+    )
+    result, posted = elder(budget_partial, blocking=True, rerun_pending=True)
+
+    assert result["degraded_reason"] == "partial_review"
+    assert "rerun_scheduled" not in result
+    assert [(c.status, c.conclusion) for c in posted] == [("completed", "failure")]
+
+
+def test_a_partial_review_with_both_failed_and_unattempted_cohorts_still_reruns(
+    elder,
+) -> None:
+    """When at least one cohort ran and failed alongside an unattempted
+    cohort, `outage_advisory.classify` returns `outage` so the pass still
+    holds pending for an automatic re-run."""
+    mixed_partial = LlmReviewResponse(
+        kind="reviewed",
+        error="partial review: cohorts [2, 3] failed",
+        backend_used=Backend.POOLSIDE,
+        coverage=ReviewCoverage(
+            total_cohorts=3, completed_cohorts=1, failed_cohorts=(2, 3),
+            unattempted_cohorts=(3,), cohort_labels=("a", "b", "c"),
+        ),
+    )
+    result, posted = elder(mixed_partial, blocking=True, rerun_pending=True)
+
+    assert result["degraded_reason"] == "partial_review"
+    assert result.get("rerun_scheduled") == "true"
+    assert [(c.status, c.conclusion) for c in posted] == [("in_progress", None)]
+
+
+def test_a_capped_partial_review_is_not_held_in_blocking_mode(elder) -> None:
+    """Capped cohorts classify as `other`, not `outage`, so blocking mode
+    publishes the fail-closed check immediately (ADR-0023) without holding
+    for a re-run."""
+    capped_partial = LlmReviewResponse(
+        kind="reviewed",
+        error="partial review: cohorts [2] capped",
+        backend_used=Backend.POOLSIDE,
+        coverage=ReviewCoverage(
+            total_cohorts=2, completed_cohorts=2, failed_cohorts=(),
+            capped_cohorts=(2,), cohort_labels=("a", "b"),
+        ),
+    )
+    result, posted = elder(capped_partial, blocking=True, rerun_pending=True)
+
+    assert result["degraded_reason"] == "partial_review"
+    assert "rerun_scheduled" not in result
+    assert [(c.status, c.conclusion) for c in posted] == [("completed", "failure")]
+
+
 @pytest.mark.parametrize("blocking", [True, False])
 def test_a_degraded_pass_that_succeeds_on_the_rerun_never_shows_a_degraded_notice(
     elder, blocking,
@@ -208,26 +270,24 @@ def test_a_partial_review_with_a_blocking_finding_is_not_rerun(elder) -> None:
     assert [(c.status, c.conclusion) for c in posted] == [("completed", "failure")]
 
 
-@pytest.mark.parametrize("blocking", [True, False])
 @pytest.mark.parametrize("reason", ["diff_too_large", "no_diff", "unknown_reason"])
-def test_a_reason_outside_the_rerun_set_is_not_held_pending(reason, blocking) -> None:
+def test_a_reason_outside_the_rerun_set_is_not_held_pending(reason) -> None:
     """Only the retried reasons and the two publishable degradations wait for
     a re-run. Any other degraded reason publishes as before."""
     evaluation = CodeReviewEvaluation(
         findings=(), conclusion="neutral", degraded_reason=reason,
     )
 
-    assert cr_dispatch._hold_for_rerun(evaluation, blocking) is False
+    assert cr_dispatch._hold_for_rerun(evaluation) is False
 
 
-@pytest.mark.parametrize("blocking", [True, False])
 @pytest.mark.parametrize("reason", sorted(cr_dispatch.RETRIED_DEGRADATIONS))
-def test_a_retried_reason_is_held_pending_in_both_modes(reason, blocking) -> None:
+def test_a_retried_reason_is_held_pending_in_both_modes(reason) -> None:
     evaluation = CodeReviewEvaluation(
         findings=(), conclusion="neutral", degraded_reason=reason,
     )
 
-    assert cr_dispatch._hold_for_rerun(evaluation, blocking) is True
+    assert cr_dispatch._hold_for_rerun(evaluation) is True
 
 
 @pytest.mark.parametrize("blocking", [True, False])
@@ -429,6 +489,50 @@ def test_the_delivery_count_reaches_dispatch_as_earlier_passes(
     dispatch = _run_review_job(monkeypatch, receive_count=receive_count)
 
     assert dispatch.call_args.args[0]["prior_degraded_passes"] == earlier
+
+
+@pytest.mark.parametrize(
+    "receive_count, expected_prior, expected_pending",
+    [(2, 0, True), (3, 1, True), (4, 2, False)],
+)
+def test_deferred_review_does_not_count_rate_limit_hold_as_degraded_pass(
+    monkeypatch, receive_count, expected_prior, expected_pending,
+) -> None:
+    """Rate-limit deferral contract: a deferred KIND_REVIEW (not_before > 0)
+    spent receive 1 on its planned hold, so prior_degraded_passes subtracts
+    one hold while rerun_pending remains bound to true SQS deliveries."""
+    import json
+    import rerun
+
+    pr = _pr_data()
+    fetches = iter((pr, pr))
+
+    def token_retry(iid, fn):
+        try:
+            return next(fetches)
+        except StopIteration:
+            return fn("tok")
+
+    dispatch = MagicMock(return_value={
+        "persona": "code_reviewer", "result": "skipped", "degraded_reason": "all_failed",
+    })
+    monkeypatch.setattr(rerun, "_now", lambda: 2_000.0)
+    monkeypatch.setattr(rerun, "with_install_token_retry", token_retry)
+    monkeypatch.setattr(rerun, "post_check_run", lambda *a, **kw: {"id": 1})
+    monkeypatch.setattr(
+        rerun, "get_repo_config", lambda iid, rid: {"code_reviewer_blocking": True},
+    )
+    monkeypatch.setattr(rerun, "_set_board_in_progress_note", lambda *a: None)
+    _patch_claims(monkeypatch)
+    monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
+
+    deferred_job = json.loads(_job())
+    deferred_job["not_before"] = 1_500.0
+    with pytest.raises(RuntimeError, match="all_failed"):
+        rerun._run_one(json.dumps(deferred_job), receive_count=receive_count)
+
+    assert dispatch.call_args.args[0]["prior_degraded_passes"] == expected_prior
+    assert dispatch.call_args.kwargs["rerun_pending"] is expected_pending
 
 
 @pytest.mark.parametrize("earlier, carried", [(0, None), (1, 1), (2, 2)])

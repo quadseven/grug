@@ -374,6 +374,109 @@ def get_repo_configs(install_id: int) -> dict[int, dict[str, Any]]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Short-lived installation repository index cache (grug_kv TTL row)
+# ---------------------------------------------------------------------------
+
+_REPO_INDEX_SK = "REPO_INDEX"
+INSTALL_REPO_INDEX_TTL_SECONDS = 60
+
+
+def put_install_repo_index(
+    install_id: int,
+    repos: Mapping[int, tuple[str, str]],
+    *,
+    ttl_seconds: int = INSTALL_REPO_INDEX_TTL_SECONDS,
+    merge: bool = False,
+) -> None:
+    """Store a short-lived `repo_id -> (full_name, default_branch)` index
+    for an installation in `grug_kv`.
+
+    `merge=False` (default, used by `list_install_repos`) atomically replaces
+    the cached snapshot. `merge=True` (used after an early-exit cache-miss
+    scan) merges newly discovered entries into any live cached snapshot and
+    refreshes its TTL, or replaces an expired/absent row.
+    """
+    ttl = int(datetime.now(timezone.utc).timestamp() + ttl_seconds)
+    encoded_repos = {
+        str(int(repo_id)): {"full_name": str(full_name), "default_branch": str(default_branch or "main")}
+        for repo_id, (full_name, default_branch) in repos.items()
+    }
+    attrs: dict[str, Any] = {"repos": encoded_repos, "ttl": ttl}
+    params = {
+        "pk": _inst_pk(install_id),
+        "sk": _REPO_INDEX_SK,
+        "data": encode_attrs(attrs),
+        "ttl": ttl,
+    }
+    with get_pool().connection() as conn:
+        if merge:
+            conn.execute(
+                """
+                INSERT INTO grug_kv (pk, sk, data, ttl)
+                VALUES (%(pk)s, %(sk)s, %(data)s, %(ttl)s)
+                ON CONFLICT (pk, sk) DO UPDATE SET
+                    data = CASE
+                        WHEN (grug_kv.ttl IS NULL OR grug_kv.ttl > EXTRACT(EPOCH FROM now()))
+                        THEN jsonb_set(
+                            %(data)s,
+                            '{repos}',
+                            COALESCE(grug_kv.data->'repos', '{}'::jsonb)
+                            || COALESCE(%(data)s->'repos', '{}'::jsonb)
+                        )
+                        ELSE %(data)s
+                    END,
+                    ttl = %(ttl)s
+                """,
+                params,
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO grug_kv (pk, sk, data, ttl)
+                VALUES (%(pk)s, %(sk)s, %(data)s, %(ttl)s)
+                ON CONFLICT (pk, sk) DO UPDATE
+                    SET data = %(data)s, ttl = %(ttl)s
+                """,
+                params,
+            )
+
+
+def get_install_repo_index(install_id: int) -> dict[int, tuple[str, str]] | None:
+    """Return the live cached `repo_id -> (full_name, default_branch)` index
+    for an installation, or None if absent/expired."""
+    item = _get_item(_inst_pk(install_id), _REPO_INDEX_SK)
+    if not item:
+        return None
+    raw_repos = item.get("repos")
+    if not isinstance(raw_repos, dict):
+        return None
+    out: dict[int, tuple[str, str]] = {}
+    for raw_id, entry in raw_repos.items():
+        if not isinstance(entry, dict):
+            continue
+        full_name = entry.get("full_name")
+        if not isinstance(full_name, str) or not full_name:
+            continue
+        try:
+            repo_id = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        default_branch = entry.get("default_branch")
+        branch_str = str(default_branch) if isinstance(default_branch, str) and default_branch else "main"
+        out[repo_id] = (full_name, branch_str)
+    return out
+
+
+def delete_install_repo_index(install_id: int) -> None:
+    """Invalidate the cached installation repository index."""
+    with get_pool().connection() as conn:
+        conn.execute(
+            "DELETE FROM grug_kv WHERE pk = %s AND sk = %s",
+            (_inst_pk(install_id), _REPO_INDEX_SK),
+        )
+
+
 def _merge_attrs(pk: str, sk: str, attrs: dict[str, Any]) -> None:
     """Sparse jsonb merge-upsert (DDB update_item SET parity: creates the
     row when absent, merges fields when present).

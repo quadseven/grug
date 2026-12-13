@@ -41,9 +41,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from adapters.install_store import list_user_installations, put_check_verdict
 from adapters.pg_rate_limit_store import try_reserve_slot
 from adapters.user_store import UserIdentity
-from auth.dependencies import require_authenticated
+from auth.dependencies import require_allowlisted
 from github_app_auth import get_scoped_install_token
-from installations import _repo_belongs_to_install, _repo_owned_by_install
+from installations import (
+    _ensure_install_allowlisted,
+    _repo_belongs_to_install,
+    _repo_owned_by_install,
+)
 from llm_client import Hunk, LlmReviewResponse, PrContext, review_diff
 from personas.code_reviewer.diff_parser import DiffHunk, parse_diff
 from personas.code_reviewer.persona import CodeReviewEvaluation, evaluate_diff
@@ -242,12 +246,19 @@ def _record_activity(
 @router.post("/pre-pr-review")
 def pre_pr_review(
     body: PrePrReviewRequest,
-    user: Annotated[UserIdentity, Depends(require_authenticated)],
+    user: Annotated[UserIdentity, Depends(require_allowlisted)],
 ) -> dict[str, Any]:
     """Run the Elder review on `base...head` and return its findings. Writes
-    nothing to GitHub. 404 for a repo outside the caller's installations or
-    an unknown ref; 429 past the per-installation cap."""
+    nothing to GitHub. 403 for a non-allowlisted user or installation; 404 for
+    a repo outside the caller's installations or an unknown ref; 429 past the
+    per-installation cap."""
+    if not user.allowlisted and user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="account not allowlisted",
+        )
     install_id = _installation_for(user, body.repo)
+    _ensure_install_allowlisted(install_id, user)
 
     slot = try_reserve_slot(
         name=f"{ACTIVITY_KIND}:{install_id}",
