@@ -77,6 +77,7 @@ from review_pipeline import (
     ReviewCohort,
     ReviewCoverage,
     ReviewPlan,
+    cohort_risk_key,
     plan_review,
     render_review_map,
 )
@@ -567,18 +568,22 @@ _CAVE_JOB_HEADERS: dict[str, Callable[[], str | None]] = {
 
 @contextlib.contextmanager
 def _cohort_share(index: int, count: int) -> Iterator[None]:
-    """Run one cohort under its share of the time left, less the lane's reserve.
+    """Run one cohort under its fair share of the time left, less any lane reserve.
 
-    Time a fast cohort leaves unspent rolls on to the rest. With no deadline,
-    or a lane that cannot answer, there is nothing to reserve."""
+    Time a fast cohort leaves unspent rolls on to the rest. When the
+    subscription lane cannot answer, no lane reserve is held, but the fair
+    per-cohort cap still applies so early cohorts cannot starve later ones."""
     deadline = _REVIEW_DEADLINE.get()
-    if deadline is None or not _subscription_lane_can_answer():
+    if deadline is None:
         yield
         return
     now = time.monotonic()
     share = (deadline - now) / (count - index)
-    rungs_get = max(share - _SUBSCRIPTION_RESERVE_SECONDS, _MIN_RUNG_SECONDS)
-    token = _RUNG_DEADLINE.set(now + rungs_get)
+    lane_reserve = (
+        _SUBSCRIPTION_RESERVE_SECONDS if _subscription_lane_can_answer() else 0.0
+    )
+    rungs_get = max(share - lane_reserve, _MIN_RUNG_SECONDS)
+    token = _RUNG_DEADLINE.set(min(now + rungs_get, deadline))
     try:
         yield
     finally:
@@ -610,6 +615,13 @@ def _lane_reserve_released() -> Iterator[None]:
         yield
     finally:
         _RUNG_DEADLINE.reset(token)
+
+
+def _post_lane_rung_context(lane_could_answer: bool) -> contextlib.AbstractContextManager[None]:
+    """Release the lane reserve only when the subscription lane could answer."""
+    if lane_could_answer:
+        return _lane_reserve_released()
+    return contextlib.nullcontext()
 
 
 def _deadline_passed() -> bool:
@@ -4297,6 +4309,7 @@ def review_reasoner_diff(
         max_cohort_chars=_review_cohort_chars(),
         max_cohort_paths=_review_cohort_paths(),
         max_cohorts=_review_max_cohorts(),
+        order_key=cohort_risk_key,
     )
     if not plan.staged:
         with _review_deadline(time.monotonic() + _staged_review_budget_s()):
@@ -4346,12 +4359,21 @@ def review_reasoner_diff(
             cohort_evidence, installation_id, voice, cancel_event, review_map,
         )
 
-    with _review_deadline(time.monotonic() + _staged_review_budget_s()):
+    with (
+        _review_deadline(time.monotonic() + _staged_review_budget_s()),
+        _spark_job_scope(pr_context),
+    ):
+        deadline = _REVIEW_DEADLINE.get()
+        effective_budget = (
+            max(0.0, deadline - time.monotonic())
+            if deadline is not None
+            else _staged_review_budget_s()
+        )
         responses = _run_staged_cohorts(
             cohort_count=len(plan.cohorts),
             run_cohort=run_cohort,
-            budget_seconds=_staged_review_budget_s(),
-            reserve_seconds=_review_llm_timeout_s(),
+            budget_seconds=effective_budget,
+            reserve_seconds=_MIN_DEADLINE_COHORT_SECONDS,
             cancel_event=cancel_event,
         )
     return _merge_cohort_responses(responses, installation_id, pr_context, plan)
@@ -4748,7 +4770,12 @@ class _SparkPace:
         self._asked.add(index)
         if first_attempt and not self._demoted and self._times.ran:
             mean = self._times.spent / self._times.ran
-            left = self._budget_seconds - (time.monotonic() - self._started)
+            now = time.monotonic()
+            left = self._budget_seconds - (now - self._started)
+            deadline = _REVIEW_DEADLINE.get()
+            if deadline is not None:
+                left = min(left, deadline - now)
+            left = max(0.0, left)
             if mean * (self._count - index) > left:
                 self._demoted = True
                 log.warning(
@@ -4929,11 +4956,14 @@ class _Tier1Review:
     def _cancelled(self) -> bool:
         return self.cancel_event is not None and self.cancel_event.is_set()
 
+    def _remaining_budget_s(self) -> float:
+        local_deadline = self.started_at + _staged_review_budget_s()
+        outer = _REVIEW_DEADLINE.get()
+        deadline = local_deadline if outer is None else min(local_deadline, outer)
+        return max(0.0, deadline - time.monotonic())
+
     def _can_retry(self) -> bool:
-        return not self._cancelled() and (
-            _remaining_staged_budget_s(self.started_at, _staged_review_budget_s())
-            >= self.reserve_s()
-        )
+        return not self._cancelled() and self._remaining_budget_s() >= self.reserve_s()
 
     def run_staged(self, plan: ReviewPlan) -> LlmReviewResponse:
         review_map = render_review_map(plan)
@@ -4957,7 +4987,7 @@ class _Tier1Review:
                 lambda index, chunk: self._run_cohort(
                     plan.cohorts[index], index, count, review_map, chunk,
                 ),
-                _staged_review_budget_s(),
+                self._remaining_budget_s(),
             )
             return self._split_and_merge(plan, responses)
 
@@ -4973,7 +5003,7 @@ class _Tier1Review:
         """Seconds left for a file split, or None when it cannot afford one."""
         if self._cancelled():
             return None
-        remaining = _remaining_staged_budget_s(self.started_at, _staged_review_budget_s())
+        remaining = self._remaining_budget_s()
         return remaining if remaining > self.reserve_s() else None
 
     def _file_split(
@@ -5098,6 +5128,7 @@ def review_diff(
         max_cohort_chars=_review_cohort_chars(),
         max_cohort_paths=_review_cohort_paths(),
         max_cohorts=_review_max_cohorts(),
+        order_key=cohort_risk_key,
     )
     # Feed review planning: high-risk cohorts receive context and budget
     # first (staged cohorts run serially, so order is budget order).
@@ -7063,6 +7094,7 @@ def _review_cave_primary(
         # Only after every self-hosted target and every free provider has failed.
         # Uses headless subscription lanes, never pay-per-token API keys.
         # Bounded by configured daily cap.
+        lane_could_answer = _subscription_lane_can_answer()
         sub_resp = None if (walk.lane_asked or private) else _run_subscription_fallback(
             messages=messages,
             variant=variant,
@@ -7087,7 +7119,7 @@ def _review_cave_primary(
                     "installation_id": installation_id,
                 },
             )
-            with _lane_reserve_released():
+            with _post_lane_rung_context(lane_could_answer):
                 free_resp, free_parse_fail, free_err, free_low_confidence = free_tier()
             if free_resp is not None:
                 return free_resp

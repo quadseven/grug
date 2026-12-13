@@ -27,6 +27,7 @@ from review_pipeline import (
     DEFAULT_MAX_COHORT_PATHS,
     ReviewCohort,
     ReviewPlan,
+    cohort_risk_key,
     plan_review,
 )
 
@@ -527,14 +528,7 @@ def _build_suggested_cohorts(
     and budget before the low-risk remainder.
     """
 
-    def risk_key(cohort: ReviewCohort) -> tuple[int, int, str]:
-        layers = set(cohort.layers)
-        high_risk = {"implementation", "verification"}.issubset(
-            layers
-        ) or "contract" in layers
-        return (0 if high_risk else 1, -cohort.diff_chars, cohort.label)
-
-    ordered = sorted(plan.cohorts, key=risk_key)
+    ordered = sorted(plan.cohorts, key=cohort_risk_key)
     cohorts: list[SuggestedCohort] = []
     for cohort in ordered:
         symbols: list[str] = []
@@ -600,6 +594,7 @@ def assess_reviewability(
         max_cohort_chars=max_cohort_chars,
         max_cohort_paths=max_cohort_paths,
         max_cohorts=max_cohorts,
+        order_key=cohort_risk_key,
     )
 
     dimensions = (
