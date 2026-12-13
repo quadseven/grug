@@ -516,6 +516,38 @@ Recorded measurements (compare a rule change by running `scripts/measure_guard_s
 - 2026-12-12, scan gate only (pre-judge, source mode from a repo checkout — NOT the deployed image): opengrep `1.27.1` (the Dockerfile-pinned engine build) over all 11 planted fixtures through `scan_candidates` — python 2/2 planted files produced candidates, yaml 3/3, swift 6/6; every planted path appeared in `paths.scanned`, all six Swift paths (`Sources/AuthService.swift`, `Sources/Cache.swift`, `Sources/Files.swift`, `Sources/Hasher.swift`, `Sources/Runner.swift`, `Sources/Session.swift`); zero `sast_opengrep_files_not_scanned` / `sast_opengrep_files_unscanned` lines. Reproduce from `services/webhook` with the pinned engine on PATH: `python guard_sast_counts.py --scan-only`. The engine-backed `test_scan_gate_through_the_real_engine_matches_the_recorded_numbers` pins these numbers and fails when a rule, runner or engine change moves them, pointing here.
 - Deployed-image judge-gated counts: none recorded yet. Judge-gated counts recorded from a repo-side fallback (same harness and corpus; the judge carried by the shipped #2064 Cave fallback pointed at an operator-supplied endpoint, a deviation its report names) exist on the ticket — but a run ON the deployed digest itself is still pending: one-off Jobs pinned to consumer digest `sha256:ae70192913015b1ed4eb266533e07580c9564c799001e24eae337f642ed5ca08` (2026-12-08, no exec) completed the scan gate — every planted file reached `paths.scanned` — but the exploitability judge refused every batch (`judge_backend_failed`: the SaaS pick is switched off in production, #2047). A refused judge is not a zero, so no counts are recorded from those runs. Once a judge backend is usable (or the fallback endpoint is supplied to an in-cluster run), run `scripts/measure_guard_sast.py` and record its report's digest, per-language `planted`/`candidates`/`guard_findings`, and `swift_paths_scanned` here.
 
+**Guard planted-corpus measurement — recorded run (2026-12-12, #1704).** The
+deployed consumer image was `grug-webhook@sha256:4825a207714ed45e6e60ddd0a584ee875018c39949202e11e81df33a8cd58c63`
+(build commit `8b2ab25f`). Neither execution venue the procedure requires was
+reachable from the measuring pod — one-off Jobs (`kubectl auth can-i create
+jobs.batch -n grug` → no) and a workflow pinned to the digest (the pushing
+identity holds no `workflows` permission, so the workflow file could not even
+be pushed) — and the registry plus the in-cluster `spark-gateway` are not
+routable from it. `scripts/guard_sast_planted_local.py` stood in: the same
+`guard_sast_counts.measure` (same corpus, `scan_candidates`, judge prompt,
+redaction and parsing) on a tree whose `services/` is byte-identical to build
+commit `8b2ab25f` (`git diff 8b2ab25f HEAD -- services/` empty), the
+Dockerfile-pinned opengrep `1.27.1`, Python `3.13` (the image base is
+`python:3.13-slim`), and the consumer's judge env
+(`GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool`). The merged
+script verifies that reconstruction itself before it runs — the engine's
+reported `--version` and the binary's sha256 against the `services/Dockerfile`
+pins, and the interpreter's major.minor against the image base — and refuses
+to run otherwise; the recorded run predates that in-script check, and its
+report JSON carries the engine's `opengrep_version` for comparison.
+The deployed SaaS refusal fired exactly as in production
+(`judge_backend_failed backend=poolside kind=BackendDisabledError`, before any
+network request) and the shipped #2064 Cave fallback carried the
+11-candidate batch — pointed, for this run only, at an operator-supplied
+OpenAI-compatible endpoint (`glm-5.3-flash`) because the gateway was
+unreachable; the report JSON names that judge-route deviation. Result: python
+2 planted / 2 candidates / 2 guard findings; yaml 3 / 3 / 3; swift 6 / 6 / 6;
+all six planted `Sources/*.swift` paths in `paths.scanned`; zero
+`sast_opengrep_files_not_scanned` lines; two consecutive runs produced
+byte-identical reports. A later rule change re-running this baseline should
+use the in-cluster procedure first and fall back to the script only if the
+venue is still unreachable.
+
 ### Elder async offload + self-recovery
 
 <a id="deploy-rollback"></a>
