@@ -450,7 +450,7 @@ def evaluate_diff(
             dropped += 1
             continue
         # A repository-owned literal manifest scalar has no external taint
-        # source. Reject the exact false-positive class seen on infra#1806;
+        # source. Reject the exact false-positive class seen on a private review;
         # templated values (`{{ }}`, `${...}`) deliberately do not match.
         if (
             raw.rule == "unvalidated-external-input"

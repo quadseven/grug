@@ -1,4 +1,4 @@
-# HITL prerequisites — Slice 1 (quadseven/grug#22)
+# HITL prerequisites
 
 Before `pulumi up` succeeds, you (the operator) must complete these manual steps. They're one-time, not redone on every deploy.
 
@@ -9,23 +9,25 @@ URL: <https://github.com/settings/apps/new>
 | Field | Value |
 |---|---|
 | GitHub App name | `Grug` |
-| Homepage URL | `https://grug.lol` |
-| Webhook URL | `https://webhook.grug.lol/webhook/github` *(provisional — first `pulumi up` provisions the DNS; until then any placeholder URL works)* |
+| Homepage URL | `https://<your-domain>` |
+| Webhook URL | `https://webhook.<your-domain>/webhook/github` *(provisional — first `pulumi up` provisions the DNS; until then any placeholder URL works)* |
 | Webhook secret | Generated below in step 2 |
 | Repository permissions — Pull requests | **Read & write** |
 | Repository permissions — Issues | **Read & write** |
-| Repository permissions — Contents | **Read** |
+| Repository permissions — Contents | **Read & write** *(read code, resolve fixed review threads, and push autofix commits)* |
 | Repository permissions — Metadata | **Read** *(default, required)* |
 | Repository permissions — Checks | **Read & write** |
-| Subscribe to events | `pull_request`, `pull_request_review`, `issue_comment`, `pull_request_review_comment`, `issues`, `sub_issues` (shown as "Sub issues") *(`pull_request_review_comment` feeds reply-mined learnings, #670 / ADR-0020 - without it grug never sees a maintainer's reply to a finding. `issues` feeds Chief's issue-time DoR advisory - **without it that surface is inert no matter what the repo flag says**, because GitHub never delivers the event and the handler is never reached. `sub_issues` lets that advisory clear its `epic` line the moment a ticket is linked to an epic, grug#1035; without it the line only refreshes on the ticket's next edit. The same `sub_issues` event, and an `issues.edited` that changed the ticket body, also re-run Grug - Chief on up to 5 open PRs whose body names the ticket, so a red `which epic` row clears without a `/grug recheck`, grug#1319. That re-run needs only Chief enabled for the repo, not `issue_dor_enabled`.)* |
+| Repository permissions — Administration | **Read & write** *(optional — required only for enforcement rulesets; without it Grug still reviews)* |
+| Subscribe to events | `pull_request`, `pull_request_review`, `issue_comment`, `pull_request_review_comment`, `issues`, `sub_issues` (shown as "Sub issues"), `check_run`, `check_suite`, `repository_ruleset` *(`pull_request_review_comment` feeds reply-mined learnings, #670 / ADR-0020 - without it grug never sees a maintainer's reply to a finding. `issues` feeds Chief's issue-time DoR advisory - **without it that surface is inert no matter what the repo flag says**, because GitHub never delivers the event and the handler is never reached. `sub_issues` lets that advisory clear its `epic` line the moment a ticket is linked to an epic, grug#1035; without it the line only refreshes on the ticket's next edit. The same `sub_issues` event, and an `issues.edited` that changed the ticket body, also re-run Grug - Chief on up to 5 open PRs whose body names the ticket, so a red `which epic` row clears without a `/grug recheck`, grug#1319. That re-run needs only Chief enabled for the repo, not `issue_dor_enabled`. `check_run` handles per-check re-runs from GitHub's "Re-run" button and withdraws Elder's approval when a required CI check turns red. `check_suite` handles suite-level "Re-run all checks" requests. `repository_ruleset` triggers enforcement ruleset self-healing when a Grug-managed ruleset is deleted. Automatic lifecycle events `installation` and `installation_repositories` are delivered by GitHub without a UI checkbox.)* |
 | Where can this app be installed? | **Any account** |
+
+See [docs/app-permissions.md](app-permissions.md) for the canonical permission reference and purpose-scoped token details. If you update `Contents` or `Administration` on an existing GitHub App, each existing installation must accept the updated permission grants in GitHub before installation tokens receive them.
 
 After creating:
 1. Note the **App ID** (numeric, top of the App settings page)
 2. Generate a **private key** at the bottom of the App settings → download `.pem`
 3. Under **OAuth credentials** section, note the **Client ID** + click "Generate a new client secret" → save the secret
-4. Under **General → Identifying and authorizing users**, set the OAuth callback URL to `https://api.grug.lol/api/v1/auth/github/callback`
-5. Leave "Request user authorization (OAuth) during installation" **unchecked** for now (Slice 3 wires the OAuth flow)
+4. Under **General → Identifying and authorizing users**, set the OAuth callback URL to `https://api.<your-domain>/api/v1/auth/github/callback`
 
 ## 2. Generate the webhook secret
 
@@ -150,12 +152,12 @@ permission to an existing token is faster than rotating):
 
 | Scope | Permission | Why |
 |---|---|---|
-| Zone | Zone:DNS:Edit (grug.lol) | DNS records for `webhook.grug.lol` + `api.grug.lol` |
+| Zone | Zone:DNS:Edit (<your-domain>) | DNS records for `webhook.<your-domain>` + `api.<your-domain>` |
 | Zone | Zone:Cache Purge | `web.deploy.yml` purges edge cache after each Pages deploy |
 | Account | Workers Scripts:Edit | `infra/cloudflare/deploy.sh` PUTs the host-rewrite Workers |
-| Account | Workers Routes:Edit | same script binds `webhook.grug.lol/*` + `api.grug.lol/*` to the workers |
+| Account | Workers Routes:Edit | same script binds `webhook.<your-domain>/*` + `api.<your-domain>/*` to the workers |
 | Account | Workers Secrets:Edit | `infra/cloudflare/deploy.sh` PUTs the `GRUG_CF_SECRET` Worker binding |
-| Account | Cloudflare Pages:Edit | `infra/cloudflare/pages-bootstrap.sh` creates the `grug-web` project + binds apex `grug.lol`; `web.deploy.yml` calls `wrangler pages deploy` |
+| Account | Cloudflare Pages:Edit | `infra/cloudflare/pages-bootstrap.sh` creates the `grug-web` project + binds apex `<your-domain>`; `web.deploy.yml` calls `wrangler pages deploy` |
 | Account | Account Settings:Read | required by `wrangler` and Pages bootstrap API calls |
 | User | User Memberships:Read | required by `wrangler` and Pages bootstrap API calls |
 
@@ -167,7 +169,7 @@ aws ssm put-parameter --region us-east-1 \
 aws ssm put-parameter --region us-east-1 \
   --name /grug/cloudflare-account-id --type String --value "<account-id>"
 aws ssm put-parameter --region us-east-1 \
-  --name /grug/cloudflare-zone-id --type String --value "<zone-id-for-grug.lol>"
+  --name /grug/cloudflare-zone-id --type String --value "<zone-id-for-your-domain>"
 ```
 
 After token is in SSM, run `infra/cloudflare/pages-bootstrap.sh` ONCE
@@ -186,7 +188,7 @@ is tracked in epic #1129.
 
 ## When done
 
-Tell me "HITL done" and I'll run `pulumi up` to provision the dev stack.
+Configure your Pulumi stack and run `pulumi up` (or `make pulumi-up` for the `dev` stack), then continue with deployment setup in [docs/SELF_HOST.md](SELF_HOST.md).
 
 ## Recovery / rotation
 
