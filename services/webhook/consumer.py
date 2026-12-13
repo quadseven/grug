@@ -93,6 +93,8 @@ _MAX_REVIEW_JOB_TIMEOUT_S = 840.0
 _REVIEW_CANCEL_GRACE_S = 20.0
 _REVIEW_PUBLISH_RESERVE_S = 40.0
 _REVIEW_CLEANUP_TIMEOUT_S = 5.0
+_SIBLING_DRAIN_TIMEOUT_S = 60.0
+_STUCK_JOB_REDELIVERY_BACKOFF_S = 60
 _REVIEW_VISIBILITY_LOCK_TIMEOUT_S = 1.0
 _DEFAULT_RERUN_WORKERS = 4
 # SQS rejects a visibility timeout above 12h; stay a minute under it.
@@ -133,6 +135,7 @@ class _ActiveReviewJob:
     visibility_lock: threading.Lock
     cancellation: ReviewJobCancellation = field(default_factory=ReviewJobCancellation)
     cancel_by: float = math.inf
+    stuck: bool = False
 
 
 _ACTIVE_REVIEW_JOBS: dict[str, _ActiveReviewJob] = {}
@@ -192,8 +195,8 @@ def _expired_review_jobs(*, now: float | None = None) -> list[_ActiveReviewJob]:
         ]
 
 
-def _cancel_overdue_reviews() -> bool:
-    """Request cancellation once per job. Return whether a worker stayed stuck."""
+def _cancel_overdue_reviews() -> set[str]:
+    """Request cancellation once per job. Return stuck worker thread names."""
     now = time.monotonic()
     overdue = [
         job for job in _expired_review_jobs(now=now)
@@ -217,14 +220,21 @@ def _cancel_overdue_reviews() -> bool:
                 ],
             },
         )
+    stuck_workers: set[str] = set()
     with _ACTIVE_REVIEW_JOBS_LOCK:
-        if any(now >= job.cancel_by for job in _ACTIVE_REVIEW_JOBS.values()):
-            _stop.set()
-            return True
-    return False
+        for job in _ACTIVE_REVIEW_JOBS.values():
+            if now >= job.cancel_by:
+                job.stuck = True
+                job.lease_stop.set()
+                stuck_workers.add(job.worker)
+    if stuck_workers:
+        _stop.set()
+    return stuck_workers
 
 
-def _release_review_lease(job: _ActiveReviewJob) -> bool:
+def _release_review_lease(
+    job: _ActiveReviewJob, *, visibility_timeout: int = 0,
+) -> bool:
     """Make a receipt available once its visibility renewals have stopped."""
     if not job.visibility_lock.acquire(timeout=_REVIEW_VISIBILITY_LOCK_TIMEOUT_S):
         log.warning(
@@ -236,7 +246,7 @@ def _release_review_lease(job: _ActiveReviewJob) -> bool:
         _sqs_cleanup.change_message_visibility(
             QueueUrl=job.queue_url,
             ReceiptHandle=job.receipt,
-            VisibilityTimeout=0,
+            VisibilityTimeout=visibility_timeout,
         )
         return True
     except Exception as e:  # noqa: BLE001 - SQS can retry after visibility expires
@@ -250,12 +260,20 @@ def _release_review_lease(job: _ActiveReviewJob) -> bool:
 
 
 def _release_active_review_leases() -> int:
-    """Stop renewals and make every in-flight review immediately visible."""
+    """Stop renewals and release every in-flight review lease."""
     with _ACTIVE_REVIEW_JOBS_LOCK:
         jobs = list(_ACTIVE_REVIEW_JOBS.values())
     for job in jobs:
         job.lease_stop.set()
-    return sum(_release_review_lease(job) for job in jobs)
+    return sum(
+        _release_review_lease(
+            job,
+            visibility_timeout=(
+                _STUCK_JOB_REDELIVERY_BACKOFF_S if job.stuck else 0
+            ),
+        )
+        for job in jobs
+    )
 
 
 def _release_active_review_claims() -> int:
@@ -326,6 +344,19 @@ def _release_inflight_reviews_bounded() -> tuple[int, int]:
         )
         return (0, 0)
     return result
+
+
+def _drain_healthy_workers(
+    threads: list[threading.Thread],
+    stuck_workers: set[str],
+) -> None:
+    """Wait up to _SIBLING_DRAIN_TIMEOUT_S for non-stuck workers to finish."""
+    healthy = [t for t in threads if t.name not in stuck_workers and t.is_alive()]
+    if not healthy:
+        return
+    deadline = time.monotonic() + _SIBLING_DRAIN_TIMEOUT_S
+    for thread in healthy:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
 def _hard_exit(code: int) -> None:
@@ -1185,12 +1216,18 @@ def main() -> None:
     # restarts the pod (CrashLoopBackOff paces a persistent failure).
     died = False
     while not _stop.is_set():
-        if _cancel_overdue_reviews():
+        stuck_workers = _cancel_overdue_reviews()
+        if stuck_workers:
+            _drain_healthy_workers(threads, stuck_workers)
             try:
                 leases, claims = _release_inflight_reviews_bounded()
                 log.error(
                     "consumer_stuck_worker_restarting",
-                    extra={"leases_released": leases, "claims_released": claims},
+                    extra={
+                        "stuck_workers": sorted(stuck_workers),
+                        "leases_released": leases,
+                        "claims_released": claims,
+                    },
                 )
             finally:
                 _hard_exit(1)
