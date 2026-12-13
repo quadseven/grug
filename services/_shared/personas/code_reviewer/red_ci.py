@@ -61,16 +61,47 @@ def is_red(run: dict[str, Any]) -> bool:
     )
 
 
+def _app_id(run: dict[str, Any]) -> str:
+    app = run.get("app")
+    return str(app.get("id") or "") if isinstance(app, dict) else ""
+
+
+def latest_runs(runs: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The newest run of each check name per App, in first-seen order.
+
+    `filter=latest` keeps one run per name within a check suite only. A
+    closed and reopened pull request gets new suites on the same head, so
+    the listing still holds the old suite's red run beside the new green
+    one. The newest start wins; the higher id breaks a tie, and a run that
+    has not started yet is newer than any that has."""
+    newest: dict[tuple[str, str], dict[str, Any]] = {}
+    order: list[tuple[str, str]] = []
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        key = (str(run.get("name") or ""), _app_id(run))
+        rank = (str(run.get("started_at") or "\uffff"), int(run.get("id") or 0))
+        held = newest.get(key)
+        if held is None:
+            order.append(key)
+        elif (str(held.get("started_at") or "\uffff"), int(held.get("id") or 0)) >= rank:
+            continue
+        newest[key] = run
+    return [newest[key] for key in order]
+
+
 def red_required_checks(
     runs: Iterable[dict[str, Any]], required: frozenset[str] | None,
 ) -> tuple[str, ...]:
     """Names of the red required checks in `runs`, in order, deduped.
 
+    Only the newest run of each check counts (`latest_runs`): a red run a
+    later run of the same check superseded is history, not the head's state.
     `required=None` means the rules could not be read: every red check that
     is not Grug's counts (fail closed). An empty set means the branch
     requires no check, so nothing counts."""
     names: list[str] = []
-    for run in runs:
+    for run in latest_runs(runs):
         if not isinstance(run, dict) or not is_red(run):
             continue
         name = str(run.get("name") or "")

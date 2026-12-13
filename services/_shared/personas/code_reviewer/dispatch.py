@@ -59,7 +59,7 @@ from github_checks_client import (
 from direction_claims import is_direction_claim
 from github_reviews_client import (  # noqa: F401 - InlineComment, ReviewResult re-exported
     InlineComment, ReviewEvent, ReviewResult, dismiss_review, get_review_comments,
-    list_reviews, post_review, update_review_body,
+    list_reviews, post_review, truncate_review_body, update_review_body,
 )
 from llm_client import (
     DeepEscalationDecision,
@@ -67,6 +67,8 @@ from llm_client import (
     LlmReviewResponse,
     JUDGE_BATCH_SIZE,
     PrContext,
+    _MIN_DEADLINE_COHORT_SECONDS,
+    _REVIEW_DEADLINE,
     _review_deadline,
     _staged_review_budget_s,
     decide_deep_escalation,
@@ -139,7 +141,12 @@ from personas.code_reviewer.deferred_ruff import (
     unmet_findings,
 )
 from personas.code_reviewer.lint import ruff_hits
-from personas.code_reviewer.lane_work import is_lane_pr, lane_work_findings
+from personas.code_reviewer.lane_work import (
+    criteria_in_scope,
+    is_lane_pr,
+    lane_work_findings,
+    measured_cleanly,
+)
 from personas.code_reviewer.merge_hold import (
     MAX_HOLDS, MAX_ISSUE_READS, find_holds, hold_findings,
 )
@@ -777,6 +784,19 @@ def steering_base_ref(
     return sha
 
 
+def _is_stacked(pr: dict[str, Any], repository: dict[str, Any] | None) -> bool:
+    """The PR targets a branch other than the default branch, read from the
+    payload alone (grug#2142). Unknown either way is not stacked."""
+    base = pr.get("base") or {}
+    base_ref = str(base.get("ref") or "")
+    default = str(
+        (repository or {}).get("default_branch")
+        or (base.get("repo") or {}).get("default_branch")
+        or ""
+    )
+    return bool(base_ref and default and base_ref != default)
+
+
 def _repo_default_branch(token: str, owner: str, repo_name: str) -> str:
     """The repo's default branch name, via the repos API."""
     resp = httpx.get(
@@ -956,9 +976,16 @@ _CLAIM_HINT_RE = re.compile(
 )
 
 
+def _effective_review_deadline(started: float) -> float:
+    """Shared review deadline: earlier of any active outer deadline and local staged budget."""
+    local = started + _staged_review_budget_s()
+    outer = _REVIEW_DEADLINE.get()
+    return local if outer is None else min(outer, local)
+
+
 def _merge_lint_evidence(
     evaluation, hunks, file_contents, ruff_policy=None, policy_dropped=None,
-    *, semgrepignore=None, skipped=None, engines=None,
+    *, semgrepignore=None, skipped=None, engines=None, deadline=None,
 ):
     """Fold the configured OSS analyzers' findings into the evaluation
     (#681 / #1254, epic #707).
@@ -985,6 +1012,7 @@ def _merge_lint_evidence(
         run = run_analyzers(
             hunks, file_contents or {}, engines,
             RepoAnalyzerConfig(ruff_policy=ruff_policy, semgrepignore=semgrepignore),
+            deadline=deadline,
         )
     except Exception:  # noqa: BLE001 - lint evidence must never break a review
         log.warning("code_review_lint_scan_failed", exc_info=True)
@@ -1106,25 +1134,31 @@ def _carry_into_check(
     installation_id: int, owner: str, repo_name: str, pull_number: int,
     head_sha: str, conclusion: CheckConclusion, title: str, summary: str,
     threads: list[dict] | None = None,
-) -> tuple[CheckConclusion, str, str, list[dict] | None, bool]:
+    remeasured: frozenset[str] = frozenset(),
+) -> tuple[CheckConclusion, str, str, list[dict] | None, tuple[carry_forward.CarriedFinding, ...]]:
     """Fold Elder's earlier findings into the check verdict: still-open ones
     via carry-forward, and ones this push addressed as a title note (#1187),
     which the Activity feed records as the review's summary.
 
     One thread listing per re-review, returned so the thread resolver and
     living review reuse it. A listing failure leaves the check as it was.
-    The last value says a carried high/critical finding still stands, in
-    either mode, for the review verdict (#1758). Never raises.
+    The last value is the carried findings; a high/critical one still
+    stands, in either mode, for the review verdict (#1758), and the review
+    body names it (#2156). `remeasured`: the whole-PR lane-work rules this
+    pass ran cleanly, whose earlier threads are not carried (#2156).
+    Never raises.
     """
     if action not in _RE_REVIEW_ACTIONS or evaluation.degraded_reason:
-        return conclusion, title, summary, None, False
+        return conclusion, title, summary, None, ()
     if threads is None:
         threads = carry_forward.list_threads(
             installation_id, owner, repo_name, pull_number,
         )
     if threads is None:
-        return conclusion, title, summary, None, False
-    carried = carry_forward.select_carried(threads, evaluation.findings)
+        return conclusion, title, summary, None, ()
+    carried = carry_forward.select_carried(
+        threads, evaluation.findings, remeasured=remeasured,
+    )
     new_conclusion, title, summary = carry_forward.apply_to_check(
         carried, conclusion=conclusion, title=title, summary=summary,
         blocking_mode=mode == "blocking",
@@ -1133,8 +1167,7 @@ def _carry_into_check(
         threads, living_review.ReviewEvidence(head_sha, evaluation.findings),
     )
     title = living_review.note_on_title(title, addressed, head_sha)
-    carried_blocking = any(c.blocking for c in carried)
-    return new_conclusion, title, summary, threads, carried_blocking  # type: ignore[return-value]
+    return new_conclusion, title, summary, threads, carried  # type: ignore[return-value]
 
 
 def _head_is_same_repo(pr: dict, repo: dict) -> bool:
@@ -1859,11 +1892,15 @@ def _note_engine_private(
 
 def _attach_linked_issue_context(
     pr_context: PrContext, *, installation_id: int, owner: str, repo_name: str,
-) -> None:
+) -> bool:
     """Put the linked-issue criteria block on `pr_context` (#904) so every
     cohort and the deep pass see it. Any failure leaves the block off =
     today's review. The tickets this PR settles are read first, under their
-    own bound, and the block reuses those reads (#1477)."""
+    own bound, and the block reuses those reads (#1477).
+
+    True only when every linked ticket was read (grug#2156): a partial
+    block must not let carry-forward drop a thread it could not judge."""
+    failed_fetches: list[int] = []
     try:
         fetch_issue = functools.lru_cache(maxsize=None)(build_issue_details_fetcher(
             installation_id=installation_id, owner=owner, repo=repo_name,
@@ -1881,6 +1918,7 @@ def _attach_linked_issue_context(
                 pr_number=int(pr_context.get("pr_number") or 0),
             ),
             live_criteria_count=live_criteria_count,
+            failed_fetches=failed_fetches,
         )
         if sum(live_criteria_count):
             pr_context["linked_issue_live_criteria_count"] = sum(live_criteria_count)
@@ -1889,6 +1927,7 @@ def _attach_linked_issue_context(
             )
         if linked:
             pr_context["linked_issue_context"] = linked
+        return not failed_fetches
     except Exception as e:  # noqa: BLE001 - additive; never break the review
         log.info(
             "linked_issue_context_degraded",
@@ -1904,6 +1943,7 @@ def _attach_linked_issue_context(
             str(pr_context.get("body") or ""), owner=owner, repo_name=repo_name,
         ):
             pr_context["deferred_lint_unfinished"] = ("ticket_unread",)
+        return False
 
 
 def _pinned_issues(
@@ -2290,8 +2330,12 @@ def _merge_lane_work(
     diff_text: str, file_contents: dict[str, str],
     base_contents: dict[str, str], pr_context: PrContext, *,
     correctness_only: bool, skipped: list[tuple[str, str]] | None = None,
+    inputs_complete: bool = False,
 ) -> CodeReviewEvaluation:
     """Merge the deterministic lane-work findings (#1179, #1363).
+
+    `inputs_complete`: this pass read the current PR body and every linked
+    ticket; without it no whole-PR rule counts as re-measured (#2156).
 
     A rule that raised is appended to `skipped` as ("lane-work:<rule>",
     exception kind), so the summary names it like a skipped analyzer (#1834).
@@ -2310,6 +2354,7 @@ def _merge_lane_work(
         linked_context = linked_context()
     linked_context = str(linked_context or "")
     failed: list[tuple[str, str]] = []
+    boxes = rendered_criteria_with_state(linked_context)
     found = lane_work_findings(
         diff_text=diff_text,
         hunks=hunks,
@@ -2317,16 +2362,24 @@ def _merge_lane_work(
         base_line_counts={
             path: len(text.splitlines()) for path, text in base_contents.items()
         },
-        boxes=rendered_criteria_with_state(linked_context),
+        boxes=boxes,
         pr_title=pr_title,
         pr_body=body,
         health_issues=rendered_health_issues(linked_context),
         criteria_judge=criteria_judge_for(pr_context),
         failed=failed,
         repo=str(pr_context.get("repo") or ""),
+        stacked=bool(pr_context.get("stacked_base")),
     )
     if skipped is not None:
         skipped.extend((f"lane-work:{rule}", kind) for rule, kind in failed)
+    # grug#2156: carry-forward drops an earlier thread of a whole-PR rule
+    # only when this pass ran that rule cleanly, on a complete read, with a
+    # criterion in scope to judge it against.
+    pr_context["lane_work_measured"] = measured_cleanly(
+        failed, inputs_complete=inputs_complete,
+        has_criteria=bool(criteria_in_scope(boxes, body)),
+    )
     if correctness_only:
         found = tuple(f for f in found if f.rule_name != "dead-code")
     return with_extra_findings(
@@ -2366,6 +2419,7 @@ def _deferred_rule_codes(
 def _measure_deferred_ruff(
     evaluation: CodeReviewEvaluation, hunks: tuple[DiffHunk, ...],
     file_contents: dict[str, str], pr_context: PrContext,
+    *, deadline: float | None = None,
 ) -> tuple[CodeReviewEvaluation, list[str]]:
     """The evaluation with each named rule still firing, and what stopped
     the measurement from covering everything the tickets name."""
@@ -2384,13 +2438,19 @@ def _measure_deferred_ruff(
                 token, owner, repo_name, missing, head_sha, only_404_skips=True,
             ),
         ) or {})
-    found = unmet_findings(named, ruff_hits(contents), hunks)
+    hits = (
+        ruff_hits(contents)
+        if deadline is None
+        else ruff_hits(contents, timeout_s=deadline - time.monotonic())
+    )
+    found = unmet_findings(named, hits, hunks)
     return with_extra_findings(evaluation, found), unfinished
 
 
 def _merge_deferred_ruff(
     evaluation: CodeReviewEvaluation, hunks: tuple[DiffHunk, ...],
     file_contents: dict[str, str], pr_context: PrContext,
+    *, deadline: float | None = None,
 ) -> CodeReviewEvaluation:
     """Measure the ruff findings the linked tickets defer, at the head
     (#1477). A file the PR did not change is read here. Anything that stops
@@ -2401,7 +2461,7 @@ def _merge_deferred_ruff(
         return evaluation
     try:
         evaluation, more = _measure_deferred_ruff(
-            evaluation, hunks, file_contents, pr_context,
+            evaluation, hunks, file_contents, pr_context, deadline=deadline,
         )
         unfinished += more
     except Exception as e:  # noqa: BLE001 - degrades, never passes
@@ -2520,6 +2580,7 @@ def _merge_lane_work_for_pass(
     pr_context: PrContext, *, living_range: str, base_sha: str,
     correctness_only: bool, action: str = "",
     skipped: list[tuple[str, str]] | None = None,
+    deadline: float | None = None,
 ) -> CodeReviewEvaluation:
     """Merge the lane-work findings for one review pass. A full review
     judges the diff it reviewed; a living delta hides callers and the
@@ -2530,6 +2591,9 @@ def _merge_lane_work_for_pass(
     owner, _, repo_name = str(pr_context.get("repo") or "").partition("/")
     pull_number = int(pr_context.get("pr_number") or 0)
     installation_id = int(pr_context.get("installation_id") or 0)
+    # Set again only by a lane-work run that finishes on this pass (#2156).
+    pr_context.pop("lane_work_measured", None)
+    inputs_complete = False
     try:
         inputs: _LaneWorkInputs | None = this_pass
         if living_range:
@@ -2552,9 +2616,12 @@ def _merge_lane_work_for_pass(
                     pr_context["title"] = cur_title
                 if cur_body:
                     pr_context["body"] = cur_body
-            _attach_linked_issue_context(
+            attached = _attach_linked_issue_context(
                 pr_context, installation_id=installation_id, owner=owner, repo_name=repo_name,
             )
+            # grug#2156: only a pass that read the current body and every
+            # linked ticket may clear an earlier whole-PR thread.
+            inputs_complete = pr_details is not None and bool(pr_details[1]) and attached
             _note_engine_private(
                 pr_context, installation_id=installation_id, owner=owner, repo_name=repo_name,
                 pr_labels=fetched_labels,
@@ -2564,7 +2631,7 @@ def _merge_lane_work_for_pass(
             evaluation = _merge_lane_work(
                 evaluation, inputs.hunks, inputs.diff_text, inputs.file_contents,
                 inputs.base_contents, pr_context, correctness_only=correctness_only,
-                skipped=skipped,
+                skipped=skipped, inputs_complete=inputs_complete,
             )
     except Exception as e:  # noqa: BLE001 - enrichment must never abort a review
         log.info(
@@ -2572,7 +2639,9 @@ def _merge_lane_work_for_pass(
             extra={"pr": f"{owner}/{repo_name}#{pull_number}", "kind": type(e).__name__},
         )
     evaluation = _merge_open_merge_holds(evaluation, hunks, pr_context)
-    return _merge_deferred_ruff(evaluation, hunks, contents, pr_context)
+    return _merge_deferred_ruff(
+        evaluation, hunks, contents, pr_context, deadline=deadline,
+    )
 
 
 def _filter_checked_shell_commands(
@@ -2729,6 +2798,13 @@ class _Tier1Publication:
     # grug#2075: required checks red on the head that turned an APPROVE
     # into a COMMENT; the review body names them.
     red_checks: tuple[str, ...] = ()
+    # grug#2156: the carried high/critical findings a REQUEST_CHANGES rests
+    # on, named in the review body; "" when none.
+    carried_note: str = ""
+    # grug#2130: this run found nothing against the head (it degraded with
+    # nothing blocking, or deferred a clean verdict to the deep pass), so an
+    # approval an earlier run gave this same head still stands.
+    keeps_same_head_approval: bool = False
 
 
 @dataclass(frozen=True)
@@ -2743,6 +2819,8 @@ class _PostedReview:
     response: dict[str, Any] | None = None
     failed: bool = False
     rejected: bool = False
+    comments_dropped: bool = False
+    posted_body: str = ""
 
 
 def dispatch_code_review(
@@ -2822,12 +2900,16 @@ def _review_pass(
 
     # #1781, fail closed: a re-review may still exit early (stale, skipped,
     # carried, degraded, re-run pending) without vouching for this head, so
-    # Elder's earlier approvals are withdrawn before any exit. A clean
-    # finish approves again.
+    # Elder's approvals on other commits are withdrawn before any exit. A
+    # clean finish approves again. An earlier run's approval of this same
+    # head read this exact code, so it stands until this run finds something
+    # against it (grug#2130): infra#10063 lost one to a `/grug improve` that
+    # then degraded with nothing blocking.
     if run.action in _RE_REVIEW_ACTIONS:
         _dismiss_superseded_reviews(
             run.installation_id, run.owner, run.repo_name, run.pull_number,
             run.head_sha, run.run_started_at, state="APPROVED",
+            other_commits_only=True,
         )
 
     # Queued work can already be stale before spending model tokens.
@@ -2865,22 +2947,7 @@ def _review_pass(
         carry_request, fetch_pr_diff=full_pr_diff, timing=run.timing,
     )
     if carried is not None:
-        check_id = carried.pop("check_id", None)
-        if carried.get("result") == "pass" and not is_grug(run.author_login):
-            # The re-review withdrew Elder's older approvals before the
-            # carry, so a carried pass approves the head itself; otherwise
-            # the merge gate never sees a grug APPROVE on it. Only a vouched
-            # pass stores a carryable patch-id (`passed_diff_id`), and the
-            # app never approves its own PR (`_own_pr_event`).
-            _post_deferred_approval(
-                installation_id=run.installation_id, owner=run.owner,
-                repo_name=run.repo_name, pull_number=run.pull_number,
-                head_sha=run.head_sha, run_started_at=run.run_started_at,
-                own_check_ids=frozenset({int(check_id)}) if check_id is not None else frozenset(),
-                vouched=True,
-            )
-        run.publish_timing()
-        return carried
+        return _finish_carried_verdict(run, carried)
 
     try:
         diff_text, living = _fetch_review_diff(run, living, full_pr_diff)
@@ -2895,8 +2962,9 @@ def _review_pass(
     run.timing.advance("post")
 
     # A durable review can spend minutes in inference. Share this gate
-    # between direct publication and enqueuing fallback work.
-    stale = _stale_queued_review(run)
+    # between direct publication and enqueuing fallback work. A later-started
+    # run's verdict on this head outranks this one's (grug#2160).
+    stale = _stale_queued_review(run) or _later_run_owns_verdict(run)
     if stale is not None:
         return stale
     if assessment.model_response.kind == "all_failed":
@@ -2915,11 +2983,15 @@ def _review_pass(
     check = _post_tier1_check(run, plan)
     try:
         comments = _read_prior_comments(run, comments)
-        markings = _project_tier1(run, diff, assessment, comments, plan)
-        review = _post_tier1_review(run, _with_red_ci_note(
-            markings.review, plan.red_checks,
-            head_sha=run.head_sha, run_started_at=run.run_started_at,
-        ))
+        try:
+            markings = _project_tier1(run, diff, assessment, comments, plan)
+            review_result = _with_body_note(_with_red_ci_note(
+                markings.review, plan.red_checks,
+                head_sha=run.head_sha, run_started_at=run.run_started_at,
+            ), plan.carried_note)
+        except ValueError as e:
+            markings, review_result = _fallback_tier1_markings(run, plan, e)
+        review = _post_tier1_review(run, review_result)
         plan = _recheck_tier1_approval(run, plan, review)
         _record_tier1_publication(run, diff, assessment, plan, check, review, markings)
         outcome = _record_dispatch_outcome(run, assessment, plan, check, review, comments)
@@ -2978,6 +3050,8 @@ def _start_review_run(
         "title": str(pr.get("title") or ""),
         "body": str(pr.get("body") or ""),
     }
+    if _is_stacked(pr, repo):
+        pr_context["stacked_base"] = True
     private = _repo_private(payload)
     if private is not None:
         pr_context["repo_private"] = private
@@ -3058,6 +3132,8 @@ def _resolve_review_voice(run: _ReviewRun) -> VoiceSelection:
 
 
 def _stale_queued_review(run: _ReviewRun) -> dict[str, str] | None:
+    if run.action == "rerun":
+        return _closed_rerun(run)
     if run.action != "review":
         return None
     stale = _review_snapshot_freshness_failure(
@@ -3072,6 +3148,81 @@ def _stale_queued_review(run: _ReviewRun) -> dict[str, str] | None:
     return stale
 
 
+def _closed_rerun(run: _ReviewRun) -> dict[str, str] | None:
+    """A skip result when a `/grug improve` re-review's PR closed, merged or
+    moved to another head, or None to go on (grug#2160).
+
+    The durable `review` gate above refuses a draft too; a command may still
+    review a draft, so only state and head count here. A failed lookup goes
+    on: a command run that cannot confirm the PR state keeps its old
+    behavior rather than drop the command."""
+    pr = f"{run.owner}/{run.repo_name}#{run.pull_number}"
+    try:
+        _, head_sha, state, _ = with_install_token_retry(
+            run.installation_id,
+            lambda token: _fetch_current_review_snapshot(
+                token, run.owner, run.repo_name, run.pull_number,
+            ),
+        )
+    except (httpx.HTTPError, ValueError) as e:  # no proof of a closed PR; go on
+        log.warning(
+            "elder_rerun_state_check_failed",
+            extra={"pr": pr, "kind": type(e).__name__},
+        )
+        return None
+    check_review_job_cancelled()
+    if state == "open" and head_sha == run.head_sha:
+        return None
+    log.info(
+        "elder_rerun_skipped_ineligible",
+        extra={"pr": pr, "state": state, "head_sha": run.head_sha[:8],
+               "current_head_sha": head_sha[:8]},
+    )
+    return {
+        "persona": "code_reviewer",
+        "result": "skipped",
+        "degraded_reason": "pr_ineligible" if state != "open" else "stale_snapshot",
+    }
+
+
+# grug#2160: the skip reason of a run that stood down because a later-started
+# run already posted the head's verdict.
+SUPERSEDED_BY_LATER_RUN = "superseded_by_later_run"
+
+
+def _later_run_owns_verdict(run: _ReviewRun) -> dict[str, str] | None:
+    """A skip result when an Elder run that started after this one has
+    already posted a verdict review on this head, or None (grug#2160).
+
+    Verdicts on one head are ordered by run start (#1764). A slow run that
+    read older inputs (the ticket before an edit) used to publish after a
+    newer run's approval and flip it to a block. A failed listing goes on
+    (fails open, as the deep pass does before a block)."""
+    try:
+        newer = _newer_elder_verdict_review(
+            installation_id=run.installation_id, owner=run.owner,
+            repo_name=run.repo_name, pull_number=run.pull_number,
+            head_sha=run.head_sha, run_started_at=run.run_started_at,
+        )
+    except (httpx.HTTPError, ValueError) as e:  # no proof of a newer verdict; go on
+        log.warning(
+            "elder_later_run_check_failed",
+            extra={"pr": run.pr_name, "kind": type(e).__name__},
+        )
+        return None
+    if not newer:
+        return None
+    log.info(
+        "elder_review_stood_down_for_later_run",
+        extra={"pr": run.pr_name, "head_sha": run.head_sha[:8]},
+    )
+    return {
+        "persona": "code_reviewer",
+        "result": "skipped",
+        "degraded_reason": SUPERSEDED_BY_LATER_RUN,
+    }
+
+
 def _carry_request(run: _ReviewRun, base_repo_config: RepoConfig) -> carry_verdict.CarryRequest:
     # grug#1648: a new head whose own PR diff matches a passed head's.
     return carry_verdict.CarryRequest(
@@ -3079,7 +3230,7 @@ def _carry_request(run: _ReviewRun, base_repo_config: RepoConfig) -> carry_verdi
         repo_name=run.repo_name, pull_number=run.pull_number, head_sha=run.head_sha,
         blocking=run.blocking, title=run.pr_context["title"], body=run.pr_context["body"],
         labels=run.labels, author_family=run.pr_context.get("author_family") or "",
-        config=repr(base_repo_config),
+        config=repr(base_repo_config), base_sha=run.base_sha,
     )
 
 
@@ -3807,6 +3958,7 @@ def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) 
     policy_base = str(run.pr_context.get("pr_base_sha") or "")
     ruff_policy = _load_repo_ruff_policy(run.installation_id, run.owner, run.repo_name, policy_base)
     analyzer_engines = configured_engines()
+    deadline = _effective_review_deadline(run.timing.started)
     if not correctness_only and analyzer_engines:
         evaluation = _merge_lint_evidence(
             evaluation, diff.hunks, inputs.file_contents, ruff_policy, ruff_policy_dropped,
@@ -3814,7 +3966,7 @@ def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) 
                 _load_repo_semgrepignore(run.installation_id, run.owner, run.repo_name, policy_base)
                 if "opengrep" in analyzer_engines else None
             ),
-            skipped=analyzer_skips, engines=analyzer_engines,
+            skipped=analyzer_skips, engines=analyzer_engines, deadline=deadline,
         )
 
     evaluation = _review_documented_claims(run, diff, inputs.file_contents, evaluation)
@@ -3836,13 +3988,14 @@ def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) 
     # Deterministic lane-work checks (#1179, #1363): a new function nothing
     # calls, linked criteria no hunk can satisfy, a file mostly deleted that
     # nobody named. They judge the WHOLE pull request on every pass (#1343).
-    evaluation = _merge_lane_work_for_pass(
-        evaluation,
-        _LaneWorkInputs(diff.text, diff.parsed_hunks, inputs.file_contents, inputs.base_file_contents),
-        run.pr_context, living_range=diff.living.range, base_sha=run.base_sha,
-        correctness_only=correctness_only,
-        action=run.action, skipped=analyzer_skips,
-    )
+    with _review_deadline(deadline):
+        evaluation = _merge_lane_work_for_pass(
+            evaluation,
+            _LaneWorkInputs(diff.text, diff.parsed_hunks, inputs.file_contents, inputs.base_file_contents),
+            run.pr_context, living_range=diff.living.range, base_sha=run.base_sha,
+            correctness_only=correctness_only,
+            action=run.action, skipped=analyzer_skips, deadline=deadline,
+        )
     evaluation, review_threads = _filter_resolved_findings(run, evaluation)
     return _ReviewAssessment(
         inputs=inputs, model_response=model_response, funnel=funnel,
@@ -4023,24 +4176,26 @@ def _plan_tier1_publication(
         conclusion=outcome.conclusion, tier1_phase=tier1_phase,
         outage_advisory=outage.advisory,
     )
-    conclusion, title, summary, listed_threads, carried_blocking = _carry_into_check(
+    conclusion, title, summary, listed_threads, carried = _carry_into_check(
         action=run.action, evaluation=evaluation, mode=run.mode,
         installation_id=run.installation_id, owner=run.owner, repo_name=run.repo_name,
         pull_number=run.pull_number, head_sha=run.head_sha, conclusion=conclusion,
         title=title, summary=summary,
         threads=assessment.review_threads,
+        remeasured=run.pr_context.get("lane_work_measured", frozenset()),
     )
+    carried_blocking = any(c.blocking for c in carried)
     # #1758: the review state is the verdict, whatever the mode. A clean
     # pass vouches for the head only when the carry-forward fold ran (or
     # there was nothing earlier to fold), every lock file was read, and the
     # sensitive-path security pass finished.
     threads_listed = run.action not in _RE_REVIEW_ACTIONS or listed_threads is not None
-    vouched = (
+    read_whole_head = (
         not assessment.lock_check.unreviewed
         and not assessment.quarantine_gap
         and not diff.unreviewed_paths
-        and threads_listed
     )
+    vouched = read_whole_head and threads_listed
     verdict = _own_pr_event(run.author_login, verdict_event(
         evaluation, conclusion=conclusion, carried_blocking=carried_blocking,
         vouched=vouched,
@@ -4104,6 +4259,14 @@ def _plan_tier1_publication(
         event=event, phase=tier1_phase, pinned_issues=pinned_issues, listed_threads=listed_threads,
         deep_plan=deep_plan, deferred_approval=deferred_approval, withheld=withheld,
         red_checks=red_checks,
+        carried_note=carry_forward.review_note(carried) if event == "REQUEST_CHANGES" else "",
+        # A degraded pass skips the carry-forward fold, so only what it read
+        # can count against the head here.
+        keeps_same_head_approval=deferred_approval or (
+            bool(evaluation.degraded_reason)
+            and evaluation.conclusion != "failure"
+            and read_whole_head
+        ),
     )
 
 
@@ -4119,12 +4282,68 @@ def _with_red_ci_note(
         return review
     if review is None:
         review = _verdict_only_review(head_sha, "COMMENT", "elder", run_started_at)
+    return _with_body_note(review, red_ci_note(red_checks))
+
+
+def _with_body_note(review: ReviewResult | None, note: str) -> ReviewResult | None:
+    """The review with `note` as a paragraph above its machine-read tags.
+    No review or no note leaves it as it was; grug#2156 names the carried
+    findings a REQUEST_CHANGES rests on this way."""
+    if review is None or not note:
+        return review
     tag = "\n\n<!-- grug:review persona="
     body = review.body
     at = body.find(tag)
-    note = f"\n\n{red_ci_note(red_checks)}"
-    body = body + note if at < 0 else body[:at] + note + body[at:]
-    return replace(review, body=body)
+    para = f"\n\n{note}"
+    body = body + para if at < 0 else body[:at] + para + body[at:]
+    return replace(review, body=truncate_review_body(body))
+
+
+def _finish_carried_verdict(run: _ReviewRun, carried: dict[str, Any]) -> dict[str, str]:
+    """Complete a carried-verdict pass, approving the head when a carried pass requires it."""
+    check_id = carried.pop("check_id", None)
+    if carried.get("result") == "pass" and not is_grug(run.author_login):
+        # The re-review withdrew Elder's older approvals before the
+        # carry, so a carried pass approves the head itself; otherwise
+        # the merge gate never sees a grug APPROVE on it. Only a vouched
+        # pass stores a carryable patch-id (`passed_diff_id`), and the
+        # app never approves its own PR (`_own_pr_event`).
+        _post_deferred_approval(
+            installation_id=run.installation_id, owner=run.owner,
+            repo_name=run.repo_name, pull_number=run.pull_number,
+            head_sha=run.head_sha, run_started_at=run.run_started_at,
+            own_check_ids=frozenset({int(check_id)}) if check_id is not None else frozenset(),
+            vouched=True,
+            note=carry_verdict.carried_note(str(carried["carried_from"])),
+        )
+    run.publish_timing()
+    return carried
+
+
+def _fallback_tier1_markings(
+    run: _ReviewRun, plan: _Tier1Publication, error: ValueError,
+) -> tuple[Markings, ReviewResult]:
+    """Fall back to a verdict-only review when projection or body-note construction fails."""
+    log.error(
+        "code_review_review_projection_failed",
+        extra={
+            "installation_id": run.installation_id,
+            "pr": run.pr_name,
+            "error": str(error),
+        },
+    )
+    fallback_review = _verdict_only_review(
+        run.head_sha, plan.event, "elder", run.run_started_at,
+        withheld=plan.withheld,
+    )
+    markings = Markings(
+        review=fallback_review,
+        posted_findings=(),
+        stack_body=None,
+        stack_create_if_absent=False,
+        stack_error=type(error).__name__,
+    )
+    return markings, fallback_review
 
 
 def _post_tier1_check(run: _ReviewRun, plan: _Tier1Publication) -> _PostedCheck:
@@ -4210,37 +4429,133 @@ def _project_tier1(
     ))
 
 
+def _recover_tier1_review_error(
+    run: _ReviewRun,
+    marked_result: ReviewResult,
+    key: str,
+    error: Exception,
+) -> tuple[dict[str, Any] | None, bool, Exception | None]:
+    """Attempt body-only fallback on HTTP 422 or idempotency adoption on timeout.
+
+    Returns `(response, comments_dropped, remaining_error)`. When `response` is
+    not None, `remaining_error` is None and the review succeeded.
+    """
+    if (
+        isinstance(error, httpx.HTTPStatusError)
+        and error.response.status_code == 422
+        and marked_result.comments
+    ):
+        body_only = replace(marked_result, comments=())
+        try:
+            resp = with_install_token_retry(
+                run.installation_id,
+                lambda token: post_review(
+                    token, run.owner, run.repo_name,
+                    pull_number=run.pull_number, result=body_only, timeout=10.0,
+                ),
+            )
+            log.warning(
+                "code_review_review_fallback_body_only",
+                extra={
+                    "installation_id": run.installation_id,
+                    "pr": run.pr_name,
+                    "dropped_comments": len(marked_result.comments),
+                    **_http_error_detail(error),
+                },
+            )
+            return resp, True, None
+        except (httpx.HTTPStatusError, httpx.RequestError) as fallback_err:
+            return None, False, fallback_err
+    if isinstance(error, httpx.TimeoutException):
+        try:
+            reviews = with_install_token_retry(
+                run.installation_id,
+                lambda token: list_reviews(
+                    token, run.owner, run.repo_name, pull_number=run.pull_number,
+                ),
+            )
+        except (httpx.HTTPStatusError, httpx.RequestError) as list_err:
+            log.warning(
+                "code_review_timeout_recovery_list_failed",
+                extra={
+                    "installation_id": run.installation_id,
+                    "pr": run.pr_name,
+                    "kind": type(list_err).__name__,
+                },
+            )
+            return None, False, error
+        existing = review_carrying_key(reviews, key)
+        if existing is not None:
+            log.info(
+                "code_review_review_adopted_after_timeout",
+                extra={
+                    "installation_id": run.installation_id,
+                    "pr": run.pr_name,
+                    "review_id": existing.get("id"),
+                    "key": key,
+                },
+            )
+            return existing, False, None
+    return None, False, error
+
+
 def _post_tier1_review(run: _ReviewRun, review_result: ReviewResult | None) -> _PostedReview:
     if review_result is None:
         return _PostedReview()
+    key = publication_key(
+        review_result,
+        installation_id=run.installation_id,
+        owner=run.owner,
+        repo_name=run.repo_name,
+        pull_number=run.pull_number,
+    )
+    marked_result = with_publish_marker(review_result, key)
+    timeout = 30.0 if review_result.comments else 10.0
     try:
         response = with_install_token_retry(
             run.installation_id,
             lambda token: post_review(
                 token, run.owner, run.repo_name,
-                pull_number=run.pull_number, result=review_result,
+                pull_number=run.pull_number, result=marked_result, timeout=timeout,
             ),
         )
-        return _PostedReview(response=response)
+        return _PostedReview(response=response, posted_body=marked_result.body)
     except (httpx.HTTPStatusError, httpx.RequestError) as e:
         # #770: a deterministic 4xx (422 on an out-of-diff comment) is
         # NOT a publish failure to redrive - the same payload gets the
-        # same answer. Only wire/5xx/429 failures reach the retry lane.
+        # same answer. First try a body-only fallback on 422 so the verdict
+        # still lands, or check the publish key on timeout before failing.
         # The status + GitHub's error body ride on the log line so the
         # DLQ runbook can name the cause from one record (grug#891).
-        permanent = _is_permanent_rejection(e)
-        log.error(
-            "code_review_review_publish_failed",
-            extra={
-                "installation_id": run.installation_id,
-                "pr": run.pr_name,
-                "kind": type(e).__name__,
-                "permanent": permanent,
-                "inline_comments": len(review_result.comments),
-                **_http_error_detail(e),
-            },
+        recovered, comments_dropped, final_err = _recover_tier1_review_error(
+            run, marked_result, key, e,
         )
-        return _PostedReview(failed=not permanent, rejected=permanent)
+        if recovered is not None:
+            failed = False
+            rejected = False
+        else:
+            err = final_err or e
+            permanent = _is_permanent_rejection(err)
+            failed = not permanent
+            rejected = permanent
+            log.error(
+                "code_review_review_publish_failed",
+                extra={
+                    "installation_id": run.installation_id,
+                    "pr": run.pr_name,
+                    "kind": type(err).__name__,
+                    "permanent": permanent,
+                    "inline_comments": len(review_result.comments),
+                    **_http_error_detail(err),
+                },
+            )
+        return _PostedReview(
+            response=recovered,
+            failed=failed,
+            rejected=rejected,
+            comments_dropped=comments_dropped,
+            posted_body=marked_result.body if recovered is not None else "",
+        )
 
 
 def _dismiss_tier1_superseded_reviews(
@@ -4264,13 +4579,24 @@ def _dismiss_tier1_superseded_reviews(
             run.run_started_at, state="CHANGES_REQUESTED",
             clean_url=check.url or str((review.response or {}).get("html_url") or ""),
         )
-    elif plan.event == "COMMENT" and run.action in _RE_REVIEW_ACTIONS:
-        # #1758, fail closed: this run cannot vouch for the head (or has
-        # deferred its verdict to the deep pass), so an approval Elder gave
-        # earlier no longer stands.
+    elif plan.event == "REQUEST_CHANGES":
+        # grug#2130: a block withdraws an earlier run's approval of this
+        # head too; the start of the run no longer does that up front.
         _dismiss_superseded_reviews(
             run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
             run.run_started_at, state="APPROVED",
+        )
+    elif plan.event == "COMMENT" and run.action in _RE_REVIEW_ACTIONS:
+        # #1758, fail closed: this run cannot vouch for the head (or has
+        # deferred its verdict to the deep pass), so an approval Elder gave
+        # another commit no longer stands. One an earlier run gave this same
+        # head stands unless this run found something against it (grug#2130):
+        # a degraded pass with nothing blocking is no evidence, and the deep
+        # pass still withdraws it if it blocks.
+        _dismiss_superseded_reviews(
+            run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
+            run.run_started_at, state="APPROVED",
+            other_commits_only=plan.keeps_same_head_approval,
         )
 
 
@@ -4290,7 +4616,7 @@ def _record_tier1_publication(
     review_resp = review.response
     review_id = review_resp.get("id") if review_resp else None
     comment_ids: hunt_link.CommentIds = {}
-    if review_id is not None:
+    if review_id is not None and not review.comments_dropped:
         comment_ids = _capture_review_comments(
             installation_id=run.installation_id,
             owner=run.owner,
@@ -4465,7 +4791,7 @@ def _remember_review_baseline(
                 ),
             )
             if current_head_sha == run.head_sha:
-                carry_verdict.store_record(carry_request, diff_id=carry_verdict.passed_diff_id(
+                carry_verdict.store_record(carry_request, ids=carry_verdict.passed_diff_id(
                     conclusion, full_diff=None if diff.living.prior_sha else diff.text,
                     fetch_pr_diff=full_pr_diff,
                     vouched=not assessment.quarantine_gap,
@@ -4514,11 +4840,12 @@ def _note_resolved_threads(
                 ),
             )
         elif isinstance(review_id, int):
+            base_body = review.posted_body or review_result.body
             with_install_token_retry(
                 run.installation_id,
                 lambda token: update_review_body(
                     token, run.owner, run.repo_name, pull_number=run.pull_number,
-                    review_id=review_id, body=f"{review_result.body}\n\n{note}",
+                    review_id=review_id, body=truncate_review_body(f"{base_body}\n\n{note}"),
                 ),
             )
     except Exception as e:  # noqa: BLE001 - the review is already complete
@@ -5907,10 +6234,12 @@ def _newer_run_started(
 def _post_deferred_approval(
     *, installation_id: int, owner: str, repo_name: str, pull_number: int,
     head_sha: str, run_started_at: datetime, own_check_ids: frozenset[int],
-    vouched: bool,
+    vouched: bool, note: str = "",
 ) -> None:
     """Post the APPROVE Tier-1 deferred to the deep pass (#1758), then
-    withdraw Elder's own older blocks, as a clean Tier-1 would.
+    withdraw Elder's own older blocks, as a clean Tier-1 would. `note`
+    (#2146) is a line the approval adds, such as the head a carried
+    verdict came from.
 
     Right before posting, re-checks that the PR head is still `head_sha`
     (#1781), that no other run has started on the head
@@ -5952,6 +6281,8 @@ def _post_deferred_approval(
     )[0]
     if review is None:
         return
+    if note and not red_checks:
+        review = replace(review, body=f"{review.body}\n\n{note}")
     try:
         response = with_install_token_retry(
             installation_id,
@@ -6381,6 +6712,76 @@ def _submit_deep_evals(
         )
 
 
+def _run_deep_arm(
+    *,
+    evidence: ElderEvidence,
+    hunks: tuple[DiffHunk, ...],
+    installation_id: int,
+    voice: VoiceSelection,
+    cancel_event: threading.Event | None,
+    pr_context: PrContext,
+    owner: str,
+    repo_name: str,
+    pull_number: int,
+    head_sha: str,
+    deadline: float,
+) -> tuple[
+    LlmReviewResponse,
+    CodeReviewEvaluation | None,
+    tuple[Finding, ...],
+    tuple[Any, ...],
+    int,
+]:
+    """Run deep reasoner inference and grading under the shared review deadline."""
+    if deadline - time.monotonic() < _MIN_DEADLINE_COHORT_SECONDS:
+        deep_llm = LlmReviewResponse(kind="all_failed", error="deep_budget_exhausted")
+    else:
+        with _review_deadline(deadline):
+            deep_llm = review_reasoner_diff(
+                evidence,
+                installation_id=installation_id,
+                voice=voice,
+                cancel_event=cancel_event,
+            )
+            if deep_llm.kind == "reviewed":
+                deep_eval, deep_graded, deep_verdicts, deep_suppressed_count = (
+                    _grade_deep_response(
+                        deep_llm,
+                        hunks,
+                        evidence,
+                        installation_id,
+                        pr_context=pr_context,
+                        owner=owner,
+                        repo_name=repo_name,
+                        pull_number=pull_number,
+                        head_sha=head_sha,
+                    )
+                )
+                return (
+                    deep_llm, deep_eval, deep_graded, deep_verdicts, deep_suppressed_count,
+                )
+
+    log.info(
+        "elder_async_deep_arm_empty",
+        extra={
+            "pr": f"{owner}/{repo_name}#{pull_number}",
+            "kind": deep_llm.kind,
+            "error": deep_llm.error,
+        },
+    )
+    if not is_blackout(deep_llm.kind):
+        # `no_diff`: nothing for the reasoner to look at is not a
+        # failure to look (BENIGN_DEGRADATIONS) - nothing to qualify.
+        return deep_llm, None, (), (), 0
+    # grug#848: the reasoner did NOT run (transport, parse, or budget failure).
+    # Build the deep arm's evaluation directly so `with_degradation` folds it
+    # into Tier-1 and publishes an explicit degraded or rerun-pending check.
+    deep_eval = evaluate_diff(
+        hunks, deep_llm, cross_file_contents=evidence.cross_file_contents,
+    )
+    return deep_llm, deep_eval, (), (), 0
+
+
 def _async_deep_append_if_needed(
     *,
     installation_id: int,
@@ -6459,57 +6860,25 @@ def _async_deep_append_if_needed(
         return None
 
     timing.advance("model")
-    deep_llm = review_reasoner_diff(
-        evidence,
-        installation_id=installation_id,
-        voice=voice,
-        cancel_event=cancel_event,
-    )
-    arm_ran = deep_llm.kind == "reviewed"
-    if not arm_ran:
-        log.info(
-            "elder_async_deep_arm_empty",
-            extra={
-                "pr": f"{owner}/{repo_name}#{pull_number}",
-                "kind": deep_llm.kind,
-                "error": deep_llm.error,
-            },
-        )
-        if not is_blackout(deep_llm.kind):
-            # `no_diff`: nothing for the reasoner to look at is not a
-            # failure to look (BENIGN_DEGRADATIONS) - nothing to qualify.
-            timing.advance("post", completed=False)
-            return evaluation
-        # grug#848: the reasoner did NOT run (transport or parse failure).
-        # This used to `return` here, leaving Tier-1's already-published
-        # `success` standing over a promise its own check-run text made
-        # ("reasoner may append later if escalated") and never kept - the
-        # author could not tell "the reasoner looked and agreed" from "the
-        # reasoner never looked". Nothing to grade, so build the deep
-        # arm's evaluation directly: `evaluate_diff` turns a failed
-        # response into an empty pass carrying `degraded_reason=kind`, and
-        # `with_degradation` below folds that into Tier-1 through the same
-        # `_derive_conclusion` seam #844 established for partial coverage.
-        # The deep check-run then completes `neutral`, naming the arm that
-        # never ran, in place of the unqualified Tier-1 `success`.
-        deep_eval = evaluate_diff(
-            hunks, deep_llm, cross_file_contents=evidence.cross_file_contents,
-        )
-        deep_graded: tuple[Finding, ...] = ()
-        deep_verdicts: tuple[Any, ...] = ()
-        deep_suppressed_count = 0
-    else:
-        deep_eval, deep_graded, deep_verdicts, deep_suppressed_count = _grade_deep_response(
-            deep_llm,
-            hunks,
-            evidence,
-            installation_id,
+    deep_llm, deep_eval, deep_graded, deep_verdicts, deep_suppressed_count = (
+        _run_deep_arm(
+            evidence=evidence,
+            hunks=hunks,
+            installation_id=installation_id,
+            voice=voice,
+            cancel_event=cancel_event,
             pr_context=pr_context,
             owner=owner,
             repo_name=repo_name,
             pull_number=pull_number,
             head_sha=head_sha,
+            deadline=_effective_review_deadline(timing.started),
         )
+    )
+    if deep_eval is None:
+        timing.advance("post", completed=False)
+        return evaluation
+    arm_ran = deep_llm.kind == "reviewed"
     timing.advance("post", completed=arm_ran)
 
     # Supersession after long reasoner/judge work (#646 FLINT).

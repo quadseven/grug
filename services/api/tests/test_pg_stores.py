@@ -2095,3 +2095,42 @@ def test_publish_retry_abandoned_row_is_never_due(pg):
     )
     assert store.list_due_publish_retries(10) == []
     assert store.claim_publish_retry("k1", owner_token="b", lease_seconds=60) is None
+
+
+def test_install_repo_index_roundtrip_merge_ttl_and_delete(pg):
+    """Real-Postgres coverage for the short-lived installation repo index:
+    replace, live-row merge, TTL expiry takeover, and delete invalidation."""
+    from adapters import pg_install_store as store
+
+    assert store.get_install_repo_index(42) is None
+
+    store.put_install_repo_index(
+        42, {1: ("org/r1", "main"), 2: ("org/r2", "develop")}, merge=False,
+    )
+    assert store.get_install_repo_index(42) == {
+        1: ("org/r1", "main"),
+        2: ("org/r2", "develop"),
+    }
+
+    # Merge into a live row preserves existing entries and adds new ones.
+    store.put_install_repo_index(42, {3: ("org/r3", "main")}, merge=True)
+    assert store.get_install_repo_index(42) == {
+        1: ("org/r1", "main"),
+        2: ("org/r2", "develop"),
+        3: ("org/r3", "main"),
+    }
+
+    # Expired row is hidden by TTL_LIVE and replaced (not merged) on next write.
+    with pg.get_pool().connection() as conn:
+        conn.execute(
+            "UPDATE grug_kv SET ttl = 1 WHERE pk = %s AND sk = %s",
+            (store._inst_pk(42), store._REPO_INDEX_SK),
+        )
+    assert store.get_install_repo_index(42) is None
+
+    store.put_install_repo_index(42, {4: ("org/r4", "main")}, merge=True)
+    assert store.get_install_repo_index(42) == {4: ("org/r4", "main")}
+
+    # Delete invalidates the cached index.
+    store.delete_install_repo_index(42)
+    assert store.get_install_repo_index(42) is None

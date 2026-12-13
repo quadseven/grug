@@ -28,6 +28,7 @@ message and FIFO group ordering is preserved within each queue.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import logging
@@ -42,6 +43,7 @@ from typing import Any, Callable
 import boto3
 from botocore.config import Config as _BotoConfig
 
+import llm_client
 from personas.code_reviewer.elder_review import (
     ReviewJobCancellation,
     review_job_cancellation,
@@ -96,7 +98,10 @@ _MIN_REVIEW_JOB_TIMEOUT_S = 60.0
 _MAX_REVIEW_JOB_TIMEOUT_S = 840.0
 _REVIEW_CANCEL_GRACE_S = 20.0
 _REVIEW_TIMEOUT_PUBLISH_BUDGET_S = 20.0
+_REVIEW_PUBLISH_RESERVE_S = 40.0
 _REVIEW_CLEANUP_TIMEOUT_S = 5.0
+_SIBLING_DRAIN_TIMEOUT_S = 60.0
+_STUCK_JOB_REDELIVERY_BACKOFF_S = 60
 _REVIEW_VISIBILITY_LOCK_TIMEOUT_S = 1.0
 _DEFAULT_RERUN_WORKERS = 4
 # SQS rejects a visibility timeout above 12h; stay a minute under it.
@@ -138,6 +143,7 @@ class _ActiveReviewJob:
     cancellation: ReviewJobCancellation = field(default_factory=ReviewJobCancellation)
     cancel_by: float = math.inf
     review: QueueJob | None = None
+    stuck: bool = False
 
 
 _ACTIVE_REVIEW_JOBS: dict[str, _ActiveReviewJob] = {}
@@ -199,8 +205,8 @@ def _expired_review_jobs(*, now: float | None = None) -> list[_ActiveReviewJob]:
         ]
 
 
-def _cancel_overdue_reviews() -> bool:
-    """Request cancellation once per job. Return whether a worker stayed stuck."""
+def _cancel_overdue_reviews() -> set[str]:
+    """Request cancellation once per job. Return stuck worker thread names."""
     now = time.monotonic()
     overdue = [
         job for job in _expired_review_jobs(now=now)
@@ -224,14 +230,21 @@ def _cancel_overdue_reviews() -> bool:
                 ],
             },
         )
+    stuck_workers: set[str] = set()
     with _ACTIVE_REVIEW_JOBS_LOCK:
-        if any(now >= job.cancel_by for job in _ACTIVE_REVIEW_JOBS.values()):
-            _stop.set()
-            return True
-    return False
+        for job in _ACTIVE_REVIEW_JOBS.values():
+            if now >= job.cancel_by:
+                job.stuck = True
+                job.lease_stop.set()
+                stuck_workers.add(job.worker)
+    if stuck_workers:
+        _stop.set()
+    return stuck_workers
 
 
-def _release_review_lease(job: _ActiveReviewJob) -> bool:
+def _release_review_lease(
+    job: _ActiveReviewJob, *, visibility_timeout: int = 0,
+) -> bool:
     """Make a receipt available once its visibility renewals have stopped."""
     if not job.visibility_lock.acquire(timeout=_REVIEW_VISIBILITY_LOCK_TIMEOUT_S):
         log.warning(
@@ -243,7 +256,7 @@ def _release_review_lease(job: _ActiveReviewJob) -> bool:
         _sqs_cleanup.change_message_visibility(
             QueueUrl=job.queue_url,
             ReceiptHandle=job.receipt,
-            VisibilityTimeout=0,
+            VisibilityTimeout=visibility_timeout,
         )
         return True
     except Exception as e:  # noqa: BLE001 - SQS can retry after visibility expires
@@ -280,12 +293,20 @@ def _close_expired_reviews_bounded(jobs: list[_ActiveReviewJob]) -> None:
 
 
 def _release_active_review_leases() -> int:
-    """Stop renewals and make every in-flight review immediately visible."""
+    """Stop renewals and release every in-flight review lease."""
     with _ACTIVE_REVIEW_JOBS_LOCK:
         jobs = list(_ACTIVE_REVIEW_JOBS.values())
     for job in jobs:
         job.lease_stop.set()
-    return sum(_release_review_lease(job) for job in jobs)
+    return sum(
+        _release_review_lease(
+            job,
+            visibility_timeout=(
+                _STUCK_JOB_REDELIVERY_BACKOFF_S if job.stuck else 0
+            ),
+        )
+        for job in jobs
+    )
 
 
 def _release_active_review_claims() -> int:
@@ -356,6 +377,19 @@ def _release_inflight_reviews_bounded() -> tuple[int, int]:
         )
         return (0, 0)
     return result
+
+
+def _drain_healthy_workers(
+    threads: list[threading.Thread],
+    stuck_workers: set[str],
+) -> None:
+    """Wait up to _SIBLING_DRAIN_TIMEOUT_S for non-stuck workers to finish."""
+    healthy = [t for t in threads if t.name not in stuck_workers and t.is_alive()]
+    if not healthy:
+        return
+    deadline = time.monotonic() + _SIBLING_DRAIN_TIMEOUT_S
+    for thread in healthy:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
 def _hard_exit(code: int) -> None:
@@ -801,8 +835,16 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
     cancellation_token = review_job_cancellation.set(
         active_review.cancellation if active_review is not None else None,
     )
+    deadline_ctx = (
+        llm_client._review_deadline(
+            active_review.deadline_at - _REVIEW_PUBLISH_RESERVE_S,
+        )
+        if active_review is not None
+        else contextlib.nullcontext()
+    )
     try:
-        spec.handler(_esm_event(arn, message))
+        with deadline_ctx:
+            spec.handler(_esm_event(arn, message))
     except JobNotDue as e:
         # A deferred job arrived early. Hiding it for the remaining delay
         # spends this one receive; it is not a failure, so no redrive
@@ -1208,7 +1250,9 @@ def main() -> None:
     # restarts the pod (CrashLoopBackOff paces a persistent failure).
     died = False
     while not _stop.is_set():
-        if _cancel_overdue_reviews():
+        stuck_workers = _cancel_overdue_reviews()
+        if stuck_workers:
+            _drain_healthy_workers(threads, stuck_workers)
             try:
                 try:
                     _close_expired_reviews_bounded(_expired_review_jobs())
@@ -1216,7 +1260,11 @@ def main() -> None:
                     leases, claims = _release_inflight_reviews_bounded()
                     log.error(
                         "consumer_stuck_worker_restarting",
-                        extra={"leases_released": leases, "claims_released": claims},
+                        extra={
+                            "stuck_workers": sorted(stuck_workers),
+                            "leases_released": leases,
+                            "claims_released": claims,
+                        },
                     )
             finally:
                 _hard_exit(1)
