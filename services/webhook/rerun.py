@@ -105,12 +105,14 @@ from review_lifecycle import (
     rerun_pending,
 )
 from rerun_queue import (
+    KIND_ACTION,
     KIND_ASK,
     KIND_LEARN,
     KIND_REVIEW,
     InvalidJob,
     JobNotDue,
     decode_job,
+    encode_action,
     encode_ask,
     encode_learn,
     encode_rerun,
@@ -772,6 +774,42 @@ def enqueue_ask(*, install_id: int, repo: str, pr_number: int, comment_id: int, 
                                     "pr": pr_number, "comment_id": comment_id})
 
 
+def enqueue_action(
+    *,
+    verb: str,
+    install_id: int,
+    repo: str,
+    pr_number: int,
+    comment_id: int,
+    head_sha: str,
+) -> None:
+    """Enqueue a mutating slash command (`/grug fix`, `/grug docstrings`,
+    `/grug tests`) so LLM generation and git commits run in the consumer,
+    NOT inline in the webhook ACK path. Dedup keys on comment_id and
+    serializes per PR in the dedicated `action-pr` FIFO group."""
+    if not _RERUN_QUEUE_URL:
+        raise RuntimeError("GRUG_RERUN_QUEUE_URL not configured")
+    encoded = encode_action(
+        verb=verb,
+        install_id=install_id,
+        repo=repo,
+        pr_number=pr_number,
+        comment_id=comment_id,
+        head_sha=head_sha,
+    )
+    _sqs.send_message(QueueUrl=_RERUN_QUEUE_URL, **encoded.message_kwargs())
+    log.info(
+        "action_enqueued",
+        extra={
+            "verb": verb,
+            "install_id": install_id,
+            "repo": repo,
+            "pr": pr_number,
+            "comment_id": comment_id,
+        },
+    )
+
+
 def enqueue_learn(
     *, install_id: int, repo: str, pr_number: int, comment_id: int,
     parent_comment_id: int, reply_text: str, author: str = "",
@@ -969,12 +1007,16 @@ def _run_one(
         )
         return "skipped_not_allowlisted"
     if decoded.kind == KIND_ASK:
-        # Imported here: ask_job and learn_job import rerun's GitHub helpers
-        # and enqueue_learn, so a top-level import would be a cycle (#1592).
-        import ask_job  # noqa: PLC0415
+        # Imported here: ask_job, learn_job, and action_job import rerun's
+        # GitHub helpers and enqueue functions, so a top-level import would
+        # be a cycle (#1592).
+        import ask_job  # noqa: PLC0415 - avoid circular import with rerun helpers
         return ask_job.run_ask_job(job)
+    if decoded.kind == KIND_ACTION:
+        import action_job  # noqa: PLC0415 - avoid circular import with rerun helpers
+        return action_job.run_action_job(job)
     if decoded.kind == KIND_LEARN:
-        import learn_job  # noqa: PLC0415
+        import learn_job  # noqa: PLC0415 - avoid circular import with rerun helpers
         return learn_job.run_learn_job(
             job, receive_count=receive_count, message_id=message_id,
         )
@@ -2611,6 +2653,7 @@ def handle_rerun_jobs(event: dict[str, Any]) -> dict[str, int]:
                 "intent_drift_exhausted", "replay_already_reviewed",
                 "replay_review_posted", "rejected_invalid",
                 "rerun_skipped_pr_closed", "skipped_not_allowlisted",
+                "skipped_action_verb",
             }
         ),
     }
