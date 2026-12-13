@@ -260,6 +260,27 @@ def test_single_batch_or_finding_skips_thread_pool(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def _assert_judge_context(
+    observed: list[tuple[float | None, object]],
+    *,
+    expected_job: str,
+    outer_deadline: float,
+    clamped: bool = False,
+    check_public: bool = False,
+) -> None:
+    assert len(observed) == 2
+    for seen_deadline, seen_job in observed:
+        assert seen_deadline is not None
+        if clamped:
+            assert seen_deadline < outer_deadline
+        else:
+            assert seen_deadline == outer_deadline
+        assert seen_job is not None
+        assert seen_job.job == expected_job
+        if check_public:
+            assert seen_job.public is True
+
+
 def test_judge_workers_inherit_review_deadline_and_spark_job(monkeypatch):
     """grade_findings, refute_with_outcome, and falsify_with_outcome propagate
     _REVIEW_DEADLINE and _SPARK_JOB into every worker thread."""
@@ -275,6 +296,7 @@ def test_judge_workers_inherit_review_deadline_and_spark_job(monkeypatch):
     evidence = _make_evidence()
     outer_deadline = time.monotonic() + 300.0
     pr_ctx = {"repo": "quadseven/grug", "pr_number": 42, "repo_private": False}
+    expected_job = f"{pr_ctx['repo']}#{pr_ctx['pr_number']}"
 
     with _spark_job_scope(pr_ctx), _review_deadline(outer_deadline):
         # 2 batches for grade_findings
@@ -284,33 +306,33 @@ def test_judge_workers_inherit_review_deadline_and_spark_job(monkeypatch):
             evidence,
             installation_id=7,
         )
-        assert len(observed) == 2
-        for seen_deadline, seen_job in observed:
-            assert seen_deadline == outer_deadline
-            assert seen_job is not None
-            assert seen_job.job == "quadseven/grug#42"
-            assert seen_job.public is True
+        _assert_judge_context(
+            observed,
+            expected_job=expected_job,
+            outer_deadline=outer_deadline,
+            check_public=True,
+        )
 
         # 2 batches for refute_with_outcome
         observed.clear()
         judge.refute_with_outcome(many, evidence, installation_id=7)
-        assert len(observed) == 2
-        for seen_deadline, seen_job in observed:
-            assert seen_deadline == outer_deadline
-            assert seen_job is not None
-            assert seen_job.job == "quadseven/grug#42"
+        _assert_judge_context(
+            observed,
+            expected_job=expected_job,
+            outer_deadline=outer_deadline,
+        )
 
         # 2 findings for falsify_with_outcome: deadline clamped to earlier of
-        # outer_deadline and now + _VERIFIER_BUDGET_SECONDS (120s < 300s).
+        # outer_deadline and now + _VERIFIER_BUDGET_SECONDS (30s < 300s).
         observed.clear()
         monkeypatch.setattr(judge, "_VERIFIER_BUDGET_SECONDS", 30.0)
         judge.falsify_with_outcome(many[:2], evidence, installation_id=7)
-        assert len(observed) == 2
-        for seen_deadline, seen_job in observed:
-            assert seen_deadline is not None
-            assert seen_deadline < outer_deadline
-            assert seen_job is not None
-            assert seen_job.job == "quadseven/grug#42"
+        _assert_judge_context(
+            observed,
+            expected_job=expected_job,
+            outer_deadline=outer_deadline,
+            clamped=True,
+        )
 
 
 def test_falsify_with_outcome_clamps_to_earlier_outer_deadline_and_skips_queued(
@@ -439,12 +461,15 @@ def _lineage_inputs():
             "src/auth/session.py": "context\ncheck = token == expected\ntail\n",
         },
     )
+    owner = "quadseven"
+    repo_name = "grug"
+    pull_number = 9
     run = SimpleNamespace(
         installation_id=11,
-        owner="quadseven",
-        repo_name="grug",
-        pr_name="quadseven/grug#9",
-        pull_number=9,
+        owner=owner,
+        repo_name=repo_name,
+        pr_name=f"{owner}/{repo_name}#{pull_number}",
+        pull_number=pull_number,
         head_sha="head123",
         timing=SimpleNamespace(started=time.monotonic()),
         cancel_event=None,
@@ -559,6 +584,20 @@ def _setup_lineage_mocks(
     return ledger_rows
 
 
+def _assert_lineage_context(
+    observed_ctx: list[tuple[str, float | None, object]],
+    *,
+    expected_job: str,
+    outer_deadline: float,
+) -> None:
+    assert len(observed_ctx) == 2
+    for _name, seen_deadline, seen_job in observed_ctx:
+        assert seen_deadline is not None
+        assert seen_deadline <= outer_deadline
+        assert seen_job is not None
+        assert seen_job.job == expected_job
+
+
 def test_review_additional_lineages_runs_concurrently_and_propagates_context(
     monkeypatch,
 ):
@@ -613,12 +652,11 @@ def test_review_additional_lineages_runs_concurrently_and_propagates_context(
         "auth-bypass",
         "timing-unsafe-compare",
     ]
-    assert len(observed_ctx) == 2
-    for _name, seen_deadline, seen_job in observed_ctx:
-        assert seen_deadline is not None
-        assert seen_deadline <= outer_deadline
-        assert seen_job is not None
-        assert seen_job.job == "quadseven/grug#9"
+    _assert_lineage_context(
+        observed_ctx,
+        expected_job=f"{pr_ctx['repo']}#{pr_ctx['pr_number']}",
+        outer_deadline=outer_deadline,
+    )
     assert any(r["verdict"] == "second-only" and r["class"] == "timing-unsafe-compare" for r in ledger_rows)
 
 
