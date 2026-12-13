@@ -131,6 +131,23 @@ def test_matched_pins_pass(tmp_path):
     )
 
 
+def test_version_report_verdict_reads_stdout_not_stderr(monkeypatch):
+    # The pin verdict reads stdout alone (stderr only when stdout is empty), so
+    # a warning banner carrying the pinned number can never bless a build the
+    # real --version line contradicts.
+    module = _module()
+
+    class _Proc:
+        returncode = 0
+        stdout = "opengrep 8.8.8\n"
+        stderr = "warning: cache rebuilt from 9.9.9\n"
+
+    monkeypatch.setattr(module.subprocess, "run", lambda *a, **k: _Proc())
+    assert module._report_engine_version() == "opengrep 8.8.8"
+    _Proc.stdout = ""
+    assert module._report_engine_version() == "warning: cache rebuilt from 9.9.9\n"
+
+
 def test_interpreter_gate_defaults_to_the_running_interpreter(tmp_path, capsys):
     # The shipped check derives the interpreter from the running process when
     # the test seam is not given; a stale constant would refuse (or bless) the

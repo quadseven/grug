@@ -141,7 +141,10 @@ def _report_engine_version() -> str:
         _fail(f"opengrep --version could not run: {exc}")
     if proc.returncode != 0:
         _fail(f"opengrep --version failed (exit {proc.returncode})")
-    return (proc.stdout or "") + (proc.stderr or "")
+    # The pin verdict reads stdout alone; stderr is only the fallback when the
+    # binary prints no version there, so a warning banner on stderr can never
+    # bless a build the real --version line contradicts.
+    return (proc.stdout or "").strip() or (proc.stderr or "")
 
 
 def _verify_version_pin(version_report: str, pinned: str) -> None:
