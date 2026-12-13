@@ -64,6 +64,33 @@ class EvidenceView(NamedTuple):
         return "\n\n".join(self.blocks)
 
 
+# A rendered block as (section, text) pieces, so a prompt can say what it is
+# made of (grug#2223). Sections: intent, review_map, hunks, whole_file,
+# signature, column_reads, cross_file, runtime, ci, repo_docs, linked_issue,
+# and framing (the headings, fences and separators around the others).
+_Piece = tuple[str, str]
+
+
+def _view(blocks: list[list[_Piece]], has_intent: bool) -> EvidenceView:
+    return EvidenceView(["".join(text for _, text in pieces) for pieces in blocks], has_intent)
+
+
+def _composition(blocks: list[list[_Piece]]) -> dict[str, int]:
+    """Chars per section of the view `_view(blocks)` renders. The blank
+    line between blocks counts as framing, so the values sum to the length
+    of the view's `text`. Sections with no chars are left out."""
+    out: dict[str, int] = {}
+    for index, pieces in enumerate(blocks):
+        for name, text in ([("framing", "\n\n")] if index else []) + pieces:
+            if text:
+                out[name] = out.get(name, 0) + len(text)
+    return out
+
+
+def _whole(section: str, block: str) -> list[_Piece]:
+    return [(section, block)]
+
+
 def seal(text: str, *, redact: bool) -> str:
     """The one redaction point for evidence-bearing prompt text.
 
@@ -451,16 +478,21 @@ class ElderEvidence:
             },
         )
 
-    def _diff_blocks(self, cross_file_template: str) -> list[str]:
+    def _diff_blocks(self, cross_file_template: str) -> list[list[_Piece]]:
         """Hunks (each with its full-file or signature context), the
         size-independent column reads for each changed file, then the
         cross-file snippets for paths outside the rendered hunks, so the
         diff stays primary. The full-file block renders once per path."""
         shown: dict[str, bool] = {}
-        blocks: list[str] = []
+        blocks: list[list[_Piece]] = []
         for h in self.hunks:
+            first = h.path not in shown
             ctx = _render_hunk_context(h.path, self.file_contents.get(h.path), h.body, shown)
-            blocks.append(f"### {h.path}\n{ctx}```diff\n{h.body}\n```")
+            context_section = "whole_file" if first and shown[h.path] else "signature"
+            blocks.append([
+                ("framing", f"### {h.path}\n"), (context_section, ctx),
+                ("framing", "```diff\n"), ("hunks", h.body), ("framing", "\n```"),
+            ])
         for path in dict.fromkeys(h.path for h in self.hunks):
             content = self.file_contents.get(path)
             if not content:
@@ -470,10 +502,15 @@ class ElderEvidence:
                 [h for h in self.hunks if h.path == path],
             )
             if column_block:
-                blocks.append(f"### {path} (SQL column reads)\n{column_block}")
+                blocks.append([
+                    ("framing", f"### {path} (SQL column reads)\n"),
+                    ("column_reads", column_block),
+                ])
         for path, content in self.cross_file_contents.items():
             if path not in shown:
-                blocks.append(cross_file_template.format(path=path, content=content))
+                blocks.append(_whole(
+                    "cross_file", cross_file_template.format(path=path, content=content),
+                ))
         return blocks
 
     def reviewer_view(self, review_map: str = "") -> EvidenceView:
@@ -481,32 +518,56 @@ class ElderEvidence:
         signals - production signal (#470), CI status (#902), repo docs
         (#903), linked-issue criteria (#904). Each absent signal leaves the
         prompt byte-identical to the shape before it existed."""
-        intent = _render_pr_intent(self.pr_context)
-        blocks = [intent] if intent else []
-        if review_map:
-            blocks.append(review_map)
-        blocks.extend(self._diff_blocks(_REVIEWER_CROSS_FILE))
-        if self.runtime_context:
-            blocks.append(f"### PRODUCTION SIGNAL\n{self.runtime_context}")
-        if self.ci_context:
-            blocks.append(f"### CI STATUS\n{self.ci_context}")
-        if self.repo_docs_context:
-            blocks.append(f"### REPO DOCS\n{self.repo_docs_context}")
-        blocks.extend(_linked_issue_parts(self.pr_context))
-        return EvidenceView(blocks, bool(intent))
+        return _view(*self._reviewer_blocks(review_map))
+
+    def reviewer_composition(self, review_map: str = "") -> dict[str, int]:
+        """Chars per section of `reviewer_view(review_map).text`."""
+        return _composition(self._reviewer_blocks(review_map)[0])
 
     def judge_view(self) -> EvidenceView:
         """Judge order: intent, linked-issue criteria, diff, production
         signal. The criteria come before the diff: without them a
         requirement finding looks unsupported by the code alone and is
         refuted (seen live 2026-10-05, #904)."""
+        return _view(*self._judge_blocks())
+
+    def judge_composition(self) -> dict[str, int]:
+        """Chars per section of `judge_view().text`."""
+        return _composition(self._judge_blocks()[0])
+
+    def _reviewer_blocks(self, review_map: str) -> tuple[list[list[_Piece]], bool]:
         intent = _render_pr_intent(self.pr_context)
-        blocks = [intent] if intent else []
-        blocks.extend(_linked_issue_parts(self.pr_context))
+        blocks = [_whole("intent", intent)] if intent else []
+        if review_map:
+            blocks.append(_whole("review_map", review_map))
+        blocks.extend(self._diff_blocks(_REVIEWER_CROSS_FILE))
+        if self.runtime_context:
+            blocks.append([
+                ("framing", "### PRODUCTION SIGNAL\n"), ("runtime", self.runtime_context),
+            ])
+        if self.ci_context:
+            blocks.append([("framing", "### CI STATUS\n"), ("ci", self.ci_context)])
+        if self.repo_docs_context:
+            blocks.append([
+                ("framing", "### REPO DOCS\n"), ("repo_docs", self.repo_docs_context),
+            ])
+        blocks.extend(
+            _whole("linked_issue", part) for part in _linked_issue_parts(self.pr_context)
+        )
+        return blocks, bool(intent)
+
+    def _judge_blocks(self) -> tuple[list[list[_Piece]], bool]:
+        intent = _render_pr_intent(self.pr_context)
+        blocks = [_whole("intent", intent)] if intent else []
+        blocks.extend(
+            _whole("linked_issue", part) for part in _linked_issue_parts(self.pr_context)
+        )
         blocks.extend(self._diff_blocks(_JUDGE_CROSS_FILE))
         if self.runtime_context:
-            blocks.append(f"### PRODUCTION SIGNAL\n{self.runtime_context}")
-        return EvidenceView(blocks, bool(intent))
+            blocks.append([
+                ("framing", "### PRODUCTION SIGNAL\n"), ("runtime", self.runtime_context),
+            ])
+        return blocks, bool(intent)
 
 
 def assemble_evidence(

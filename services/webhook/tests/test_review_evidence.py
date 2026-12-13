@@ -324,3 +324,86 @@ def test_cave_refute_path_keeps_the_raw_evidence(monkeypatch):
 
     assert len(sent) == 1
     assert _SECRET in sent[0][1]["content"]
+
+
+# grug#2223: what each review prompt is made of.
+
+
+def test_composition_names_every_section_and_sums_to_the_prompt():
+    big = "\n".join(f"line_{i} = {i}" for i in range(ev.MAX_FILE_CONTEXT_LINES + 1))
+    big_hunk = Hunk(path="src/big.py", body="@@ -5 +5 @@\n+changed = 1")
+    evidence = ev.assemble_evidence(
+        [*_evidence().hunks, big_hunk],
+        pr_context=_evidence().pr_context,
+        file_contents={"src/a.py": "new_api()\n", "src/big.py": big},
+        cross_file_contents={"src/c.py": "18: old_api()"},
+        runtime_context="src/a.py: 12 errors in 24h",
+        ci_context="tests: failure",
+        repo_docs_context="ADR-0001 says so",
+    )
+    view = evidence.reviewer_view("### REVIEW MAP\nsrc/a.py")
+    sections = evidence.reviewer_composition("### REVIEW MAP\nsrc/a.py")
+
+    assert set(sections) == {
+        "intent", "review_map", "hunks", "whole_file", "cross_file", "runtime",
+        "ci", "repo_docs", "linked_issue", "framing",
+    }
+    assert sum(sections.values()) == len(view.text)
+    assert sections["hunks"] == sum(len(h.body) for h in evidence.hunks)
+    assert sections["runtime"] == len("src/a.py: 12 errors in 24h")
+    assert sections["linked_issue"] == len("### LINKED ISSUE\n- [ ] migrate callers")
+
+
+def test_composition_of_a_bare_diff_is_intent_hunks_and_framing():
+    evidence = _evidence(
+        file_contents={}, cross_file_contents={}, runtime_context=None,
+        ci_context=None, repo_docs_context=None,
+        pr_context={"title": "t", "body": "b", "base_sha": "a", "head_sha": "h"},
+    )
+    view = evidence.reviewer_view()
+    sections = evidence.reviewer_composition()
+
+    assert set(sections) == {"intent", "hunks", "framing"}
+    assert sum(sections.values()) == len(view.text)
+
+
+def test_composition_counts_an_oversized_files_signature_not_a_whole_file():
+    src = "def handler(event):\n" + "\n".join(
+        f"    step_{i} = {i}" for i in range(ev.MAX_FILE_CONTEXT_LINES + 5)
+    )
+    evidence = ev.assemble_evidence(
+        [Hunk(path="h.py", body="@@ -400,1 +400,1 @@\n+    step_x = 1")],
+        file_contents={"h.py": src},
+    )
+    sections = evidence.reviewer_composition()
+
+    assert "whole_file" not in sections
+    assert sections["signature"] > 0
+
+
+def test_judge_view_sections_sum_to_its_prompt():
+    view = _evidence().judge_view()
+    assert sum(_evidence().judge_composition().values()) == len(view.text)
+
+
+def test_build_messages_logs_one_composition_that_sums_to_the_prompt(caplog):
+    evidence = _evidence(pr_context={
+        "title": "t", "body": "b", "base_sha": "a", "head_sha": "h", "repo": "o/r",
+        "pr_number": 7, "review_phase": "tier1",
+    })
+
+    with caplog.at_level("INFO"):
+        messages = lc._build_messages(
+            evidence, "v2", learnings="LEARNED", guidelines="CARVED",
+        )
+
+    [record] = [r for r in caplog.records if r.message == "elder_prompt_composition"]
+    chars = {k: v for k, v in vars(record).items() if k.startswith("chars_")}
+    assert record.chars_system_learnings == len("LEARNED")
+    assert record.chars_system_guidelines == len("CARVED")
+    assert record.review_phase == "tier1"
+    total = record.chars_total
+    assert total == sum(v for k, v in chars.items() if k != "chars_total")
+    # The user text is sealed (redacted) after the breakdown, which can
+    # only shorten a secret; this evidence carries none.
+    assert total == len(messages[0]["content"]) + len(messages[1]["content"])
