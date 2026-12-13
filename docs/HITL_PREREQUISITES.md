@@ -150,10 +150,14 @@ permission to an existing token is faster than rotating):
 
 | Scope | Permission | Why |
 |---|---|---|
-| Zone | DNS:Edit (grug.lol) | Pulumi creates `webhook.grug.lol` + `api.grug.lol` CNAMEs |
+| Zone | Zone:DNS:Edit (grug.lol) | DNS records for `webhook.grug.lol` + `api.grug.lol` |
+| Zone | Zone:Cache Purge | `web.deploy.yml` purges edge cache after each Pages deploy |
 | Account | Workers Scripts:Edit | `infra/cloudflare/deploy.sh` PUTs the host-rewrite Workers |
 | Account | Workers Routes:Edit | same script binds `webhook.grug.lol/*` + `api.grug.lol/*` to the workers |
+| Account | Workers Secrets:Edit | `infra/cloudflare/deploy.sh` PUTs the `GRUG_CF_SECRET` Worker binding |
 | Account | Cloudflare Pages:Edit | `infra/cloudflare/pages-bootstrap.sh` creates the `grug-web` project + binds apex `grug.lol`; `web.deploy.yml` calls `wrangler pages deploy` |
+| Account | Account Settings:Read | required by `wrangler` and Pages bootstrap API calls |
+| User | User Memberships:Read | required by `wrangler` and Pages bootstrap API calls |
 
 Save under SSM SecureString:
 

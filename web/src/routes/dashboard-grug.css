@@ -16,6 +16,32 @@
 .grug-dash .serif{ font-family:'Instrument Serif', 'Times New Roman', serif; font-weight:400; letter-spacing:-0.01em; }
 .grug-dash a{ color:inherit; }
 
+/* skip link (WCAG 2.2 SC 2.4.1) */
+.grug-dash .skip-link{
+  position:fixed;
+  top:12px;
+  left:-9999px;
+  z-index:200;
+  padding:10px 16px;
+  background:var(--amber);
+  color:var(--ink);
+  border:2px solid var(--ink);
+  box-shadow:var(--shadow-sm);
+  font-family:'JetBrains Mono', ui-monospace, monospace;
+  font-size:12px;
+  font-weight:700;
+  letter-spacing:0.06em;
+  text-transform:uppercase;
+  text-decoration:none;
+}
+.grug-dash .skip-link:focus,
+.grug-dash .skip-link:focus-visible{
+  left:12px;
+  outline:3px solid var(--ink);
+  outline-offset:2px;
+  box-shadow:0 0 0 2px var(--paper), var(--shadow-sm);
+}
+
 /* tape */
 .grug-dash .tape{ background:var(--ink); color:var(--bg); font-family:'JetBrains Mono', monospace; font-size:12px; min-height:40px; padding:8px 0; overflow:hidden; white-space:nowrap; border-bottom:2px solid var(--ink); position:relative; display:flex; align-items:center; }
 .grug-dash .tape-track{ display:inline-block; padding-left:100%; animation:grug-scroll 40s linear infinite; }

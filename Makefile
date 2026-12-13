@@ -16,7 +16,7 @@
 #   make smoke              — quick prod-shape smoke test (read-only)
 
 .PHONY: test webhook-test api-test pg-test pulumi-preview pulumi-up \
-        tear-down rebuild smoke docker-build-webhook sast-benchmark \
+        tear-down rebuild smoke seed-admin docker-build-webhook sast-benchmark \
         sast-candidate-counts review-latency elder-eval elder-eval-column elder-eval-races \
         scripts-test review-lint chief-check lane-review-metrics
 
@@ -25,7 +25,7 @@
 # purpose: a fork that ran this with the maintainer's hardcoded GitHub id
 # would seed the upstream owner as the lifetime admin of the fork's own
 # database (an accidental backdoor). You MUST supply your own via env:
-#   GRUG_ADMIN_USER_ID=12345 GRUG_ADMIN_LOGIN=you GRUG_ADMIN_INSTALL_ID=678 make rebuild
+#   GRUG_DATABASE_URL=postgresql://... GRUG_ADMIN_USER_ID=12345 GRUG_ADMIN_LOGIN=you GRUG_ADMIN_INSTALL_ID=678 make seed-admin
 # Public apex domain the smoke target probes: GRUG_DOMAIN, else the Pulumi
 # stack file (see scripts/deploy_config.sh; GRUG_STACK picks the stack).
 DOMAIN ?= $(shell bash scripts/deploy_config.sh domain)
@@ -33,6 +33,7 @@ DOMAIN ?= $(shell bash scripts/deploy_config.sh domain)
 GRUG_ADMIN_USER_ID ?=
 GRUG_ADMIN_LOGIN   ?=
 GRUG_ADMIN_INSTALL_ID ?=
+GRUG_DATABASE_URL ?=
 
 test: webhook-test api-test scripts-test
 
@@ -133,16 +134,22 @@ rebuild: tear-down
 	  gh run watch $$RUN_ID --exit-status
 	@echo ">> step 4/5: CF Workers re-deploy + admin re-seed"
 	bash infra/cloudflare/deploy.sh
-	@test -n "$(GRUG_ADMIN_USER_ID)" || { echo "FATAL: set GRUG_ADMIN_USER_ID (and GRUG_ADMIN_LOGIN/GRUG_ADMIN_INSTALL_ID) to YOUR own GitHub identity before seeding admin"; exit 1; }
-	uv run --python 3.13 --with 'psycopg[binary]' python infra/scripts/seed-admin.py \
-	  --github-user-id $(GRUG_ADMIN_USER_ID) \
-	  --login $(GRUG_ADMIN_LOGIN) \
-	  --install-id $(GRUG_ADMIN_INSTALL_ID)
-	# ^ needs GRUG_DATABASE_URL in the shell (post-#354 the store is
-	# Postgres); the script exits 2 with a FATAL if it's unset.
+	$(MAKE) seed-admin
 	@echo ">> step 5/5: smoke test"
 	$(MAKE) smoke
 	@echo ">> rebuild complete."
+
+# Seed the initial admin USER# row (and optional INST# row) in Postgres.
+# Requires explicit GRUG_ADMIN_USER_ID, GRUG_ADMIN_LOGIN, and GRUG_DATABASE_URL
+# (no defaults — see fork-safety note above).
+seed-admin:
+	@test -n "$(GRUG_ADMIN_USER_ID)" || { echo "FATAL: set GRUG_ADMIN_USER_ID to YOUR own GitHub numeric user ID before seeding admin" >&2; exit 2; }
+	@test -n "$(GRUG_ADMIN_LOGIN)" || { echo "FATAL: set GRUG_ADMIN_LOGIN to YOUR own GitHub login before seeding admin" >&2; exit 2; }
+	@test -n "$(GRUG_DATABASE_URL)" || { echo "FATAL: set GRUG_DATABASE_URL (Postgres connection string) before seeding admin" >&2; exit 2; }
+	GRUG_DATABASE_URL="$(GRUG_DATABASE_URL)" uv run --python 3.13 --with 'psycopg[binary]' python infra/scripts/seed-admin.py \
+	  --github-user-id "$(GRUG_ADMIN_USER_ID)" \
+	  --login "$(GRUG_ADMIN_LOGIN)" \
+	  $(if $(GRUG_ADMIN_INSTALL_ID),--install-id "$(GRUG_ADMIN_INSTALL_ID)")
 
 # Read-only smoke. Asserts public URLs respond as expected.
 smoke:

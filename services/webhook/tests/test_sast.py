@@ -446,7 +446,7 @@ def test_dispatch_publishes_kept_sast_finding_and_drives_verdict(monkeypatch):
     )
     posted_check, posted_review = [], []
     monkeypatch.setattr(guard_dispatch, "post_check_run", lambda t, o, r, result, external_id=None: posted_check.append(result) or {"id": 1})
-    monkeypatch.setattr(guard_dispatch, "post_review", lambda t, o, r, *, pull_number, result: posted_review.append(result) or {"id": 2})
+    monkeypatch.setattr(guard_dispatch, "post_review", lambda t, o, r, *, pull_number, result, timeout=10.0: posted_review.append(result) or {"id": 2})
 
     payload = {
         "action": "opened", "installation": {"id": 11},
@@ -475,7 +475,7 @@ def test_dispatch_suppressed_sast_finding_not_published(monkeypatch):
     )
     posted_check, posted_review = [], []
     monkeypatch.setattr(guard_dispatch, "post_check_run", lambda t, o, r, result, external_id=None: posted_check.append(result) or {"id": 1})
-    monkeypatch.setattr(guard_dispatch, "post_review", lambda t, o, r, *, pull_number, result: posted_review.append(result) or {"id": 2})
+    monkeypatch.setattr(guard_dispatch, "post_review", lambda t, o, r, *, pull_number, result, timeout=10.0: posted_review.append(result) or {"id": 2})
 
     payload = {
         "action": "opened", "installation": {"id": 11},
@@ -775,7 +775,7 @@ def _wire_guard_dispatch(
     monkeypatch.setattr(
         guard_dispatch,
         "post_review",
-        lambda t, o, r, *, pull_number, result: posted_review.append(result) or {"id": 2},
+        lambda t, o, r, *, pull_number, result, timeout=10.0: posted_review.append(result) or {"id": 2},
     )
     monkeypatch.setattr(
         guard_dispatch,

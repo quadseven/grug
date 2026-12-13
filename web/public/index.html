@@ -88,6 +88,32 @@
       white-space:nowrap;
     }
 
+    /* ---------- Skip link (WCAG 2.2 SC 2.4.1) ---------- */
+    .skip-link{
+      position:fixed;
+      top:12px;
+      left:-9999px;
+      z-index:200;
+      padding:10px 16px;
+      background:var(--amber);
+      color:var(--ink);
+      border:2px solid var(--ink);
+      box-shadow:var(--shadow-sm);
+      font-family:'JetBrains Mono', ui-monospace, monospace;
+      font-size:12px;
+      font-weight:700;
+      letter-spacing:0.06em;
+      text-transform:uppercase;
+      text-decoration:none;
+    }
+    .skip-link:focus,
+    .skip-link:focus-visible{
+      left:12px;
+      outline:3px solid var(--ink);
+      outline-offset:2px;
+      box-shadow:0 0 0 2px var(--paper), var(--shadow-sm);
+    }
+
     /* ---------- Top tape ---------- */
     .tape{
       background:var(--ink); color:var(--bg);
@@ -334,7 +360,7 @@
       width:18px;height:18px; border:2px solid var(--ink); display:inline-grid; place-items:center;
       background:var(--tomato); color:#fff; font-weight:700; font-size:12px; flex-shrink:0;
     }
-    .dor-title h4{ margin:0; font-size:13px; font-weight:700; }
+    .dor-title .dor-heading{ margin:0; font-size:13px; font-weight:700; }
     .dor-title .stat{ margin-left:auto; font-size:11px; color:var(--ink-2); white-space:nowrap; }
     .dor-table{ width:100%; border-collapse:collapse; font-family:'JetBrains Mono', monospace; font-size:11.5px; }
     .dor-table th, .dor-table td{
@@ -544,7 +570,7 @@
     .foot-top{ display:grid; grid-template-columns: 1.4fr 1fr 1fr 1fr; gap:32px; padding-bottom:48px; border-bottom:1px solid #3a342c; }
     .foot-brand{ font-family:'Instrument Serif', serif; font-size:64px; line-height:1; letter-spacing:-0.02em; }
     .foot-brand + p{ font-family:'JetBrains Mono', monospace; font-size:12px; color:#cdc2ad; max-width:300px; margin:14px 0 0; line-height:1.5; }
-    .foot-col h6{ font-family:'JetBrains Mono', monospace; font-size:11px; letter-spacing:0.12em; text-transform:uppercase; color:var(--amber); margin:0 0 14px; }
+    .foot-col h2{ font-family:'JetBrains Mono', monospace; font-size:11px; letter-spacing:0.12em; text-transform:uppercase; color:var(--amber); margin:0 0 14px; }
     .foot-col a{ display:block; color:var(--bg); text-decoration:none; font-family:'JetBrains Mono', monospace; font-size:13px; padding:4px 0; }
     .foot-col a:hover{ color:var(--amber); }
     .foot-bottom{
@@ -603,8 +629,10 @@
   </style>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
   <!-- scrolling tape -->
-  <div class="tape">
+  <div class="tape" role="region" aria-label="Announcements">
     <div class="tape-track">
       <span>GRUG CRUSH BUG.</span><span class="dot">●</span>
       <span>GRUG BLOCK EVIL CVE.</span><span class="dot">●</span>
@@ -628,7 +656,7 @@
         <span class="brand-mark"><img src="assets/grug-angry.png" alt=""></span>
         <span>grug</span>
       </a>
-      <nav class="links" aria-label="Primary navigation">
+      <nav class="links" aria-label="Primary">
         <a href="#what-grug-checks">What Grug checks</a>
         <a href="#personas">Personas</a>
         <a href="#free">Self-host</a>
@@ -643,7 +671,7 @@
   </header>
 
   <!-- HERO -->
-  <main>
+  <main id="main-content" tabindex="-1">
     <section class="hero" id="hero">
       <div>
         <div class="eyebrow">Open-source GitHub App</div>
@@ -687,7 +715,7 @@
           </div>
           <div class="dor-title">
             <span class="icn">×</span>
-            <h4>Grug · 2 of 5 checks blocking</h4>
+            <p class="dor-heading">Grug · 2 of 5 checks blocking</p>
             <span class="stat">2 pass · 1 warn · 2 block</span>
           </div>
           <table class="dor-table">
@@ -1028,21 +1056,21 @@
           <p>Open-source GitHub App. Eight personas checking plan, code, and security on every pull request.</p>
         </div>
         <div class="foot-col">
-          <h6>Product</h6>
+          <h2>Product</h2>
           <a href="#what-grug-checks">What Grug checks</a>
           <a href="#personas">Personas</a>
           <a href="#free">Self-host</a>
           <a href="/signin">Allowlist sign in</a>
         </div>
         <div class="foot-col">
-          <h6>Open source</h6>
+          <h2>Open source</h2>
           <a href="https://github.com/quadseven/grug">github.com/quadseven/grug</a>
           <a href="https://www.gnu.org/licenses/agpl-3.0.html">AGPL-3.0 license</a>
           <a href="https://github.com/quadseven/grug/blob/HEAD/docs/SELF_HOST.md">Self-host guide</a>
           <a href="https://github.com/quadseven/grug/releases">Changelog</a>
         </div>
         <div class="foot-col">
-          <h6>Contact</h6>
+          <h2>Contact</h2>
           <a href="mailto:grug@grug.lol">grug@grug.lol</a>
           <a href="/privacy">Privacy</a>
           <a href="/terms">Terms</a>

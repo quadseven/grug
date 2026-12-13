@@ -191,7 +191,7 @@ describe("static landing page (web/public/index.html)", () => {
     expect(warnCount).toBe(1);
     expect(passCount).toBe(2);
 
-    const titleText = card?.querySelector(".dor-title h4")?.textContent?.replace(/\s+/g, " ").trim();
+    const titleText = card?.querySelector(".dor-title .dor-heading")?.textContent?.replace(/\s+/g, " ").trim();
     const statText = card?.querySelector(".dor-title .stat")?.textContent?.replace(/\s+/g, " ").trim();
     expect(titleText).toBe(`Grug · ${blockCount} of ${rows.length} checks blocking`);
     expect(statText).toBe(`${passCount} pass · ${warnCount} warn · ${blockCount} block`);
