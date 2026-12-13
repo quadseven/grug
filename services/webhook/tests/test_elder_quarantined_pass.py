@@ -134,13 +134,13 @@ class _Harness:
             backend_used=Backend.POOLSIDE,
         )
 
-    def _grade(self, evaluation, evidence, installation_id):
+    def _grade(self, evaluation, evidence, installation_id, cancel_event=None):
         return tuple(
             FindingJudgement(i, True, "real", 0.9)
             for i, _ in enumerate(evaluation.findings)
         )
 
-    def _refute(self, findings, evidence, installation_id):
+    def _refute(self, findings, evidence, installation_id, cancel_event=None):
         if _reads_author_text(evidence):
             return RefuteOutcome(
                 tuple(
