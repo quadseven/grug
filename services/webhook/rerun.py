@@ -352,10 +352,10 @@ def _complete_elder_check_open(
 _REVIEW_TIMEOUT_REASON = "review_timeout"
 
 
-def close_timed_out_elder_check(job: QueueJob) -> None:
-    """Close this job's pending check without replacing a completed verdict."""
+def _timeout_close_target(job: QueueJob) -> tuple[str, str, str] | None:
+    """(owner, repo_name, head_sha) for a well-formed review job, else None."""
     if not isinstance(job, QueueJob):
-        return
+        return None
     if (
         isinstance(job.install_id, bool)
         or not isinstance(job.install_id, int)
@@ -366,13 +366,22 @@ def close_timed_out_elder_check(job: QueueJob) -> None:
         or job.pr_number <= 0
         or not isinstance(job.payload, dict)
     ):
-        return
+        return None
     head_sha = job.payload.get("requested_head_sha")
     if not isinstance(head_sha, str) or not head_sha:
-        return
+        return None
     owner, separator, repo_name = job.repo.partition("/")
     if not owner or not separator or not repo_name or "/" in repo_name:
+        return None
+    return owner, repo_name, head_sha
+
+
+def close_timed_out_elder_check(job: QueueJob) -> None:
+    """Close this job's pending check without replacing a completed verdict."""
+    target = _timeout_close_target(job)
+    if target is None:
         return
+    owner, repo_name, head_sha = target
     check_key = f"{job.repo}#{job.pr_number}:{head_sha}"
     pending_ids = {f"grug-cr-pending:{check_key}", f"grug-cr:{check_key}"}
 
@@ -404,7 +413,14 @@ def close_timed_out_elder_check(job: QueueJob) -> None:
     except Exception as error:  # noqa: BLE001 - the watchdog must still return the job
         log.warning(
             "elder_review_timeout_publish_failed",
-            extra={"repo": job.repo, "pr": job.pr_number, "kind": type(error).__name__},
+            extra={
+                "repo": job.repo,
+                "pr": job.pr_number,
+                "head_sha": head_sha[:8],
+                "kind": type(error).__name__,
+                "error": str(error),
+            },
+            exc_info=True,
         )
 
 

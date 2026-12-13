@@ -911,6 +911,31 @@ def test_close_timed_out_elder_check_ignores_malformed_job(
     rerun.close_timed_out_elder_check(job)
 
 
+def test_close_timed_out_elder_check_logs_the_failure_with_text_and_traceback(
+    monkeypatch, caplog,
+):
+    """A failed close is logged with the error text and the traceback, and the
+    watchdog still returns instead of raising."""
+    job = rerun_queue.QueueJob(
+        kind="review", install_id=11, repo="myorg/myrepo", pr_number=7,
+        persona="elder", payload={"requested_head_sha": "head-1"},
+    )
+
+    def refuse(install_id, fn):
+        raise RuntimeError("github refused the check patch")
+
+    monkeypatch.setattr(rerun, "with_install_token_retry", refuse)
+
+    with caplog.at_level("WARNING"):
+        rerun.close_timed_out_elder_check(job)
+
+    record = next(r for r in caplog.records if r.message == "elder_review_timeout_publish_failed")
+    assert record.error == "github refused the check patch"
+    assert record.kind == "RuntimeError"
+    assert record.head_sha == "head-1"
+    assert record.exc_info is not None
+
+
 @pytest.mark.parametrize(
     ("status", "conclusion", "slug", "patched"),
     [
