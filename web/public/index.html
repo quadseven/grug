@@ -64,24 +64,8 @@
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/favicon-180.png">
   <meta name="theme-color" content="#faf6ee">
+  <link rel="stylesheet" href="/grug-tokens.css">
   <style>
-    :root{
-      --bg:#faf6ee;
-      --bg-2:#f3ecdb;
-      --ink:#181613;
-      --ink-2:#3a342c;
-      --muted:#7a7064;
-      --line:#181613;
-      --amber:#fbbf24;
-      --amber-deep:#d97706;
-      --tomato:#e0502a;
-      --moss:#3f6b3a;
-      --sky:#2e5d8a;
-      --paper:#fffbf2;
-      --shadow: 6px 6px 0 0 var(--ink);
-      --shadow-sm: 3px 3px 0 0 var(--ink);
-      --shadow-lg: 10px 10px 0 0 var(--ink);
-    }
     *{box-sizing:border-box}
     html,body{margin:0;padding:0}
     body{
@@ -786,7 +770,7 @@
       padding-top:20px; flex-wrap:wrap; gap:14px;
       font-family:'JetBrains Mono', monospace; font-size:11px; color:#cdc2ad;
     }
-    .foot-bottom a{ color:var(--amber); text-decoration:none; }
+    .foot-bottom a{ color:var(--amber); }
 
     /* ---------- responsive ---------- */
     @media (max-width: 760px){
@@ -879,7 +863,7 @@
     .proster-list li > span:first-child{ flex:1 1 auto; min-width:0; overflow-wrap:anywhere; }
     .cap{ font-size:9px; letter-spacing:0.08em; font-weight:700; padding:1px 6px; border-radius:3px; flex:none; }
     .cap.live{ background:#1f7a3f; color:#fff; }
-    .cap.preview{ background:#b5820a; color:#fff; }
+    .cap.preview{ background:var(--preview-bg); color:#fff; }
     .cap.soon{ background:var(--bg-2); color:var(--muted); outline:1px solid var(--muted); }
     .proster-add{ background:var(--bg-2); }
     @media (max-width: 980px){
@@ -1675,8 +1659,8 @@
     }/*EDITMODE-END*/;
 
     const accents = {
-      amber: { '--amber':'#fbbf24', '--amber-deep':'#d97706' },
-      tomato:{ '--amber':'#e0502a', '--amber-deep':'#a8341a' },
+      amber: { '--amber':'#fbbf24', '--amber-deep':'#9a5204' },
+      tomato:{ '--amber':'#b83818', '--amber-deep':'#a8341a' },
       moss:  { '--amber':'#7aa15a', '--amber-deep':'#3f6b3a' },
       sky:   { '--amber':'#7fb0d6', '--amber-deep':'#2e5d8a' }
     };
@@ -1765,7 +1749,7 @@
         .tw-head .serif{ font-family:'Instrument Serif', serif; font-size:22px; }
         .tw-x{ background:#181613; color:#fffbf2; border:none; width:24px; height:24px; cursor:pointer; font-size:18px; line-height:1; font-family:inherit;}
         .tw-body{ padding:14px; display:grid; gap:14px; }
-        .tw-row label{ display:block; font-size:10px; letter-spacing:0.1em; text-transform:uppercase; color:#7a7064; margin-bottom:6px;}
+        .tw-row label{ display:block; font-size:10px; letter-spacing:0.1em; text-transform:uppercase; color:var(--muted); margin-bottom:6px;}
         .tw-seg{ display:flex; flex-wrap:wrap; gap:0; border:1.5px solid #181613;}
         .tw-seg button{ flex:1; padding:6px 8px; background:#fffbf2; border:none; border-right:1.5px solid #181613; cursor:pointer; font-family:inherit; font-size:11px; text-transform:uppercase;}
         .tw-seg button:last-child{ border-right:none;}

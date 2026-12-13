@@ -3,22 +3,6 @@
    admin/signin pages. Fonts are loaded globally in app.html. */
 
 .grug-dash {
-  --bg:#faf6ee;
-  --bg-2:#f3ecdb;
-  --ink:#181613;
-  --ink-2:#3a342c;
-  --muted:#7a7064;
-  --line:#181613;
-  --amber:#7fb0d6;
-  --amber-deep:#2e5d8a;
-  --tomato:#e0502a;
-  --moss:#3f6b3a;
-  --sky:#2e5d8a;
-  --paper:#fffbf2;
-  --shadow: 6px 6px 0 0 var(--ink);
-  --shadow-sm: 3px 3px 0 0 var(--ink);
-  --shadow-lg: 10px 10px 0 0 var(--ink);
-
   background:var(--bg);
   color:var(--ink);
   font-family:'Space Grotesk', system-ui, sans-serif;
@@ -91,6 +75,7 @@
 .grug-dash .statstrip .v{ font-family:'Instrument Serif', serif; font-size:38px; line-height:1; margin-top:6px; }
 .grug-dash .statstrip .v small{ font-family:'JetBrains Mono', monospace; font-size:12px; color:var(--ink-2); letter-spacing:0; }
 .grug-dash .statstrip .cell.amber{ background:var(--amber); }
+.grug-dash .statstrip .cell.amber .k{ color:var(--ink); }
 .grug-dash .statstrip .cell.ink{ background:var(--ink); color:var(--bg); }
 .grug-dash .statstrip .cell.ink .k{ color:#cdc2ad; }
 
@@ -246,7 +231,7 @@
 
 .grug-dash footer{ background:var(--ink); color:var(--bg); padding:40px 0 26px; border-top:2px solid var(--ink); }
 .grug-dash .foot-inner{ max-width:1400px; margin:0 auto; padding:0 28px; display:flex; align-items:center; justify-content:space-between; gap:18px; flex-wrap:wrap; font-family:'JetBrains Mono', monospace; font-size:11px; color:#cdc2ad; }
-.grug-dash .foot-inner a{ color:var(--amber); text-decoration:none; }
+.grug-dash .foot-inner a{ color:var(--amber); }
 .grug-dash .foot-inner .brand{ font-size:30px; color:var(--bg); }
 
 /* signin interstitial */
