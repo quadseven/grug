@@ -376,6 +376,9 @@ class _CloudPrimaryResult:
 
     answer: LlmReviewResponse | None = None
     low_confidence: LlmReviewResponse | None = None
+    # Why the chain gave no answer (its last tier's error), so a degraded
+    # reason can name every tier that was asked.
+    error: str = ""
 
 
 def _empty_confirms_nothing(key: "tuple[Backend, str]") -> bool:
@@ -566,6 +569,9 @@ class ReviewWalk:
     chunk: ChunkAttempt | None = None
     lane_first: bool = False
     lane_asked: bool = False
+    # The lane refused on its daily limit during this walk. That is a tier
+    # skip: the walk goes on, and a degraded end still names the lane.
+    lane_spent: bool = False
     # Concurrent arms only append. Fallback ordering reads the list after both join.
     gateway_calls: list[_GatewayCall] = field(default_factory=list)
 
@@ -665,6 +671,8 @@ def walk_review(
             response = cave(walk)
         if low_confidence is not None and response.kind in ("all_failed", "parse_failed"):
             return low_confidence
+        if response.kind == "subscription_limit_reached" and result.error:
+            return replace(response, error=f"{response.error}; cloud chain: {result.error}")
         return response
 
     def run(same_family_only: bool, walk_family: str | None = None) -> LlmReviewResponse:
@@ -684,6 +692,13 @@ def walk_review(
         low_confidence = result.low_confidence
         ask_sparks_again(low_confidence)
         response = cave(walk)
+        if walk.lane_spent and response.kind == "all_failed" and low_confidence is None:
+            parts = [
+                "subscription limit reached",
+                f"cloud chain: {result.error}" if result.error else "",
+                response.error,
+            ]
+            return replace(response, error="; ".join(part for part in parts if part))
         if low_confidence is None or response.kind not in ("all_failed", "parse_failed"):
             return response
         log.warning(

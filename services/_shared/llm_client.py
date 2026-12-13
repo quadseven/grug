@@ -6244,7 +6244,7 @@ def _cloud_chain_exhausted(
         },
     )
     # No answer: the caller falls through to the unmodified Cave path.
-    return _CloudPrimaryResult(low_confidence=low_confidence)
+    return _CloudPrimaryResult(low_confidence=low_confidence, error=last_error)
 
 
 def _try_cloud_primary(
@@ -6417,6 +6417,7 @@ def _review_cloud_primary(
             walk=walk, **({"cancel_event": cancel_event} if cancel_event is not None else {}),
         )
         walk.lane_asked = True
+        walk.lane_spent = lane is not None and lane.kind == "subscription_limit_reached"
         if lane is not None and lane.kind == "reviewed":
             if not (lane.error or "").startswith(_LOW_CONFIDENCE_PREFIX):
                 return _CloudPrimaryResult(answer=lane)
@@ -7199,6 +7200,12 @@ def _review_cave_primary(
             if low_confidence is not None:
                 return low_confidence
             if sub_resp is not None:
+                if sub_resp.kind == "subscription_limit_reached" and last_error:
+                    # A spent lane is one skipped tier: the reason also names
+                    # the tiers that were asked before it.
+                    return replace(
+                        sub_resp, error=f"{sub_resp.error}; other tiers: {last_error}",
+                    )
                 return sub_resp
 
     if successes:
