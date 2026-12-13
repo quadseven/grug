@@ -2134,3 +2134,238 @@ def test_install_repo_index_roundtrip_merge_ttl_and_delete(pg):
     # Delete invalidates the cached index.
     store.delete_install_repo_index(42)
     assert store.get_install_repo_index(42) is None
+
+
+def test_list_check_verdicts_sql_verdict_filter_matches_review_types_and_limits(pg):
+    """SQL verdict filter in list_check_verdicts must match review_types.verdict
+    from raw JSONB fields (ADR-0003) and apply LIMIT after filtering."""
+    from datetime import timedelta
+
+    from adapters import pg_install_store as store
+    from review_types import verdict as derive_verdict
+
+    now = datetime.now(timezone.utc)
+    future_ttl = int((now + timedelta(days=30)).timestamp())
+    raw_cases = [
+        ("sha1", "success", 0, "llm_outage", "pass", 1),       # degraded -> errored
+        ("sha2", "failure", 0, None, "pass", 2),               # failure -> block
+        ("sha3", "timed_out", 0, None, "pass", 3),             # non-success -> errored
+        ("sha4", "neutral", 2, None, "pass", 4),               # findings > 0 -> warn
+        ("sha5", "success", -1, None, "pass", 5),              # negative findings -> warn
+        ("sha6", "success", 0, None, "block", 6),              # clean -> pass (stale stored)
+        ("sha7", "success", None, None, "block", 7),           # missing findings -> pass
+    ]
+    with pg.get_pool().connection() as conn:
+        for sha, conclusion, fc, degraded, stored_v, mins in raw_cases:
+            data = {
+                "persona": "elder",
+                "repo": "org/app",
+                "pr_number": mins,
+                "head_sha": sha,
+                "conclusion": conclusion,
+                "summary": f"s-{sha}",
+                "blocking": conclusion == "failure",
+                "verdict": stored_v,
+                "created_at": (now - timedelta(minutes=mins)).isoformat(),
+                "ttl": future_ttl,
+            }
+            if fc is not None:
+                data["findings_count"] = fc
+            if degraded is not None:
+                data["degraded_reason"] = degraded
+            conn.execute(
+                "INSERT INTO grug_kv (pk, sk, data, ttl) VALUES (%s, %s, %s, %s)",
+                ("INST#42", f"ACT#{sha}#elder", pg.encode_attrs(data), future_ttl),
+            )
+        # Expired row must never surface under any verdict filter.
+        conn.execute(
+            "INSERT INTO grug_kv (pk, sk, data, ttl) VALUES (%s, %s, %s, %s)",
+            (
+                "INST#42",
+                "ACT#sha_exp#elder",
+                pg.encode_attrs({
+                    "persona": "elder", "repo": "org/app", "pr_number": 99,
+                    "head_sha": "sha_exp", "conclusion": "failure", "summary": "old",
+                    "findings_count": 1, "blocking": True, "verdict": "block",
+                    "created_at": now.isoformat(), "ttl": 1,
+                }),
+                1,
+            ),
+        )
+
+    all_live = store.list_check_verdicts(42, limit=None)
+    assert len(all_live) == len(raw_cases)
+    for badge in ("errored", "block", "warn", "pass", "unknown"):
+        expected = [
+            r["head_sha"] for r in all_live
+            if derive_verdict(
+                conclusion=r["conclusion"],
+                findings_count=r["findings_count"],
+                degraded_reason=r.get("degraded_reason"),
+            ) == badge
+        ]
+        got = [r["head_sha"] for r in store.list_check_verdicts(42, limit=None, verdict=badge)]
+        assert got == expected
+
+    # LIMIT applies AFTER verdict filtering, returning newest match first.
+    limited = store.list_check_verdicts(42, limit=1, verdict="errored")
+    assert [r["head_sha"] for r in limited] == ["sha1"]
+    assert store.list_check_verdicts(42, limit=1, verdict="block")[0]["head_sha"] == "sha2"
+
+
+def test_list_learnings_sql_status_and_query_match_cave_drawings(pg):
+    """SQL status, query, and LIMIT pushdown in list_learnings/list_all_learnings
+    must match cave_drawings.effective_status and cave_drawings.matches_query."""
+    from datetime import timedelta
+
+    import cave_drawings as cd
+    from adapters import pg_install_store as store
+
+    now = datetime.now(timezone.utc)
+    future_ttl = int((now + timedelta(days=180)).timestamp())
+    fresh = (now - timedelta(hours=1)).isoformat()
+    old = (now - timedelta(days=120)).isoformat()
+    rows_to_seed = [
+        ("o/a", "a001", {"text": "fresh active rule", "repo": "o/a", "scope_path": "src/*.py", "author": "alice", "status": "active", "created_at": fresh, "reinforced_at": fresh}),
+        ("o/a", "a002", {"text": "expired active rule", "repo": "o/a", "scope_path": "", "author": "bob", "status": "active", "created_at": old, "reinforced_at": old}),
+        ("o/a", "a003", {"text": "reaffirmed old rule", "repo": "o/a", "scope_path": "", "author": "carol", "status": "active", "created_at": old, "approved_at": fresh}),
+        ("o/a", "a004", {"text": "explicit pending", "repo": "o/a", "scope_path": "", "author": "dan", "status": "pending", "created_at": fresh}),
+        ("o/a", "a005", {"text": "disabled 100% literal_match", "repo": "o/a", "scope_path": "pkg/*", "author": "eve", "status": "disabled", "created_at": fresh}),
+        ("o/a", "a006", {"text": "superseded rule", "repo": "o/a", "scope_path": "", "author": "frank", "status": "superseded", "created_at": fresh}),
+        ("o/a", "a007", {"text": "legacy no status or active", "repo": "o/a", "scope_path": "", "author": "grace", "created_at": fresh}),
+        ("o/a", "a008", {"text": "delay elapsed active", "repo": "o/a", "scope_path": "", "author": "heidi", "active": False, "approval_delay_seconds": 60, "created_at": (now - timedelta(minutes=5)).isoformat()}),
+        ("o/a", "a009", {"text": "delay pending", "repo": "o/a", "scope_path": "", "author": "ivan", "active": False, "approval_delay_seconds": 3600, "created_at": (now - timedelta(minutes=5)).isoformat()}),
+        ("o/a", "a010", {"text": "missing dates expired", "repo": "o/a", "scope_path": "", "author": "judy", "created_at": ""}),
+        ("o/b", "b001", {"text": "other repo active", "repo": "o/b", "scope_path": "web/*", "author": "alice", "status": "active", "created_at": fresh}),
+    ]
+    with pg.get_pool().connection() as conn:
+        for repo, lid, data in rows_to_seed:
+            conn.execute(
+                "INSERT INTO grug_kv (pk, sk, data, ttl) VALUES (%s, %s, %s, %s)",
+                (f"LEARN#{repo}", f"LEARNING#{lid}", pg.encode_attrs(data), future_ttl),
+            )
+        conn.execute(
+            "INSERT INTO grug_kv (pk, sk, data, ttl) VALUES (%s, %s, %s, %s)",
+            ("LEARN#o/a", "LEARNING#exp1", pg.encode_attrs({"text": "ttl expired", "repo": "o/a", "status": "active", "created_at": fresh}), 1),
+        )
+
+    all_a = store.list_learnings("o/a", include_inactive=True)
+    all_global = store.list_all_learnings(include_inactive=True)
+    assert len(all_a) == 10 and len(all_global) == 11
+
+    for st in cd.STATUSES:
+        exp_a = [r["id"] for r in all_a if cd.effective_status(dict(r), now=now) == st]
+        got_a = [r["id"] for r in store.list_learnings("o/a", include_inactive=True, status=st)]
+        assert got_a == exp_a
+        exp_g = [r["id"] for r in all_global if cd.effective_status(dict(r), now=now) == st]
+        got_g = [r["id"] for r in store.list_all_learnings(include_inactive=True, status=st)]
+        assert got_g == exp_g
+
+    # Default include_inactive=False returns only effective active rows.
+    assert [r["id"] for r in store.list_learnings("o/a")] == [
+        r["id"] for r in all_a if cd.effective_status(dict(r), now=now) == cd.STATUS_ACTIVE
+    ]
+
+    # Query parity including LIKE metacharacters (% and _), case, and cross-field match.
+    for q in ("ALICE", "src/*.py", "100%", "literal_match", "o/b", "  "):
+        exp_g = [r["id"] for r in all_global if cd.matches_query(dict(r), q)]
+        got_g = [r["id"] for r in store.list_all_learnings(include_inactive=True, query=q)]
+        assert got_g == exp_g
+
+    # SQL LIMIT applies after status and query filtering.
+    capped = store.list_all_learnings(limit=2, include_inactive=True, status=cd.STATUS_ACTIVE)
+    assert len(capped) == 2
+
+
+def test_get_learning_by_source_comment_direct_lookup_and_ttl(pg):
+    """get_learning_by_source_comment resolves via direct SQL lookup across all
+    statuses while honoring TTL_LIVE and repo partitioning."""
+    import cave_drawings as cd
+    from adapters import pg_install_store as store
+
+    store.put_learning(repo="o/a", text="active rule", source_comment_id=101)
+    store.put_learning(repo="o/a", text="disabled rule", source_comment_id=102)
+    store.set_learning_status("o/a", cd.learning_id("disabled rule"), cd.STATUS_DISABLED, actor="op")
+    store.put_learning(repo="o/b", text="other repo rule", source_comment_id=101)
+    store.put_learning(repo="o/a", text="expired rule", source_comment_id=103)
+    with pg.get_pool().connection() as conn:
+        conn.execute(
+            "UPDATE grug_kv SET ttl = 1 WHERE pk = %s AND sk = %s",
+            ("LEARN#o/a", f"LEARNING#{cd.learning_id('expired rule')}"),
+        )
+
+    assert store.get_learning_by_source_comment("o/a", 101)["text"] == "active rule"
+    assert store.get_learning_by_source_comment("o/a", 102)["text"] == "disabled rule"
+    assert store.get_learning_by_source_comment("o/b", 101)["text"] == "other repo rule"
+    assert store.get_learning_by_source_comment("o/a", 103) is None
+    assert store.get_learning_by_source_comment("o/a", 0) is None
+    assert store.get_learning_by_source_comment("o/a", 999) is None
+
+
+def test_grug_kv_targeted_indexes_exist_and_avoid_seq_scans(pg):
+    """_SCHEMA creates all five targeted indexes and Postgres uses index scans
+    (not Seq Scan) for the six read paths once the table is populated."""
+    from datetime import timedelta
+
+    now = datetime.now(timezone.utc)
+    future_ttl = int((now + timedelta(days=90)).timestamp())
+    expected_indexes = {
+        "grug_kv_inst_meta_pk",
+        "grug_kv_pk_sk_pattern",
+        "grug_kv_act_created_at",
+        "grug_kv_learning_source_comment",
+        "grug_kv_learning_order",
+    }
+    with pg.get_pool().connection() as conn:
+        idx_rows = conn.execute(
+            "SELECT indexname FROM pg_indexes WHERE tablename = 'grug_kv'"
+        ).fetchall()
+        assert expected_indexes <= {r[0] for r in idx_rows}
+
+        batch = [
+            (f"DELIVERY#{i}", "CLAIM", pg.encode_attrs({"k": i}), future_ttl)
+            for i in range(600)
+        ] + [
+            (f"INST#{i}", "META", pg.encode_attrs({"account_login": f"o{i}"}), None)
+            for i in range(1, 11)
+        ] + [
+            (
+                "INST#1", f"ACT#sha{i:04d}#elder",
+                pg.encode_attrs({"created_at": (now - timedelta(minutes=i)).isoformat()}),
+                future_ttl,
+            )
+            for i in range(200)
+        ] + [
+            (
+                f"LEARN#o/r{i % 5}", f"LEARNING#{i:012x}",
+                pg.encode_attrs({
+                    "created_at": (now - timedelta(minutes=i)).isoformat(),
+                    "reinforced_at": (now - timedelta(minutes=i)).isoformat(),
+                    "source_comment_id": 5000 + i,
+                }),
+                future_ttl,
+            )
+            for i in range(100)
+        ]
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO grug_kv (pk, sk, data, ttl) VALUES (%s, %s, %s, %s)",
+                batch,
+            )
+        conn.execute("ANALYZE grug_kv")
+
+        ttl = pg.TTL_LIVE
+        queries = [
+            (f"SELECT pk, sk, data FROM grug_kv WHERE pk = %s AND sk LIKE 'ACT#%%' AND {ttl} ORDER BY (data->>'created_at') COLLATE \"C\" DESC LIMIT 20", ("INST#1",)),  # noqa: S608 - fixed TTL_LIVE constant
+            (f"SELECT pk, sk, data FROM grug_kv WHERE pk COLLATE \"C\" = %s AND sk LIKE 'LEARNING#%%' AND {ttl} ORDER BY COALESCE(data->>'reinforced_at', data->>'created_at') COLLATE \"C\" ASC, sk COLLATE \"C\" ASC LIMIT 20", ("LEARN#o/r0",)),  # noqa: S608 - fixed TTL_LIVE constant
+            (f"SELECT pk, sk, data FROM grug_kv WHERE pk LIKE 'LEARN#%%' AND sk LIKE 'LEARNING#%%' AND {ttl} ORDER BY pk COLLATE \"C\" ASC, COALESCE(data->>'reinforced_at', data->>'created_at') COLLATE \"C\" ASC, sk COLLATE \"C\" ASC LIMIT 20", {}),  # noqa: S608 - fixed TTL_LIVE constant
+            (f"SELECT pk, sk, data FROM grug_kv WHERE pk = %s AND sk LIKE 'LEARNING#%%' AND data->>'source_comment_id' = %s AND {ttl} LIMIT 1", ("LEARN#o/r0", "5000")),  # noqa: S608 - fixed TTL_LIVE constant
+            (f"SELECT pk FROM grug_kv WHERE sk = 'META' AND pk LIKE 'INST#%' AND {ttl}", None),  # noqa: S608 - fixed TTL_LIVE constant
+            (f"SELECT DISTINCT pk FROM grug_kv WHERE pk LIKE 'LEARN#%' AND sk LIKE 'LEARNING#%' AND {ttl}", None),  # noqa: S608 - fixed TTL_LIVE constant
+        ]
+        for sql, params in queries:
+            plan = "\n".join(
+                r[0] for r in conn.execute(f"EXPLAIN (FORMAT TEXT) {sql}", params).fetchall()
+            )
+            assert "Seq Scan" not in plan, f"Unexpected Seq Scan:\n{plan}"
+

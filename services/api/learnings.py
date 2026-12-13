@@ -184,10 +184,23 @@ def list_learnings(
         raise HTTPException(
             400, detail=f"status must be one of {list(STATUSES)}",
         )
+    status_filter = status or None
+    query_filter = q.strip() or None
     rows = (
-        install_store.list_learnings(_repo_or_400(repo), include_inactive=True)
+        install_store.list_learnings(
+            _repo_or_400(repo),
+            limit=limit + 1,
+            include_inactive=True,
+            status=status_filter,
+            query=query_filter,
+        )
         if repo
-        else install_store.list_all_learnings(include_inactive=True)
+        else install_store.list_all_learnings(
+            limit=limit + 1,
+            include_inactive=True,
+            status=status_filter,
+            query=query_filter,
+        )
     )
     out: list[dict[str, Any]] = []
     for row in rows:

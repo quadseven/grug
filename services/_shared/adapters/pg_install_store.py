@@ -165,8 +165,7 @@ def list_all_install_ids() -> list[int]:
     against `list_app_installations()` to find)."""
     with get_pool().connection() as conn:
         rows = conn.execute(
-            f"SELECT pk FROM grug_kv WHERE sk = 'META' AND pk LIKE %s AND {TTL_LIVE}",
-            ("INST#%",),
+            f"SELECT pk FROM grug_kv WHERE sk = 'META' AND pk LIKE 'INST#%' AND {TTL_LIVE}",  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
         ).fetchall()
     install_ids: list[int] = []
     for (pk,) in rows:
@@ -878,22 +877,49 @@ def get_check_verdict(
     return cast("Optional[CheckVerdictRecord]", item) if item else None
 
 
+# Mirrors review_types.verdict from raw JSONB columns (ADR-0003) so SQL
+# filtering heals on read identically to Python when mapping rules change.
+_DERIVED_VERDICT_SQL = """
+CASE
+    WHEN COALESCE(data->>'degraded_reason', '') <> '' THEN 'errored'
+    WHEN COALESCE(data->>'conclusion', '') = 'failure' THEN 'block'
+    WHEN COALESCE(data->>'conclusion', '') NOT IN ('success', 'neutral') THEN 'errored'
+    WHEN (
+        CASE WHEN data->>'findings_count' ~ '^-?[0-9]+$'
+             THEN (data->>'findings_count')::int
+             ELSE 0
+        END
+    ) <> 0 THEN 'warn'
+    ELSE 'pass'
+END
+""".strip()
+
+
 def list_check_verdicts(
     install_id: int,
     limit: int | None = 50,
+    verdict: str | None = None,
 ) -> list[CheckVerdictRecord]:
-    """An install's Check verdicts, newest-first. Sorting moves into SQL
-    (created_at is an ISO-8601 string; lexicographic == chronological);
-    the limit is still applied AFTER the full fetch shape the DDB
-    adapter documented (callers like /activity re-filter)."""
+    """An install's Check verdicts, newest-first. Sorting, optional `verdict`
+    filtering (derived from raw columns per ADR-0003), and `limit` run in SQL
+    so reads stay bounded by `limit` instead of the full 90-day partition."""
+    verdict_sql = "" if verdict is None else f"AND ({_DERIVED_VERDICT_SQL}) = %(verdict)s"
+    limit_sql = "" if limit is None else "LIMIT %(limit)s"
+    params: dict[str, Any] = {
+        "pk": _inst_pk(install_id),
+        "verdict": verdict,
+        "limit": None if limit is None else max(0, int(limit)),
+    }
     with get_pool().connection() as conn:
         rows = conn.execute(
             f"""
             SELECT pk, sk, data FROM grug_kv
-            WHERE pk = %s AND sk LIKE 'ACT#%%' AND {TTL_LIVE}
-            ORDER BY data->>'created_at' COLLATE "C" DESC
-            """,
-            (_inst_pk(install_id),),
+            WHERE pk = %(pk)s AND sk LIKE 'ACT#%%' AND {TTL_LIVE}
+            {verdict_sql}
+            ORDER BY (data->>'created_at') COLLATE "C" DESC
+            {limit_sql}
+            """,  # noqa: S608 - only fixed internal SQL fragments interpolated
+            params,
         ).fetchall()
     out: list[CheckVerdictRecord] = []
     for pk, sk, data in rows:
@@ -916,7 +942,7 @@ def list_check_verdicts(
             if family_key in item:
                 rec[family_key] = str(item[family_key])
         out.append(rec)
-    return out if limit is None else out[:limit]
+    return out
 
 
 # --- Living Hunt: last completed Elder head per PR (#557) -----------------
@@ -1731,23 +1757,135 @@ def delete_learning(repo: str, digest: str) -> bool:
     return bool(cur.rowcount)
 
 
-def _decode_and_filter_learnings(
-    rows: Sequence[tuple[str, str, dict[str, Any]]],
+def _iso_ts_sql(key: str) -> str:
+    """SQL expression parsing JSONB ISO-8601 timestamp `data->>key` as
+    timestamptz (naive timestamps treated as UTC), or NULL if absent/invalid.
+    Matches cave_drawings._last_affirmed and _delay_elapsed."""
+    expr = f"data->>'{key}'"
+    tz_re = (
+        r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
+        r"[T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]+)?)?(Z|[+-][0-9]{2}:?[0-9]{2})$"
+    )
+    naive_re = (
+        r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
+        r"([T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]+)?)?)?$"
+    )
+    return (
+        f"CASE "
+        f"WHEN {expr} ~* '{tz_re}' THEN ({expr})::timestamptz "
+        f"WHEN {expr} ~* '{naive_re}' THEN ({expr})::timestamp AT TIME ZONE 'UTC' "
+        f"ELSE NULL END"
+    )
+
+
+_LEARNING_CREATED_TS_SQL = _iso_ts_sql("created_at")
+_LEARNING_LAST_AFFIRMED_SQL = (
+    f"GREATEST({_LEARNING_CREATED_TS_SQL}, "
+    f"{_iso_ts_sql('reinforced_at')}, "
+    f"{_iso_ts_sql('approved_at')})"
+)
+_LEARNING_DELAY_SQL = (
+    "CASE WHEN data->>'approval_delay_seconds' ~ '^-?[0-9]+$' "
+    "THEN (data->>'approval_delay_seconds')::bigint ELSE 0 END"
+)
+# Mirrors cave_drawings._lifecycle_status and cave_drawings.effective_status.
+# Uses exact 7776000 seconds (90 * 86400) so expiry matches Python timedelta(days=90)
+# regardless of Postgres session TimeZone.
+_LEARNING_LIFECYCLE_SQL = f"""
+CASE
+    WHEN data->>'status' IN ('active', 'pending', 'disabled', 'superseded', 'expired')
+        THEN data->>'status'
+    WHEN NOT (data ? 'active') OR data->'active' = 'true'::jsonb
+        THEN 'active'
+    WHEN ({_LEARNING_DELAY_SQL}) > 0
+         AND ({_LEARNING_CREATED_TS_SQL}) IS NOT NULL
+         AND EXTRACT(EPOCH FROM ({_LEARNING_CREATED_TS_SQL})) + ({_LEARNING_DELAY_SQL})
+             <= EXTRACT(EPOCH FROM %(now)s::timestamptz)
+        THEN 'active'
+    ELSE 'pending'
+END
+""".strip()
+
+_LEARNING_EFFECTIVE_STATUS_SQL = f"""
+CASE
+    WHEN ({_LEARNING_LIFECYCLE_SQL}) = 'active'
+         AND (
+             ({_LEARNING_LAST_AFFIRMED_SQL}) IS NULL
+             OR %(now)s::timestamptz
+                >= ({_LEARNING_LAST_AFFIRMED_SQL}) + INTERVAL '7776000 seconds'
+         )
+        THEN 'expired'
+    ELSE ({_LEARNING_LIFECYCLE_SQL})
+END
+""".strip()
+
+# Mirrors cave_drawings.matches_query using literal substring search (STRPOS)
+# so LIKE wildcards (%, _, \) never alter match semantics.
+_LEARNING_QUERY_SQL = """
+STRPOS(
+    LOWER(CONCAT_WS(
+        ' ',
+        COALESCE(data->>'text', ''),
+        COALESCE(data->>'scope_path', ''),
+        COALESCE(data->>'author', ''),
+        COALESCE(data->>'repo', '')
+    )),
+    %(query)s
+) > 0
+""".strip()
+
+
+def _query_learnings(
     *,
-    include_inactive: bool,
+    where_scope: str,
+    order_by: str,
+    scope_params: dict[str, Any],
     limit: int | None,
+    include_inactive: bool,
+    status: str | None,
+    query: str | None,
 ) -> list[Learning]:
-    now = datetime.now(timezone.utc)
-    out: list[Learning] = []
-    for pk, sk, data in rows:
-        row = _decode_learning(pk, sk, data)
-        if include_inactive or _learning_is_active(row, now):
-            out.append(row)
-    return out if limit is None else out[:limit]
+    clauses = [where_scope, TTL_LIVE]
+    params: dict[str, Any] = {**scope_params}
+    need_now = False
+    if not include_inactive:
+        clauses.append(f"({_LEARNING_EFFECTIVE_STATUS_SQL}) = 'active'")
+        need_now = True
+    if status:
+        clauses.append(f"({_LEARNING_EFFECTIVE_STATUS_SQL}) = %(status)s")
+        params["status"] = status
+        need_now = True
+    if need_now:
+        params["now"] = datetime.now(timezone.utc)
+    normalized_q = (query or "").strip().lower()
+    if normalized_q:
+        clauses.append(_LEARNING_QUERY_SQL)
+        params["query"] = normalized_q
+    limit_sql = ""
+    if limit is not None:
+        limit_sql = "LIMIT %(limit)s"
+        params["limit"] = max(0, int(limit))
+    where_sql = " AND ".join(clauses)
+    with get_pool().connection() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT pk, sk, data FROM grug_kv
+            WHERE {where_sql}
+            ORDER BY {order_by}
+            {limit_sql}
+            """,  # noqa: S608 - only fixed internal SQL fragments interpolated
+            params,
+        ).fetchall()
+    return [_decode_learning(pk, sk, data) for pk, sk, data in rows]
 
 
 def list_learnings(
-    repo: str, limit: int | None = None, *, include_inactive: bool = False,
+    repo: str,
+    limit: int | None = None,
+    *,
+    include_inactive: bool = False,
+    status: str | None = None,
+    query: str | None = None,
 ) -> list[Learning]:
     """Every durable learning for a repo that is ACTIVE now, oldest first.
     Read at review time to steer Elder's prompt (ADR-0020). Empty list when
@@ -1757,40 +1895,46 @@ def list_learnings(
 
     `include_inactive=True` returns every live row whatever its status
     (pending, disabled, superseded): the operator view and redelivery
-    detection need the whole set (#1203).
+    detection need the whole set (#1203). Optional `status`, `query`, and
+    `limit` filters run in SQL.
     """
-    with get_pool().connection() as conn:
-        rows = conn.execute(
-            f"""
-            SELECT pk, sk, data FROM grug_kv
-            WHERE pk = %s AND sk LIKE 'LEARNING#%%' AND {TTL_LIVE}
-            -- order by REINFORCED time (a re-teach bumps it), so a just-
-            -- reinforced old rule moves into the newest-first prompt window;
-            -- fall back to created_at for pre-reinforced_at rows.
-            ORDER BY COALESCE(data->>'reinforced_at', data->>'created_at') ASC,
-                     sk COLLATE "C" ASC
-            """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
-            (_learning_pk(repo),),
-        ).fetchall()
-    return _decode_and_filter_learnings(rows, include_inactive=include_inactive, limit=limit)
+    return _query_learnings(
+        where_scope="pk COLLATE \"C\" = %(pk)s AND sk LIKE 'LEARNING#%%'",
+        order_by=(
+            "COALESCE(data->>'reinforced_at', data->>'created_at') COLLATE \"C\" ASC, "
+            "sk COLLATE \"C\" ASC"
+        ),
+        scope_params={"pk": _learning_pk(repo)},
+        limit=limit,
+        include_inactive=include_inactive,
+        status=status,
+        query=query,
+    )
 
 
 def list_all_learnings(
-    limit: int | None = None, *, include_inactive: bool = False,
+    limit: int | None = None,
+    *,
+    include_inactive: bool = False,
+    status: str | None = None,
+    query: str | None = None,
 ) -> list[Learning]:
     """Every live learning across all repositories in one query, ordered by
-    repo name then reinforced/created time and sort key."""
-    with get_pool().connection() as conn:
-        rows = conn.execute(
-            f"""
-            SELECT pk, sk, data FROM grug_kv
-            WHERE pk LIKE 'LEARN#%%' AND sk LIKE 'LEARNING#%%' AND {TTL_LIVE}
-            ORDER BY pk COLLATE "C" ASC,
-                     COALESCE(data->>'reinforced_at', data->>'created_at') ASC,
-                     sk COLLATE "C" ASC
-            """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
-        ).fetchall()
-    return _decode_and_filter_learnings(rows, include_inactive=include_inactive, limit=limit)
+    repo name then reinforced/created time and sort key. Optional `status`,
+    `query`, and `limit` filters run in SQL."""
+    return _query_learnings(
+        where_scope="pk LIKE 'LEARN#%%' AND sk LIKE 'LEARNING#%%'",
+        order_by=(
+            "pk COLLATE \"C\" ASC, "
+            "COALESCE(data->>'reinforced_at', data->>'created_at') COLLATE \"C\" ASC, "
+            "sk COLLATE \"C\" ASC"
+        ),
+        scope_params={},
+        limit=limit,
+        include_inactive=include_inactive,
+        status=status,
+        query=query,
+    )
 
 
 def _decode_learning(pk: str, sk: str, data: dict[str, Any]) -> Learning:
@@ -1799,15 +1943,6 @@ def _decode_learning(pk: str, sk: str, data: dict[str, Any]) -> Learning:
     item = decode_item(pk, sk, data)
     item["id"] = sk.split("#", 1)[1] if "#" in sk else ""
     return cast("Learning", item)
-
-
-def _learning_is_active(row: Learning, now: datetime) -> bool:
-    """True when this learning is active at `now`. One rule for every
-    reader, owned by `cave_drawings.effective_status`: an operator's status
-    (#1203) wins; otherwise the approval-delay flag decides."""
-    from cave_drawings import STATUS_ACTIVE, effective_status
-
-    return effective_status(cast("dict[str, Any]", row), now=now) == STATUS_ACTIVE
 
 
 def get_learning_by_source_comment(
@@ -1822,10 +1957,20 @@ def get_learning_by_source_comment(
         return None
     # Every status: a reply whose learning is pending or disabled was still
     # already classified, and must not be classified again.
-    for row in list_learnings(repo, include_inactive=True):
-        if int(row.get("source_comment_id") or 0) == int(source_comment_id):
-            return row
-    return None
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            f"""
+            SELECT pk, sk, data FROM grug_kv
+            WHERE pk = %s AND sk LIKE 'LEARNING#%%'
+              AND data->>'source_comment_id' = %s
+              AND {TTL_LIVE}
+            LIMIT 1
+            """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
+            (_learning_pk(repo), str(int(source_comment_id))),
+        ).fetchone()
+    if row is None:
+        return None
+    return _decode_learning(row[0], row[1], row[2])
 
 
 # --- Cave Drawings: learnings lifecycle (#1203) -------------------------
@@ -1921,7 +2066,7 @@ def list_learning_repos() -> list[str]:
         rows = conn.execute(
             f"""
             SELECT DISTINCT pk FROM grug_kv
-            WHERE pk LIKE 'LEARN#%%' AND sk LIKE 'LEARNING#%%' AND {TTL_LIVE}
+            WHERE pk LIKE 'LEARN#%' AND sk LIKE 'LEARNING#%' AND {TTL_LIVE}
             """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
         ).fetchall()
     return sorted(pk.split("#", 1)[1] for (pk,) in rows)
