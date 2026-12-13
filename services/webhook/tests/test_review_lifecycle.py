@@ -163,6 +163,8 @@ def test_review_result_reads_a_dispatch_result():
 @pytest.mark.parametrize(("reason", "ahead", "scheduled"), [
     ("freshness_check_failed", True, True),
     ("freshness_check_failed", False, False),
+    ("partial_review", True, True),
+    ("partial_review", False, False),
     ("mystery", True, False),
 ])
 def test_a_transient_fail_open_counts_as_rerun_scheduled_while_one_is_ahead(
