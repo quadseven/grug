@@ -299,7 +299,7 @@ def _wire_common(monkeypatch, posted_check, posted_review):
     monkeypatch.setattr(guard_dispatch, "scan_candidates", lambda *a, **kw: ())
     monkeypatch.setattr(guard_dispatch, "scan_dependencies", lambda hunks: ())
     monkeypatch.setattr(guard_dispatch, "post_check_run", lambda t, o, r, result, external_id=None: posted_check.append(result) or {"id": 1})
-    monkeypatch.setattr(guard_dispatch, "post_review", lambda t, o, r, *, pull_number, result: posted_review.append(result) or {"id": 2})
+    monkeypatch.setattr(guard_dispatch, "post_review", lambda t, o, r, *, pull_number, result, timeout=10.0: posted_review.append(result) or {"id": 2})
 
 
 def test_dispatch_publishes_exposed_secret_finding(monkeypatch):

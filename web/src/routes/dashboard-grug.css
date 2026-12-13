@@ -3,22 +3,6 @@
    admin/signin pages. Fonts are loaded globally in app.html. */
 
 .grug-dash {
-  --bg:#faf6ee;
-  --bg-2:#f3ecdb;
-  --ink:#181613;
-  --ink-2:#3a342c;
-  --muted:#7a7064;
-  --line:#181613;
-  --amber:#7fb0d6;
-  --amber-deep:#2e5d8a;
-  --tomato:#e0502a;
-  --moss:#3f6b3a;
-  --sky:#2e5d8a;
-  --paper:#fffbf2;
-  --shadow: 6px 6px 0 0 var(--ink);
-  --shadow-sm: 3px 3px 0 0 var(--ink);
-  --shadow-lg: 10px 10px 0 0 var(--ink);
-
   background:var(--bg);
   color:var(--ink);
   font-family:'Space Grotesk', system-ui, sans-serif;
@@ -32,12 +16,43 @@
 .grug-dash .serif{ font-family:'Instrument Serif', 'Times New Roman', serif; font-weight:400; letter-spacing:-0.01em; }
 .grug-dash a{ color:inherit; }
 
+/* skip link (WCAG 2.2 SC 2.4.1) */
+.grug-dash .skip-link{
+  position:fixed;
+  top:12px;
+  left:-9999px;
+  z-index:200;
+  padding:10px 16px;
+  background:var(--amber);
+  color:var(--ink);
+  border:2px solid var(--ink);
+  box-shadow:var(--shadow-sm);
+  font-family:'JetBrains Mono', ui-monospace, monospace;
+  font-size:12px;
+  font-weight:700;
+  letter-spacing:0.06em;
+  text-transform:uppercase;
+  text-decoration:none;
+}
+.grug-dash .skip-link:focus,
+.grug-dash .skip-link:focus-visible{
+  left:12px;
+  outline:3px solid var(--ink);
+  outline-offset:2px;
+  box-shadow:0 0 0 2px var(--paper), var(--shadow-sm);
+}
+
 /* tape */
-.grug-dash .tape{ background:var(--ink); color:var(--bg); font-family:'JetBrains Mono', monospace; font-size:12px; padding:8px 0; overflow:hidden; white-space:nowrap; border-bottom:2px solid var(--ink); position:relative; }
+.grug-dash .tape{ background:var(--ink); color:var(--bg); font-family:'JetBrains Mono', monospace; font-size:12px; min-height:40px; padding:8px 0; overflow:hidden; white-space:nowrap; border-bottom:2px solid var(--ink); position:relative; display:flex; align-items:center; }
 .grug-dash .tape-track{ display:inline-block; padding-left:100%; animation:grug-scroll 40s linear infinite; }
-.grug-dash .tape span{ margin:0 24px; }
+.grug-dash .tape.paused .tape-track{ animation:none; animation-play-state:paused; padding-left:0; }
+.grug-dash .tape-track span{ margin:0 24px; }
 .grug-dash .tape .dot{ color:var(--amber); margin:0 12px; }
-.grug-dash .tape-x{ position:absolute; top:50%; right:12px; transform:translateY(-50%); display:grid; place-items:center; width:22px; height:22px; background:var(--amber); color:var(--ink); border:1.5px solid var(--bg); font-family:'JetBrains Mono', monospace; font-size:16px; line-height:1; cursor:pointer; z-index:2; }
+.grug-dash .tape-controls{ position:absolute; top:0; right:0; bottom:0; display:flex; align-items:center; gap:6px; padding:0 12px 0 32px; background:linear-gradient(to left, var(--ink) 72%, transparent); z-index:2; }
+.grug-dash .tape-toggle{ display:inline-flex; align-items:center; justify-content:center; gap:5px; min-width:24px; min-height:24px; padding:2px 10px; background:var(--amber); color:var(--ink); border:1.5px solid var(--bg); font-family:'JetBrains Mono', monospace; font-size:11px; font-weight:700; letter-spacing:0.04em; text-transform:uppercase; line-height:1; cursor:pointer; }
+.grug-dash .tape-toggle span{ margin:0; }
+.grug-dash .tape-toggle:hover{ background:var(--bg); color:var(--ink); }
+.grug-dash .tape-x{ display:grid; place-items:center; min-width:24px; min-height:24px; padding:0; background:var(--amber); color:var(--ink); border:1.5px solid var(--bg); font-family:'JetBrains Mono', monospace; font-size:16px; line-height:1; cursor:pointer; }
 .grug-dash .tape-x:hover{ background:var(--bg); color:var(--ink); }
 .grug-dash .tape.dismissed{ display:none; }
 @keyframes grug-scroll{ from{transform:translateX(0)} to{transform:translateX(-100%)} }
@@ -49,9 +64,12 @@
 .grug-dash .brand-mark{ width:36px; height:36px; background:var(--amber); border:2px solid var(--ink); border-radius:50%; overflow:hidden; display:grid; place-items:center; }
 .grug-dash .brand-mark img{ width:36px; height:36px; object-fit:cover; transform:translateY(2px) scale(1.4); }
 .grug-dash nav.links{ display:flex; gap:22px; margin-left:30px; align-items:center; }
-.grug-dash nav.links a{ font-family:'JetBrains Mono', monospace; font-size:13px; font-weight:500; color:var(--ink); text-decoration:none; padding:6px 2px; border-bottom:2px solid transparent; cursor:pointer; background:none; }
-.grug-dash nav.links a:hover{ border-bottom-color:var(--ink); }
-.grug-dash nav.links a.active{ border-bottom-color:var(--ink); font-weight:700; }
+.grug-dash nav.links a,
+.grug-dash nav.links button{ font-family:'JetBrains Mono', monospace; font-size:13px; font-weight:500; color:var(--ink); text-decoration:none; padding:6px 2px; border:none; border-bottom:2px solid transparent; cursor:pointer; background:none; appearance:none; line-height:inherit; }
+.grug-dash nav.links a:hover,
+.grug-dash nav.links button:hover{ border-bottom-color:var(--ink); }
+.grug-dash nav.links a.active,
+.grug-dash nav.links button.active{ border-bottom-color:var(--ink); font-weight:700; }
 .grug-dash .btn{ display:inline-flex; align-items:center; gap:8px; font-family:'JetBrains Mono', monospace; font-weight:700; font-size:13px; padding:10px 16px; background:var(--ink); color:var(--bg); border:2px solid var(--ink); box-shadow:var(--shadow-sm); cursor:pointer; text-decoration:none; transition: transform .08s, box-shadow .08s; }
 .grug-dash .btn:hover{ transform:translate(-1px,-1px); box-shadow:4px 4px 0 0 var(--ink); }
 .grug-dash .btn:active{ transform:translate(2px,2px); box-shadow:1px 1px 0 0 var(--ink); }
@@ -71,7 +89,7 @@
 .grug-dash .shell{ max-width:1400px; margin:0 auto; padding:0 28px; }
 .grug-dash .pagehead{ display:flex; align-items:flex-end; justify-content:space-between; gap:24px; flex-wrap:wrap; padding:40px 0 28px; }
 .grug-dash .pagehead .eyebrow{ font-family:'JetBrains Mono', monospace; font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:0.12em; display:inline-flex; align-items:center; gap:10px; padding:6px 12px; background:var(--amber); border:2px solid var(--ink); }
-.grug-dash .pagehead .eyebrow .blob{ width:8px; height:8px; background:var(--ink); border-radius:50%; animation:grug-blink 1.6s ease-in-out infinite; }
+.grug-dash .pagehead .eyebrow .blob{ width:8px; height:8px; background:var(--ink); border-radius:50%; animation:grug-blink 1.6s ease-in-out 3; }
 @keyframes grug-blink{ 0%,100%{opacity:1} 50%{opacity:0.2} }
 .grug-dash .pagehead h1{ font-family:'Instrument Serif', serif; font-weight:400; font-size:clamp(44px, 5.4vw, 76px); line-height:0.96; letter-spacing:-0.022em; margin:18px 0 0; }
 .grug-dash .pagehead h1 em{ font-style:italic; color:var(--amber-deep); }
@@ -85,6 +103,7 @@
 .grug-dash .statstrip .v{ font-family:'Instrument Serif', serif; font-size:38px; line-height:1; margin-top:6px; }
 .grug-dash .statstrip .v small{ font-family:'JetBrains Mono', monospace; font-size:12px; color:var(--ink-2); letter-spacing:0; }
 .grug-dash .statstrip .cell.amber{ background:var(--amber); }
+.grug-dash .statstrip .cell.amber .k{ color:var(--ink); }
 .grug-dash .statstrip .cell.ink{ background:var(--ink); color:var(--bg); }
 .grug-dash .statstrip .cell.ink .k{ color:#cdc2ad; }
 
@@ -120,14 +139,17 @@
 .grug-dash .card-body{ padding:16px; }
 
 .grug-dash .toolbar{ display:flex; gap:10px; align-items:center; margin-bottom:14px; flex-wrap:wrap; }
-.grug-dash .search{ flex:1; min-width:180px; display:flex; align-items:center; gap:8px; border:2px solid var(--ink); background:var(--paper); padding:8px 12px; font-family:'JetBrains Mono', monospace; font-size:12px; }
-.grug-dash .search input{ border:none; outline:none; background:transparent; flex:1; font-family:inherit; font-size:12px; color:var(--ink); }
+.grug-dash .search{ flex:1; min-width:180px; display:flex; align-items:center; gap:8px; border:2px solid var(--ink); background:var(--paper); padding:5px 12px; font-family:'JetBrains Mono', monospace; font-size:12px; }
+.grug-dash .search:focus-within{ outline:3px solid var(--ink); outline-offset:2px; box-shadow:0 0 0 2px var(--paper), 0 0 0 7px var(--paper); }
+.grug-dash .search input{ border:none; outline:none; background:transparent; flex:1; min-height:24px; font-family:inherit; font-size:12px; color:var(--ink); }
+.grug-dash .search input:focus-visible{ outline:none; box-shadow:none; }
 .grug-dash .search svg{ width:14px; height:14px; opacity:0.6; }
 
-.grug-dash .sw{ width:42px; height:22px; border:2px solid var(--ink); position:relative; background:var(--bg-2); flex-shrink:0; cursor:pointer; }
-.grug-dash .sw::after{ content:""; position:absolute; top:1px; left:1px; width:16px; height:16px; background:#fff; border:1px solid var(--ink); transition:left .15s; }
+.grug-dash .sw{ width:44px; height:24px; padding:0; margin:0; border:2px solid var(--ink); position:relative; background:var(--bg-2); flex-shrink:0; cursor:pointer; appearance:none; display:inline-block; vertical-align:middle; }
+.grug-dash .sw::after{ content:""; position:absolute; top:1px; left:1px; width:18px; height:18px; background:#fff; border:1px solid var(--ink); transition:left .15s; }
 .grug-dash .sw.on{ background:var(--moss); }
-.grug-dash .sw.on::after{ left:21px; }
+.grug-dash .sw.on::after{ left:20px; }
+.grug-dash .sw:disabled{ opacity:0.4; cursor:not-allowed; }
 
 .grug-dash .repo{ display:flex; align-items:center; gap:12px; padding:12px 14px; border:2px solid var(--ink); background:var(--paper); margin-bottom:10px; font-family:'JetBrains Mono', monospace; font-size:12px; }
 .grug-dash .repo:last-child{ margin-bottom:0; }
@@ -140,7 +162,7 @@
 .grug-dash .repo .state.paused{ background:var(--bg-2); color:var(--muted); }
 .grug-dash .repo .state.warn{ background:var(--amber); color:var(--ink); }
 .grug-dash .repo .state.unknown{ background:var(--bg-2); color:var(--muted); }
-.grug-dash .repo .fixbtn{ font-family:'JetBrains Mono', monospace; font-size:10px; font-weight:700; padding:3px 9px; background:var(--amber); border:1.5px solid var(--ink); cursor:pointer; }
+.grug-dash .repo .fixbtn{ font-family:'JetBrains Mono', monospace; font-size:10px; font-weight:700; min-width:24px; min-height:24px; padding:4px 10px; background:var(--amber); border:1.5px solid var(--ink); cursor:pointer; }
 .grug-dash .repo .fixbtn[disabled]{ opacity:0.5; cursor:default; }
 .grug-dash .repo .fixerr{ font-size:10px; color:var(--tomato); max-width:12rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 
@@ -171,12 +193,13 @@
 .grug-dash .seg button.on[disabled]{ opacity:1; }
 
 .grug-dash .skins{ display:flex; gap:12px; flex-wrap:wrap; }
-.grug-dash .skin{ width:84px; cursor:pointer; border:2px solid var(--ink); background:var(--paper); font-family:'JetBrains Mono', monospace; }
-.grug-dash .skin .art{ aspect-ratio:1/1; overflow:hidden; display:grid; place-items:center; border-bottom:2px solid var(--ink); }
+.grug-dash .skin{ width:84px; padding:0; margin:0; cursor:pointer; border:2px solid var(--ink); background:var(--paper); color:var(--ink); font-family:'JetBrains Mono', monospace; text-align:left; appearance:none; display:block; }
+.grug-dash .skin .art{ width:100%; aspect-ratio:1/1; overflow:hidden; display:grid; place-items:center; border-bottom:2px solid var(--ink); }
 .grug-dash .skin .art img{ width:140%; transform:translateY(8%); }
-.grug-dash .skin .cap{ padding:6px 4px; text-align:center; font-size:9px; letter-spacing:0.06em; text-transform:uppercase; }
+.grug-dash .skin .cap{ display:block; width:100%; padding:6px 4px; text-align:center; font-size:9px; letter-spacing:0.06em; text-transform:uppercase; }
 .grug-dash .skin.act{ outline:3px solid var(--amber); outline-offset:2px; }
 .grug-dash .skin.act .cap{ background:var(--amber); }
+.grug-dash .skin:focus-visible{ outline:3px solid var(--ink); outline-offset:2px; box-shadow:0 0 0 2px var(--paper), 0 0 0 7px var(--paper); }
 
 .grug-dash .radios{ display:flex; gap:0; flex-wrap:wrap; border:2px solid var(--ink); }
 .grug-dash .radios button{ padding:9px 16px; background:var(--paper); border:none; border-right:2px solid var(--ink); cursor:pointer; font-family:'JetBrains Mono', monospace; font-size:11px; font-weight:700; letter-spacing:0.08em; text-transform:uppercase; color:var(--ink); }
@@ -189,6 +212,7 @@
 .grug-dash .field .lbl b{ font-family:'JetBrains Mono', monospace; font-size:13px; font-weight:700; }
 .grug-dash .field .lbl span{ display:block; font-family:'JetBrains Mono', monospace; font-size:11px; color:var(--muted); margin-top:3px; }
 .grug-dash .field .text{ border:2px solid var(--ink); background:var(--paper); padding:8px 12px; font-family:'JetBrains Mono', monospace; font-size:12px; color:var(--ink); min-width:200px; }
+.grug-dash select.text{ min-height:24px; }
 
 .grug-dash .budget{ height:18px; background:var(--bg-2); border:2px solid var(--ink); position:relative; margin:10px 0; }
 .grug-dash .budget i{ display:block; height:100%; background:var(--amber); border-right:2px solid var(--ink); }
@@ -237,14 +261,14 @@
 
 .grug-dash footer{ background:var(--ink); color:var(--bg); padding:40px 0 26px; border-top:2px solid var(--ink); }
 .grug-dash .foot-inner{ max-width:1400px; margin:0 auto; padding:0 28px; display:flex; align-items:center; justify-content:space-between; gap:18px; flex-wrap:wrap; font-family:'JetBrains Mono', monospace; font-size:11px; color:#cdc2ad; }
-.grug-dash .foot-inner a{ color:var(--amber); text-decoration:none; }
+.grug-dash .foot-inner a{ color:var(--amber); }
 .grug-dash .foot-inner .brand{ font-size:30px; color:var(--bg); }
 
 /* signin interstitial */
 .grug-dash .btn.lg{ padding:14px 22px; font-size:14px; box-shadow:var(--shadow); }
 .grug-dash .signin-stage{ max-width:560px; margin:0 auto; padding:64px 0 90px; text-align:center; }
 .grug-dash .signin-stage .eyebrow{ font-family:'JetBrains Mono',monospace; font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:0.12em; display:inline-flex; align-items:center; gap:10px; padding:6px 12px; background:var(--amber); border:2px solid var(--ink); }
-.grug-dash .signin-stage .eyebrow .blob{ width:8px; height:8px; background:var(--ink); border-radius:50%; animation:grug-blink 1.6s ease-in-out infinite; }
+.grug-dash .signin-stage .eyebrow .blob{ width:8px; height:8px; background:var(--ink); border-radius:50%; animation:grug-blink 1.6s ease-in-out 3; }
 .grug-dash .signin-stage h1{ font-family:'Instrument Serif',serif; font-weight:400; font-size:clamp(40px,5vw,64px); line-height:0.98; letter-spacing:-0.022em; margin:16px 0 0; }
 .grug-dash .signin-stage h1 em{ font-style:italic; color:var(--amber-deep); }
 .grug-dash .signin-sub{ font-family:'JetBrains Mono',monospace; font-size:13px; color:var(--ink-2); margin:14px auto 26px; max-width:430px; line-height:1.55; }
@@ -290,7 +314,9 @@
   cursor: pointer;
   font-size: 14px;
   line-height: 1;
-  padding: 2px 6px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 3px 6px;
   margin-left: 6px;
 }
 .afeed-row .rerun-btn:hover { color: var(--ink, #eee); border-color: var(--ink, #eee); }
@@ -307,3 +333,13 @@
 }
 .rerun-all-btn:hover:not(:disabled) { color: var(--ink, #eee); border-color: var(--ink, #eee); }
 .rerun-all-btn:disabled { opacity: 0.5; cursor: default; }
+
+/* WCAG 2.2 SC 2.2.2 / SC 2.3.3 / Technique C39 */
+@media (prefers-reduced-motion: reduce) {
+  .grug-dash .tape-track { animation: none; padding-left: 0; }
+  .grug-dash .pagehead .eyebrow .blob,
+  .grug-dash .signin-stage .eyebrow .blob { animation: none; }
+  .grug-dash .btn,
+  .grug-dash .sw::after,
+  .grug-dash .toast { transition: none; }
+}

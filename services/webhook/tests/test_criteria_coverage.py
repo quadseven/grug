@@ -658,6 +658,39 @@ def test_removed_production_lines_count_as_runtime_change():
     assert not _by_rule(findings, "intent-mismatch")
 
 
+def test_an_edited_signature_is_not_a_new_def():
+    # #2142: a private pull request (head 2104fcb) changed only the return
+    # annotation of an existing payload function, whose caller lives in a
+    # file the diff does not touch. The re-added `def` line made it "new".
+    head = (
+        "def member_payload(wanted: str, where: str) -> dict | None:\n"
+        '    """The frame for one member, or None outside the closed set."""\n'
+        "    if wanted not in MEMBERS:\n"
+        "        return None\n"
+        "    return {'name': wanted, 'where': where}\n"
+    )
+    edit = _hunk(
+        "server/members.py", 1,
+        ["def member_payload(wanted: str, where: str) -> dict | None:"],
+        removed=["def member_payload(wanted: str, where: str) -> dict:"],
+    )
+    findings = scan_criteria_coverage(
+        (edit,), {"server/members.py": head},
+        criteria=_RUNTIME_CRITERIA, pr_title=_TITLE, pr_body=_BODY,
+    )
+    assert not _by_rule(findings, "dead-code"), findings
+    assert not _by_rule(findings, "intent-mismatch"), findings
+
+
+def test_a_new_def_beside_a_removed_one_of_another_name_is_still_dead():
+    hunks, contents = _helper_only_diff()
+    rename = _hunk("station/verify.py", 8, _VERIFY_ADDED, removed=["def verify_old(ticket):"])
+    findings = scan_criteria_coverage(
+        (rename,) + hunks[1:], contents, criteria=(), pr_title=_TITLE, pr_body=_BODY,
+    )
+    assert [f.line for f in _by_rule(findings, "dead-code")] == [_VERIFY_DEF_LINE]
+
+
 # --- dispatch merge ------------------------------------------------------------
 
 
@@ -899,3 +932,65 @@ def test_test_only_criterion_does_not_exempt_a_separate_runtime_criterion():
     assert len(mismatch) == 1 and mismatch[0].severity == "high"
     assert "criterion 2" in mismatch[0].message
     assert "criterion 1" not in mismatch[0].message
+
+# grug#2156: the recorded shape. A skill-file change whose ticket asked for
+# a rule that cites two measured examples. The criterion carries no doc
+# vocabulary word, so it read as runtime behavior and the docs-only diff
+# drew a high intent-mismatch though its table cites the reference.
+_CITE_TITLE = "standard-testing: a test never waits on wall-clock time"
+_CITE_CRITERION = (
+    "The rule cites #4242 and the follow-up PR as the measured examples."
+)
+
+
+def _skill_diff(table_row: str) -> tuple[DiffHunk, ...]:
+    return (
+        _hunk("skills/standard-testing/SKILL.md", 3, [
+            "description: Use when a suite or CI check is slow.",
+            "| Shape | Fix | Measured |",
+            table_row,
+        ]),
+    )
+
+
+def _cite_mismatches(text: str, table_row: str) -> int:
+    findings = scan_criteria_coverage(
+        _skill_diff(table_row), {},
+        criteria=(LinkedCriterion(1178, 3, text),),
+        pr_title=_CITE_TITLE, pr_body="Refs #1178",
+    )
+    return len(_by_rule(findings, "intent-mismatch"))
+
+
+_CITED_ROW = "| server stop | close at once | #4242 (160s to 24s), #4250 |"
+
+
+def test_a_citation_criterion_a_doc_line_carries_needs_no_runtime_hunk():
+    assert _cite_mismatches(_CITE_CRITERION, _CITED_ROW) == 0
+
+
+def test_a_citation_criterion_whose_reference_no_doc_line_adds_is_flagged():
+    # A nearby number is not the reference: #42420 is not #4242.
+    row = "| server stop | close at once | #42420, #4250 |"
+    assert _cite_mismatches(_CITE_CRITERION, row) == 1
+
+
+def test_a_citation_only_in_a_test_file_does_not_meet_the_criterion():
+    hunks = _skill_diff("| server stop | close at once | none |") + (
+        _hunk("tests/test_rule.py", 1, ["# measured in #4242"]),
+    )
+    findings = scan_criteria_coverage(
+        hunks, {}, criteria=(LinkedCriterion(1178, 3, _CITE_CRITERION),),
+        pr_title=_CITE_TITLE, pr_body="Refs #1178",
+    )
+    assert len(_by_rule(findings, "intent-mismatch")) == 1
+
+
+def test_a_citation_criterion_with_a_runtime_clause_stays_checked():
+    text = "The handler returns 503 and the log line cites #4242"
+    assert _cite_mismatches(text, _CITED_ROW) == 1
+
+
+def test_a_criterion_naming_a_reference_without_a_citation_verb_stays_checked():
+    text = "The station closes the stale lease from #4242 on restart"
+    assert _cite_mismatches(text, _CITED_ROW) == 1

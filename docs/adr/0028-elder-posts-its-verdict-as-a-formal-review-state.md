@@ -79,11 +79,18 @@ never requests changes, so a backend outage cannot block a merge this way.
   an older commit Elder's newer `APPROVE` already replaces it as Elder's
   standing review state on GitHub.
 - A re-review (`synchronize`, `reopened`, `review`, `rerun`) withdraws
-  Elder's own earlier `APPROVE`s on the pull request before any early exit
+  Elder's own earlier `APPROVE`s on other commits before any early exit
   (stale input, `skip_prs`, carried verdict, degraded, re-run pending), so a
   run that cannot vouch for the head leaves no approval behind (#1781). A
   clean finish approves the head again. A re-review that posts `COMMENT`
   withdraws them once more at the end.
+- An earlier run's `APPROVE` on the same head read the same code, so it
+  stands until a later run finds something against that head (#2130): a
+  `REQUEST_CHANGES`, or a `COMMENT` that is not a degraded pass with nothing
+  blocking (a carried block, unread paths, unlisted earlier findings, a red
+  required check). A pass that degrades with nothing blocking, or a clean
+  Tier-1 that defers to the deep pass, leaves it standing; the deep pass
+  still withdraws it if it blocks.
 - **Never approve a head that is not current** (#1781). Right before Tier-1
   posts `APPROVE`, and right before the deferred `APPROVE`, Elder reads the
   pull request's head from GitHub. If a push moved it past the reviewed

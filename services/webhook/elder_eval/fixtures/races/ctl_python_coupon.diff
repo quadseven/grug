@@ -1,0 +1,16 @@
+@@ -0,0 +1,15 @@
++import asyncio
++
++_redeemed: set[str] = set()
++
++
++async def redeem(code: str, user_id: str, credits) -> bool:
++    if code in _redeemed:
++        return False
++    await credits.grant(user_id, 500)
++    _redeemed.add(code)
++    return True
++
++
++async def redeem_many(codes: list[str], user_id: str, credits) -> list[bool]:
++    return await asyncio.gather(*(redeem(c, user_id, credits) for c in codes))

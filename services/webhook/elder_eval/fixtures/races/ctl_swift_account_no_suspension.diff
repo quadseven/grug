@@ -1,0 +1,25 @@
+@@ -0,0 +1,24 @@
++import Foundation
++
++actor Account {
++    private(set) var balance: Int
++    private let ledger: LedgerClient
++
++    init(balance: Int, ledger: LedgerClient) {
++        self.balance = balance
++        self.ledger = ledger
++    }
++
++    func withdraw(_ amount: Int) async throws {
++        guard balance >= amount else {
++            throw AccountError.insufficientFunds
++        }
++        balance -= amount
++        do {
++            try await ledger.record(.withdrawal(amount))
++        } catch {
++            balance += amount
++            throw error
++        }
++    }
++}

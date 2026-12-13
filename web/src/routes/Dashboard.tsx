@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Navigate, Link, useNavigate } from "react-router-dom";
 import { useMe } from "../lib/me";
 import { API_BASE } from "../lib/api";
@@ -15,7 +15,26 @@ import {
   type RepoConfig,
   type RepoConfigPatch,
 } from "../lib/installations";
+import { FormField } from "../components/FormField";
+import { NavActionButton } from "../components/NavActionButton";
+import { PageShell } from "../components/PageShell";
+import { SignOutButton } from "../components/SignOutButton";
+import { SkinRadioGroup } from "../components/SkinRadioGroup";
+import { ToggleSwitch } from "../components/ToggleSwitch";
 import "./dashboard-grug.css";
+
+const DASHBOARD_TAPE_ITEMS = [
+  "GRUG GUARD THIS REPO.",
+  "GRUG WATCH EVERY PR.",
+  "YOU TOGGLE. GRUG OBEY.",
+  "NO YAML IN CAVE.",
+  "GRUG REMEMBER SETTING.",
+  "GRUG GUARD THIS REPO.",
+  "GRUG WATCH EVERY PR.",
+  "YOU TOGGLE. GRUG OBEY.",
+  "NO YAML IN CAVE.",
+  "GRUG REMEMBER SETTING.",
+] as const;
 
 // ── Grug Caveman Editorial dashboard (design bundle Dashboard.html). The
 // Repositories panel is wired to the real API (installs / tpm toggle /
@@ -95,7 +114,7 @@ function patchForMode(flags: PersonaFlags, mode: PMode): RepoConfigPatch {
   return patch;
 }
 
-const SKINS = [
+export const SKINS = [
   { id: "classic", cap: "Classic", img: "grug-angry.png" },
   { id: "pro", cap: "Professional", img: "grug_professional.png" },
   { id: "mullet", cap: "Mullet", img: "grug_mullet.png" },
@@ -103,7 +122,7 @@ const SKINS = [
   { id: "byog", cap: "BYOG", img: "grug_byog.png" },
 ];
 
-const NOTIF = [
+export const NOTIF = [
   { id: "checkruns", name: "GitHub Check Runs", desc: "Post verdicts as Check Runs. The core gate — leave this on." },
   { id: "email", name: "Email on block", desc: "Mail you when a persona blocks one of your PRs." },
   { id: "slack", name: "Slack channel", desc: "Drop blocking findings into #grug. Connect workspace first." },
@@ -152,18 +171,47 @@ export function Dashboard() {
   const setLocal = (patch: Partial<ReturnType<typeof loadLocal>>) =>
     setLocalState((s: ReturnType<typeof loadLocal>) => { const next = { ...s, ...patch }; try { localStorage.setItem(LS, JSON.stringify(next)); } catch { /* ignore */ } return next; });
 
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ id: number; html: string } | null>(null);
+  const toastId = useRef(0);
   const toastT = useRef<number | undefined>(undefined);
   const fireToast = (html: string) => {
-    setToast(html); window.clearTimeout(toastT.current);
+    window.clearTimeout(toastT.current);
+    toastId.current += 1;
+    setToast({ id: toastId.current, html });
     toastT.current = window.setTimeout(() => setToast(null), 1700);
   };
+  useEffect(() => () => window.clearTimeout(toastT.current), []);
 
-  const [tapeDismissed, setTapeDismissed] = useState(
-    () => localStorage.getItem("grug_tape_dismissed") === "1");
+  const [tapeDismissed, setTapeDismissed] = useState(() => {
+    try {
+      return localStorage.getItem("grug_tape_dismissed") === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  const activePanelLabel = PANELS.find((p) => p.id === panel)?.label;
+  const pageTitle =
+    panel === "repos" || !activePanelLabel
+      ? "Dashboard - Grug"
+      : `${activePanelLabel} - Dashboard - Grug`;
 
   if (me.isLoading) {
-    return <div className="grug-dash"><div style={{ padding: "80px", textAlign: "center", fontFamily: "'JetBrains Mono',monospace", color: "var(--muted)" }}>loading…</div></div>;
+    return (
+      <PageShell
+        title="Dashboard - Grug"
+        navItems={
+          <>
+            <a href="/">Home</a>
+            <a href="https://github.com/quadseven/grug">Docs</a>
+            <a href="https://github.com/quadseven/grug/blob/HEAD/docs/TROUBLESHOOTING.md">Troubleshooting</a>
+          </>
+        }
+        footerNote="Grug remember your setting. Grug satisfied."
+      >
+        <div role="status" style={{ padding: "80px", textAlign: "center", fontFamily: "'JetBrains Mono',monospace", color: "var(--muted)" }}>loading…</div>
+      </PageShell>
+    );
   }
   if (!me.data?.authenticated) return <Navigate to="/signin" replace />;
 
@@ -171,105 +219,86 @@ export function Dashboard() {
   const installId = installList[0]?.install_id;
 
   return (
-    <div className="grug-dash">
-      {!tapeDismissed && (
-        <div className="tape">
-          <div className="tape-track">
-            {["GRUG GUARD THIS REPO.", "GRUG WATCH EVERY PR.", "YOU TOGGLE. GRUG OBEY.", "NO YAML IN CAVE.", "GRUG REMEMBER SETTING.",
-              "GRUG GUARD THIS REPO.", "GRUG WATCH EVERY PR.", "YOU TOGGLE. GRUG OBEY.", "NO YAML IN CAVE.", "GRUG REMEMBER SETTING."].map((t, i) => (
-              <span key={i}>{t}<span className="dot"> ● </span></span>
+    <PageShell
+      title={pageTitle}
+      tapeItems={tapeDismissed ? undefined : DASHBOARD_TAPE_ITEMS}
+      onTapeDismiss={() => {
+        setTapeDismissed(true);
+        try {
+          localStorage.setItem("grug_tape_dismissed", "1");
+        } catch {
+          /* ignore */
+        }
+      }}
+      navItems={
+        <>
+          <NavActionButton active={panel !== "activity"} onClick={() => setPanel("repos")}>Dashboard</NavActionButton>
+          <NavActionButton active={panel === "activity"} onClick={() => setPanel("activity")}>Activity</NavActionButton>
+          {me.data.role === "admin" && <Link to="/admin">Admin</Link>}
+          <a href="https://github.com/quadseven/grug">Docs</a>
+          <a href="https://github.com/quadseven/grug/blob/HEAD/docs/TROUBLESHOOTING.md">Troubleshooting</a>
+        </>
+      }
+      userChip={
+        <div className="userchip">
+          <div className="who"><b>@{me.data.login}</b><span>{me.data.role}</span></div>
+          <span className="av"><img src="/assets/grug-angry.png" alt="" /></span>
+          <SignOutButton />
+        </div>
+      }
+      footerNote="Grug remember your setting. Grug satisfied."
+    >
+      <div className="pagehead">
+        <div>
+          <span className="eyebrow"><span className="blob"></span>signed in · cave control</span>
+          <h1>Grug <em>settings</em>.<br />You boss. Grug listen.</h1>
+        </div>
+        <p className="sub">// You land here after GitHub OAuth. Toggle personas, pick a skin, set the budget. <span className="ok">Grug remember everything</span> — no yaml, no save button.</p>
+      </div>
+
+      <StatStrip installId={installId} />
+
+      <div className="layout">
+        <aside className="rail" aria-label="Dashboard sections">
+          <nav className="rail-nav" aria-label="Dashboard sections">
+            {PANELS.map((p) => (
+              <button key={p.id} className={panel === p.id ? "active" : ""} onClick={() => { setPanel(p.id); window.scrollTo({ top: 0 }); }}>
+                <span className="idx">{p.idx}</span><span className="lbl">{p.label}</span>
+                {p.badge && <span className="badge">{p.badge}</span>}
+              </button>
             ))}
-          </div>
-          <button className="tape-x" title="Dismiss" onClick={() => { setTapeDismissed(true); try { localStorage.setItem("grug_tape_dismissed", "1"); } catch { /* ignore */ } }}>×</button>
-        </div>
-      )}
-
-      <header className="nav">
-        <div className="nav-inner">
-          <a className="brand" href="/">
-            <span className="brand-mark"><img src="/assets/grug-angry.png" alt="" /></span>
-            <span>grug</span>
-          </a>
-          <nav className="links">
-            <a className={panel !== "activity" ? "active" : ""} onClick={() => setPanel("repos")}>Dashboard</a>
-            <a className={panel === "activity" ? "active" : ""} onClick={() => setPanel("activity")}>Activity</a>
-            {me.data.role === "admin" && <Link to="/admin">Admin</Link>}
-            <a href="https://github.com/quadseven/grug">Docs</a>
           </nav>
-          <div className="userchip">
-            <div className="who"><b>@{me.data.login}</b><span>{me.data.role}</span></div>
-            <span className="av"><img src="/assets/grug-angry.png" alt="" /></span>
-            <SignOut />
-          </div>
-        </div>
-      </header>
-
-      <div className="shell">
-        <div className="pagehead">
-          <div>
-            <span className="eyebrow"><span className="blob"></span>signed in · cave control</span>
-            <h1>Grug <em>settings</em>.<br />You boss. Grug listen.</h1>
-          </div>
-          <p className="sub">// You land here after GitHub OAuth. Toggle personas, pick a skin, set the budget. <span className="ok">Grug remember everything</span> — no yaml, no save button.</p>
-        </div>
-
-        <StatStrip installId={installId} />
-
-        <div className="layout">
-          <aside className="rail">
-            <div className="rail-nav">
-              {PANELS.map((p) => (
-                <button key={p.id} className={panel === p.id ? "active" : ""} onClick={() => { setPanel(p.id); window.scrollTo({ top: 0 }); }}>
-                  <span className="idx">{p.idx}</span><span className="lbl">{p.label}</span>
-                  {p.badge && <span className="badge">{p.badge}</span>}
-                </button>
-              ))}
-            </div>
-            {installList[0] && (
-              <div className="rail-foot">
-                <div className="plan">
-                  <span>{installList[0].account_type === "Organization" ? "ORG" : "USER"}</span>
-                  <b>{installList[0].account_login}</b>
-                </div>
-                <div className="muted">installed {new Date(installList[0].installed_at).toLocaleDateString()}</div>
+          {installList[0] && (
+            <div className="rail-foot">
+              <div className="plan">
+                <span>{installList[0].account_type === "Organization" ? "ORG" : "USER"}</span>
+                <b>{installList[0].account_login}</b>
               </div>
-            )}
-          </aside>
+              <div className="muted">installed {new Date(installList[0].installed_at).toLocaleDateString()}</div>
+            </div>
+          )}
+        </aside>
 
-          <main className="main">
-            <ReposPanel show={panel === "repos"} installId={installId} reposLoading={installs.isLoading} fireToast={fireToast} />
-            <PersonasPanel show={panel === "personas"} installId={installId} fireToast={fireToast} />
-            <AppearancePanel show={panel === "appearance"} local={local} setLocal={setLocal} fireToast={fireToast} />
-            <UsagePanel show={panel === "usage"} />
-            <NotificationsPanel show={panel === "notifications"} notif={local.notif} toggle={(id) => setLocal({ notif: { ...local.notif, [id]: !local.notif[id] } })} />
-            <AccountPanel show={panel === "account"} me={{ login: me.data.login ?? "you", role: me.data.role ?? "user" }} />
-            <ActivityPanel show={panel === "activity"} installId={installId} />
-          </main>
+        <div className="main">
+          <ReposPanel show={panel === "repos"} installId={installId} reposLoading={installs.isLoading} fireToast={fireToast} />
+          <PersonasPanel show={panel === "personas"} installId={installId} fireToast={fireToast} />
+          <AppearancePanel show={panel === "appearance"} local={local} setLocal={setLocal} fireToast={fireToast} />
+          <UsagePanel show={panel === "usage"} />
+          <NotificationsPanel show={panel === "notifications"} notif={local.notif} toggle={(id) => setLocal({ notif: { ...local.notif, [id]: !local.notif[id] } })} />
+          <AccountPanel show={panel === "account"} me={{ login: me.data.login ?? "you", role: me.data.role ?? "user" }} />
+          <ActivityPanel show={panel === "activity"} installId={installId} />
         </div>
       </div>
 
-      <footer>
-        <div className="foot-inner">
-          <span className="brand serif">grug.</span>
-          <span>AGPL-3.0. Made in a cave. <a href="/Privacy.html">Privacy</a> · <a href="/Terms.html">Terms</a></span>
-          <span>Grug remember your setting. Grug satisfied.</span>
-        </div>
-      </footer>
-
-      {toast && <div className="toast show" dangerouslySetInnerHTML={{ __html: toast }} />}
-    </div>
-  );
-}
-
-function SignOut() {
-  const nav = useNavigate();
-  const [busy, setBusy] = useState(false);
-  return (
-    <a className="btn sm ghost" onClick={async () => {
-      setBusy(true);
-      try { await fetch(`${API_BASE}/api/v1/auth/logout`, { method: "POST", credentials: "include" }); } catch { /* ignore */ }
-      nav("/", { replace: true });
-    }} aria-disabled={busy}>Sign out</a>
+      <div
+        className={`toast${toast ? " show" : ""}`}
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {toast && <span key={toast.id} dangerouslySetInnerHTML={{ __html: toast.html }} />}
+      </div>
+    </PageShell>
   );
 }
 
@@ -308,6 +337,7 @@ function ReposPanel({ show, installId, reposLoading, fireToast }: { show: boolea
   const setConfig = useSetRepoConfig(installId ?? 0);
   const fixEnforcement = useFixEnforcement(installId ?? 0);
   const [q, setQ] = useState("");
+  const searchId = useId();
   const list = repos.data?.repos ?? [];
   const filtered = useMemo(() => list.filter((r) => r.full_name.toLowerCase().includes(q.toLowerCase())), [list, q]);
 
@@ -322,13 +352,14 @@ function ReposPanel({ show, installId, reposLoading, fireToast }: { show: boolea
         <div className="card-body">
           <div className="toolbar">
             <div className="search">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="11" cy="11" r="7" /><path d="M21 21l-4-4" /></svg>
-              <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="search repos…" />
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="11" cy="11" r="7" /><path d="M21 21l-4-4" /></svg>
+              <label htmlFor={searchId} className="sr-only">Search repositories</label>
+              <input id={searchId} value={q} onChange={(e) => setQ(e.target.value)} placeholder="search repos…" />
             </div>
             <a className="btn sm primary" href="https://github.com/apps/grug-tribe/installations/new">+ Add repository</a>
           </div>
-          {(reposLoading || repos.isLoading) && <div className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>loading repos…</div>}
-          {repos.isError && <div className="mono" style={{ fontSize: 12, color: "var(--tomato)", padding: 8 }}>failed to load repos</div>}
+          {(reposLoading || repos.isLoading) && <div role="status" className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>loading repos…</div>}
+          {repos.isError && <div role="alert" className="mono" style={{ fontSize: 12, color: "var(--tomato)", padding: 8 }}>failed to load repos</div>}
           {!repos.isLoading && filtered.map((r) => (
             <RepoRow key={r.repo_id} repo={r} installId={installId!}
               onToggle={(enabled) => { setConfig.mutate({ repo_id: r.repo_id, tpm_enabled: enabled }); const nm = esc(r.full_name.split("/")[1] ?? ""); fireToast(enabled ? `Grug now guard <span class="am">${nm}</span>.` : `Grug sleep on <span class="am">${nm}</span>.`); }}
@@ -343,7 +374,7 @@ function ReposPanel({ show, installId, reposLoading, fireToast }: { show: boolea
             />
           ))}
           {!repos.isLoading && !repos.isError && filtered.length === 0 && (
-            <div className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>No repo match. Grug shrug.</div>
+            <div role="status" className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>No repo match. Grug shrug.</div>
           )}
         </div>
       </div>
@@ -385,20 +416,20 @@ function RepoRow({ repo, installId, onToggle, onGuardToggle, onDepWatchToggle, o
       <div className="name"><b>{name}</b><span>{owner}/ · {repo.private ? "private" : "public"}</span></div>
       {enf && <span className={`state ${enf.cls}`} title={enf.title}>{enf.label}</span>}
       {on && state === "none" && !fixPending && <button className="fixbtn" onClick={onFix} title="Create a branch ruleset that REQUIRES Grug's check to pass before a PR can merge.">fix</button>}
-      {fixPending && <span className="state paused">fixing…</span>}
-      {fixError && !fixPending && <span className="fixerr" title={fixError}>⚠ fix failed</span>}
+      {fixPending && <span role="status" className="state paused">fixing…</span>}
+      {fixError && !fixPending && <span role="alert" className="fixerr" title={fixError}>⚠ fix failed</span>}
       <span className={`state ${guardOn ? "live" : "paused"}`} title={guardOn ? "GUARD ON: Guard watches the cave mouth (secrets, SAST, sick deps, IaC) on every PR." : "GUARD OFF: no Guard check-run on this repo's PRs."}>{guardOn ? "GUARD" : "GUARD OFF"}</span>
-      <div className={`sw${guardOn ? " on" : ""}`} onClick={() => onGuardToggle(!guardOn)} role="switch" aria-checked={guardOn} title="Toggle the Guard (security) persona for this repo"></div>
+      <ToggleSwitch checked={guardOn} onChange={onGuardToggle} aria-label={`Toggle Guard for ${repo.full_name}`} title="Toggle the Guard (security) persona for this repo" />
       <span className={`state ${on ? "live" : "paused"}`} title={on ? "GUARDED: Grug watches this repo and posts a Check Run on every PR. Toggle off to silence Grug here." : "PAUSED: Grug is asleep on this repo. Toggle on to guard it."}>{on ? "GUARDED" : "PAUSED"}</span>
-      <div className={`sw${on ? " on" : ""}`} onClick={() => onToggle(!on)} role="switch" aria-checked={on}></div>
+      <ToggleSwitch checked={on} onChange={onToggle} aria-label={`Toggle Grug guard for ${repo.full_name}`} />
       <span className={`state ${depWatchOn ? "live" : "paused"}`} title={depWatchOn ? "DEP WATCH ON: Grug watches for dependency updates." : "DEP WATCH OFF."}>{depWatchOn ? "DEP WATCH" : "DEP WATCH OFF"}</span>
-      <div className={`sw${depWatchOn ? " on" : ""}`} onClick={() => onDepWatchToggle(!depWatchOn)} role="switch" aria-checked={depWatchOn} title="Toggle dependency watch for this repo"></div>
+      <ToggleSwitch checked={depWatchOn} onChange={onDepWatchToggle} aria-label={`Toggle dependency watch for ${repo.full_name}`} title="Toggle dependency watch for this repo" />
       <span className={`state ${reopenWatchOn ? "live" : "paused"}`} title={reopenWatchOn ? "REOPEN WATCH ON: Grug watches for reopened issues/PRs." : "REOPEN WATCH OFF."}>{reopenWatchOn ? "REOPEN WATCH" : "REOPEN WATCH OFF"}</span>
-      <div className={`sw${reopenWatchOn ? " on" : ""}`} onClick={() => onReopenWatchToggle(!reopenWatchOn)} role="switch" aria-checked={reopenWatchOn} title="Toggle reopen watch for this repo"></div>
+      <ToggleSwitch checked={reopenWatchOn} onChange={onReopenWatchToggle} aria-label={`Toggle reopen watch for ${repo.full_name}`} title="Toggle reopen watch for this repo" />
       <span className={`state ${guardHygieneWatchOn ? "live" : "paused"}`} title={guardHygieneWatchOn ? "GUARD HYGIENE WATCH ON." : "GUARD HYGIENE WATCH OFF."}>{guardHygieneWatchOn ? "HYGIENE WATCH" : "HYGIENE WATCH OFF"}</span>
-      <div className={`sw${guardHygieneWatchOn ? " on" : ""}`} onClick={() => onGuardHygieneWatchToggle(!guardHygieneWatchOn)} role="switch" aria-checked={guardHygieneWatchOn} title="Toggle guard hygiene watch for this repo"></div>
+      <ToggleSwitch checked={guardHygieneWatchOn} onChange={onGuardHygieneWatchToggle} aria-label={`Toggle guard hygiene watch for ${repo.full_name}`} title="Toggle guard hygiene watch for this repo" />
       <span className={`state ${pulseNudgeOn ? "live" : "paused"}`} title={pulseNudgeOn ? "PULSE NUDGE ON: Grug replies with a suggested fix on stale unanswered review threads." : "PULSE NUDGE OFF."}>{pulseNudgeOn ? "PULSE NUDGE" : "PULSE NUDGE OFF"}</span>
-      <div className={`sw${pulseNudgeOn ? " on" : ""}`} onClick={() => onPulseCommentNudgeToggle(!pulseNudgeOn)} role="switch" aria-checked={pulseNudgeOn} title={`Toggle the pulse comment nudge for ${repo.full_name}`}></div>
+      <ToggleSwitch checked={pulseNudgeOn} onChange={onPulseCommentNudgeToggle} aria-label={`Toggle pulse comment nudge for ${repo.full_name}`} title={`Toggle the pulse comment nudge for ${repo.full_name}`} />
     </div>
   );
 }
@@ -447,10 +478,10 @@ function PersonasPanel({ show, installId, fireToast }: { show: boolean; installI
           </span>
         </div>
         <div className="card-body">
-          {repos.isLoading && <div className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>loading repos...</div>}
-          {repos.isError && <div className="mono" style={{ fontSize: 12, color: "var(--tomato)", padding: 8 }}>failed to load repos - modes unknown</div>}
-          {!repos.isLoading && !repos.isError && !repo && <div className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>No repo installed. Modes are set per repo.</div>}
-          {repo && !repo.config.tpm_enabled && <div className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>Grug is PAUSED on this repo; modes are saved but take effect once it is GUARDED.</div>}
+          {repos.isLoading && <div role="status" className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>loading repos...</div>}
+          {repos.isError && <div role="alert" className="mono" style={{ fontSize: 12, color: "var(--tomato)", padding: 8 }}>failed to load repos - modes unknown</div>}
+          {!repos.isLoading && !repos.isError && !repo && <div role="status" className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>No repo installed. Modes are set per repo.</div>}
+          {repo && !repo.config.tpm_enabled && <div role="status" className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>Grug is PAUSED on this repo; modes are saved but take effect once it is GUARDED.</div>}
           {PERSONAS.map((p) => {
             const flags = p.flags;
             const mode = repo && flags ? modeFromConfig(flags, repo.config) : undefined;
@@ -507,13 +538,15 @@ function AppearancePanel({ show, local, setLocal, fireToast }: { show: boolean; 
       <div className="card">
         <div className="card-head">Active skin</div>
         <div className="card-body">
-          <div className="skins">
-            {SKINS.map((s) => (
-              <div key={s.id} className={`skin${local.skin === s.id ? " act" : ""}`} onClick={() => { setLocal({ skin: s.id }); fireToast(`Skin → <span class="am">${s.cap}</span>`); }}>
-                <div className="art"><img src={`/assets/${s.img}`} alt="" /></div><div className="cap">{s.cap}</div>
-              </div>
-            ))}
-          </div>
+          <SkinRadioGroup
+            options={SKINS}
+            value={local.skin}
+            aria-label="Active skin"
+            onChange={(s) => {
+              setLocal({ skin: s.id });
+              fireToast(`Skin → <span class="am">${s.cap}</span>`);
+            }}
+          />
         </div>
       </div>
       <div className="card">
@@ -524,10 +557,21 @@ function AppearancePanel({ show, local, setLocal, fireToast }: { show: boolean; 
               <button key={t} className={local.tone === t ? "on" : ""} onClick={() => setLocal({ tone: t })}>{t[0].toUpperCase() + t.slice(1)}</button>
             ))}
           </div>
-          <div className="field" style={{ marginTop: 8, borderBottom: "none", paddingBottom: 0 }}>
-            <div className="lbl"><b>Mood sticker</b><span>The little badge stamped on every Check Run summary.</span></div>
-            <input className="text" value={local.mood} onChange={(e) => setLocal({ mood: e.target.value })} />
-          </div>
+          <FormField
+            label="Mood sticker"
+            description="The little badge stamped on every Check Run summary."
+            style={{ marginTop: 8, borderBottom: "none", paddingBottom: 0 }}
+          >
+            {({ id, descriptionId }) => (
+              <input
+                id={id}
+                className="text"
+                value={local.mood}
+                aria-describedby={descriptionId}
+                onChange={(e) => setLocal({ mood: e.target.value })}
+              />
+            )}
+          </FormField>
           <div className="ascii" style={{ marginTop: 14 }} dangerouslySetInnerHTML={{ __html: preview }} />
         </div>
       </div>
@@ -570,10 +614,16 @@ function NotificationsPanel({ show, notif, toggle }: { show: boolean; notif: Rec
         <div className="card-head">Notification channels</div>
         <div className="card-body">
           {NOTIF.map((n) => (
-            <div className="field" key={n.id}>
-              <div className="lbl"><b>{n.name}</b><span>{n.desc}</span></div>
-              <div className={`sw${notif[n.id] ? " on" : ""}`} onClick={() => toggle(n.id)} role="switch" aria-checked={!!notif[n.id]}></div>
-            </div>
+            <FormField key={n.id} label={n.name} description={n.desc} labeling="labelledby">
+              {({ labelId, descriptionId }) => (
+                <ToggleSwitch
+                  checked={!!notif[n.id]}
+                  onChange={() => toggle(n.id)}
+                  aria-labelledby={labelId}
+                  aria-describedby={descriptionId}
+                />
+              )}
+            </FormField>
           ))}
         </div>
       </div>
@@ -597,19 +647,51 @@ function AccountPanel({ show, me }: { show: boolean; me: { login: string; role: 
             <div className="lbl"><b>Signed in as</b><span>@{me.login} · {me.role}</span></div>
             <a className="btn sm ghost" href="https://github.com/apps/grug-tribe/installations/new">Manage on GitHub</a>
           </div>
-          <div className="field">
-            <div className="lbl"><b>BYO model key</b><span>Grug use your own LLM key for Elder review. Never leaves your VPC. <span className="mono" style={{ color: "var(--muted)" }}>// storage not wired yet</span></span></div>
-            <input className="text" type="password" placeholder="sk-… (not stored yet)" disabled />
-          </div>
+          <FormField
+            label="BYO model key"
+            description={
+              <>
+                Grug use your own LLM key for Elder review. Never leaves your VPC.{" "}
+                <span className="mono" style={{ color: "var(--muted)" }}>// storage not wired yet</span>
+              </>
+            }
+          >
+            {({ id, descriptionId }) => (
+              <input
+                id={id}
+                className="text"
+                type="password"
+                placeholder="sk-… (not stored yet)"
+                aria-describedby={descriptionId}
+                disabled
+              />
+            )}
+          </FormField>
         </div>
       </div>
       <div className="card danger-card">
         <div className="card-head">Danger zone</div>
         <div className="card-body">
-          <div className="field">
-            <div className="lbl"><b>Pause all personas</b><span>Grug stops posting Check Runs everywhere until you flip it back. <span className="mono" style={{ color: "var(--muted)" }}>// not configurable yet - pause a repo from the Repositories panel</span></span></div>
-            <div className="sw" role="switch" aria-checked={false} aria-disabled={true} title="Not configurable yet - there is no account-wide pause setting." style={{ opacity: 0.4, cursor: "not-allowed" }}></div>
-          </div>
+          <FormField
+            label="Pause all personas"
+            description={
+              <>
+                Grug stops posting Check Runs everywhere until you flip it back.{" "}
+                <span className="mono" style={{ color: "var(--muted)" }}>// not configurable yet - pause a repo from the Repositories panel</span>
+              </>
+            }
+            labeling="labelledby"
+          >
+            {({ labelId, descriptionId }) => (
+              <ToggleSwitch
+                checked={false}
+                disabled
+                aria-labelledby={labelId}
+                aria-describedby={descriptionId}
+                title="Not configurable yet - there is no account-wide pause setting."
+              />
+            )}
+          </FormField>
           <div className="field">
             <div className="lbl"><b>Sign out all sessions</b><span>Ends every active session for your account across all browsers and devices.</span></div>
             <button type="button" className="btn sm danger" disabled={revoking} onClick={async () => {
@@ -694,8 +776,8 @@ function ActivityPanel({ show, installId }: { show: boolean; installId?: number 
               </button>
             )}
           </div>
-          {activity.isLoading && <div className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>loading…</div>}
-          {activity.isError && <div className="mono" style={{ fontSize: 12, color: "var(--tomato)", padding: 8 }}>failed to load activity</div>}
+          {activity.isLoading && <div role="status" className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>loading…</div>}
+          {activity.isError && <div role="alert" className="mono" style={{ fontSize: 12, color: "var(--tomato)", padding: 8 }}>failed to load activity</div>}
           {!activity.isLoading && rows.map((a) => (
             <div className="afeed-row" key={`${a.head_sha}-${a.persona}`}>
               <div className={`vico ${a.verdict}`}>{_VERDICT_SYM[a.verdict] ?? "•"}</div>
@@ -704,13 +786,13 @@ function ActivityPanel({ show, installId }: { show: boolean; installId?: number 
               <span className="ago mono">{a.head_sha.slice(0, 7)}</span>
               {a.verdict === "errored" && (
                 rerunning.has(_rerunKey(a))
-                  ? <span className="rerunning mono" title="Re-run queued">RE-RUNNING…</span>
+                  ? <span role="status" className="rerunning mono" title="Re-run queued">RE-RUNNING…</span>
                   : <button className="rerun-btn" title="Re-run this check" aria-label="Re-run" onClick={() => doRerun(a)}>↻</button>
               )}
             </div>
           ))}
           {!activity.isLoading && !activity.isError && rows.length === 0 && (
-            <div className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8, lineHeight: 1.7 }}>
+            <div role="status" className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8, lineHeight: 1.7 }}>
               Grug calm. No runs yet.<br />
               // The Check-Run feed lights up here once Grug start posting verdicts on your PRs.
             </div>

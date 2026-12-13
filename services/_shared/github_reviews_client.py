@@ -50,6 +50,35 @@ _VALID_EVENTS: frozenset[str] = frozenset(get_args(ReviewEvent))
 # (UTF-8). Longer payloads are 422'd. Guarded at ReviewResult
 # construction.
 _MAX_BODY_CHARS: int = 65536
+_TRUNCATION_MARKER = "\n\n...(review body truncated)"
+_REVIEW_PERSONA_TAG_PREFIX = "\n\n<!-- grug:review persona="
+_PUBLISH_KEY_MARKER_PREFIX = "\n\n<!-- grug-publish:"
+
+
+def truncate_review_body(body: str, *, max_chars: int = _MAX_BODY_CHARS) -> str:
+    """Truncate a review body to `max_chars`, preserving trailing machine-read tags.
+
+    Returns `body` unchanged when `len(body) <= max_chars` so normal reviews
+    keep byte-identical output.
+    """
+    if len(body) <= max_chars:
+        return body
+    tag_idx = body.find(_REVIEW_PERSONA_TAG_PREFIX)
+    if tag_idx < 0:
+        tag_idx = body.find(_PUBLISH_KEY_MARKER_PREFIX)
+    if tag_idx >= 0:
+        prose = body[:tag_idx]
+        tags = body[tag_idx:]
+        avail = max_chars - len(_TRUNCATION_MARKER) - len(tags)
+        if avail >= 0:
+            return prose[:avail] + _TRUNCATION_MARKER + tags
+        if len(tags) <= max_chars:
+            return tags
+        return body[:max_chars]
+    avail = max_chars - len(_TRUNCATION_MARKER)
+    if avail >= 0:
+        return body[:avail] + _TRUNCATION_MARKER
+    return body[:max_chars]
 
 
 @dataclass(frozen=True)
@@ -150,6 +179,7 @@ def post_review(
     *,
     pull_number: int,
     result: ReviewResult,
+    timeout: float = 10.0,
 ) -> dict:
     """POST a PR review.
 
@@ -177,7 +207,7 @@ def post_review(
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
         },
-        timeout=10,
+        timeout=timeout,
     )
     resp.raise_for_status()
     return resp.json()

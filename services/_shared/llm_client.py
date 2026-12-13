@@ -101,6 +101,7 @@ from review_ladder import (
     _CloudPrimaryResult,
     _DEGENERATE_MAX_OUTPUT_TOKENS,
     _DEGENERATE_MIN_DIFF_CHARS,
+    _LOW_CONFIDENCE_PREFIX,
     _cave_empty_is_trusted,
     _empty_answers_agree,
     _empty_confirms_nothing,
@@ -265,6 +266,9 @@ class PrContext(TypedDict, total=False):
     base_sha: str
     # The PR's own base commit, on every pass. Steering files read this (#1574).
     pr_base_sha: str
+    # The PR targets a branch other than the default branch: it is stacked on
+    # other work its diff does not show (grug#2142). Unset means not stacked.
+    stacked_base: bool
     title: str
     body: str
     review_phase: str
@@ -282,6 +286,8 @@ class PrContext(TypedDict, total=False):
     merge_hold_open_refs: frozenset[int]
     # Cited issues past the per-review read cap; any fails the check closed.
     merge_hold_unchecked: int
+    # The whole-PR lane-work rules this pass ran cleanly (grug#2156).
+    lane_work_measured: frozenset[str]
     # The fetched diff is relative to a previous Elder-reviewed head.
     incremental_diff: bool
     review_scope: str
@@ -4099,6 +4105,20 @@ def _is_retryable_cohort_failure(response: LlmReviewResponse) -> bool:
     return not (response.error or "").startswith(_OVERSIZED_COHORT_ERROR)
 
 
+def _remaining_staged_budget_s(
+    started_at: float,
+    budget_seconds: float,
+    now: Callable[[], float] | None = None,
+) -> float:
+    """Seconds left in the staged budget, clamped to any active outer deadline."""
+    current = (time.monotonic if now is None else now)()
+    local_left = budget_seconds - (current - started_at)
+    outer = _REVIEW_DEADLINE.get()
+    if outer is None:
+        return local_left
+    return min(local_left, outer - current)
+
+
 def _run_staged_cohorts(
     *,
     cohort_count: int,
@@ -4131,7 +4151,7 @@ def _run_staged_cohorts(
         cancelled = cancel_event is not None and cancel_event.is_set()
         out_of_budget = (
             cohort_index > 0
-            and now() - started_at + reserve_seconds > budget_seconds
+            and _remaining_staged_budget_s(started_at, budget_seconds, now) < reserve_seconds
         )
         if cancelled or out_of_budget:
             reason = _SKIPPED_COHORT_PREFIX + (
@@ -4157,7 +4177,7 @@ def _run_staged_cohorts(
                 break
             if cancel_event is not None and cancel_event.is_set():
                 break
-            if now() - started_at + reserve_seconds > budget_seconds:
+            if _remaining_staged_budget_s(started_at, budget_seconds, now) < reserve_seconds:
                 log.warning(
                     "llm_staged_review_retry_skipped",
                     extra={
@@ -4279,9 +4299,10 @@ def review_reasoner_diff(
         max_cohorts=_review_max_cohorts(),
     )
     if not plan.staged:
-        return _review_reasoner_diff_once(
-            evidence, installation_id, voice, cancel_event,
-        )
+        with _review_deadline(time.monotonic() + _staged_review_budget_s()):
+            return _review_reasoner_diff_once(
+                evidence, installation_id, voice, cancel_event,
+            )
 
     review_map = render_review_map(plan)
     ctx = pr_context or {}
@@ -4325,13 +4346,14 @@ def review_reasoner_diff(
             cohort_evidence, installation_id, voice, cancel_event, review_map,
         )
 
-    responses = _run_staged_cohorts(
-        cohort_count=len(plan.cohorts),
-        run_cohort=run_cohort,
-        budget_seconds=_staged_review_budget_s(),
-        reserve_seconds=_review_llm_timeout_s(),
-        cancel_event=cancel_event,
-    )
+    with _review_deadline(time.monotonic() + _staged_review_budget_s()):
+        responses = _run_staged_cohorts(
+            cohort_count=len(plan.cohorts),
+            run_cohort=run_cohort,
+            budget_seconds=_staged_review_budget_s(),
+            reserve_seconds=_review_llm_timeout_s(),
+            cancel_event=cancel_event,
+        )
     return _merge_cohort_responses(responses, installation_id, pr_context, plan)
 
 
@@ -4672,9 +4694,21 @@ class _RerunStart:
         return start
 
     def apply(self, chunk: ChunkAttempt) -> ChunkAttempt:
+        chunk.rerun_skipped_self_hosted = self.skip_self_hosted and not chunk.skip_self_hosted
         chunk.skip_self_hosted = chunk.skip_self_hosted or self.skip_self_hosted
         chunk.strongest_first = self.strongest_first
         return chunk
+
+
+@dataclass(slots=True)
+class _SparkTimes:
+    """Seconds the Sparks spent on the chunks of one review.
+
+    Every schedule in the review shares it, so a file split starts from what
+    the cohort pass measured (grug#1974)."""
+
+    spent: float = 0.0
+    ran: int = 0
 
 
 class _SparkPace:
@@ -4687,28 +4721,33 @@ class _SparkPace:
     same way (a private-repo review, failed twice). Once the mean time per Spark chunk says the
     chunks left cannot finish in the time left, the rest skip the Sparks on
     their first attempt and go to the next tier. A retry asks the Sparks again,
-    so a chunk the next tier could not serve still gets its chance."""
+    so a chunk the next tier could not serve still gets its chance.
+
+    `times` carries the measurement from one schedule of a review to the next.
+    A file split used to start with none, so its first file chunk asked the
+    Sparks the cohort pass had already found too slow, ran to the deadline,
+    and left the other file chunks never attempted (grug#1974)."""
 
     def __init__(
         self,
         count: int,
         budget_seconds: float,
         rerun: _RerunStart | None = None,
+        times: _SparkTimes | None = None,
     ) -> None:
         self._rerun = rerun or _RerunStart()
         self._count = count
         self._budget_seconds = budget_seconds
         self._started = time.monotonic()
-        self._spent = 0.0
-        self._ran = 0
+        self._times = times if times is not None else _SparkTimes()
         self._asked: set[int] = set()
         self._demoted = False
 
     def route(self, index: int, chunk: ChunkAttempt) -> ChunkAttempt:
         first_attempt = index not in self._asked
         self._asked.add(index)
-        if first_attempt and not self._demoted and self._ran:
-            mean = self._spent / self._ran
+        if first_attempt and not self._demoted and self._times.ran:
+            mean = self._times.spent / self._times.ran
             left = self._budget_seconds - (time.monotonic() - self._started)
             if mean * (self._count - index) > left:
                 self._demoted = True
@@ -4726,8 +4765,8 @@ class _SparkPace:
 
     def note(self, chunk: ChunkAttempt, seconds: float) -> None:
         if not chunk.skip_self_hosted:
-            self._spent += seconds
-            self._ran += 1
+            self._times.spent += seconds
+            self._times.ran += 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -4754,6 +4793,7 @@ class _Tier1Review:
     voice: VoiceSelection
     cancel_event: threading.Event | None
     started_at: float = field(default_factory=time.monotonic)
+    spark_times: _SparkTimes = field(default_factory=_SparkTimes)
 
     @staticmethod
     def reserve_s() -> float:
@@ -4819,6 +4859,7 @@ class _Tier1Review:
         ladder = _ChunkLadder(_RETRY_SLEEP)
         pace = _SparkPace(
             len(cohorts), budget_seconds, _RerunStart.of(self.evidence.pr_context),
+            self.spark_times,
         )
 
         def run_in_share(index: int) -> LlmReviewResponse:
@@ -4889,9 +4930,9 @@ class _Tier1Review:
         return self.cancel_event is not None and self.cancel_event.is_set()
 
     def _can_retry(self) -> bool:
-        elapsed = time.monotonic() - self.started_at
         return not self._cancelled() and (
-            elapsed + self.reserve_s() <= _staged_review_budget_s()
+            _remaining_staged_budget_s(self.started_at, _staged_review_budget_s())
+            >= self.reserve_s()
         )
 
     def run_staged(self, plan: ReviewPlan) -> LlmReviewResponse:
@@ -4932,7 +4973,7 @@ class _Tier1Review:
         """Seconds left for a file split, or None when it cannot afford one."""
         if self._cancelled():
             return None
-        remaining = _staged_review_budget_s() - (time.monotonic() - self.started_at)
+        remaining = _remaining_staged_budget_s(self.started_at, _staged_review_budget_s())
         return remaining if remaining > self.reserve_s() else None
 
     def _file_split(
@@ -5167,7 +5208,7 @@ class _ArmOutcome:
 # retried and split, which spent the staged budget and left later cohorts
 # unattempted. `evaluate_diff` maps this prefix to
 # degraded_reason="low_confidence_review", which keeps the check advisory.
-_LOW_CONFIDENCE_PREFIX = "low confidence: "
+# `_LOW_CONFIDENCE_PREFIX` lives in `review_ladder`, which also reads it.
 
 
 def _review_attempt_log_context(pr_tags: dict[str, str]) -> dict[str, str]:
