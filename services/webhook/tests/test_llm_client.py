@@ -1726,7 +1726,7 @@ def test_call_backend_raises_ratelimit_timeout_before_any_http_call(monkeypatch)
     clean answer, and `RateLimitTimeoutError` is an `httpx.RequestError`
     subclass so it lands in every caller's existing transport-failure
     `except` clause with no call-site change."""
-    def fake_acquire(model, *, cancel_event=None):
+    def fake_acquire(model, *, cancel_event=None, deadline=None):
         from openrouter_free_limiter import RateLimitOutcome
         return RateLimitOutcome(
             admitted=False, waited_seconds=30.0, queued=True,
@@ -1762,7 +1762,7 @@ def test_openrouter_free_tier_limiter_exhaustion_never_reads_as_clean_review(mon
     free_model = "mistralai/mistral-small:free"
     _with_openrouter_model(monkeypatch, free_model)
 
-    def fake_acquire(model, *, cancel_event=None):
+    def fake_acquire(model, *, cancel_event=None, deadline=None):
         from openrouter_free_limiter import RateLimitOutcome
         assert model == free_model
         return RateLimitOutcome(
@@ -4597,7 +4597,7 @@ def _admit_free_tier(monkeypatch) -> None:
     actually happens, matching the pattern the limiter's own tests use."""
     from openrouter_free_limiter import RateLimitOutcome
 
-    def fake_acquire(model, *, cancel_event=None):
+    def fake_acquire(model, *, cancel_event=None, deadline=None):
         return RateLimitOutcome(
             admitted=True, waited_seconds=0.0, queued=False,
             minute_count=1, day_count=1, minute_limit=20, day_limit=1000,
@@ -6963,3 +6963,194 @@ def test_flap_a_flap_does_not_bench_the_subscription_tier(monkeypatch) -> None:
     _flap_run(cfg, [_status(502), _status(504), _status(502)])
     assert not availability._model_is_benched("subscription", cfg.model)
     assert availability.subscription_status(cfg) != "unavailable"
+
+
+def test_fallback_tiers_forward_cancel_event_and_abort(monkeypatch) -> None:
+    """Fallback tiers must forward cancel_event into _run_llm_attempt and stop
+    iterating once cancellation fires, and primary callers must pass it down."""
+    import threading
+
+    hunks = [Hunk(path="a.py", body="@@ -1 +1 @@\n+x = 1\n")]
+    evidence = assemble_evidence(hunks)
+    walk = review_ladder.ReviewWalk(diff_chars=20, mechanical_diff=False)
+    messages = [{"role": "user", "content": "diff"}]
+
+    # 1. _run_free_provider_fallback forwards cancel_event and aborts before 2nd config.
+    free_cancel = threading.Event()
+    free_seen: list[threading.Event | None] = []
+    cfg1 = replace(lc._BACKEND_CONFIGS[Backend.POOLSIDE], model="free-a")
+    cfg2 = replace(lc._BACKEND_CONFIGS[Backend.OPENROUTER], model="free-b")
+    monkeypatch.setattr(lc, "_free_provider_fallback_configs", lambda: (cfg1, cfg2))
+
+    def fake_free_attempt(**kwargs):
+        free_seen.append(kwargs["cancel_event"])
+        free_cancel.set()
+        return lc.AttemptOutcome(
+            backend=kwargs["backend"], model=None, findings=(), content="",
+            error_kind="transport", error_text="cancelled", status_code=None,
+            finish_reason="", usage_metrics={}, span_context=None, raw_response=None,
+        )
+
+    monkeypatch.setattr(lc, "_run_llm_attempt", fake_free_attempt)
+    resp, _, _, _ = lc._run_free_provider_fallback(
+        messages, "v2", {}, hunks, None, 1, walk=walk, cancel_event=free_cancel,
+    )
+    assert resp is None
+    assert free_seen == [free_cancel]
+
+    # 2. _ask_subscription_lanes forwards cancel_event and skips standby lane once set.
+    lane_cancel = threading.Event()
+    lane_seen: list[tuple[str, threading.Event | None]] = []
+    sub_cfg = replace(
+        lc._BACKEND_CONFIGS[Backend.POOLSIDE],
+        backend=Backend.SUBSCRIPTION,
+        url="http://lane-1.test/v1/chat/completions",
+    )
+    monkeypatch.setattr(
+        lc, "_subscription_lanes",
+        lambda: (
+            ("lane-1", "http://lane-1.test/v1/chat/completions"),
+            ("lane-2", "http://lane-2.test/v1/chat/completions"),
+        ),
+    )
+
+    def fake_lane_attempt(**kwargs):
+        lane_seen.append((kwargs["config"].url, kwargs["cancel_event"]))
+        lane_cancel.set()
+        return lc.AttemptOutcome(
+            backend=Backend.SUBSCRIPTION, model=None, findings=(), content="",
+            error_kind="transport", error_text="cancelled", status_code=None,
+            finish_reason="", usage_metrics={}, span_context=None, raw_response=None,
+        )
+
+    monkeypatch.setattr(lc, "_run_llm_attempt", fake_lane_attempt)
+    _, lane_name = lc._ask_subscription_lanes(
+        sub_cfg, messages, "v2", {}, 1, walk=walk, cancel_event=lane_cancel,
+    )
+    assert lane_name == "lane-1"
+    assert lane_seen == [("http://lane-1.test/v1/chat/completions", lane_cancel)]
+
+    # 3. _run_subscription_fallback and _run_go_last_resort exit immediately when already set.
+    already_cancelled = threading.Event()
+    already_cancelled.set()
+    called: list[str] = []
+    monkeypatch.setattr(lc, "_run_llm_attempt", lambda **kw: called.append("attempt"))
+    assert lc._run_subscription_fallback(
+        messages, "v2", {}, hunks, None, 1, walk=walk, cancel_event=already_cancelled,
+    ) is None
+    assert lc._run_go_last_resort(
+        messages, "v2", {}, hunks, None, 1, walk=walk, cancel_event=already_cancelled,
+    ) is None
+    assert called == []
+
+    # 4. Primary callers forward cancel_event into fallback helpers.
+    forwarded: list[tuple[str, threading.Event | None]] = []
+    caller_cancel = threading.Event()
+
+    def spy_sub(*args, **kwargs):
+        forwarded.append(("subscription", kwargs.get("cancel_event")))
+        return None
+
+    def spy_free(*args, **kwargs):
+        forwarded.append(("free", kwargs.get("cancel_event")))
+        return None, None, "", None
+
+    def spy_go(*args, **kwargs):
+        forwarded.append(("go", kwargs.get("cancel_event")))
+        return None
+
+    monkeypatch.setattr(lc, "_run_subscription_fallback", spy_sub)
+    monkeypatch.setattr(lc, "_run_free_provider_fallback", spy_free)
+    monkeypatch.setattr(lc, "_run_go_last_resort", spy_go)
+    monkeypatch.setattr(availability, "second_lineage_share_spent", lambda: False)
+
+    lc.review_second_lineage(evidence, 1, ("model-a",), cancel_event=caller_cancel)
+    assert ("subscription", caller_cancel) in forwarded
+
+    forwarded.clear()
+    cloud_walk = review_ladder.ReviewWalk(diff_chars=20, mechanical_diff=False, lane_first=True)
+    monkeypatch.setattr(
+        lc, "_try_cloud_primary",
+        lambda *a, **kw: lc._CloudPrimaryResult(
+            answer=LlmReviewResponse(kind="all_failed", error="skip"),
+        ),
+    )
+    lc._review_cloud_primary(evidence, 1, "caveman", caller_cancel, "", cloud_walk)
+    assert ("subscription", caller_cancel) in forwarded
+
+    forwarded.clear()
+    monkeypatch.setattr(
+        lc, "_run_review_arm",
+        lambda *a, **kw: lc._ArmOutcome(
+            backend=Backend.CAVE, kind="transport_error", error_text="down",
+        ),
+    )
+    cave_walk = review_ladder.ReviewWalk(diff_chars=20, mechanical_diff=False)
+    lc._review_cave_primary(evidence, 1, "caveman", caller_cancel, "", cave_walk)
+    assert ("free", caller_cancel) in forwarded
+    assert ("subscription", caller_cancel) in forwarded
+    assert ("go", caller_cancel) in forwarded
+
+
+def test_judge_findings_honors_cancel_event(monkeypatch) -> None:
+    """judge_findings returns () immediately when cancel_event is set, forwards
+    cancel_event to _call_backend otherwise, and _judge_evidence_packet skips
+    backup backends once cancellation fires."""
+    import threading
+    from personas.code_reviewer import judge as cr_judge
+
+    hunks = [Hunk(path="a.py", body="@@ -1 +1 @@\n+x = 1\n")]
+    evidence = assemble_evidence(hunks)
+    findings_repr: list[lc.JudgeFindingRepr] = [{
+        "rule_name": "bug",
+        "category": "correctness",
+        "file": "a.py",
+        "line": 1,
+        "severity": "medium",
+        "message": "bad value",
+    }]
+
+    # Pre-set cancel_event short-circuits before _call_backend.
+    cancelled = threading.Event()
+    cancelled.set()
+    backend_calls: list[threading.Event | None] = []
+
+    def spy_call_backend(config, messages, cancel_event=None):
+        backend_calls.append(cancel_event)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps({"verdicts": [
+                {"index": 0, "is_real_bug": True, "confidence": 0.9, "reasoning": "real"},
+            ]})}}]},
+        )
+
+    monkeypatch.setattr(lc, "_call_backend", spy_call_backend)
+    assert lc.judge_findings(findings_repr, evidence, 1, cancel_event=cancelled) == ()
+    assert backend_calls == []
+
+    # Unset cancel_event is forwarded into _call_backend.
+    active = threading.Event()
+    verdicts = lc.judge_findings(findings_repr, evidence, 1, cancel_event=active)
+    assert len(verdicts) == 1
+    assert backend_calls == [active]
+
+    # _judge_evidence_packet skips backup cloud/cave backends once cancel_event fires.
+    packet_cancel = threading.Event()
+    attempted_configs: list[str] = []
+    cfg1 = replace(lc._BACKEND_CONFIGS[Backend.POOLSIDE], model="judge-1")
+    cfg2 = replace(lc._BACKEND_CONFIGS[Backend.OPENROUTER], model="judge-2")
+    monkeypatch.setattr(cr_judge, "cloud_judge_configs", lambda: [cfg1, cfg2])
+    monkeypatch.setattr(cr_judge, "_cave_judge_config", lambda: cfg2)
+
+    def fake_judge_findings(*args, config=None, cancel_event=None, **kwargs):
+        attempted_configs.append(config.model if config else "default")
+        assert cancel_event is packet_cancel
+        packet_cancel.set()
+        return ()
+
+    monkeypatch.setattr(cr_judge, "judge_findings", fake_judge_findings)
+    assert cr_judge._judge_evidence_packet(
+        findings_repr, evidence, 1, cancel_event=packet_cancel,
+    ) == ()
+    assert attempted_configs == ["judge-1"]
+

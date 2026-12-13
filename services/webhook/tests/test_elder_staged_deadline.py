@@ -495,3 +495,80 @@ def test_cohort_share_caps_cohort_zero_without_subscription_lane(monkeypatch) ->
                 assert lc._RUNG_DEADLINE.get() is None
 
 
+def test_cancellable_post_raises_deadline_reached_and_stops_abandoned_retries(
+    monkeypatch,
+) -> None:
+    """_post_with_retries_cancellable must enforce deadline in its 0.25s poll loop,
+    note the abandoned call, and stop abandoned retry threads on cancel or deadline."""
+    import threading
+
+    clock = _Clock()
+    monkeypatch.setattr(provider_wire.time, "monotonic", clock)
+
+    entered = threading.Event()
+    release = threading.Event()
+    post_calls = 0
+
+    def blocking_post(_url, **_kwargs) -> httpx.Response:
+        nonlocal post_calls
+        post_calls += 1
+        entered.set()
+        release.wait(timeout=5.0)
+        return httpx.Response(503, json={"error": "retryable"})
+
+    monkeypatch.setattr(provider_wire, "post", blocking_post)
+    cfg = lc._BACKEND_CONFIGS[Backend.POOLSIDE]
+    cancel_event = threading.Event()
+    deadline = clock.now + 30.0
+    abandoned_calls: list[str] = []
+    orig_note = provider_wire._abandoned_calls.note_abandoned
+
+    def spy_note(call_state, backend):
+        abandoned_calls.append(backend)
+        orig_note(call_state, backend)
+
+    monkeypatch.setattr(provider_wire._abandoned_calls, "note_abandoned", spy_note)
+
+    def advance_past_deadline() -> None:
+        assert entered.wait(timeout=2.0)
+        clock.now = deadline + 1.0
+
+    driver = threading.Thread(target=advance_past_deadline, daemon=True)
+    driver.start()
+    try:
+        with pytest.raises(provider_wire.ReviewDeadlineReached):
+            provider_wire._post_with_retries_cancellable(
+                cfg, {}, {}, transport_attempts=3, cancel_event=cancel_event,
+                deadline=deadline, sleep=lambda _s: None,
+            )
+    finally:
+        release.set()
+        driver.join(timeout=2.0)
+
+    assert abandoned_calls == [Backend.POOLSIDE.value]
+    # Give the daemon thread a moment to exit after release; it must NOT retry past deadline.
+    time.sleep(0.05)
+    assert post_calls == 1
+
+    # Direct check: cancel_event set during attempt 1 stops retries before sleeping.
+    retry_cancel = threading.Event()
+    sleeps: list[float] = []
+    retry_calls = 0
+
+    def fail_then_cancel(_url, **_kwargs) -> httpx.Response:
+        nonlocal retry_calls
+        retry_calls += 1
+        retry_cancel.set()
+        return httpx.Response(503, json={"error": "overload"})
+
+    monkeypatch.setattr(provider_wire, "post", fail_then_cancel)
+    with pytest.raises(httpx.RequestError, match="cancelled before retry"):
+        provider_wire._post_with_retries(
+            "http://x.test", {}, {}, 60.0, 3, 3,
+            sleep=sleeps.append, cancel_event=retry_cancel,
+        )
+    assert retry_calls == 1
+    assert sleeps == []
+
+
+

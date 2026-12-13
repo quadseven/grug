@@ -301,3 +301,19 @@ def _mock_rerun_install_allowlisted(monkeypatch: pytest.MonkeyPatch) -> None:
     import rerun
 
     monkeypatch.setattr(rerun, "is_install_allowlisted", lambda _install_id: True)
+
+
+@pytest.fixture(autouse=True)
+def _mock_rerun_review_claims(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep Elder rerun claim leases offline by default in webhook unit tests.
+
+    `_dispatch_elder_rerun` acquires and releases a `code_reviewer_rerun`
+    Postgres claim lease. Existing rerun unit tests run offline without
+    Postgres; tests that verify claim transitions patch `adapters.install_store`
+    themselves (innermost patch wins).
+    """
+    from adapters import install_store
+
+    monkeypatch.setattr(install_store, "acquire_review_claim", lambda **_: "acquired")
+    monkeypatch.setattr(install_store, "release_review_claim", lambda **_: True)
+    monkeypatch.setattr(install_store, "renew_review_claim", lambda **_: True)

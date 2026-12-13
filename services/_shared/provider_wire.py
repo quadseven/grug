@@ -75,11 +75,30 @@ class _BackendConfigError(Exception):
     back to the other backend without retry-burning the broken one."""
 
 
+def _sleep_before_retry(
+    delay: float,
+    deadline: float | None,
+    cancel_event: threading.Event | None,
+    sleep: Callable[[float], None],
+) -> None:
+    """Sleep `delay` before a retry unless cancelled or past the staged deadline."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise httpx.RequestError("cancelled before retry")
+    if deadline is not None:
+        left = deadline - time.monotonic()
+        if left - delay < _DEADLINE_CALL_FLOOR_SECONDS:
+            raise ReviewDeadlineReached(
+                f"staged review deadline reached ({max(left, 0.0):.1f}s left)"
+            )
+    sleep(delay)
+
+
 def _post_with_retries(
     url: str, body: dict[str, Any], headers: dict[str, str],
     timeout_seconds: float, retry_attempts: int, transport_attempts: int,
     deadline: float | None = None,
     *, sleep: Callable[[float], None] = time.sleep,
+    cancel_event: threading.Event | None = None,
 ) -> httpx.Response:
     """The actual 429/503-retrying HTTP call, shared by both dispatch paths below. Always goes through the bare `httpx.post()` convenience
     function (not an explicit `httpx.Client`) - tests mock `httpx.post`
@@ -90,6 +109,8 @@ def _post_with_retries(
     not inherit it. Each attempt is clamped to the time left; a timeout that
     only fired because of the clamp is re-raised as `ReviewDeadlineReached`."""
     for attempt in range(retry_attempts):
+        if cancel_event is not None and cancel_event.is_set():
+            raise httpx.RequestError("cancelled before retry")
         attempt_timeout = _deadline_timeout(timeout_seconds, deadline)
         try:
             resp = post(url, json=body, headers=headers, timeout=attempt_timeout)
@@ -99,7 +120,9 @@ def _post_with_retries(
                     f"staged review deadline cut the call after {attempt_timeout:.1f}s"
                 ) from e
             if attempt < transport_attempts - 1:
-                sleep(_RETRY_BASE_DELAY * (2 ** attempt))
+                _sleep_before_retry(
+                    _RETRY_BASE_DELAY * (2 ** attempt), deadline, cancel_event, sleep,
+                )
                 continue
             raise
         if (
@@ -110,7 +133,9 @@ def _post_with_retries(
             and not availability._is_spent_quota_refusal(resp)
             and not availability._is_limit_refusal(resp)
         ):
-            sleep(_RETRY_BASE_DELAY * (2 ** attempt))
+            _sleep_before_retry(
+                _RETRY_BASE_DELAY * (2 ** attempt), deadline, cancel_event, sleep,
+            )
             continue
         return resp
     # Unreachable: every iteration either returns, continues, or raises.
@@ -248,7 +273,9 @@ def call(
     is the entire cost this gate adds to their calls."""
     if cancel_event is not None and cancel_event.is_set():
         raise httpx.RequestError("cancelled before dispatch")
-    floor_slot = availability.prepare_call(config, public=public, cancel_event=cancel_event)
+    floor_slot = availability.prepare_call(
+        config, public=public, cancel_event=cancel_event, deadline=deadline,
+    )
     try:
         resp = _send(config, messages, cancel_event, deadline, sleep)
     except BaseException as e:
@@ -407,7 +434,8 @@ def _post_with_retries_cancellable(
         try:
             resp = _post_with_retries(
                 config.url, body, headers, config.timeout_seconds,
-                config.retry_attempts, transport_attempts, deadline, sleep=sleep,
+                config.retry_attempts, transport_attempts, deadline,
+                sleep=sleep, cancel_event=cancel_event,
             )
             result_q.put(("ok", resp))
         except Exception as e:  # noqa: BLE001 - re-raised on the waiting side
@@ -431,8 +459,16 @@ def _post_with_retries_cancellable(
             # in flight (#638).
             _abandoned_calls.note_abandoned(call_state, backend_tag)
             raise httpx.RequestError("cancelled mid-flight")
+        if deadline is not None and time.monotonic() >= deadline:
+            _abandoned_calls.note_abandoned(call_state, backend_tag)
+            raise ReviewDeadlineReached("staged review deadline reached (0.0s left)")
+        poll_timeout = (
+            min(0.25, max(0.0, deadline - time.monotonic()))
+            if deadline is not None
+            else 0.25
+        )
         try:
-            kind, payload = result_q.get(timeout=0.25)
+            kind, payload = result_q.get(timeout=poll_timeout)
             break
         except queue.Empty:
             continue

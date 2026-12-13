@@ -6413,7 +6413,8 @@ def _review_cloud_primary(
         # its plan windows and says so with a refusal, and the chain below
         # then serves the chunk. It is not asked again in this walk.
         lane = _run_subscription_fallback(
-            messages, variant, pr_tags, list(evidence.hunks), pr_context, installation_id, walk=walk,
+            messages, variant, pr_tags, list(evidence.hunks), pr_context, installation_id,
+            walk=walk, **({"cancel_event": cancel_event} if cancel_event is not None else {}),
         )
         walk.lane_asked = True
         if lane is not None and lane.kind == "reviewed":
@@ -6440,6 +6441,7 @@ def _run_free_provider_fallback(
     pr_context: Optional[PrContext],
     installation_id: int,
     *, walk: ReviewWalk,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[
     Optional[LlmReviewResponse],
     Optional[tuple[Backend, Optional[str], str]],
@@ -6459,6 +6461,8 @@ def _run_free_provider_fallback(
     low_confidence: Optional[LlmReviewResponse] = None
     last_error = ""
     for config in _gateway_outage_order(_free_provider_fallback_configs(), walk.gateway_calls):
+        if cancel_event is not None and cancel_event.is_set():
+            break
         backend = config.backend
         attempt = _run_llm_attempt(
             backend=backend,
@@ -6466,6 +6470,7 @@ def _run_free_provider_fallback(
             messages=messages,
             variant=variant,
             pr_tags=pr_tags,
+            cancel_event=cancel_event,
             walk=walk,
             transport_log_event="llm_saas_overload_fallback_transport_failed",
         )
@@ -6560,6 +6565,7 @@ def _ask_subscription_lanes(
     pr_tags: dict[str, str],
     installation_id: int,
     *, walk: ReviewWalk,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[AttemptOutcome, str]:
     """Ask each subscription lane in order until one answers (grug#1811).
 
@@ -6577,6 +6583,7 @@ def _ask_subscription_lanes(
             messages=messages,
             variant=variant,
             pr_tags=pr_tags,
+            cancel_event=cancel_event,
             walk=walk,
             transport_log_event="llm_subscription_fallback_transport_failed",
         )
@@ -6584,7 +6591,7 @@ def _ask_subscription_lanes(
     for index, (lane, url) in enumerate(lanes[:-1]):
         attempt = ask(url)
         reason = _lane_failover_reason(attempt)
-        if not reason or _deadline_passed():
+        if not reason or _deadline_passed() or (cancel_event is not None and cancel_event.is_set()):
             return attempt, lane
         log.info("elder_subscription_lane_failover", extra={
             "lane": lane, "next_lane": lanes[index + 1][0], "reason": reason,
@@ -6609,8 +6616,11 @@ def _run_subscription_fallback(
     pr_context: Optional[PrContext],
     installation_id: int,
     *, walk: ReviewWalk,
+    cancel_event: threading.Event | None = None,
 ) -> Optional[LlmReviewResponse]:
     """Tier 3: Try operator's subscription fallback as last resort (grug#1276)."""
+    if cancel_event is not None and cancel_event.is_set():
+        return None
     sub_config = _subscription_fallback_config(walk.author_family)
     status = availability.subscription_status(sub_config)
     if status == "unavailable" or sub_config is None:
@@ -6634,7 +6644,8 @@ def _run_subscription_fallback(
         )
 
     attempt, lane = _ask_subscription_lanes(
-        sub_config, messages, variant, pr_tags, installation_id, walk=walk,
+        sub_config, messages, variant, pr_tags, installation_id,
+        walk=walk, cancel_event=cancel_event,
     )
     if attempt.error_kind in ("config", "transport"):
         return LlmReviewResponse(
@@ -6805,11 +6816,14 @@ def _run_go_last_resort(
     pr_context: Optional[PrContext],
     installation_id: int,
     *, walk: ReviewWalk,
+    cancel_event: threading.Event | None = None,
 ) -> Optional[LlmReviewResponse]:
     """Tier 4: a paid OpenCode Go model called from the cluster, after the
     subscription lane. It needs no operator machine, so a sleeping laptop and
     absent Sparks still leave Elder a non-free verdict. None when the tier is
     off or cannot answer; a miss is a miss and the walk goes on."""
+    if cancel_event is not None and cancel_event.is_set():
+        return None
     config = _go_last_resort_config()
     if config is None:
         return None
@@ -6819,6 +6833,7 @@ def _run_go_last_resort(
         messages=messages,
         variant=variant,
         pr_tags=pr_tags,
+        cancel_event=cancel_event,
         walk=walk,
         transport_log_event="llm_go_last_resort_transport_failed",
     )
@@ -6900,6 +6915,7 @@ def review_second_lineage(
     response = _run_subscription_fallback(
         messages, "v2", _llmobs_tags(pr_context), list(evidence.hunks),
         pr_context, installation_id, walk=walk,
+        **({"cancel_event": cancel_event} if cancel_event is not None else {}),
     )
     if response is None:
         return LlmReviewResponse(kind="all_failed", error="subscription lane unavailable")
@@ -7104,6 +7120,7 @@ def _review_cave_primary(
         free_deferred = _rung_deadline_spent() or (
             walk.chunk is not None and walk.chunk.strongest_first
         )
+        cancel_kw = {"cancel_event": cancel_event} if cancel_event is not None else {}
         free_tier = partial(
             _run_free_provider_fallback,
             messages=messages,
@@ -7113,6 +7130,7 @@ def _review_cave_primary(
             pr_context=pr_context,
             installation_id=installation_id,
             walk=walk,
+            **cancel_kw,
         )
         free_resp, free_parse_fail, free_err, free_low_confidence = (
             (None, None, "", None) if (free_deferred or private) else free_tier()
@@ -7137,6 +7155,7 @@ def _review_cave_primary(
             pr_context=pr_context,
             installation_id=installation_id,
             walk=walk,
+            **cancel_kw,
         )
         # The lane's own failure outranks only a walk with nothing better to
         # report; a parse failure stays the more specific answer below.
@@ -7168,6 +7187,7 @@ def _review_cave_primary(
                 None if private else _run_go_last_resort(
                     messages=messages, variant=variant, pr_tags=pr_tags, hunks=hunks,
                     pr_context=pr_context, installation_id=installation_id, walk=walk,
+                    **cancel_kw,
                 )
             )
             if go_resp is not None and go_resp.kind == "reviewed":
@@ -7629,6 +7649,7 @@ def judge_findings(
     config: "BackendConfig | None" = None,
     redact: bool = False,
     refute: bool = False,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[FindingJudgement, ...]:
     """Second LLM call: grade each finding as real-bug vs false-positive.
 
@@ -7641,7 +7662,7 @@ def judge_findings(
     `elder_judge`) so the judge's prompt/latency/token-cost is traceable
     separately from the review call.
     """
-    if not findings_repr:
+    if not findings_repr or (cancel_event is not None and cancel_event.is_set()):
         return ()
     if len(findings_repr) > _JUDGE_MAX_FINDINGS:
         # Cost guard — don't double the LLM spend grading a firehose
@@ -7734,7 +7755,11 @@ def judge_findings(
             # The judge runs outside the review's deadline, so it sets the
             # Cave job itself.
             with _spark_job_scope(pr_context):
-                resp = _call_backend(config, messages)
+                resp = (
+                    _call_backend(config, messages, cancel_event)
+                    if cancel_event is not None
+                    else _call_backend(config, messages)
+                )
         except (_BackendConfigError, httpx.RequestError, httpx.TimeoutException) as e:
             log.warning(
                 "judge_backend_failed",

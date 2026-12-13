@@ -73,6 +73,7 @@ from github_app_auth import with_install_token_retry
 from github_budget import budget_is_low
 from github_checks_client import CheckRunResult, list_check_runs_for_ref, patch_check_run
 from personas import registry as persona_registry
+from personas.tribe import CHECK_ELDER, CHECK_GUARD, CHECK_SMASHER, CHECK_TELLER
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.check_run_reconciler")
 
@@ -163,11 +164,26 @@ def expected_personas(installation_id: int, repo_id: int) -> list[persona_regist
 
 _ALL_CHECK_RUN_NAMES = frozenset(spec.check_run_name for spec in persona_registry.REGISTRY)
 
-# grug#1275: only Elder and Chief stuck runs are re-queued after a sweep -
-# they are the review verdicts a restart can orphan mid-flight. Every
-# other persona's stuck run is swept to a failure and left alone.
-_ELDER_CHECK_RUN_NAME = "Grug - Elder"
-_REQUEUE_CHECK_RUN_NAMES = frozenset({_ELDER_CHECK_RUN_NAME, "Grug - Chief"})
+# grug#1275: Elder, Chief, and Teller stuck runs are re-queued after a sweep -
+# they are the runs a restart can orphan mid-flight. Every other persona's
+# stuck run is swept to a failure and left alone.
+_ELDER_CHECK_RUN_NAME = CHECK_ELDER
+_GUARD_CHECK_RUN_NAME = CHECK_GUARD
+_SMASHER_CHECK_RUN_NAME = CHECK_SMASHER
+_TELLER_CHECK_RUN_NAME = CHECK_TELLER
+_REQUEUE_CHECK_RUN_NAMES = frozenset({
+    _ELDER_CHECK_RUN_NAME,
+    "Grug - Chief",
+    _TELLER_CHECK_RUN_NAME,
+})
+_DURABLE_MISSING_PERSONAS: dict[str, str] = {
+    _GUARD_CHECK_RUN_NAME: "guard",
+    _SMASHER_CHECK_RUN_NAME: "smasher",
+}
+_DURABLE_REQUEUE_PERSONAS: dict[str, str] = {
+    _ELDER_CHECK_RUN_NAME: "elder",
+    _TELLER_CHECK_RUN_NAME: "walkthrough",
+}
 
 
 def _split_missing_present_stuck(
@@ -367,6 +383,31 @@ def reconcile_repo(
     return dispatched, swept
 
 
+def _partition_recovery_personas(
+    missing: list[persona_registry.PersonaSpec],
+    requeue: list[persona_registry.PersonaSpec],
+) -> tuple[
+    set[str],
+    list[persona_registry.PersonaSpec],
+    set[str],
+    list[persona_registry.PersonaSpec],
+    set[str],
+]:
+    """Split missing/requeued personas into durable SQS vs inline dispatch."""
+    missing_elder = {s.key for s in missing if s.check_run_name == _ELDER_CHECK_RUN_NAME}
+    missing_secondary = [
+        s for s in missing if s.check_run_name in _DURABLE_MISSING_PERSONAS
+    ]
+    missing_durable = missing_elder | {s.key for s in missing_secondary}
+    inline_requeue = [
+        s for s in requeue if s.check_run_name not in _DURABLE_REQUEUE_PERSONAS
+    ]
+    to_run = ({spec.key for spec in missing} - missing_durable) | {
+        spec.key for spec in inline_requeue
+    }
+    return missing_elder, missing_secondary, missing_durable, inline_requeue, to_run
+
+
 def _reconcile_pr(
     token: str, installation_id: int, owner: str, repo: str, repo_id: int,
     pr: dict[str, Any], elder_blocking: Callable[[], bool],
@@ -383,8 +424,18 @@ def _reconcile_pr(
     runs = list_check_runs_for_ref(token, owner, repo, head_sha)
     expected = expected_personas(installation_id, repo_id)
     missing, present_keys, stuck = _split_missing_present_stuck(runs, expected)
-    requeue = _queue_stuck_elder(
-        installation_id, owner, repo, pr_number, _requeue_specs(expected, stuck), stuck,
+    requeue = _queue_stuck_durable(
+        installation_id,
+        owner,
+        repo,
+        pr_number,
+        _requeue_specs(
+            expected,
+            stuck,
+            installation_id=installation_id,
+            repo_id=repo_id,
+        ),
+        stuck,
     )
     swept = _sweep_stuck_runs(
         token, installation_id, owner, repo, pr_number, head_sha, stuck,
@@ -392,24 +443,31 @@ def _reconcile_pr(
     )
     # Use the same snapshot claim as the webhook so a late delivery can
     # share the review already queued by the poller.
-    missing_elder = {s.key for s in missing if s.check_run_name == _ELDER_CHECK_RUN_NAME}
-    inline_requeue = [s for s in requeue if s.check_run_name != _ELDER_CHECK_RUN_NAME]
-    to_run = ({spec.key for spec in missing} - missing_elder) | {spec.key for spec in inline_requeue}
+    (
+        missing_elder,
+        missing_secondary,
+        missing_durable,
+        inline_requeue,
+        to_run,
+    ) = _partition_recovery_personas(missing, requeue)
     if to_run:
         dispatch(
             "pull_request",
             _synthetic_pull_request_payload(installation_id, owner, repo, repo_id, pr),
             delivery_id=_recovery_delivery_id(owner, repo, head_sha, inline_requeue, stuck),
-            skip_personas=frozenset((present_keys | missing_elder) - to_run),
+            skip_personas=frozenset((present_keys | missing_durable) - to_run),
         )
     missing_elder_queued = bool(missing_elder) and enqueue_missing_elder_review(
         installation_id, owner, repo, repo_id, pr,
+    )
+    missing_secondary_queued = _enqueue_missing_secondary(
+        installation_id, owner, repo, pr_number, head_sha, missing_secondary,
     )
     stale_requeued = _requeue_stale_neutral_elder(
         installation_id, owner, repo, pr_number, head_sha, runs, expected,
         elder_blocking, stale_budget,
     )
-    if not (to_run or requeue or missing_elder_queued):
+    if not (to_run or requeue or missing_elder_queued or missing_secondary_queued):
         return (1 if stale_requeued else 0), swept
     log.info(
         "check_run_reconcile_dispatched",
@@ -423,21 +481,58 @@ def _reconcile_pr(
     return 1, swept
 
 
-def _queue_stuck_elder(
+def _enqueue_missing_secondary(
+    installation_id: int,
+    owner: str,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    missing_secondary: list[persona_registry.PersonaSpec],
+) -> bool:
+    """Enqueue missing Guard/Smasher checks onto the durable rerun FIFO."""
+    queued = False
+    for spec in missing_secondary:
+        persona = _DURABLE_MISSING_PERSONAS[spec.check_run_name]
+        if _enqueue_persona_recovery(
+            installation_id,
+            owner,
+            repo,
+            pr_number,
+            persona,
+            dedup_key=f"missing:{persona}:{head_sha}",
+        ):
+            queued = True
+    return queued
+
+
+def _queue_stuck_durable(
     installation_id: int, owner: str, repo: str, pr_number: int,
     requeue: list[persona_registry.PersonaSpec], stuck: list[dict[str, Any]],
 ) -> list[persona_registry.PersonaSpec]:
-    """Send a stuck Elder's re-queue (grug#1275) and return the specs that
-    are really re-queued. Elder rides the durable rerun lane; it is
-    enqueued BEFORE the sweep so a failed send is known when the swept
-    run's summary is written - that run then honestly asks for a push
-    instead of promising a re-review."""
-    if not any(spec.check_run_name == _ELDER_CHECK_RUN_NAME for spec in requeue):
-        return requeue
-    elder_runs = [run for run in stuck if str(run.get("name") or "") == _ELDER_CHECK_RUN_NAME]
-    if _enqueue_elder_recovery(installation_id, owner, repo, pr_number, elder_runs):
-        return requeue
-    return [s for s in requeue if s.check_run_name != _ELDER_CHECK_RUN_NAME]
+    """Send stuck durable personas (Elder, Teller) onto the rerun lane and
+    return the specs that are really re-queued. Enqueued BEFORE the sweep so
+    a failed send is known when the swept run's summary is written - that run
+    then honestly asks for a push instead of promising a re-review."""
+    confirmed: list[persona_registry.PersonaSpec] = []
+    for spec in requeue:
+        persona = _DURABLE_REQUEUE_PERSONAS.get(spec.check_run_name)
+        if persona is None:
+            confirmed.append(spec)
+            continue
+        matching_runs = [
+            run for run in stuck if str(run.get("name") or "") == spec.check_run_name
+        ]
+        run_ids = ",".join(sorted(str(run.get("id")) for run in matching_runs))
+        if _enqueue_persona_recovery(
+            installation_id,
+            owner,
+            repo,
+            pr_number,
+            persona,
+            dedup_key=f"restart-recovery:{run_ids}",
+        ):
+            confirmed.append(spec)
+    return confirmed
 
 
 def _sweep_stuck_runs(
@@ -463,56 +558,79 @@ def _sweep_stuck_runs(
 
 
 def _requeue_specs(
-    expected: list[persona_registry.PersonaSpec], stuck: list[dict[str, Any]],
+    expected: list[persona_registry.PersonaSpec],
+    stuck: list[dict[str, Any]],
+    *,
+    installation_id: int | None = None,
+    repo_id: int | None = None,
 ) -> list[persona_registry.PersonaSpec]:
-    """grug#1275: a stuck Elder/Chief run is not only swept - it is
+    """grug#1275: a stuck Elder, Chief, or Teller run is not only swept - it is
     re-queued ONCE, in the same pass, with no PR comment posted. Once is
     structural, not a stored flag: sweeping completed the orphaned run, so
     no later pass can flag that run stuck again, and the re-queue is keyed
     by the orphaned run's own id. The re-queued review creates a NEW run
     with a fresh started_at, so it gets a full review deadline before it
     could ever be flagged itself. Other personas' stuck runs stay
-    sweep-only (the #947 behaviour)."""
+    sweep-only (the #947 behavior)."""
     stuck_names = {str(run.get("name") or "") for run in stuck}
-    return [
+    specs = [
         spec for spec in expected
         if spec.check_run_name in stuck_names
         and spec.check_run_name in _REQUEUE_CHECK_RUN_NAMES
     ]
+    # Teller is opt-in per PR (`posts_pr_check_run=False`), so it is absent
+    # from `expected`. A stuck `Grug - Teller` run proves this PR opted in,
+    # so requeue it when walkthrough is still enabled for the repo.
+    if (
+        _TELLER_CHECK_RUN_NAME in stuck_names
+        and not any(spec.check_run_name == _TELLER_CHECK_RUN_NAME for spec in specs)
+        and installation_id is not None
+        and repo_id is not None
+        and is_persona_enabled(installation_id, repo_id, "walkthrough")
+    ):
+        teller_spec = next(
+            (spec for spec in persona_registry.REGISTRY if spec.key == "walkthrough"),
+            None,
+        )
+        if teller_spec is not None:
+            specs.append(teller_spec)
+    return specs
 
 
-def _enqueue_elder_recovery(
-    installation_id: int, owner: str, repo: str, pr_number: int,
-    elder_runs: list[dict[str, Any]],
+def _enqueue_persona_recovery(
+    installation_id: int,
+    owner: str,
+    repo: str,
+    pr_number: int,
+    persona: str,
+    dedup_key: str,
 ) -> bool:
-    """Re-queue a stuck Elder on the durable rerun lane (grug#1275).
+    """Enqueue one persona recovery job onto the durable rerun lane.
 
-    Not through `dispatch`: the poller is a CronJob with no durable-Elder
-    env, so a dispatched Elder would run on a thread inside a process that
-    exits at the end of the pass, and its snapshot claim (the orphaned
-    review already took it) would skip it anyway. The rerun lane is the
-    path `/grug improve` uses: the grug-consumer deployment runs it,
-    against the PR's current head, bypassing the snapshot gate. The SQS
-    dedup id is keyed by the orphaned run's id, so two passes racing on
-    the same run collapse to one job. Returns False (logged, never raised)
-    when the send fails: the run is still swept, as a plain failure."""
+    The rerun lane is executed by `grug-consumer` against the PR's current
+    head, bypassing the webhook snapshot gate. Returns False (logged, never
+    raised) when the send fails so the caller can continue the pass.
+    """
     from rerun import enqueue_rerun  # local import: rerun imports this module
 
-    run_ids = ",".join(sorted(str(run.get("id")) for run in elder_runs))
     try:
         enqueue_rerun(
             install_id=installation_id,
             repo=f"{owner}/{repo}",
             pr_number=pr_number,
-            persona="elder",
-            dedup_key=f"restart-recovery:{run_ids}",
+            persona=persona,
+            dedup_key=dedup_key,
         )
-    except Exception as e:  # noqa: BLE001 - the sweep must still happen
+    except Exception as e:  # noqa: BLE001 - the sweep/pass must still continue
         log.error(
             "check_run_requeue_failed",
             extra={
-                "installation_id": installation_id, "owner": owner, "repo": repo,
-                "pr_number": pr_number, "check_run_ids": run_ids,
+                "installation_id": installation_id,
+                "owner": owner,
+                "repo": repo,
+                "pr_number": pr_number,
+                "persona": persona,
+                "dedup_key": dedup_key,
                 "kind": type(e).__name__,
             },
         )

@@ -938,3 +938,102 @@ def test_self_recover_log_extras_carry_persona(caplog):
     enq = [r for r in caplog.records if r.msg == "elder_self_recover_enqueued"]
     assert len(enq) == 1
     assert enq[0].persona == "guard"
+
+
+def test_enqueue_secondary_personas_use_durable_queue_when_enabled(monkeypatch):
+    """When GRUG_SECONDARY_PERSONAS_DURABLE_QUEUE=1 is set, Guard, Smasher,
+    and Teller enqueue onto the durable SQS rerun lane with persona- and
+    snapshot-derived dedup_key `webhook:<persona>:<snapshot_id>` and
+    requested_head_sha, without spawning pod-local daemon threads."""
+    from personas.code_reviewer.elder_review import review_snapshot_id_from_pr
+
+    monkeypatch.setenv("GRUG_SECONDARY_PERSONAS_DURABLE_QUEUE", "1")
+    monkeypatch.setenv("GRUG_K8S_RUNTIME", "1")
+    payload = _full_gh_payload(body="Plan body")
+    expected_snapshot_id = review_snapshot_id_from_pr(payload["pull_request"])
+
+    cases = (
+        (ad.enqueue_guard_review, "guard"),
+        (ad.enqueue_smasher_review, "smasher"),
+        (ad.enqueue_walkthrough_review, "walkthrough"),
+    )
+    with (
+        patch("rerun.enqueue_rerun") as mock_enqueue,
+        patch.object(ad, "_spawn_local") as mock_spawn,
+    ):
+        for fn, expected_persona in cases:
+            mock_enqueue.reset_mock()
+            ok = fn(payload=payload, delivery_id="d-durable", blocking=False)
+            assert ok is True
+            mock_enqueue.assert_called_once_with(
+                install_id=555,
+                repo="quadseven/grug",
+                pr_number=7,
+                persona=expected_persona,
+                dedup_key=f"webhook:{expected_persona}:{expected_snapshot_id}",
+                requested_head_sha="abc123",
+            )
+    mock_spawn.assert_not_called()
+
+
+def test_enqueue_secondary_durable_returns_false_on_error(monkeypatch):
+    """Durable enqueue failure for secondary personas returns False (never
+    raises) so callers keep their best-effort ACK + self_recover_review path."""
+    monkeypatch.setenv("GRUG_SECONDARY_PERSONAS_DURABLE_QUEUE", "1")
+    with patch("rerun.enqueue_rerun", side_effect=RuntimeError("sqs down")):
+        ok = ad.enqueue_guard_review(
+            payload=_full_gh_payload(), delivery_id="d-err", blocking=False,
+        )
+    assert ok is False
+
+
+def test_run_job_releases_review_claim_on_unhandled_dispatch_error(monkeypatch):
+    """When dispatch raises an unhandled error in _run_job, the claimed
+    snapshot must be released BEFORE self_recover_review runs so a recovery
+    retry is not blocked by a stale duplicate_snapshot claim."""
+    from personas.code_reviewer.elder_review import review_snapshot_id_from_pr
+
+    guard_job = {
+        ad.ASYNC_JOB_KEY: ad.GUARD_REVIEW_JOB,
+        "delivery_id": "d-guard-err",
+        "blocking": False,
+        "payload": {
+            "installation": {"id": 99},
+            "repository": {"owner": {"login": "quadseven"}, "name": "grug"},
+            "pull_request": {"number": 415, "head": {"sha": "abc123"}},
+        },
+    }
+    expected_snapshot_id = review_snapshot_id_from_pr(
+        guard_job["payload"]["pull_request"]
+    )
+    events: list[tuple[str, dict]] = []
+
+    def fake_release(**kwargs):
+        events.append(("release", kwargs))
+        return True
+
+    def fake_recover(payload, delivery_id, *, persona):
+        events.append(("recover", {"delivery_id": delivery_id, "persona": persona}))
+
+    with (
+        patch("adapters.install_store.claim_delivery", return_value=True),
+        patch("adapters.install_store.claim_review", return_value=True),
+        patch("adapters.install_store.release_review_claim", side_effect=fake_release),
+        patch.object(ad, "self_recover_review", side_effect=fake_recover),
+        patch(
+            "personas.guard.dispatch.dispatch_guard_review",
+            side_effect=RuntimeError("boom"),
+        ),
+    ):
+        out = ad.run_guard_job(guard_job)
+
+    assert out == {"persona": "guard", "result": "unhandled_error"}
+    assert [name for name, _ in events] == ["release", "recover"]
+    assert events[0][1] == {
+        "install_id": 99,
+        "repo": "quadseven/grug",
+        "pr_number": 415,
+        "persona": "guard",
+        "head_sha": expected_snapshot_id,
+    }
+    assert events[1][1] == {"delivery_id": "d-guard-err", "persona": "guard"}
