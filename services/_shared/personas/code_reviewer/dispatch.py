@@ -27,6 +27,7 @@ failing does not skip the other.
 """
 from __future__ import annotations
 
+import contextvars
 import functools
 import json
 import logging
@@ -3861,37 +3862,96 @@ def _review_and_adjudicate_tier1(
     return llm_response, funnel
 
 
+def _run_additional_lineages_concurrent(
+    run: _ReviewRun,
+    diff: _PreparedDiff,
+    evidence: ElderEvidence,
+    voice: VoiceSelection,
+    llm_response: LlmReviewResponse,
+    *,
+    q_paths: tuple[str, ...],
+    s_paths: tuple[str, ...],
+) -> tuple[_QuarantinedPassResult, _SecondLineagePassResult]:
+    q_ctx = contextvars.copy_context()
+    s_ctx = contextvars.copy_context()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        q_future = pool.submit(
+            q_ctx.run,
+            _execute_quarantined_pass,
+            diff.hunks, evidence, run.installation_id,
+            paths=q_paths, started=run.timing.started, voice=voice,
+            cancel_event=run.cancel_event, owner=run.owner,
+            repo_name=run.repo_name, pull_number=run.pull_number,
+            head_sha=run.head_sha,
+        )
+        s_future = pool.submit(
+            s_ctx.run,
+            _execute_second_lineage_pass,
+            diff.hunks, evidence, run.installation_id,
+            paths=s_paths, primary_models=llm_response.models_used,
+            started=run.timing.started, cancel_event=run.cancel_event,
+            owner=run.owner, repo_name=run.repo_name,
+            pull_number=run.pull_number, head_sha=run.head_sha,
+        )
+        return q_future.result(), s_future.result()
+
+
 def _review_additional_lineages(
     run: _ReviewRun, diff: _PreparedDiff, evidence: ElderEvidence, voice: VoiceSelection,
     llm_response: LlmReviewResponse, evaluation: CodeReviewEvaluation,
 ) -> tuple[CodeReviewEvaluation, str, str]:
     config_note = diff.config_note
-    evaluation, quarantine_gap = _run_quarantined_pass(
-        evaluation, diff.hunks, evidence, run.installation_id,
-        repo_config=diff.repo_config, started=run.timing.started,
-        voice=voice, cancel_event=run.cancel_event,
-        owner=run.owner, repo_name=run.repo_name, pull_number=run.pull_number,
-        head_sha=run.head_sha,
-        skip=(
-            llm_response.kind != "reviewed"
-            or (run.cancel_event is not None and run.cancel_event.is_set())
-        ),
+    skip = (
+        llm_response.kind != "reviewed"
+        or (run.cancel_event is not None and run.cancel_event.is_set())
     )
-    if quarantine_gap:
-        config_note = f"{config_note}\n\n{quarantine_gap}".strip()
-    # #1781: a changed path no model read leaves the head unvouched.
-    config_note += _unreviewed_note(diff.unreviewed_paths)
-    evaluation, lineage_gap = _run_second_lineage_pass(
-        evaluation, diff.hunks, evidence, run.installation_id,
-        primary_models=llm_response.models_used,
-        repo_config=diff.repo_config, started=run.timing.started,
-        cancel_event=run.cancel_event, owner=run.owner, repo_name=run.repo_name,
-        pull_number=run.pull_number, head_sha=run.head_sha,
-        skip=(
-            llm_response.kind != "reviewed"
-            or (run.cancel_event is not None and run.cancel_event.is_set())
-        ),
+    evidence_paths = dict.fromkeys(h.path for h in evidence.hunks)
+    q_paths = (
+        sensitive_paths(evidence_paths, diff.repo_config)
+        if quarantined_pass_enabled() else ()
     )
+    s_paths = (
+        high_risk_paths(evidence_paths, diff.repo_config)
+        if not skip and second_lineage_enabled() else ()
+    )
+    if q_paths and not skip and s_paths:
+        q_result, s_result = _run_additional_lineages_concurrent(
+            run, diff, evidence, voice, llm_response,
+            q_paths=q_paths, s_paths=s_paths,
+        )
+        evaluation, quarantine_gap = _merge_quarantined_pass(
+            evaluation, q_result, installation_id=run.installation_id, pr=run.pr_name,
+        )
+        if quarantine_gap:
+            config_note = f"{config_note}\n\n{quarantine_gap}".strip()
+        # #1781: a changed path no model read leaves the head unvouched.
+        config_note += _unreviewed_note(diff.unreviewed_paths)
+        evaluation, lineage_gap = _merge_second_lineage_pass(
+            evaluation, s_result, installation_id=run.installation_id,
+            owner=run.owner, repo_name=run.repo_name,
+            pull_number=run.pull_number, head_sha=run.head_sha,
+        )
+    else:
+        evaluation, quarantine_gap = _run_quarantined_pass(
+            evaluation, diff.hunks, evidence, run.installation_id,
+            repo_config=diff.repo_config, started=run.timing.started,
+            voice=voice, cancel_event=run.cancel_event,
+            owner=run.owner, repo_name=run.repo_name, pull_number=run.pull_number,
+            head_sha=run.head_sha,
+            skip=skip,
+        )
+        if quarantine_gap:
+            config_note = f"{config_note}\n\n{quarantine_gap}".strip()
+        # #1781: a changed path no model read leaves the head unvouched.
+        config_note += _unreviewed_note(diff.unreviewed_paths)
+        evaluation, lineage_gap = _run_second_lineage_pass(
+            evaluation, diff.hunks, evidence, run.installation_id,
+            primary_models=llm_response.models_used,
+            repo_config=diff.repo_config, started=run.timing.started,
+            cancel_event=run.cancel_event, owner=run.owner, repo_name=run.repo_name,
+            pull_number=run.pull_number, head_sha=run.head_sha,
+            skip=skip,
+        )
     if lineage_gap:
         config_note = f"{config_note}\n\n{lineage_gap}".strip()
     return evaluation, quarantine_gap, config_note
@@ -5001,6 +5061,108 @@ def _finish_tier1_review(
     return deep_rerun
 
 
+@dataclass(frozen=True)
+class _QuarantinedPassResult:
+    findings: tuple[Finding, ...] | None
+    outcome: str
+    sensitive_paths: int
+    model_calls: int
+
+
+def _execute_quarantined_pass(
+    hunks: tuple[DiffHunk, ...],
+    evidence: ElderEvidence,
+    installation_id: int,
+    *,
+    paths: tuple[str, ...],
+    started: float,
+    voice: VoiceSelection,
+    cancel_event: threading.Event | None,
+    owner: str,
+    repo_name: str,
+    pull_number: int,
+    head_sha: str,
+) -> _QuarantinedPassResult:
+    """Run the quarantined security pass over immutable `evidence` without
+    mutating `evaluation`, so it can run concurrently with the second-lineage
+    pass."""
+    quarantined = quarantined_evidence(evidence, paths)
+    pr = f"{owner}/{repo_name}#{pull_number}"
+    outcome = "unavailable"
+    findings: tuple[Finding, ...] | None = None
+    model_calls = 0
+    try:
+        with _review_deadline(started + _staged_review_budget_s()):
+            response = review_diff(
+                quarantined, installation_id=installation_id, voice=voice,
+                cancel_event=cancel_event,
+            )
+            coverage = response.coverage
+            model_calls = coverage.total_cohorts if coverage else 1
+            if response.kind == "reviewed":
+                graded, judged, verdicts, _ = _grade_deep_response(
+                    response, hunks, quarantined, installation_id,
+                    pr_context=quarantined.pr_context or {}, owner=owner,
+                    repo_name=repo_name, pull_number=pull_number,
+                    head_sha=head_sha, arm="quarantined",
+                    cancel_event=cancel_event,
+                )
+                submit_evals(
+                    judged, verdicts,
+                    review_span_context=response.review_span_context,
+                )
+                findings = graded.findings
+                outcome = "partial" if response.error else "reviewed"
+                model_calls += _adjudication_calls(response)
+    except Exception as e:  # noqa: BLE001 - additive; the normal review stands
+        log.warning(
+            "elder_quarantined_pass_failed",
+            extra={"pr": pr, "kind": type(e).__name__}, exc_info=True,
+        )
+    return _QuarantinedPassResult(
+        findings=findings,
+        outcome=outcome,
+        sensitive_paths=len(paths),
+        model_calls=model_calls,
+    )
+
+
+def _merge_quarantined_pass(
+    evaluation: CodeReviewEvaluation,
+    result: _QuarantinedPassResult,
+    *,
+    installation_id: int,
+    pr: str,
+) -> tuple[CodeReviewEvaluation, str]:
+    outcome = result.outcome
+    merged = None
+    if result.findings is not None:
+        try:
+            merged = merge_by_fingerprint(evaluation.findings, result.findings)
+        except Exception as e:  # noqa: BLE001 - additive; the normal review stands
+            merged = None
+            outcome = "unavailable"
+            log.warning(
+                "elder_quarantined_pass_failed",
+                extra={"pr": pr, "kind": type(e).__name__}, exc_info=True,
+            )
+    log.info(
+        "elder_quarantined_pass",
+        extra={
+            "installation_id": installation_id,
+            "pr": pr,
+            "outcome": outcome,
+            "sensitive_paths": result.sensitive_paths,
+            "model_calls": result.model_calls,
+            "added": merged.added if merged else 0,
+            "raised": merged.raised if merged else 0,
+        },
+    )
+    if merged is not None and merged.findings != evaluation.findings:
+        evaluation = with_findings(evaluation, merged.findings)
+    return evaluation, "" if outcome == "reviewed" else QUARANTINE_UNAVAILABLE_NOTE
+
+
 def _run_quarantined_pass(
     evaluation: CodeReviewEvaluation,
     hunks: tuple[DiffHunk, ...],
@@ -5035,54 +5197,16 @@ def _run_quarantined_pass(
     if skip:
         # Sensitive paths with no security pass: not finished (fail closed).
         return evaluation, QUARANTINE_UNAVAILABLE_NOTE
-    quarantined = quarantined_evidence(evidence, paths)
-    pr = f"{owner}/{repo_name}#{pull_number}"
-    outcome = "unavailable"
-    merged = None
-    model_calls = 0
-    try:
-        with _review_deadline(started + _staged_review_budget_s()):
-            response = review_diff(
-                quarantined, installation_id=installation_id, voice=voice,
-                cancel_event=cancel_event,
-            )
-            coverage = response.coverage
-            model_calls = coverage.total_cohorts if coverage else 1
-            if response.kind == "reviewed":
-                graded, judged, verdicts, _ = _grade_deep_response(
-                    response, hunks, quarantined, installation_id,
-                    pr_context=quarantined.pr_context or {}, owner=owner,
-                    repo_name=repo_name, pull_number=pull_number,
-                    head_sha=head_sha, arm="quarantined",
-                    cancel_event=cancel_event,
-                )
-                submit_evals(
-                    judged, verdicts,
-                    review_span_context=response.review_span_context,
-                )
-                merged = merge_by_fingerprint(evaluation.findings, graded.findings)
-                outcome = "partial" if response.error else "reviewed"
-                model_calls += _adjudication_calls(response)
-    except Exception as e:  # noqa: BLE001 - additive; the normal review stands
-        log.warning(
-            "elder_quarantined_pass_failed",
-            extra={"pr": pr, "kind": type(e).__name__}, exc_info=True,
-        )
-    log.info(
-        "elder_quarantined_pass",
-        extra={
-            "installation_id": installation_id,
-            "pr": pr,
-            "outcome": outcome,
-            "sensitive_paths": len(paths),
-            "model_calls": model_calls,
-            "added": merged.added if merged else 0,
-            "raised": merged.raised if merged else 0,
-        },
+    result = _execute_quarantined_pass(
+        hunks, evidence, installation_id,
+        paths=paths, started=started, voice=voice, cancel_event=cancel_event,
+        owner=owner, repo_name=repo_name, pull_number=pull_number,
+        head_sha=head_sha,
     )
-    if merged is not None and merged.findings != evaluation.findings:
-        evaluation = with_findings(evaluation, merged.findings)
-    return evaluation, "" if outcome == "reviewed" else QUARANTINE_UNAVAILABLE_NOTE
+    return _merge_quarantined_pass(
+        evaluation, result, installation_id=installation_id,
+        pr=f"{owner}/{repo_name}#{pull_number}",
+    )
 
 
 def _is_second_lineage(
@@ -5136,6 +5260,117 @@ def put_second_lineage_rows(rows: list[dict]) -> None:
     put_verifier_verdicts(rows)
 
 
+@dataclass(frozen=True)
+class _SecondLineagePassResult:
+    findings: tuple[Finding, ...] | None
+    outcome: str
+    sensitive_paths: int
+    model_calls: int
+
+
+def _execute_second_lineage_pass(
+    hunks: tuple[DiffHunk, ...],
+    evidence: ElderEvidence,
+    installation_id: int,
+    *,
+    paths: tuple[str, ...],
+    primary_models: tuple[str, ...],
+    started: float,
+    cancel_event: threading.Event | None,
+    owner: str,
+    repo_name: str,
+    pull_number: int,
+    head_sha: str,
+) -> _SecondLineagePassResult:
+    """Run the second-lineage review over immutable `evidence` without mutating
+    `evaluation`, so it can run concurrently with the quarantined pass."""
+    fresh = quarantined_evidence(evidence, paths)
+    pr = f"{owner}/{repo_name}#{pull_number}"
+    author_family = (fresh.pr_context or {}).get("author_family")
+    findings: tuple[Finding, ...] | None = None
+    outcome = "single-lineage"
+    model_calls = 0
+    try:
+        with _review_deadline(started + _staged_review_budget_s()):
+            response = review_second_lineage(
+                fresh, installation_id, primary_models, cancel_event=cancel_event,
+            )
+            # A lane call happened only if the lane tier answered.
+            model_calls = 1 if response.tier_served == "subscription" else 0
+            if _is_second_lineage(response, primary_models, author_family):
+                graded, judged, verdicts, _ = _grade_deep_response(
+                    response, hunks, fresh, installation_id,
+                    pr_context=fresh.pr_context or {}, owner=owner,
+                    repo_name=repo_name, pull_number=pull_number,
+                    head_sha=head_sha, arm="second-lineage",
+                    cancel_event=cancel_event,
+                )
+                model_calls += _adjudication_calls(response)
+                submit_evals(
+                    judged, verdicts,
+                    review_span_context=response.review_span_context,
+                )
+                findings = graded.findings
+                outcome = "second-lineage-run"
+    except Exception as e:  # noqa: BLE001 - additive; the normal review stands
+        findings = None
+        outcome = "single-lineage"
+        log.warning(
+            "elder_second_lineage_failed",
+            extra={"pr": pr, "kind": type(e).__name__}, exc_info=True,
+        )
+    return _SecondLineagePassResult(
+        findings=findings,
+        outcome=outcome,
+        sensitive_paths=len(paths),
+        model_calls=model_calls,
+    )
+
+
+def _merge_second_lineage_pass(
+    evaluation: CodeReviewEvaluation,
+    result: _SecondLineagePassResult,
+    *,
+    installation_id: int,
+    owner: str,
+    repo_name: str,
+    pull_number: int,
+    head_sha: str,
+) -> tuple[CodeReviewEvaluation, str]:
+    pr = f"{owner}/{repo_name}#{pull_number}"
+    outcome = result.outcome
+    merged = None
+    if result.findings is not None:
+        try:
+            merged = merge_by_fingerprint(
+                evaluation.findings, result.findings,
+                mark=SECOND_LINEAGE_MARK, second_opinion=True,
+            )
+        except Exception as e:  # noqa: BLE001 - additive; the normal review stands
+            merged = None
+            outcome = "single-lineage"
+            log.warning(
+                "elder_second_lineage_failed",
+                extra={"pr": pr, "kind": type(e).__name__}, exc_info=True,
+            )
+    second_only = merged.added_findings if merged else ()
+    put_second_lineage_rows(_second_lineage_rows(
+        outcome, second_only, repo=f"{owner}/{repo_name}",
+        pull_number=pull_number, head_sha=head_sha, model_calls=result.model_calls,
+    ))
+    log.info(
+        "elder_second_lineage",
+        extra={
+            "installation_id": installation_id, "pr": pr, "outcome": outcome,
+            "sensitive_paths": result.sensitive_paths, "model_calls": result.model_calls,
+            "added": merged.added if merged else 0,
+        },
+    )
+    if merged is not None and merged.findings != evaluation.findings:
+        evaluation = with_findings(evaluation, merged.findings)
+    return evaluation, "" if merged is not None else SINGLE_LINEAGE_NOTE
+
+
 def _run_second_lineage_pass(
     evaluation: CodeReviewEvaluation,
     hunks: tuple[DiffHunk, ...],
@@ -5165,60 +5400,17 @@ def _run_second_lineage_pass(
     )
     if not paths:
         return evaluation, ""
-    fresh = quarantined_evidence(evidence, paths)
-    pr = f"{owner}/{repo_name}#{pull_number}"
-    author_family = (fresh.pr_context or {}).get("author_family")
-    merged = None
-    outcome = "single-lineage"
-    model_calls = 0
-    try:
-        with _review_deadline(started + _staged_review_budget_s()):
-            response = review_second_lineage(
-                fresh, installation_id, primary_models, cancel_event=cancel_event,
-            )
-            # A lane call happened only if the lane tier answered.
-            model_calls = 1 if response.tier_served == "subscription" else 0
-            if _is_second_lineage(response, primary_models, author_family):
-                graded, judged, verdicts, _ = _grade_deep_response(
-                    response, hunks, fresh, installation_id,
-                    pr_context=fresh.pr_context or {}, owner=owner,
-                    repo_name=repo_name, pull_number=pull_number,
-                    head_sha=head_sha, arm="second-lineage",
-                    cancel_event=cancel_event,
-                )
-                model_calls += _adjudication_calls(response)
-                submit_evals(
-                    judged, verdicts,
-                    review_span_context=response.review_span_context,
-                )
-                merged = merge_by_fingerprint(
-                    evaluation.findings, graded.findings,
-                    mark=SECOND_LINEAGE_MARK, second_opinion=True,
-                )
-                outcome = "second-lineage-run"
-    except Exception as e:  # noqa: BLE001 - additive; the normal review stands
-        merged = None
-        outcome = "single-lineage"
-        log.warning(
-            "elder_second_lineage_failed",
-            extra={"pr": pr, "kind": type(e).__name__}, exc_info=True,
-        )
-    second_only = merged.added_findings if merged else ()
-    put_second_lineage_rows(_second_lineage_rows(
-        outcome, second_only, repo=f"{owner}/{repo_name}",
-        pull_number=pull_number, head_sha=head_sha, model_calls=model_calls,
-    ))
-    log.info(
-        "elder_second_lineage",
-        extra={
-            "installation_id": installation_id, "pr": pr, "outcome": outcome,
-            "sensitive_paths": len(paths), "model_calls": model_calls,
-            "added": merged.added if merged else 0,
-        },
+    result = _execute_second_lineage_pass(
+        hunks, evidence, installation_id,
+        paths=paths, primary_models=primary_models, started=started,
+        cancel_event=cancel_event, owner=owner, repo_name=repo_name,
+        pull_number=pull_number, head_sha=head_sha,
     )
-    if merged is not None and merged.findings != evaluation.findings:
-        evaluation = with_findings(evaluation, merged.findings)
-    return evaluation, "" if merged is not None else SINGLE_LINEAGE_NOTE
+    return _merge_second_lineage_pass(
+        evaluation, result, installation_id=installation_id,
+        owner=owner, repo_name=repo_name,
+        pull_number=pull_number, head_sha=head_sha,
+    )
 
 
 def _adjudication_calls(response: LlmReviewResponse) -> int:
