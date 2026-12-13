@@ -86,7 +86,7 @@ def test_guard_worker_still_publishes_on_a_skipped_pr(monkeypatch):
     )
     monkeypatch.setattr(
         guard_dispatch, "post_review",
-        lambda t, o, r, *, pull_number, result: {"id": 2},
+        lambda t, o, r, *, pull_number, result, timeout=10.0: {"id": 2},
     )
     with patch("httpx.get", side_effect=_get):
         guard_dispatch.dispatch_guard_review(_payload(), blocking=True)

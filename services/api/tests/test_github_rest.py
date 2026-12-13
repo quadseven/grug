@@ -85,6 +85,51 @@ def test_paginate_all_uncapped_scans_all_pages():
     assert calls[0] == 2
 
 
+def test_paginate_all_stop_when_exits_after_matching_page(caplog):
+    """Requirement 1: paginate_all stops after the page containing a matching
+    item when stop_when returns True, returning items collected through that
+    page and avoiding subsequent page fetches (and cap warnings)."""
+    page1 = _ok_resp({"repositories": [{"id": i} for i in range(1, 101)]})
+    page2 = _ok_resp({"repositories": [{"id": i} for i in range(101, 201)]})
+    page3 = _ok_resp({"repositories": [{"id": i} for i in range(201, 301)]})
+
+    with patch("github_rest.httpx.Client") as client_cls:
+        client = client_cls.return_value.__enter__.return_value
+        client.get.side_effect = [page1, page2, page3]
+        with caplog.at_level("WARNING"):
+            items = github_rest.paginate_all(
+                "tok",
+                "https://api.github.com/installation/repositories",
+                item_key="repositories",
+                max_pages=2,
+                stop_when=lambda item: item["id"] == 150,
+            )
+
+    assert client.get.call_count == 2
+    assert [i["id"] for i in items] == list(range(1, 201))
+    assert not any("github_rest_pagination_cap" in r.getMessage() for r in caplog.records)
+
+
+def test_paginate_all_stop_when_no_match_scans_remaining_pages():
+    """When stop_when never matches, paginate_all scans until a short page
+    just as when stop_when is omitted."""
+    page1 = _ok_resp({"repositories": [{"id": i} for i in range(1, 101)]})
+    page2 = _ok_resp({"repositories": [{"id": 101}]})
+
+    with patch("github_rest.httpx.Client") as client_cls:
+        client = client_cls.return_value.__enter__.return_value
+        client.get.side_effect = [page1, page2]
+        items = github_rest.paginate_all(
+            "tok",
+            "https://api.github.com/installation/repositories",
+            item_key="repositories",
+            stop_when=lambda item: item["id"] == 999,
+        )
+
+    assert client.get.call_count == 2
+    assert [i["id"] for i in items] == list(range(1, 102))
+
+
 def test_paginate_all_missing_item_key_raises():
     """Malformed page (missing the item key) raises instead of silently
     returning an empty list (silent-failure-hunter P1 #3)."""

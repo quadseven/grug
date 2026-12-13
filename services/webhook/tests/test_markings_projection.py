@@ -156,7 +156,7 @@ def _run_tier1(monkeypatch, *, blocking: bool) -> dict[str, str]:
     )
     monkeypatch.setattr(
         cr_dispatch, "post_review",
-        lambda token, owner, repo, *, pull_number, result: (
+        lambda token, owner, repo, *, pull_number, result, timeout=10.0: (
             reviews.append(result) or {"id": 2}
         ),
     )
@@ -187,7 +187,7 @@ _TIER1_ADVISORY = {
     "check_title": "7cf6a676e13d159f078db78bff68d4e5f006fcfae772ead6dddafbc718e9eda9",
     "inline_0": "d75fa7bd23c3d1538a3cefb6f2013e2a257ac21d819b7538afaf83e532e8af54",
     "inline_1": "08e04aef8a1b3f7a566b8105191e8d08e412352ee496b3527905ddd7d6b447d0",
-    "review_body": "ca95825b13d9dfb3aad248882045f8d64d557f0c910047b80653d105643668de",
+    "review_body": "348a846cf957596d6dc8bb710cdd0e57f33bb52e50c51b95b80d75400ac0ffc0",
     # #1758: the review state is the verdict in advisory mode too, so a
     # standing high finding posts REQUEST_CHANGES here (same as blocking).
     "review_event": "fded070eb4e135b74ab7cde2e12cfb321cf73c032f0132c03403b9d41982cae5",
@@ -201,7 +201,7 @@ _TIER1_BLOCKING = {
     "check_title": "bad94850bce26b970a0876c55916601c869ead8d195cd0c7277ac576cc318157",
     "inline_0": "d75fa7bd23c3d1538a3cefb6f2013e2a257ac21d819b7538afaf83e532e8af54",
     "inline_1": "08e04aef8a1b3f7a566b8105191e8d08e412352ee496b3527905ddd7d6b447d0",
-    "review_body": "ca95825b13d9dfb3aad248882045f8d64d557f0c910047b80653d105643668de",
+    "review_body": "348a846cf957596d6dc8bb710cdd0e57f33bb52e50c51b95b80d75400ac0ffc0",
     "review_event": "fded070eb4e135b74ab7cde2e12cfb321cf73c032f0132c03403b9d41982cae5",
     "stack_body": "c17d54f7be4cae427ae108f28488f546b91f2225a362d6920022984514582f33",
     "stack_create_if_absent": "3cbc87c7681f34db4617feaa2c8801931bc5e42d8d0f560e756dd4cd92885f18",
@@ -237,7 +237,7 @@ class _FakeGitHub:
         self.stacks: list[tuple[str, bool]] = []
         self.fail_next: Exception | None = None
 
-    def post_review(self, token, owner, repo, *, pull_number, result):
+    def post_review(self, token, owner, repo, *, pull_number, result, timeout=10.0):
         if self.fail_next is not None:
             error, self.fail_next = self.fail_next, None
             raise error
@@ -364,7 +364,7 @@ def _finished():
         diff_text=_DIFF, linked_issues=(42,), precedent_notes={}, muted={},
         prior_keys=frozenset(), held_back=frozenset(), held_note="",
         repo_config=None, posts_verdict=True,
-        run_started_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        run_started_at=datetime(2026, 1, 1, tzinfo=timezone.utc), withheld="",
     )
 
 
@@ -440,3 +440,40 @@ def test_build_review_result_keeps_its_import_path():
 
     assert cr_dispatch.build_review_result is markings.build_review_result
     assert cr_dispatch.severity_chip is markings.severity_chip
+
+
+def test_build_review_result_caps_inline_comments_and_preserves_order():
+    """60 findings across severities cap at 50 inline comments prioritized by
+    severity (critical > high > medium > low) and stay aligned 1:1 with
+    the returned `new_findings` tuple."""
+    from personas.code_reviewer import markings
+
+    severities = ("low", "medium", "high", "critical")
+    findings = tuple(
+        Finding(
+            file="src/x.py",
+            line=i + 1,
+            severity=severities[i % 4],  # type: ignore[arg-type]
+            rule_name=f"rule-{i}",
+            message=f"finding {i}",
+            suggestion="",
+        )
+        for i in range(60)
+    )
+    evaluation = CodeReviewEvaluation(findings=findings, conclusion="failure")
+    review, posted = markings.build_review_result(
+        evaluation, head_sha=_HEAD, event="REQUEST_CHANGES", posts_verdict=True,
+    )
+    assert review is not None
+    assert len(review.comments) == 50
+    assert len(posted) == 50
+    # 15 critical + 15 high + 15 medium + 5 low = 50, in priority order.
+    counts = {s: sum(1 for f in posted if f.severity == s) for s in severities}
+    assert counts == {"critical": 15, "high": 15, "medium": 15, "low": 5}
+    rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    assert [rank[f.severity] for f in posted] == sorted(rank[f.severity] for f in posted)
+    # Positional alignment between inline comments and returned findings.
+    for comment, finding in zip(review.comments, posted, strict=True):
+        assert comment.path == finding.file
+        assert comment.line == finding.line
+        assert finding.rule_name in comment.body

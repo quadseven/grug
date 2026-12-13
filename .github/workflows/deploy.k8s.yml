@@ -32,6 +32,8 @@ on:
       - 'k8s/**'
       - 'scripts/promotion.py'
       - 'scripts/rollout_gate.sh'
+      - 'scripts/kube-shim/**'
+      - 'scripts/push_retry.sh'
       - 'scripts/edge_probe.sh'
       - '.github/workflows/deploy.k8s.yml'
   workflow_dispatch: {}
@@ -252,7 +254,8 @@ jobs:
               -t "$REGISTRY_HOST/grug-$svc:${GITHUB_SHA}" \
               --build-arg DD_GIT_REPOSITORY_URL="github.com/${GITHUB_REPOSITORY}" \
               --build-arg DD_GIT_COMMIT_SHA="${GITHUB_SHA}"
-            docker push "$REGISTRY_HOST/grug-$svc:${GITHUB_SHA}"
+            # One retry on a registry 5xx (#2076); any other failure stops here.
+            bash scripts/push_retry.sh "$REGISTRY_HOST/grug-$svc:${GITHUB_SHA}"
             # Capture the IMMUTABLE digest the registry assigned and deploy
             # by @sha256, not the mutable tag (audit #7: a tag can be
             # overwritten in the registry to serve a different image; a
@@ -270,6 +273,15 @@ jobs:
         with:
           kubeconfig-b64: ${{ secrets.KUBECONFIG_B64 }}
           api-proxy: ${{ vars.K8S_API_PROXY }}
+
+      - name: Retry kubectl once on a transient API-server error (#2076)
+        # Every later `kubectl` in this job runs through the shim: a stalled
+        # API server (run 48404572168, "failed to download openapi") costs
+        # one short wait instead of the deploy. Real errors fail at once.
+        run: |
+          set -euo pipefail
+          chmod +x scripts/kube-shim/kubectl
+          echo "$GITHUB_WORKSPACE/scripts/kube-shim" >> "$GITHUB_PATH"
 
       - name: Record last-good digests (rollback anchor, #499)
         # Runs BEFORE the destructive secret seed (codex r10): a failure

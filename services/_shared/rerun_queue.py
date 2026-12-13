@@ -1,7 +1,7 @@
 """The durable rerun queue job protocol (grug#584, ADR-0004).
 
 This module is the single owner of what goes on `grug-rerun-jobs`: the
-job vocabulary (kinds rerun / review / ask / learn), the one
+job vocabulary (kinds rerun / review / ask / learn / action), the one
 `SCHEMA_VERSION`, a typed `encode_*` per kind, one `decode_job` for the
 consumer, and the stable FIFO group and dedup identities. boto3 stays in
 the producers' adapters: an encoder returns an `EncodedJob` whose
@@ -11,8 +11,9 @@ Wire compatibility. The API and webhook pods deploy at different times.
 With the original inputs, encoders still write byte-identical version 1
 bodies (same keys, same order, a rerun job carries no `kind`).
 `test_rerun_queue_protocol.py` pins those bodies. Bumping
-`SCHEMA_VERSION` therefore needs the consumer to understand the new
-version BEFORE any producer writes it.
+`SCHEMA_VERSION` or introducing a new job `kind` (such as `action`)
+therefore needs the consumer to understand the new version or kind
+BEFORE any producer writes it.
 
 Redrive decision for a malformed job. `decode_job` raises `InvalidJob`
 (or its subclass `UnknownJobVersion` for a missing or unknown
@@ -32,12 +33,15 @@ from typing import Any, Final, Literal
 
 SCHEMA_VERSION: Final = 1
 
-JobKind = Literal["rerun", "review", "ask", "learn"]
+JobKind = Literal["rerun", "review", "ask", "learn", "action"]
 KIND_RERUN: Final = "rerun"
 KIND_REVIEW: Final = "review"
 KIND_ASK: Final = "ask"
 KIND_LEARN: Final = "learn"
-_KINDS: Final = frozenset({KIND_RERUN, KIND_REVIEW, KIND_ASK, KIND_LEARN})
+KIND_ACTION: Final = "action"
+_KINDS: Final = frozenset({
+    KIND_RERUN, KIND_REVIEW, KIND_ASK, KIND_LEARN, KIND_ACTION,
+})
 
 _SQS_DEDUP_ID_MAX_LEN: Final = 128
 
@@ -68,6 +72,13 @@ def learn_group_id(install_id: int, repo: str, pr_number: int) -> str:
     """Serialize learnings classification per PR in its OWN group, so a slow
     classify never queues behind (or ahead of) a /grug ask for the same PR."""
     return _group_id("learn-pr", install_id, repo, pr_number)
+
+
+def action_group_id(install_id: int, repo: str, pr_number: int) -> str:
+    """Serialize mutating slash commands per PR in their OWN group so
+    back-to-back mutations do not collide on branch refs and never block
+    `/grug ask`, `learn`, or Elder review jobs for the same PR."""
+    return _group_id("action-pr", install_id, repo, pr_number)
 
 
 def _sha(prefix: str, material: str) -> str:
@@ -259,6 +270,36 @@ def encode_learn(
         body=json.dumps(job),
         group_id=learn_group_id(install_id, repo, pr_number),
         dedup_id=_sha("learn:", material),
+    )
+
+
+def encode_action(
+    *,
+    verb: str,
+    install_id: int,
+    repo: str,
+    pr_number: int,
+    comment_id: int,
+    head_sha: str,
+) -> EncodedJob:
+    """A mutating slash command (`/grug fix`, `/grug docstrings`,
+    `/grug tests`), deduplicated per comment and serialized per PR."""
+    body = json.dumps({
+        "schema_version": SCHEMA_VERSION,
+        "kind": KIND_ACTION,
+        "verb": verb,
+        "install_id": install_id,
+        "repo": repo,
+        "pr_number": pr_number,
+        "comment_id": comment_id,
+        "head_sha": head_sha,
+    })
+    return EncodedJob(
+        body=body,
+        group_id=action_group_id(install_id, repo, pr_number),
+        dedup_id=bounded_dedup_id(
+            f"{install_id}:{repo}:{pr_number}:action:{comment_id}",
+        ),
     )
 
 

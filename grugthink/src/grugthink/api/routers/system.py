@@ -38,7 +38,7 @@ async def get_version():
     }
 
 
-@router.get("/metrics")
+@router.get("/metrics", dependencies=[Depends(admin_required)])
 async def get_metrics(bot_manager: BotManager = Depends(get_bot_manager)):
     """Get basic system metrics."""
     bots = bot_manager.list_bots()

@@ -3135,17 +3135,20 @@ def _elder_run(age_s: float, *, now: float = 1_100.0, status="in_progress") -> d
 
 def _command_fixture(
     monkeypatch, *, running=False, last_run=None, lookup_raises=False,
-    run=None, replies=None, patched=None,
+    run=None, replies=None, patched=None, reviews=(), pr_state="open",
 ):
     """Stub the PR fetch, the Elder check state, the command-run store and
     Elder itself; return (dispatch, requeue, recorded).
 
     `running=True` is a live Elder run (a minute old); `run` is any other
     in-flight run. Replies Grug posts land in `replies`, check-run PATCHes
-    in `patched`."""
+    in `patched`. `reviews` is the PR's review list (grug#2160)."""
     monkeypatch.setattr(rerun, "_now", lambda: 1_100.0)
     monkeypatch.setattr(rerun, "with_install_token_retry", lambda iid, fn: fn("tok"))
-    monkeypatch.setattr(rerun, "_gh_get", lambda tok, url: _pr_data(head_sha="abc123"))
+    monkeypatch.setattr(
+        rerun, "_gh_get", lambda tok, url: _pr_data(head_sha="abc123", state=pr_state),
+    )
+    monkeypatch.setattr(rerun, "list_reviews", lambda *a, **k: list(reviews))
     monkeypatch.setattr(rerun, "get_repo_config", lambda iid, rid: {})
     in_flight = run if run is not None else (_elder_run(60) if running else None)
     monkeypatch.setattr(rerun, "_elder_run_in_flight", lambda *a: in_flight)
@@ -3933,3 +3936,148 @@ def test_an_ask_with_a_long_repo_name_keeps_its_dedup_id_within_sqs_limits(monke
         reply_to_comment_id=5,
     )
     assert short["MessageDeduplicationId"] == "11:o/r:7:ask:5"
+
+
+# --- grug#2160: no command review after a merge; one review per command ----
+
+
+def _verdict_review(started_epoch: float, *, state="APPROVED", commit="abc123",
+                    login="grug-tribe[bot]") -> dict:
+    """An Elder verdict review whose run marker says it started at
+    `started_epoch`."""
+    from datetime import datetime, timezone
+
+    from personas.code_reviewer.markings import run_marker
+
+    started = datetime.fromtimestamp(started_epoch, tz=timezone.utc)
+    body = f"{rerun._REVIEW_PERSONA_TAG.format('elder')}\n{run_marker(started)}"
+    return {"id": 1, "state": state, "commit_id": commit, "body": body,
+            "user": {"login": login}}
+
+
+def test_a_command_on_a_merged_pr_is_skipped_before_elder_runs(monkeypatch):
+    """A `/grug improve` queued before the merge and dequeued after it
+    reviewed the merged PR and emailed a block nobody could act on. GitHub
+    reports a merged PR as state `closed`."""
+    dispatch, requeue, recorded = _command_fixture(monkeypatch, pr_state="closed")
+    calls = _record_reactions(monkeypatch)
+    assert rerun._run_one(_command_job(), message_id="m-closed") == "rerun_skipped_pr_closed"
+    dispatch.assert_not_called()
+    requeue.assert_not_called()
+    assert recorded == []
+    assert _outcome(calls) == ["-1"]
+
+
+def test_a_command_answered_by_a_later_started_verdict_is_coalesced(monkeypatch):
+    """The second command of the incident: queued at 1000, a review a body
+    edit started at 1005 already posted a verdict on the head. That verdict
+    answers the command, though the command store never saw that run."""
+    dispatch, requeue, _ = _command_fixture(
+        monkeypatch, reviews=[_verdict_review(1_005.0)],
+    )
+    assert rerun._run_one(_command_job(), message_id="m-v") == "rerun_coalesced"
+    dispatch.assert_not_called()
+    requeue.assert_not_called()
+
+
+@pytest.mark.parametrize("review", [
+    _verdict_review(999.0),                              # started before the command
+    _verdict_review(1_005.0, commit="other"),            # another head
+    _verdict_review(1_005.0, state="DISMISSED"),         # withdrawn
+    _verdict_review(1_005.0, state="COMMENTED"),         # not a verdict
+    _verdict_review(1_005.0, login="someone"),           # not the App
+])
+def test_a_command_runs_when_no_later_verdict_answers_it(monkeypatch, review):
+    dispatch, _, _ = _command_fixture(monkeypatch, reviews=[review])
+    dispatch.return_value = {"persona": "code_reviewer", "result": "pass"}
+    assert rerun._run_one(_command_job(), message_id="m-r") == "dispatched"
+    dispatch.assert_called_once()
+
+
+def test_one_command_yields_one_review_across_redeliveries(monkeypatch):
+    """The same command delivered twice: the first delivery's run records
+    its start, so the second coalesces instead of reviewing again."""
+    store = {}
+    dispatch, _, _ = _command_fixture(monkeypatch)
+    monkeypatch.setattr(
+        "adapters.install_store.get_elder_command_run", lambda **k: store.get("run"),
+    )
+    monkeypatch.setattr(
+        "adapters.install_store.record_elder_command_run",
+        lambda **k: store.update(run={"head_sha": k["head_sha"], "started_at": k["started_at"]}),
+    )
+    dispatch.return_value = {"persona": "code_reviewer", "result": "fail"}
+    statuses = [rerun._run_one(_command_job(), message_id="m-1") for _ in range(2)]
+    assert statuses == ["dispatched", "rerun_coalesced"]
+    dispatch.assert_called_once()
+
+
+def test_a_run_that_stood_down_for_a_later_verdict_counts_as_done():
+    assert rerun._command_done({
+        "persona": "code_reviewer", "result": "skipped",
+        "degraded_reason": rerun.SUPERSEDED_BY_LATER_RUN,
+    })
+    assert not rerun._command_done({
+        "persona": "code_reviewer", "result": "skipped", "degraded_reason": "pr_ineligible",
+    })
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _job(install_id=101, persona="guard"),
+        _job(install_id=101, persona="smasher"),
+        _job(install_id=101, persona="elder"),
+        _job(install_id=101, kind="review"),
+        rerun_queue.encode_ask(
+            install_id=101, repo="myorg/myrepo", pr_number=7, comment_id=5, question="why?",
+        ).body,
+        json.dumps({
+            "schema_version": 1, "kind": "learn", "install_id": 101,
+            "repo": "myorg/myrepo", "pr_number": 7, "comment_id": 5001,
+            "parent_comment_id": 4000, "reply_text": "note", "author": "teammate",
+        }),
+    ],
+)
+def test_run_one_skips_non_allowlisted_install_before_fetch_or_dispatch(
+    monkeypatch, caplog, body,
+):
+    """Defense-in-depth: a non-allowlisted installation is skipped and acked
+    before fetching the PR or dispatching any persona or job kind."""
+    monkeypatch.setattr(rerun, "is_install_allowlisted", lambda _iid: False)
+    fetch = MagicMock(side_effect=AssertionError("_fetch_current_pr must not run"))
+    monkeypatch.setattr(rerun, "_fetch_current_pr", fetch)
+    guard = MagicMock(side_effect=AssertionError("guard must not run"))
+    monkeypatch.setattr(rerun, "dispatch_guard_review", guard)
+    smasher = MagicMock(side_effect=AssertionError("smasher must not run"))
+    monkeypatch.setattr(rerun, "dispatch_smasher_review", smasher)
+    elder = MagicMock(side_effect=AssertionError("elder must not run"))
+    monkeypatch.setattr(rerun, "dispatch_code_review", elder)
+    ask = MagicMock(side_effect=AssertionError("ask must not run"))
+    monkeypatch.setattr(ask_job, "run_ask_job", ask)
+    learn = MagicMock(side_effect=AssertionError("learn must not run"))
+    monkeypatch.setattr(learn_job, "run_learn_job", learn)
+
+    with caplog.at_level(logging.INFO):
+        status = rerun._run_one(body, receive_count=1, message_id="local-test-msg-1")
+
+    assert status == "skipped_not_allowlisted"
+    fetch.assert_not_called()
+    guard.assert_not_called()
+    smasher.assert_not_called()
+    elder.assert_not_called()
+    ask.assert_not_called()
+    learn.assert_not_called()
+    skipped_logs = [r for r in caplog.records if r.msg == "rerun_skipped_not_allowlisted"]
+    assert len(skipped_logs) == 1
+    assert skipped_logs[0].install_id == 101
+
+
+def test_handle_rerun_jobs_counts_non_allowlisted_as_skipped_without_raising(monkeypatch):
+    monkeypatch.setattr(rerun, "is_install_allowlisted", lambda _iid: False)
+    monkeypatch.setattr(
+        rerun, "_fetch_current_pr",
+        MagicMock(side_effect=AssertionError("_fetch_current_pr must not run")),
+    )
+    out = rerun.handle_rerun_jobs(_event(_job(install_id=101, persona="guard")))
+    assert out == {"records": 1, "dispatched": 0, "skipped": 1}

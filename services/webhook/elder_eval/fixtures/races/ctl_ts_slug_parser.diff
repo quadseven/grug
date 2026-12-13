@@ -1,0 +1,14 @@
+@@ -0,0 +1,13 @@
++const SEPARATORS = /[\s_]+/g;
++const UNSAFE = /[^a-z0-9-]/g;
++
++export function slugify(title: string, maxLength = 64): string {
++  const slug = title
++    .trim()
++    .toLowerCase()
++    .replace(SEPARATORS, "-")
++    .replace(UNSAFE, "")
++    .replace(/-+/g, "-")
++    .replace(/^-|-$/g, "");
++  return slug.slice(0, maxLength);
++}

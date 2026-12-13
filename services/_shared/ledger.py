@@ -157,9 +157,7 @@ _TABLE_COLUMNS = ("reviewer", "severity", "class", "finding", "verdict", "eviden
 
 def _split_table_row(line: str) -> list[str]:
     """Split one markdown table line on unescaped pipes; `\\|` is a literal."""
-    body = line.strip()
-    body = re.sub(r"^\|", "", body)
-    body = re.sub(r"(?<!\\)\|$", "", body)
+    body = line.strip().strip("|")
     cells = re.split(r"(?<!\\)\|", body)
     return [c.replace("\\|", "|").strip() for c in cells]
 

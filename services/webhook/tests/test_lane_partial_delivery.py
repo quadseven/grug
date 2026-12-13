@@ -110,6 +110,38 @@ def test_a_lane_pr_refs_linked_ticket_is_held_to_every_open_criterion():
     assert [(f.rule_name, f.severity) for f in found if f.rule_name == RULE] == [(RULE, "medium")]
 
 
+def test_a_stacked_pr_is_not_held_to_criteria_its_base_branch_delivers():
+    # #2142: a private pull request stacked on another open pull request's
+    # branch drew partial-delivery for two criteria that branch delivers.
+    boxes = [(c.issue, c.number, "open", c.text) for c in _CRITERIA]
+    found = lane_work_findings(
+        diff_text=_SOCKET, hunks=parse_diff(_SOCKET), file_contents={}, base_line_counts={},
+        boxes=boxes, pr_title="Single instance", pr_body="## Why\nOne instance.\n" + _FOOTER,
+        stacked=True,
+    )
+    assert RULE not in {f.rule_name for f in found}
+
+
+def test_merge_lane_work_passes_the_stacked_flag(monkeypatch):
+    from personas.code_reviewer import dispatch
+    from personas.code_reviewer.persona import CodeReviewEvaluation
+
+    seen: list[bool] = []
+
+    def fake(**kwargs):
+        seen.append(kwargs["stacked"])
+        return ()
+
+    monkeypatch.setattr(dispatch, "lane_work_findings", fake)
+    evaluation = CodeReviewEvaluation(findings=(), conclusion="success")
+    for ctx in ({}, {"stacked_base": True}):
+        dispatch._merge_lane_work(
+            evaluation, (), "", {}, {}, {"title": "t", "body": "b", **ctx},
+            correctness_only=False,
+        )
+    assert seen == [False, True]
+
+
 _PLAIN = (
     LinkedCriterion(9, 1, "An unanswered ask goes to the family after a set number of tries."),
     LinkedCriterion(9, 2, "Nobody waits longer than two hours for help."),

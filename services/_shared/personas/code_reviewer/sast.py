@@ -576,7 +576,7 @@ def _judge_batch(
     evidence = assemble_evidence(
         (Hunk(path=h.file_path, body=h.body) for h in hunks),
         pr_context=without_author_text(pr_context), file_contents=file_contents,
-    )
+    ).scoped_to(c.file for c in candidates)
     def call_judge(config, redact: bool) -> tuple[FindingJudgement, ...]:
         try:
             return judge_findings(

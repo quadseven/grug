@@ -870,6 +870,151 @@ def check_operator_hold(body: str) -> CheckResult:
     return CheckResult("operator-hold", True, "no operator steps or hold boxes pending")
 
 
+# --- ticket evidence ---------------------------------------------------------
+#
+# A PR that delivers a ticket (`Refs #N` or a closing keyword) quotes each of
+# the ticket's unticked boxes in a `## Ticket evidence` section, with the proof
+# under it:
+#
+#     ## Ticket evidence
+#
+#     #123
+#     - [x] <the box, word for word>
+#       Evidence: <test name and its pass line, or a command and its output>
+#     - [ ] <a live box>
+#       Proof: `<read-only command to run after deploy>`
+#
+# On merge, the shared ticket evidence workflow (infra-public
+# ticket-evidence.yml) ticks each quoted box that carries evidence and closes
+# the ticket when none is left. A box with no named proof is what kept merged
+# tickets open; this rule makes the PR name one before it merges. `Part of`
+# links are slices: they may quote the boxes they prove and are not required
+# to. Epics are skipped: they close when their children do.
+
+TICKET_EVIDENCE = "ticket-evidence"
+_EVIDENCE_LINK_PAT = re.compile(
+    r"\b(?:close(?:s|d)?|fix(?:es|ed)?|resolve(?:s|d)?|refs?)\s*:?\s+#(\d+)",
+    re.IGNORECASE,
+)
+_EVIDENCE_TICKET_LINE_PAT = re.compile(r"^(?:#{3,6}\s+)?(?:ticket\s+)?#(\d+)\b[^\[]*$", re.IGNORECASE)
+_EVIDENCE_BOX_PAT = re.compile(r"^[-*]\s+\[([ xX])\]\s+(.*)$")
+_EVIDENCE_FIELD_PAT = re.compile(r"^(evidence|proof)\s*:\s*\S", re.IGNORECASE)
+
+
+def _norm_box(text: str) -> str:
+    return " ".join((text or "").split()).casefold()
+
+
+def ticket_evidence_quotes(body: str) -> dict[int | None, dict[str, str]]:
+    """The `## Ticket evidence` section's quotes: ticket number (None before
+    any ticket line) -> normalised box text -> "evidence", "proof", or the
+    reason the quote proves nothing ("ticked with no Evidence line",
+    "unticked with no Proof line")."""
+    out: dict[int | None, dict[str, str]] = {}
+    inside = fenced = False
+    ticket: int | None = None
+    current: tuple[int | None, str, bool] | None = None
+    for raw in (body or "").replace("\r", "").split("\n"):
+        line = raw.strip()
+        if line.startswith("```"):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        heading = re.match(r"^#{1,2}\s+(.*)$", line)
+        if heading:
+            inside = _norm_box(re.sub(r"[#*_:]", "", heading.group(1))) == "ticket evidence"
+            current = None
+            continue
+        if not inside:
+            continue
+        box = _EVIDENCE_BOX_PAT.match(line)
+        ticket_line = None if box else _EVIDENCE_TICKET_LINE_PAT.match(line)
+        if ticket_line:
+            ticket, current = int(ticket_line.group(1)), None
+            continue
+        if box:
+            ticked = box.group(1) != " "
+            key = _norm_box(box.group(2))
+            reason = "ticked with no Evidence line" if ticked else "unticked with no Proof line"
+            out.setdefault(ticket, {})[key] = reason
+            current = (ticket, key, ticked)
+            continue
+        field = _EVIDENCE_FIELD_PAT.match(line)
+        if field and current is not None:
+            kind = field.group(1).lower()
+            num, key, ticked = current
+            if (kind == "evidence") == ticked:
+                out[num][key] = kind
+    return out
+
+
+def check_ticket_evidence(
+    body: str,
+    *,
+    fetch_issue: IssueFetcher | None = None,
+    fetch_issue_facts: IssueFactsFetcher | None = None,
+) -> CheckResult:
+    """Every unticked box of a ticket the PR delivers is quoted in
+    `## Ticket evidence` with its proof: `[x]` and an `Evidence:` line, or
+    `[ ]` and a `Proof:` line for a live box.
+
+    BLOCKING. Fails open, marked `skipped`, on a fetch failure or with no
+    fetcher, as `ticket done` does (#782). Same-repo `#N` links only.
+    """
+    clean = strip_code_spans(body or "")
+    numbers = sorted({int(n) for n in _EVIDENCE_LINK_PAT.findall(clean)})
+    if not numbers:
+        return CheckResult(TICKET_EVIDENCE, True, "no ticket delivered (no Refs or closing keyword)")
+    if fetch_issue is None and fetch_issue_facts is None:
+        return CheckResult(
+            TICKET_EVIDENCE, True,
+            f"tickets #{numbers} but no fetcher provided (fail-open)", skipped=True,
+        )
+    quotes = ticket_evidence_quotes(body)
+    loose = quotes.get(None, {})
+    missing: list[str] = []
+    fetch_failures: list[int] = []
+    checked: list[int] = []
+    for num in numbers:
+        try:
+            if fetch_issue_facts is not None:
+                facts = fetch_issue_facts(num)
+                if facts.is_pull_request or is_epic(facts):
+                    continue
+                issue_body = facts.body
+            else:
+                issue_body = fetch_issue(num)  # type: ignore[misc]
+        except Exception as exc:  # noqa: BLE001 - a fetch blip must not freeze merges
+            log.warning("ticket_evidence_fetch_failed", extra={"issue_number": num, "error": str(exc)})
+            fetch_failures.append(num)
+            continue
+        checked.append(num)
+        open_items, _ = _scan_checklist(issue_body, max_chars=None)
+        mine = {**(loose if len(numbers) == 1 else {}), **quotes.get(num, {})}
+        for item in open_items:
+            verdict = mine.get(_norm_box(item))
+            if verdict in ("evidence", "proof"):
+                continue
+            why = verdict or "not quoted"
+            missing.append(f"#{num}: {item[:100]} ({why})")
+    if missing:
+        return CheckResult(
+            TICKET_EVIDENCE, False,
+            "ticket box(es) without proof in ## Ticket evidence: " + "; ".join(missing)
+            + ". Quote each box word for word under its `#N` line: `- [x] <box>` with an "
+            "`Evidence:` line (test and pass line, or command and output), or `- [ ] <box>` "
+            "with a `Proof:` line (read-only command run after deploy)",
+        )
+    if fetch_failures:
+        return CheckResult(
+            TICKET_EVIDENCE, True,
+            f"tickets #{checked} proven; fetch failed for #{fetch_failures} (fail-open)",
+            skipped=True,
+        )
+    return CheckResult(TICKET_EVIDENCE, True, f"every open box of #{checked} names its proof")
+
+
 _PURE_CHECKS = (
     check_why,
     check_acceptance,
@@ -885,6 +1030,7 @@ ALL_CHECKS = (
     *_PURE_CHECKS,
     check_linked_issue_completeness,
     check_linked_issue_in_epic,
+    check_ticket_evidence,
 )
 
 
@@ -910,6 +1056,9 @@ def run_all(
         body, fetch_issue=fetch_issue, fetch_siblings=fetch_siblings,
     ))
     results.append(check_linked_issue_in_epic(body, fetch_issue_facts=fetch_issue_facts))
+    results.append(check_ticket_evidence(
+        body, fetch_issue=fetch_issue, fetch_issue_facts=fetch_issue_facts,
+    ))
     results.append(
         check_in_scope(body, fetch_issue=fetch_issue, fetch_changed_files=fetch_changed_files)
     )

@@ -18,7 +18,12 @@ every one of these holds:
     `success` (read live from GitHub, so a later deep append's failure
     or a degraded run is never carried);
   - the new head's PR diff, read against the PR's own base ref (another
-    PR's branch for a stacked PR), has the same patch-id;
+    PR's branch for a stacked PR), has the same patch-id; or (#2146) the
+    diff has the same change-id (the same files, sections and changed
+    lines, with only context lines from the base differing: main gained
+    lines next to a line the PR added, so the strict patch-id moved) and
+    the new head is a clean merge of a base commit into that head
+    (`_merged_from`);
   - the review context is unchanged;
   - the review threads can be listed, so carry-forward still applies.
 
@@ -35,6 +40,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -88,6 +94,49 @@ def patch_id(diff_text: str) -> str:
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()
 
 
+def change_id(diff_text: str) -> str:
+    """The patch-id with each run of context lines reduced to one placeholder
+    (#2146).
+
+    A merge from the base can change a context line next to the PR's own
+    change without touching the change. Every changed line, file header and
+    hunk section heading still counts, and the placeholder keeps where one
+    block of changes ends and the next begins, so a changed line, a file
+    added to the PR, two blocks joined or split, or a change now under
+    another function gives another id. On its own this does not see a PR's
+    line moved among unchanged lines, so it carries only across a merge
+    `_merged_from` proves clean."""
+    lines: list[str] = []
+    for raw in diff_text.splitlines():
+        if raw.startswith(" "):
+            if lines and lines[-1] == " ":
+                continue
+            raw = " "
+        lines.append(raw)
+    return patch_id("\n".join(lines))
+
+
+@dataclass(frozen=True)
+class DiffIds:
+    """The two ids of one PR diff: strict patch-id and change-id."""
+
+    patch: str = ""
+    change: str = ""
+
+    @classmethod
+    def of(cls, diff_text: str) -> DiffIds:
+        patch = patch_id(diff_text)
+        return cls(patch, change_id(diff_text)) if patch else cls()
+
+
+def carried_note(prior: str) -> str:
+    """The line the carried approval adds, naming the head it came from."""
+    return (
+        f"Approval carried from `{prior}`: this head's own changes match "
+        "that approved head, so no new model review ran."
+    )
+
+
 def context_id(*parts: str) -> str:
     """An id of the other review inputs: any change re-reviews."""
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
@@ -110,6 +159,8 @@ class CarryRequest:
     author_family: str = ""
     # The base repo's loaded `.grug.yaml`, as its frozen dataclass repr.
     config: str = ""
+    # The PR's base commit, which a carried base merge must come from.
+    base_sha: str = ""
 
     @property
     def pr(self) -> str:
@@ -161,8 +212,76 @@ def _passed_on(req: CarryRequest, sha: str) -> bool:
     )
 
 
-def _carried_from(req: CarryRequest, fetch_pr_diff: Callable[[], str]) -> tuple[str, str] | None:
-    """(prior head, patch-id) when the verdict on the prior head carries."""
+_JSON = "application/vnd.github+json"
+_DIFF_MEDIA = "application/vnd.github.diff"
+
+
+def _github_get(req: CarryRequest, path: str, accept: str) -> Any:
+    """GET a path under the PR's repo: parsed JSON, or the text of a diff."""
+    url = (
+        f"https://api.github.com/repos/{quote(req.owner, safe='')}/"
+        f"{quote(req.repo_name, safe='')}/{path}"
+    )
+
+    def _get(token: str) -> Any:
+        resp = httpx.get(url, headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": accept,
+            "X-GitHub-Api-Version": "2022-11-28",
+        }, timeout=30.0)
+        resp.raise_for_status()
+        return resp.json() if accept == _JSON else resp.text
+
+    return with_install_token_retry(req.installation_id, _get)
+
+
+def _compare(req: CarryRequest, start: str, end: str, accept: str) -> Any:
+    return _github_get(
+        req, f"compare/{quote(start, safe='')}...{quote(end, safe='')}", accept,
+    )
+
+
+def _merged_from(req: CarryRequest, prior: str) -> bool:
+    """Whether the new head is a clean merge of the base into `prior`.
+
+    A same change-id alone does not bind a PR file's content: a crafted
+    merge could move a PR line among unchanged lines. So the head must be a
+    two-parent merge of `prior` and a commit on the PR's base (the base head
+    or an ancestor of it), and what the merge changed on top of `prior`
+    must be exactly what that base commit brought since it and `prior`
+    forked. Then the head is `prior` plus the base's own changes, which the
+    base already holds. Any read that fails, or a binary or empty diff the
+    ids cannot compare, means a normal review."""
+    try:
+        commit = _github_get(req, f"commits/{quote(req.head_sha, safe='')}", _JSON)
+        parents = tuple(str(parent["sha"]) for parent in commit["parents"])
+        if len(parents) != 2 or prior not in parents or not req.base_sha:
+            return False
+        other = parents[1] if parents[0] == prior else parents[0]
+        on_base = _compare(req, other, req.base_sha, _JSON)
+        if on_base.get("status") not in ("identical", "ahead") or on_base.get("behind_by"):
+            log.info("elder_carry_merge_not_from_base", extra={"pr": req.pr})
+            return False
+        merged = change_id(_compare(req, prior, req.head_sha, _DIFF_MEDIA))
+        brought = change_id(_compare(req, prior, other, _DIFF_MEDIA))
+    except Exception as e:  # noqa: BLE001 - an unproven merge means a normal review
+        log.warning("elder_carry_merge_check_failed", extra={"pr": req.pr, "kind": type(e).__name__})
+        return False
+    if not merged or merged != brought:
+        log.info("elder_carry_merge_not_clean", extra={"pr": req.pr})
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class _Carried:
+    prior: str
+    ids: DiffIds
+    line: str
+
+
+def _carried_from(req: CarryRequest, fetch_pr_diff: Callable[[], str]) -> _Carried | None:
+    """The prior head and the new diff's ids when the prior verdict carries."""
     if req.action not in CARRY_ACTIONS:
         return None
     record = _read_record(req)
@@ -177,21 +296,27 @@ def _carried_from(req: CarryRequest, fetch_pr_diff: Callable[[], str]) -> tuple[
     if not _passed_on(req, prior):
         return None
     try:
-        current = patch_id(fetch_pr_diff())
+        current = DiffIds.of(fetch_pr_diff())
     except Exception as e:  # noqa: BLE001 - unreadable diff means a normal review
         log.warning("elder_carry_diff_failed", extra={"pr": req.pr, "kind": type(e).__name__})
         return None
-    if current != stored:
-        log.info("elder_carry_diff_changed", extra={"pr": req.pr, "prior": prior[:8]})
-        return None
-    return prior, current
+    if current.patch == stored:
+        return _Carried(prior, current, f"carried from {prior[:12]}: diff unchanged")
+    stored_change = record.get("change_id", "")
+    if stored_change and current.change == stored_change and _merged_from(req, prior):
+        log.info("elder_carry_base_merge", extra={"pr": req.pr, "prior": prior[:8]})
+        return _Carried(
+            prior, current, f"carried from {prior[:12]}: base merge, changes unchanged",
+        )
+    log.info("elder_carry_diff_changed", extra={"pr": req.pr, "prior": prior[:8]})
+    return None
 
 
 def passed_diff_id(
     conclusion: str, *, full_diff: str | None, fetch_pr_diff: Callable[[], str],
     vouched: bool = True,
-) -> str:
-    """The patch-id to store beside a finished head: "" unless it passed
+) -> DiffIds:
+    """The diff ids to store beside a finished head: none unless it passed
     and Elder could vouch for it.
 
     A carried pass approves the next head, so a pass Elder did not vouch
@@ -200,15 +325,15 @@ def passed_diff_id(
     review passes None and the PR diff is read once. A failed read stores
     no id, so the next head reviews normally."""
     if conclusion != "success" or not vouched:
-        return ""
+        return DiffIds()
     try:
-        return patch_id(full_diff if full_diff is not None else fetch_pr_diff())
+        return DiffIds.of(full_diff if full_diff is not None else fetch_pr_diff())
     except Exception as e:  # noqa: BLE001 - no id only costs a later carry
         log.warning("elder_carry_patch_id_failed", extra={"kind": type(e).__name__})
-        return ""
+        return DiffIds()
 
 
-def store_record(req: CarryRequest, *, diff_id: str) -> None:
+def store_record(req: CarryRequest, *, ids: DiffIds) -> None:
     """Move the Living Hunt baseline to this head, with its diff and context ids."""
     from adapters.install_store import put_elder_last_reviewed
 
@@ -217,8 +342,9 @@ def store_record(req: CarryRequest, *, diff_id: str) -> None:
         repo=f"{req.owner}/{req.repo_name}",
         pr_number=req.pull_number,
         head_sha=req.head_sha,
-        patch_id=diff_id,
-        context_id=req.context if diff_id else "",
+        patch_id=ids.patch,
+        context_id=req.context if ids.patch else "",
+        change_id=ids.change,
     )
 
 
@@ -234,21 +360,20 @@ def carry_if_unchanged(
     carried = _carried_from(req, fetch_pr_diff)
     if carried is None:
         return None
-    prior, diff_id = carried
+    prior, line = carried.prior, carried.line
     threads = carry_forward.list_threads(
         req.installation_id, req.owner, req.repo_name, req.pull_number,
     )
     if threads is None:
         return None
     timing.advance("post")
-    line = f"carried from {prior[:12]}: diff unchanged"
     conclusion, title, summary = carry_forward.apply_to_check(
         carry_forward.select_carried(threads, ()),
         conclusion="success",
         title=f"Elder clear - {line}",
         summary=(
-            f"{line}.\n\nThis head's own diff (merge base to head) has the "
-            f"same patch-id as `{prior[:12]}`, which Elder passed, so that "
+            f"{line}.\n\nThis head's own changes (merge base to head) match "
+            f"`{prior[:12]}`, which Elder passed, so that "
             "verdict stands without a new model review."
         ),
         blocking_mode=req.blocking,
@@ -279,7 +404,7 @@ def carry_if_unchanged(
             findings_count=0, blocking=req.blocking,
         )
         if conclusion == "success":
-            store_record(req, diff_id=diff_id)
+            store_record(req, ids=carried.ids)
     except Exception as e:  # noqa: BLE001 - memory never changes the published check
         log.warning("elder_carry_record_failed", extra={"pr": req.pr, "kind": type(e).__name__})
     log.info("elder_verdict_carried", extra={"pr": req.pr, "from": prior[:8], "conclusion": conclusion})

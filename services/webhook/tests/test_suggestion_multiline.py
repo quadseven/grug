@@ -267,6 +267,20 @@ def test_single_line_suggestion_is_unchanged_by_the_span_path():
     assert "```suggestion\n    return best(options, default)\n```" in c.body
 
 
+def test_multi_line_fix_for_a_one_line_statement_anchors_that_line():
+    # #2132: the statement on line 6 is one line, so its span starts and ends
+    # there. SpanComment refuses start == line, which crashed the whole
+    # review; the block now anchors line 6 alone and still replaces it.
+    new = "    value = best(options)\n    return value"
+    f = _finding(6, new)
+    span = _span(f)
+    assert (span.start_line, span.end_line) == (6, 6)
+
+    c = _comment(f)
+    assert type(c) is InlineComment and c.line == 6
+    assert f"**Fix** (one-click, line 6):\n```suggestion\n{new}\n```" in c.body
+
+
 def test_no_diff_keeps_every_multi_line_fix_as_prose():
     c = _comment(_finding(4, "    if x:\n        return 1"), diff="")
     assert not isinstance(c, SpanComment)

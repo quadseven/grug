@@ -22,6 +22,10 @@ thread resolver already needs, and folds them into the check verdict:
   - a finding a maintainer dismissed (living review, #1187) is not carried;
   - a deferred-ruff thread is not carried: its anchor can be a line the
     fix never touches, and every review measures the rule again (#1477);
+  - a whole-PR lane-work thread (the criteria check's intent-mismatch, an
+    unbacked claim) is not carried when this review ran that rule cleanly
+    over the full PR diff (#2156): it judges the PR, not the anchored
+    line, so not raising it again means it no longer stands;
   - severity comes from the first line of the inline comment body, which
     `dispatch._inline_comment_body` renders as `<chip> | <category> | ...`
     (read from the original body when living review has annotated it).
@@ -38,6 +42,7 @@ from dataclasses import dataclass, replace
 
 from github_app_auth import with_install_token_retry
 from personas.code_reviewer import deferred_ruff, living_review
+from personas.code_reviewer.lane_work import remeasured_by
 from personas.code_reviewer.dedup import parse_rule
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.thread_resolver import (
@@ -133,8 +138,13 @@ def open_blocking_count(threads: list[dict]) -> int:
 
 def select_carried(
     threads: list[dict], findings: tuple[Finding, ...],
+    *, remeasured: frozenset[str] = frozenset(),
 ) -> tuple[CarriedFinding, ...]:
-    """Open, unchanged, Elder-owned threads this review does not re-raise."""
+    """Open, unchanged, Elder-owned threads this review does not re-raise.
+
+    `remeasured`: the whole-PR lane-work rules this review ran cleanly
+    (`lane_work.measured_cleanly`); a thread one of them wrote is not
+    carried (#2156). Empty, the default, carries them as before."""
     out: list[CarriedFinding] = []
     for t in threads:
         owned = _carriable(t)
@@ -142,8 +152,11 @@ def select_carried(
             continue
         rule, path, original_line = owned
         first = ((t.get("comments") or {}).get("nodes") or [{}])[0]
-        severity = _standing_severity(first.get("body") or "")
+        body = first.get("body") or ""
+        severity = _standing_severity(body)
         if severity is None:
+            continue
+        if remeasured_by(rule, living_review.original_body(body)) in remeasured:
             continue
         line = int(first.get("line") or original_line)
         if any(
@@ -441,6 +454,30 @@ def _summary_block(carried: tuple[CarriedFinding, ...]) -> str:
         lines.append(f"- {where} `{c.rule}` {c.severity}{link}")
     if len(carried) > MAX_LISTED:
         lines.append(f"- ... and {len(carried) - MAX_LISTED} more")
+    return "\n".join(lines)
+
+
+def review_note(carried: tuple[CarriedFinding, ...]) -> str:
+    """The review-body paragraph naming the carried high/critical findings
+    that request changes, or "" (#2156). Without it a body-only review read
+    "changes requested, 0 finding(s)" with no word on what still blocks."""
+    blocking = [c for c in carried if c.blocking]
+    if not blocking:
+        return ""
+    lines = [
+        (
+            f"Changes requested for {len(blocking)} earlier finding(s) still "
+            "open on code this push did not change. Fix each, or resolve its "
+            "thread if it no longer applies:"
+        ),
+        "",
+    ]
+    for c in blocking[:MAX_LISTED]:
+        where = f"`{c.path.replace('`', '')}:{c.line}`"
+        link = f" [thread]({c.url})" if c.url else ""
+        lines.append(f"- {where} `{c.rule}` {c.severity}{link}")
+    if len(blocking) > MAX_LISTED:
+        lines.append(f"- ... and {len(blocking) - MAX_LISTED} more")
     return "\n".join(lines)
 
 

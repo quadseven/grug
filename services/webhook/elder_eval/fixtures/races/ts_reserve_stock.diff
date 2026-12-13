@@ -1,0 +1,25 @@
+@@ -0,0 +1,24 @@
++import { db } from "../db";
++
++export interface Reservation {
++  sku: string;
++  qty: number;
++  orderId: string;
++}
++
++export async function reserveStock(r: Reservation): Promise<boolean> {
++  const row = await db.one("SELECT on_hand FROM stock WHERE sku = $1", [r.sku]);
++  if (row.on_hand < r.qty) {
++    return false;
++  }
++  await db.none("INSERT INTO holds (order_id, sku, qty) VALUES ($1, $2, $3)", [
++    r.orderId,
++    r.sku,
++    r.qty,
++  ]);
++  await db.none("UPDATE stock SET on_hand = $1 WHERE sku = $2", [
++    row.on_hand - r.qty,
++    r.sku,
++  ]);
++  return true;
++}

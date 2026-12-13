@@ -1,0 +1,15 @@
+@@ -0,0 +1,14 @@
++package app.streaks
++
++class StreakService(
++    private val repo: StreakRepository,
++    private val notifier: Notifier,
++) {
++    suspend fun recordCheckIn(userId: String): Int {
++        val current = repo.streak(userId)
++        val next = current + 1
++        notifier.send(userId, "Day $next!")
++        repo.setStreak(userId, next)
++        return next
++    }
++}

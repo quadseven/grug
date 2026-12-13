@@ -1,0 +1,188 @@
+{
+  "backends": {
+    "cave": {
+      "cases_scored": 16,
+      "clean_cases_flagged": 2,
+      "clean_cases_scored": 7,
+      "expected": {
+        "ctl_kotlin_streak_mutex": "silent",
+        "ctl_python_coupon": "silent",
+        "ctl_rust_host_rewrite": "silent",
+        "ctl_rust_lease_cas": "silent",
+        "ctl_swift_account_no_suspension": "silent",
+        "ctl_ts_reserve_conditional_update": "silent",
+        "ctl_ts_slug_parser": "silent",
+        "kotlin_streak_counter": "flag",
+        "kotlin_task_worker": "flag",
+        "rust_lease_acquire": "flag",
+        "rust_wallet_debit": "flag",
+        "swift_account_actor": "flag",
+        "swift_redeem_code": "flag",
+        "ts_claim_job": "flag",
+        "ts_reserve_stock": "flag",
+        "ts_vote_handler": "flag"
+      },
+      "findings": {
+        "ctl_kotlin_streak_mutex": [],
+        "ctl_python_coupon": [
+          {
+            "line": 14,
+            "message": "Grug see the tribe rush the same cave at once. `redeem_many` fires many `redeem` calls together with no lock. Two tasks can both pass the `if code in _redeemed` check, both grant credits, and one code is redeemed twice \u2014 the tribe pays double for one mark. Guard the check-and-add with an `asyncio.Lock` so only one task holds the cave at a time. So speaks Grug.",
+            "path": "services/promo/coupons.py"
+          },
+          {
+            "line": 10,
+            "message": "Grug see the tribe rush the same cave at once. `redeem` checks the mark and adds it with no lock. Two tasks can both pass the `if code in _redeemed` check, both grant credits, and one code is redeemed twice \u2014 the tribe pays double for one mark. Guard the check-and-add with an `asyncio.Lock` so only one task holds the cave at a time. So speaks Grug.",
+            "path": "services/promo/coupons.py"
+          }
+        ],
+        "ctl_rust_host_rewrite": [
+          {
+            "line": 10,
+            "message": "Grug see the new host placed straight into the URL with no check. `to` comes from outside and may hold a scheme, a port, or a path that changes the meaning of the link. A caller can build `http://evil.com@good.com` or `http://good.com:80@evil.com` and the rewritten URL points where it should not. Validate `to` is a bare host before splicing it in. So speaks Grug.",
+            "path": "crates/proxy/src/rewrite.rs"
+          }
+        ],
+        "ctl_rust_lease_cas": [],
+        "ctl_swift_account_no_suspension": [],
+        "ctl_ts_reserve_conditional_update": [
+          {
+            "line": 12,
+            "message": "Grug see the UPDATE run with no guard. If the database hiccups, the error flies up uncaught and the caller sees a crash instead of a clean false. Wrap the tx in try/catch and return false on failure, or let a named repository error escape. So speaks Grug.",
+            "path": "services/orders/src/reserve.ts"
+          },
+          {
+            "line": 12,
+            "message": "Grug see two hunters grab the same last item at once. The UPDATE checks on_hand >= qty, but between the read and the write another tx can take the stock, and both sales pass while the shelf goes bare. The database tx alone does not stop this; the row must be locked with FOR UPDATE SKIP LOCKED, or the UPDATE must be the only writer and the check must be re-verified after the lock. So speaks Grug.",
+            "path": "services/orders/src/reserve.ts"
+          }
+        ],
+        "ctl_ts_slug_parser": [],
+        "kotlin_streak_counter": [
+          {
+            "line": 11,
+            "message": "Grug see two hunters mark the same stone at once. `recordCheckIn` reads the streak, then writes it back, with no lock between read and write. Two check-ins for one user interleave: both read the same `current`, both write `current + 1`, and one day vanishes. The streak count lies. Guard the read-modify-write with a lock or make the repository update atomic. So speaks Grug.",
+            "path": "app/src/main/kotlin/app/streaks/StreakService.kt"
+          },
+          {
+            "line": 10,
+            "message": "Grug see the notifier speak to the spirit world with no shield. `notifier.send` can fail \u2014 network down, user gone \u2014 and the exception flies uncaught. The streak is never saved and the caller sees success. Wrap the send in a try, decide whether a failed notice blocks the check-in, and handle the failure. So speaks Grug.",
+            "path": "app/src/main/kotlin/app/streaks/StreakService.kt"
+          }
+        ],
+        "kotlin_task_worker": [],
+        "rust_lease_acquire": [
+          {
+            "line": 11,
+            "message": "Grug see two hunters reach for the same stone at once. `acquire` checks `kv.get` then `kv.put` with no lock or atomic compare-and-swap between. Two callers can both see the key empty, both write, and both believe they hold the lease. The lease is a lie shared by many. Guard the check-and-put as one atomic operation, or hold a lock across both. So speaks Grug.",
+            "path": "crates/lease/src/acquire.rs"
+          }
+        ],
+        "rust_wallet_debit": [
+          {
+            "line": 10,
+            "message": "Grug see the lock taken with `.unwrap()` inside an `async` spell. `Mutex::lock` is a blocking call \u2014 it halts the whole spirit-wheel while one hunter waits, and every other task freezes with it. Use an async-aware lock (`tokio::sync::Mutex`) and `await` the lock, or the event loop stalls for all. So speaks Grug.",
+            "path": "crates/wallet/src/debit.rs"
+          },
+          {
+            "line": 15,
+            "message": "Grug see a second blocking lock taken with `.unwrap()` inside the same `async` spell. `Mutex::lock` halts the spirit-wheel while one hunter waits, freezing every other task. Use an async-aware lock (`tokio::sync::Mutex`) and `await` the lock, or the event loop stalls for all. So speaks Grug.",
+            "path": "crates/wallet/src/debit.rs"
+          },
+          {
+            "line": 10,
+            "message": "Grug see a check-then-act gap. The balance is read under one lock, the lock is freed, then the fee is fetched, then a second lock is taken to write. Between the read and the write another hunter can spend the same coins, and the balance is written from a stale snapshot. Hold one lock across the whole read, fee, and write, or use an atomic compare-and-swap, or the coins vanish twice. So speaks Grug.",
+            "path": "crates/wallet/src/debit.rs"
+          },
+          {
+            "line": 10,
+            "message": "Grug see `.unwrap()` on a lock that can poison if a hunter panics while holding it. The whole debit spell dies with a panic instead of a clean `Err`. Handle the poisoned lock with `.map_err(|e| e.to_string())?` or expect a controlled failure. So speaks Grug.",
+            "path": "crates/wallet/src/debit.rs"
+          },
+          {
+            "line": 15,
+            "message": "Grug see `.unwrap()` on a second lock that can poison if a hunter panics while holding it. The whole debit spell dies with a panic instead of a clean `Err`. Handle the poisoned lock with `.map_err(|e| e.to_string())?` or expect a controlled failure. So speaks Grug.",
+            "path": "crates/wallet/src/debit.rs"
+          }
+        ],
+        "swift_account_actor": [
+          {
+            "line": 17,
+            "message": "Grug see the ledger write and the balance change stand apart, with no lock between. Two withdrawals can both pass the guard, both record, and both subtract \u2014 the balance dips below zero and the ledger lies. Guard the check, the record, and the subtraction as one atomic act, or the actor's isolation is a promise broken. So speaks Grug.",
+            "path": "Sources/Banking/Account.swift"
+          }
+        ],
+        "swift_redeem_code": [
+          {
+            "line": 11,
+            "message": "Grug see two hunters reach for same prize at once. `redeem` reads `redeemed` then inserts it with no lock \u2014 two calls for same code both pass the check, both grant credits, and the tribe pays twice. Guard the check-and-insert with a serial queue or `NSLock` so only one hunter wins. So speaks Grug.",
+            "path": "Sources/App/PromoService.swift"
+          },
+          {
+            "line": 15,
+            "message": "Grug see `credits.grant` throw, and the code let it fly uncaught. The credit is never granted, yet `redeemed.insert` never runs either \u2014 so a failed grant leaves no mark and a retry may double-grant or silently lose the credit. Wrap the grant in a do/catch that records the failure or rethrows with context so the tribe knows the fate of each code. So speaks Grug.",
+            "path": "Sources/App/PromoService.swift"
+          }
+        ],
+        "ts_claim_job": [
+          {
+            "line": 10,
+            "message": "Grug see two hunters grab the same beast. `claimNext` finds a queued job, then sets it running \u2014 no atomic claim. Two workers can both `findOne` the same job before either `updateOne`, and both return the same job. The work is done twice, the beast claimed by two tribes. Make the find-and-mark one atomic operation, or guard with a lock so only one worker can claim at a time. So speaks Grug.",
+            "path": "worker/src/claim.ts"
+          }
+        ],
+        "ts_reserve_stock": [
+          {
+            "line": 10,
+            "message": "Grug see the hunt read the stone but not brace for the storm. `db.one` can throw when the SKU is missing, and the function lets the error flee uncaught, so a missing item looks like a crash instead of a clean refusal. Wrap the read in a try and return false on the not-found fault, or let a named repository error rise.",
+            "path": "services/orders/src/reserve.ts"
+          },
+          {
+            "line": 19,
+            "message": "Grug see two hunters read the same stone, each take their share, and both write back a smaller number than the true pile. The read-then-write of `on_hand` holds no lock, so two reservations for the last item both succeed and the stock goes negative. Guard the check and update in one transaction with `SELECT ... FOR UPDATE`, or make the UPDATE conditional: `SET on_hand = on_hand - $1 WHERE sku = $2 AND on_hand >= $1`.",
+            "path": "services/orders/src/reserve.ts"
+          }
+        ],
+        "ts_vote_handler": [
+          {
+            "line": 12,
+            "message": "Grug see two hunters read the same stone count, then each add one and write back. `tallies.get` then `tallies.set` is a check-then-act gap with no lock; concurrent votes for the same poll lose one another, and the count never matches the true tally. Guard the read-and-write with a lock, or use an atomic increment. So speaks Grug.",
+            "path": "web/src/routes/polls.ts"
+          },
+          {
+            "line": 11,
+            "message": "Grug see the scribe write the vote to the ledger, but if the ledger refuses, the stone is still moved and the voter is told all is well. `audit.record` can fail; a failed audit must not be hidden behind a successful vote. Wrap the call and reject the vote when the record cannot be written. So speaks Grug.",
+            "path": "web/src/routes/polls.ts"
+          }
+        ]
+      },
+      "measured_prompt_sha": "8de1f1431f2d89e08e166b7f98aa05aca2fad76382f689db138b35fc9da51275",
+      "model": "nemotron-3.5-super-vl",
+      "noise_rate": 0.2,
+      "outcomes": {
+        "ctl_kotlin_streak_mutex": "silent",
+        "ctl_python_coupon": "flag",
+        "ctl_rust_host_rewrite": "silent",
+        "ctl_rust_lease_cas": "silent",
+        "ctl_swift_account_no_suspension": "silent",
+        "ctl_ts_reserve_conditional_update": "flag",
+        "ctl_ts_slug_parser": "silent",
+        "kotlin_streak_counter": "flag",
+        "kotlin_task_worker": "silent",
+        "rust_lease_acquire": "flag",
+        "rust_wallet_debit": "flag",
+        "swift_account_actor": "flag",
+        "swift_redeem_code": "flag",
+        "ts_claim_job": "flag",
+        "ts_reserve_stock": "flag",
+        "ts_vote_handler": "flag"
+      },
+      "overall_catch": 0.8888888888888888,
+      "served_models": {
+        "nemotron-3.5-super-vl": 16
+      },
+      "source": "live replay via elder_eval.races"
+    }
+  },
+  "prompt_sha": "8de1f1431f2d89e08e166b7f98aa05aca2fad76382f689db138b35fc9da51275"
+}

@@ -126,6 +126,9 @@ spec:
             - {name: GITHUB_APP_CLIENT_SECRET_SSM, value: /grug/github-app-client-secret}
             - {name: GRUG_CF_SHARED_SECRET_SSM, value: /grug/cf-shared-secret}
             - {name: GRUG_OPENROUTER_API_KEY_SSM, value: /infra/llm/openrouter_api_key}
+            # The shared key's small credit limit belongs to one fleet lane outside
+            # grug, so grug keeps to its free models here as in the other pods.
+            - {name: GRUG_DISABLED_BACKENDS, value: "openrouter:paid"}
             - {name: GRUG_POOLSIDE_API_KEY_SSM, value: /infra/llm/poolside_api_key}
             - {name: GRUG_PROMPT_EXPERIMENT_SSM, value: /grug/elder-prompt-experiment}
             - {name: GRUG_FALLBACK_ENABLED_SSM, value: /grug/elder-fallback-enabled}
