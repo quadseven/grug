@@ -994,3 +994,13 @@ def test_a_citation_criterion_with_a_runtime_clause_stays_checked():
 def test_a_criterion_naming_a_reference_without_a_citation_verb_stays_checked():
     text = "The station closes the stale lease from #4242 on restart"
     assert _cite_mismatches(text, _CITED_ROW) == 1
+
+
+def test_single_clause_stated_text_naming_a_runtime_verb_is_doc_only():
+    """Pins the intended verdict (2125): the briefs say a demand, so the
+    briefs' text is the deliverable and docs meet it. The same demand
+    without the stated-text subject still mismatches."""
+    text = "The briefs say the handler rejects requests over the limit."
+    assert not _mismatches(_docs_and_test_diff(), (text,))
+    bare = "The handler rejects requests over the limit."
+    assert len(_mismatches(_docs_and_test_diff(), (bare,))) == 1
