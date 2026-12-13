@@ -48,11 +48,11 @@
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/favicon-180.png">
   <meta name="theme-color" content="#faf6ee">
+  <link rel="stylesheet" href="/grug-tokens.css">
   <style>
     :root{
-      --bg:#faf6ee; --bg-2:#f3ecdb; --ink:#181613; --ink-2:#3a342c; --muted:#7a7064;
-      --amber:#fbbf24; --amber-deep:#d97706; --tomato:#e0502a; --moss:#3f6b3a; --paper:#fffbf2;
-      --shadow:6px 6px 0 0 var(--ink); --shadow-sm:3px 3px 0 0 var(--ink); --shadow-lg:10px 10px 0 0 var(--ink);
+      --amber:#fbbf24;
+      --amber-deep:var(--amber-deep-warm);
     }
     *{box-sizing:border-box}
     html,body{margin:0;padding:0; overflow-x:hidden;}
@@ -153,8 +153,7 @@
     footer{ background:var(--ink); color:var(--bg); padding:48px 0 24px; }
     .foot-inner{ max-width:1240px; margin:0 auto; padding:0 28px; }
     .foot-bottom{ display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:14px; font-family:'JetBrains Mono', monospace; font-size:11px; color:#cdc2ad; }
-    .foot-bottom a{ color:var(--amber); text-decoration:none; }
-    .foot-bottom a:hover{ text-decoration:underline; }
+    .foot-bottom a{ color:var(--amber); }
 
     @media (max-width: 820px){
       .page-head{ grid-template-columns: 1fr; }
