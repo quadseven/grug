@@ -23,16 +23,29 @@ def _answer(weekly: float, monthly: float, *, week_left: float, month_left: floa
 
 
 @pytest.mark.parametrize(("elapsed", "line"), [
-    (0.0, 25.0), (0.3, 55.0), (0.7, 90.0), (pace.FINAL_FROM, 90.0),
+    (0.0, 5.0), (0.02, 5.0), (0.3, 30.0), (0.7, 70.0), (pace.FINAL_FROM, 100.0 * pace.FINAL_FROM),
 ])
-def test_the_line_is_the_elapsed_share_plus_the_lead_capped_at_stop(elapsed, line) -> None:
+def test_the_line_is_the_even_elapsed_share_with_a_small_floor(elapsed, line) -> None:
     assert pace.pace_line(elapsed) == pytest.approx(line)
 
 
 def test_the_line_rises_to_full_in_the_final_stretch_and_then_lifts() -> None:
     middle = (pace.FINAL_FROM + pace.RAMP_TO) / 2
-    assert pace.pace_line(middle) == pytest.approx(95.0)
+    base = 100.0 * pace.FINAL_FROM
+    assert pace.pace_line(middle) == pytest.approx(base + (100.0 - base) / 2)
     assert pace.pace_line(pace.RAMP_TO) is None
+
+
+def test_the_reading_of_2026_12_13_is_over_the_even_line() -> None:
+    """The live account at 16:00Z: 73% of the month used, 51% gone. The old
+    25-point lead put the line at 76 and let Grug keep spending."""
+    month = 30 * 86400
+    readings = pace.read_windows(
+        _answer(95, 73, week_left=0.3 * 86400, month_left=0.49 * month), _NOW,
+    )
+    monthly = next(r for r in readings if r.name == "monthly")
+    assert monthly.line == pytest.approx(51.0, abs=0.5)
+    assert not monthly.under
 
 
 def test_the_reading_of_2026_12_07_is_under_the_line() -> None:
@@ -41,7 +54,7 @@ def test_the_reading_of_2026_12_07_is_under_the_line() -> None:
         _answer(4, 27, week_left=6.3 * 86400, month_left=20.4 * 86400), _NOW,
     )
     monthly = next(r for r in readings if r.name == "monthly")
-    assert monthly.line == pytest.approx(57.0, abs=0.5)
+    assert monthly.line == pytest.approx(32.0, abs=0.5)
     assert all(r.under for r in readings)
 
 

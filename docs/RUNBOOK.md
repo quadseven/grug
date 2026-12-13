@@ -1359,8 +1359,11 @@ configured Go models in order, skipping names that end in `-free`.
 Paid OpenCode Go calls follow the account's usage meter
 (`https://opencode.ai/inference/go/v1/usage`), the same meter and pace line
 the fleet's other agents on the key read, so they share one budget. Paid Go
-runs while the weekly and monthly windows are both under their pace line
-(elapsed share plus 25 points, capped at 90% until the final day). Each pod
+runs while the weekly and monthly windows are both under the even line: the
+elapsed share of the window, never below 5 points so a fresh window works,
+with no lead over the fleet's own agents (capped at 90% until the final day).
+Until 2026-12-13 the line carried a 25-point lead, so Grug kept spending after
+the fleet's leads had stopped. Each pod
 reads the meter at most every 5 minutes and logs `opencode_go_pace_read`; an
 unreadable meter logs `opencode_go_pace_unreadable` and counts as at the line.
 At or over the line, paid Go still runs for `GRUG_OPENCODE_GO_DAILY_FLOOR`
@@ -1369,7 +1372,12 @@ atomically before the request, so concurrent reviews never pass the floor. A
 call that cannot have been billed (no connection, no key, a 4xx or 429
 refusal) gives its slot back; a timeout or a 5xx keeps it, since the provider
 may have billed it. Past the floor grug logs `opencode_go_paced`, holds
-paid Go for 5 minutes, and the review moves to the next tier. Free Go models
+paid Go for 5 minutes, and the review moves to the next tier. With the shipped
+switches (`openrouter:paid,poolside,free-pool` off) that next tier is the Cave
+(`test_past_the_even_line_and_the_floor_the_review_goes_to_the_cave_not_another_cloud_tier`).
+The shipped floor of 60 calls a day costs about 1 point of the month a day at
+the measured rate of 1 point per 57 served reviews, against an even line that
+rises about 3.3 points a day. Free Go models
 are never gated. Unset means no gate; a value that is not a number leaves only
 the meter.
 
