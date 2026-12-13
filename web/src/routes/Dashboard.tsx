@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { Navigate, Link, useNavigate } from "react-router-dom";
 import { useMe } from "../lib/me";
 import { API_BASE } from "../lib/api";
@@ -15,6 +15,7 @@ import {
   type RepoConfig,
   type RepoConfigPatch,
 } from "../lib/installations";
+import { FormField } from "../components/FormField";
 import { NavActionButton } from "../components/NavActionButton";
 import { SignOutButton } from "../components/SignOutButton";
 import { SkinRadioGroup } from "../components/SkinRadioGroup";
@@ -107,7 +108,7 @@ export const SKINS = [
   { id: "byog", cap: "BYOG", img: "grug_byog.png" },
 ];
 
-const NOTIF = [
+export const NOTIF = [
   { id: "checkruns", name: "GitHub Check Runs", desc: "Post verdicts as Check Runs. The core gate — leave this on." },
   { id: "email", name: "Email on block", desc: "Mail you when a persona blocks one of your PRs." },
   { id: "slack", name: "Slack channel", desc: "Drop blocking findings into #grug. Connect workspace first." },
@@ -300,6 +301,7 @@ function ReposPanel({ show, installId, reposLoading, fireToast }: { show: boolea
   const setConfig = useSetRepoConfig(installId ?? 0);
   const fixEnforcement = useFixEnforcement(installId ?? 0);
   const [q, setQ] = useState("");
+  const searchId = useId();
   const list = repos.data?.repos ?? [];
   const filtered = useMemo(() => list.filter((r) => r.full_name.toLowerCase().includes(q.toLowerCase())), [list, q]);
 
@@ -314,8 +316,9 @@ function ReposPanel({ show, installId, reposLoading, fireToast }: { show: boolea
         <div className="card-body">
           <div className="toolbar">
             <div className="search">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="11" cy="11" r="7" /><path d="M21 21l-4-4" /></svg>
-              <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="search repos…" />
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="11" cy="11" r="7" /><path d="M21 21l-4-4" /></svg>
+              <label htmlFor={searchId} className="sr-only">Search repositories</label>
+              <input id={searchId} value={q} onChange={(e) => setQ(e.target.value)} placeholder="search repos…" />
             </div>
             <a className="btn sm primary" href="https://github.com/apps/grug-tribe/installations/new">+ Add repository</a>
           </div>
@@ -518,10 +521,21 @@ function AppearancePanel({ show, local, setLocal, fireToast }: { show: boolean; 
               <button key={t} className={local.tone === t ? "on" : ""} onClick={() => setLocal({ tone: t })}>{t[0].toUpperCase() + t.slice(1)}</button>
             ))}
           </div>
-          <div className="field" style={{ marginTop: 8, borderBottom: "none", paddingBottom: 0 }}>
-            <div className="lbl"><b>Mood sticker</b><span>The little badge stamped on every Check Run summary.</span></div>
-            <input className="text" value={local.mood} onChange={(e) => setLocal({ mood: e.target.value })} />
-          </div>
+          <FormField
+            label="Mood sticker"
+            description="The little badge stamped on every Check Run summary."
+            style={{ marginTop: 8, borderBottom: "none", paddingBottom: 0 }}
+          >
+            {({ id, descriptionId }) => (
+              <input
+                id={id}
+                className="text"
+                value={local.mood}
+                aria-describedby={descriptionId}
+                onChange={(e) => setLocal({ mood: e.target.value })}
+              />
+            )}
+          </FormField>
           <div className="ascii" style={{ marginTop: 14 }} dangerouslySetInnerHTML={{ __html: preview }} />
         </div>
       </div>
@@ -564,10 +578,16 @@ function NotificationsPanel({ show, notif, toggle }: { show: boolean; notif: Rec
         <div className="card-head">Notification channels</div>
         <div className="card-body">
           {NOTIF.map((n) => (
-            <div className="field" key={n.id}>
-              <div className="lbl"><b>{n.name}</b><span>{n.desc}</span></div>
-              <ToggleSwitch checked={!!notif[n.id]} onChange={() => toggle(n.id)} aria-label={`Toggle ${n.name}`} />
-            </div>
+            <FormField key={n.id} label={n.name} description={n.desc} labeling="labelledby">
+              {({ labelId, descriptionId }) => (
+                <ToggleSwitch
+                  checked={!!notif[n.id]}
+                  onChange={() => toggle(n.id)}
+                  aria-labelledby={labelId}
+                  aria-describedby={descriptionId}
+                />
+              )}
+            </FormField>
           ))}
         </div>
       </div>
@@ -591,19 +611,51 @@ function AccountPanel({ show, me }: { show: boolean; me: { login: string; role: 
             <div className="lbl"><b>Signed in as</b><span>@{me.login} · {me.role}</span></div>
             <a className="btn sm ghost" href="https://github.com/apps/grug-tribe/installations/new">Manage on GitHub</a>
           </div>
-          <div className="field">
-            <div className="lbl"><b>BYO model key</b><span>Grug use your own LLM key for Elder review. Never leaves your VPC. <span className="mono" style={{ color: "var(--muted)" }}>// storage not wired yet</span></span></div>
-            <input className="text" type="password" placeholder="sk-… (not stored yet)" disabled />
-          </div>
+          <FormField
+            label="BYO model key"
+            description={
+              <>
+                Grug use your own LLM key for Elder review. Never leaves your VPC.{" "}
+                <span className="mono" style={{ color: "var(--muted)" }}>// storage not wired yet</span>
+              </>
+            }
+          >
+            {({ id, descriptionId }) => (
+              <input
+                id={id}
+                className="text"
+                type="password"
+                placeholder="sk-… (not stored yet)"
+                aria-describedby={descriptionId}
+                disabled
+              />
+            )}
+          </FormField>
         </div>
       </div>
       <div className="card danger-card">
         <div className="card-head">Danger zone</div>
         <div className="card-body">
-          <div className="field">
-            <div className="lbl"><b>Pause all personas</b><span>Grug stops posting Check Runs everywhere until you flip it back. <span className="mono" style={{ color: "var(--muted)" }}>// not configurable yet - pause a repo from the Repositories panel</span></span></div>
-            <ToggleSwitch checked={false} disabled aria-label="Pause all personas" title="Not configurable yet - there is no account-wide pause setting." />
-          </div>
+          <FormField
+            label="Pause all personas"
+            description={
+              <>
+                Grug stops posting Check Runs everywhere until you flip it back.{" "}
+                <span className="mono" style={{ color: "var(--muted)" }}>// not configurable yet - pause a repo from the Repositories panel</span>
+              </>
+            }
+            labeling="labelledby"
+          >
+            {({ labelId, descriptionId }) => (
+              <ToggleSwitch
+                checked={false}
+                disabled
+                aria-labelledby={labelId}
+                aria-describedby={descriptionId}
+                title="Not configurable yet - there is no account-wide pause setting."
+              />
+            )}
+          </FormField>
           <div className="field">
             <div className="lbl"><b>Sign out all sessions</b><span>Ends every active session for your account across all browsers and devices.</span></div>
             <button type="button" className="btn sm danger" disabled={revoking} onClick={async () => {

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { FormField } from "./FormField";
 import { NavActionButton } from "./NavActionButton";
 import { SignOutButton } from "./SignOutButton";
 import { SkinRadioGroup, type SkinOption } from "./SkinRadioGroup";
@@ -60,7 +61,99 @@ describe("ToggleSwitch (WCAG 2.1.1 / 4.1.2)", () => {
     fireEvent.click(sw);
     expect(onChange).not.toHaveBeenCalled();
   });
+
+  it("supports aria-labelledby and aria-describedby per WCAG 4.1.2 / ARIA16", () => {
+    const onChange = vi.fn();
+    render(
+      <>
+        <b id="sw-lbl">Email on block</b>
+        <span id="sw-desc">Mail you when a persona blocks a PR.</span>
+        <ToggleSwitch
+          checked={false}
+          onChange={onChange}
+          aria-labelledby="sw-lbl"
+          aria-describedby="sw-desc"
+        />
+      </>,
+    );
+
+    const sw = screen.getByRole("switch", { name: "Email on block" });
+    expect(sw.getAttribute("aria-labelledby")).toBe("sw-lbl");
+    expect(sw.getAttribute("aria-describedby")).toBe("sw-desc");
+    expect(sw.getAttribute("aria-label")).toBeNull();
+  });
 });
+
+describe("FormField (WCAG 1.3.1 / 3.3.2 / H44 / ARIA16)", () => {
+  it("associates a semantic <label htmlFor> and optional aria-describedby with a native input", () => {
+    render(
+      <FormField label="Mood sticker" description="Stamped on every Check Run summary.">
+        {({ id, descriptionId }) => (
+          <input id={id} className="text" aria-describedby={descriptionId} defaultValue="ANGRY" />
+        )}
+      </FormField>,
+    );
+
+    const input = screen.getByLabelText("Mood sticker") as HTMLInputElement;
+    expect(input.tagName).toBe("INPUT");
+    expect(input.value).toBe("ANGRY");
+    const descId = input.getAttribute("aria-describedby");
+    expect(descId).toBeTruthy();
+    expect(document.getElementById(descId!)?.textContent).toBe("Stamped on every Check Run summary.");
+  });
+
+  it("omits descriptionId when description is not provided", () => {
+    render(
+      <FormField label="Repository name">
+        {({ id, descriptionId }) => (
+          <input id={id} aria-describedby={descriptionId} />
+        )}
+      </FormField>,
+    );
+
+    const input = screen.getByLabelText("Repository name");
+    expect(input.getAttribute("aria-describedby")).toBeNull();
+  });
+
+  it("exposes labelId and descriptionId for custom ARIA controls when labeling='labelledby'", () => {
+    const onChange = vi.fn();
+    render(
+      <FormField
+        label="Pause all personas"
+        description="Stops posting Check Runs everywhere."
+        labeling="labelledby"
+      >
+        {({ labelId, descriptionId }) => (
+          <ToggleSwitch
+            checked={false}
+            onChange={onChange}
+            aria-labelledby={labelId}
+            aria-describedby={descriptionId}
+          />
+        )}
+      </FormField>,
+    );
+
+    const sw = screen.getByRole("switch", { name: "Pause all personas" });
+    expect(sw.closest("label")).toBeNull();
+    const descId = sw.getAttribute("aria-describedby");
+    expect(descId).toBeTruthy();
+    expect(document.getElementById(descId!)?.textContent).toBe("Stops posting Check Runs everywhere.");
+  });
+});
+
+// Compile-time contract checks (verified by `npm run typecheck` and `npm run build`).
+// Each @ts-expect-error fails typecheck if the prop constraint is ever loosened.
+function _assertAccessibleNameTypeContracts() {
+  // @ts-expect-error ToggleSwitch must require either aria-label or aria-labelledby
+  const missingName = <ToggleSwitch checked={false} />;
+  // @ts-expect-error ToggleSwitch must reject passing both aria-label and aria-labelledby
+  const ambiguousName = <ToggleSwitch checked={false} aria-label="A" aria-labelledby="b" />;
+  // @ts-expect-error FormField must require label
+  const missingLabel = <FormField>{({ id }) => <input id={id} />}</FormField>;
+  return [missingName, ambiguousName, missingLabel];
+}
+void _assertAccessibleNameTypeContracts;
 
 describe("SkinRadioGroup (WCAG 2.1.1 / 4.1.2 roving tabindex)", () => {
   it("exposes radiogroup/radio semantics with roving tabIndex on the selected option", () => {

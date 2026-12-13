@@ -86,6 +86,8 @@ describe("Admin accessible controls (WCAG 2.1.1 / 4.1.2)", () => {
     expect(allowSwitch.tagName).toBe("BUTTON");
     expect(allowSwitch.getAttribute("type")).toBe("button");
     expect(allowSwitch.getAttribute("aria-checked")).toBe("false");
+    // WCAG 4.1.2 / H44: switch must not be wrapped in an invalid <label> element.
+    expect(allowSwitch.closest("label")).toBeNull();
 
     await act(async () => {
       fireEvent.click(allowSwitch);
@@ -96,5 +98,25 @@ describe("Admin accessible controls (WCAG 2.1.1 / 4.1.2)", () => {
     await waitFor(async () =>
       expect((await screen.findByRole("switch", { name: "Toggle allowlist for cave-user" })).getAttribute("aria-checked")).toBe("true"),
     );
+  });
+
+  // WCAG 2.2 SC 4.1.2 / ARIA14: each UserRow role <select> must expose a username-scoped accessible name.
+  it("labels each UserRow role select with the target user login and dispatches role updates", async () => {
+    mountAdmin();
+
+    const selfRole = (await screen.findByRole("combobox", { name: "Role for big-grug" })) as HTMLSelectElement;
+    expect(selfRole.disabled).toBe(true);
+    expect(selfRole.value).toBe("admin");
+
+    const userRole = screen.getByRole("combobox", { name: "Role for cave-user" }) as HTMLSelectElement;
+    expect(userRole.disabled).toBe(false);
+    expect(userRole.value).toBe("user");
+
+    await act(async () => {
+      fireEvent.change(userRole, { target: { value: "admin" } });
+    });
+
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(patches[0]).toEqual({ userId: 2, body: { role: "admin" } });
   });
 });

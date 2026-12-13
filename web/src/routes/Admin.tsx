@@ -140,16 +140,21 @@ function UserRow({ user, isSelf, pending, revoking, onPatch, onRevoke }: {
       <td><b>{user.login}</b>{isSelf && <span className="pill admin" style={{ marginLeft: 8 }}>YOU</span>}</td>
       <td style={{ color: "var(--muted)" }}>{user.github_user_id}</td>
       <td>
-        <select className="text" style={{ minWidth: 0, padding: "4px 8px" }}
-          value={user.role} disabled={pending || isSelf}
-          onChange={(e) => onPatch({ role: e.target.value as "admin" | "user" })}>
+        <select
+          className="text"
+          style={{ minWidth: 0, padding: "4px 8px" }}
+          aria-label={`Role for ${user.login}`}
+          value={user.role}
+          disabled={pending || isSelf}
+          onChange={(e) => onPatch({ role: e.target.value as "admin" | "user" })}
+        >
           <option value="user">user</option>
           <option value="admin">admin</option>
         </select>
       </td>
       <td>{user.tier}</td>
       <td>
-        <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: pending ? "not-allowed" : "pointer" }}>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
           <ToggleSwitch
             checked={user.allowlisted}
             disabled={pending}
@@ -157,7 +162,7 @@ function UserRow({ user, isSelf, pending, revoking, onPatch, onRevoke }: {
             aria-label={`Toggle allowlist for ${user.login}`}
           />
           <span style={{ color: "var(--muted)" }}>{user.allowlisted_by ? `by ${user.allowlisted_by}` : "—"}</span>
-        </label>
+        </div>
       </td>
       <td style={{ color: "var(--muted)" }}>{user.last_login_at || "—"}</td>
       <td>
