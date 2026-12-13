@@ -1605,6 +1605,10 @@ def test_a_security_finding_is_never_demoted_on_a_bare_name_alone():
     "Add `verify_signature` before the body is trusted.",
     "The handler should call `verify_signature` first.",
     "`verify_signature` is not defined anywhere in the module.",
+    "`validate_input` lacks a caller, so raw input passes.",
+    "`validate_input` misses the lock on the shared map.",
+    "`validate_input` needs a guard before the write.",
+    "`validate_input` suggests adding a retry here.",
 ])
 def test_a_name_the_finding_says_is_absent_or_proposes_is_kept(message):
     f = _echo_finding(rule_name="missing-error-handling", message=message)

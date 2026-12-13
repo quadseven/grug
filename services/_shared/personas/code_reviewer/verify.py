@@ -1817,7 +1817,11 @@ _BARE_SPAN_RE = re.compile(r"`\s*([^`\n]+?)\s*`")
 _CLAUSE_END_RE = re.compile(r"[.;:,!?()]")
 # A positive claim: the name is the subject of a present-tense verb.
 _EXISTS_VERB_RE = re.compile(r"(?:is|has|does|[a-z]{3,}s)\b")
-_NEGATION_RE = re.compile(r"\b(?:not|no|nothing|nowhere)\b", re.IGNORECASE)
+_NEGATION_RE = re.compile(
+    r"\b(?:not|no|nothing|nowhere|miss(?:es)?|needs?|suggests?|requires?|"
+    r"wants?|deserves?|ought|could|would|must)\b",
+    re.IGNORECASE,
+)
 
 
 def _claims_presence(message: str, start: int, end: int) -> bool:
