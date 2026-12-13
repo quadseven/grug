@@ -112,4 +112,107 @@ describe("static landing page (web/public/index.html)", () => {
     const mobileBlock = css.match(/@media\s*\(max-width:\s*640px\)\{([\s\S]*?)\n\s*\}/)?.[1] ?? "";
     expect(mobileBlock).toMatch(/header\.nav\s+\.btn\{[^}]*padding:/);
   });
+
+  it("omits prototype edit-mode scripts, invented version tags, and unbuilt claims", async () => {
+    // Source: web/src/routes/Dashboard.tsx (NO LIES policy) and README.md
+    // (shipped capabilities and optional .grug.yaml config).
+    const html = await loadLandingHtml();
+
+    for (const forbidden of [
+      "EDITMODE-BEGIN",
+      "TWEAKS",
+      "v0.7.0",
+      "grug.config.ts",
+      "Five Grugs",
+      "#skills",
+      "#dashboard",
+      "Five caveman personas",
+      "window.parent.postMessage",
+    ]) {
+      expect(html).not.toContain(forbidden);
+    }
+
+    const doc = parseLandingDocument(html);
+    expect(doc.querySelector("#skills")).toBeNull();
+    expect(doc.querySelector("#dashboard")).toBeNull();
+    expect(doc.querySelector(".grug-quotes")).toBeNull();
+    expect(doc.querySelector(".manifesto")).toBeNull();
+    expect(doc.querySelector(".eyebrow")?.textContent?.trim()).toBe("Open-source GitHub App");
+  });
+
+  it("lists all 8 shipped personas grouped by default-on and opt-in status", async () => {
+    // Source: services/_shared/personas/registry.py (REGISTRY enabled_default)
+    // and services/_shared/personas/tribe.py (canonical persona names).
+    const doc = parseLandingDocument(await loadLandingHtml());
+    const personasSection = doc.querySelector("#personas");
+    expect(personasSection).not.toBeNull();
+
+    const defaultOnNames = Array.from(
+      doc.querySelectorAll('#personas [data-group="default-on"] .proster h4'),
+    ).map((el) => el.textContent?.trim());
+    const optInNames = Array.from(
+      doc.querySelectorAll('#personas [data-group="opt-in"] .proster h4'),
+    ).map((el) => el.textContent?.trim());
+
+    expect(defaultOnNames).toEqual(["Chief", "Elder", "Guard", "Teller", "Haunt"]);
+    expect(optInNames).toEqual(["Smasher", "Totem", "Drum"]);
+
+    const allNames = [...defaultOnNames, ...optInNames];
+    expect(allNames).toHaveLength(8);
+    expect(personasSection?.textContent).not.toContain("SOON");
+    expect(personasSection?.textContent).not.toContain("BYOG");
+  });
+
+  it("renders an internally consistent hero check-run preview with Smasher as warn", async () => {
+    // Source: services/_shared/personas/tribe.py (canonical Grug - <Persona>
+    // check-run names) and services/_shared/personas/registry.py (smasher
+    // blocking_flag=None, never blocking).
+    const doc = parseLandingDocument(await loadLandingHtml());
+    const card = doc.querySelector(".dor-card");
+    expect(card).not.toBeNull();
+
+    const rows = Array.from(card?.querySelectorAll("tbody tr") ?? []);
+    expect(rows).toHaveLength(5);
+
+    const checkNames = rows.map((row) => row.querySelector("td.k b")?.textContent?.trim());
+    expect(checkNames).toEqual([
+      "Grug - Chief",
+      "Grug - Elder",
+      "Grug - Guard",
+      "Grug - Teller",
+      "Grug - Smasher",
+    ]);
+
+    const blockCount = rows.filter((row) => row.querySelector(".tag.block")).length;
+    const warnCount = rows.filter((row) => row.querySelector(".tag.warn")).length;
+    const passCount = rows.filter((row) => row.querySelector(".tag.ok")).length;
+
+    expect(blockCount).toBe(2);
+    expect(warnCount).toBe(1);
+    expect(passCount).toBe(2);
+
+    const titleText = card?.querySelector(".dor-title .dor-heading")?.textContent?.replace(/\s+/g, " ").trim();
+    const statText = card?.querySelector(".dor-title .stat")?.textContent?.replace(/\s+/g, " ").trim();
+    expect(titleText).toBe(`Grug · ${blockCount} of ${rows.length} checks blocking`);
+    expect(statText).toBe(`${passCount} pass · ${warnCount} warn · ${blockCount} block`);
+
+    const smasherRow = rows.find((row) => row.querySelector("td.k b")?.textContent?.trim() === "Grug - Smasher");
+    expect(smasherRow?.querySelector(".tag.warn")).not.toBeNull();
+    expect(smasherRow?.querySelector(".tag.block")).toBeNull();
+  });
+
+  it("resolves every header and footer in-page anchor to an existing section", async () => {
+    const doc = parseLandingDocument(await loadLandingHtml());
+    const anchors = Array.from(
+      doc.querySelectorAll('header a[href^="#"], footer a[href^="#"]'),
+    );
+    expect(anchors.length).toBeGreaterThan(0);
+
+    for (const anchor of anchors) {
+      const href = anchor.getAttribute("href") ?? "";
+      const targetId = href.slice(1);
+      expect(targetId.length).toBeGreaterThan(0);
+      expect(doc.getElementById(targetId), `missing target for ${href}`).not.toBeNull();
+    }
+  });
 });
