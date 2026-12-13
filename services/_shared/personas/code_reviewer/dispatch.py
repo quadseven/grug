@@ -2927,23 +2927,7 @@ def _review_pass(
         carry_request, fetch_pr_diff=full_pr_diff, timing=run.timing,
     )
     if carried is not None:
-        check_id = carried.pop("check_id", None)
-        if carried.get("result") == "pass" and not is_grug(run.author_login):
-            # The re-review withdrew Elder's older approvals before the
-            # carry, so a carried pass approves the head itself; otherwise
-            # the merge gate never sees a grug APPROVE on it. Only a vouched
-            # pass stores a carryable patch-id (`passed_diff_id`), and the
-            # app never approves its own PR (`_own_pr_event`).
-            _post_deferred_approval(
-                installation_id=run.installation_id, owner=run.owner,
-                repo_name=run.repo_name, pull_number=run.pull_number,
-                head_sha=run.head_sha, run_started_at=run.run_started_at,
-                own_check_ids=frozenset({int(check_id)}) if check_id is not None else frozenset(),
-                vouched=True,
-                note=carry_verdict.carried_note(str(carried["carried_from"])),
-            )
-        run.publish_timing()
-        return carried
+        return _finish_carried_verdict(run, carried)
 
     try:
         diff_text, living = _fetch_review_diff(run, living, full_pr_diff)
@@ -4291,6 +4275,27 @@ def _with_body_note(review: ReviewResult | None, note: str) -> ReviewResult | No
     para = f"\n\n{note}"
     body = body + para if at < 0 else body[:at] + para + body[at:]
     return replace(review, body=truncate_review_body(body))
+
+
+def _finish_carried_verdict(run: _ReviewRun, carried: dict[str, Any]) -> dict[str, str]:
+    """Complete a carried-verdict pass, approving the head when a carried pass requires it."""
+    check_id = carried.pop("check_id", None)
+    if carried.get("result") == "pass" and not is_grug(run.author_login):
+        # The re-review withdrew Elder's older approvals before the
+        # carry, so a carried pass approves the head itself; otherwise
+        # the merge gate never sees a grug APPROVE on it. Only a vouched
+        # pass stores a carryable patch-id (`passed_diff_id`), and the
+        # app never approves its own PR (`_own_pr_event`).
+        _post_deferred_approval(
+            installation_id=run.installation_id, owner=run.owner,
+            repo_name=run.repo_name, pull_number=run.pull_number,
+            head_sha=run.head_sha, run_started_at=run.run_started_at,
+            own_check_ids=frozenset({int(check_id)}) if check_id is not None else frozenset(),
+            vouched=True,
+            note=carry_verdict.carried_note(str(carried["carried_from"])),
+        )
+    run.publish_timing()
+    return carried
 
 
 def _fallback_tier1_markings(
