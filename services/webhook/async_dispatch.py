@@ -558,7 +558,9 @@ def _enqueue_secondary_durable(
     """Enqueue a secondary persona onto the existing durable rerun FIFO lane.
 
     Returns False (logged, never raised) on missing IDs or send failure so
-    the caller's `self_recover_review` fallback and ACK budget stay intact.
+    the webhook callers (`personas/*/webhook_dispatch.py` and
+    `dispatcher._enqueue_walkthrough_command`) keep their `self_recover_review`
+    fallback and ACK budget intact.
     """
     pr = payload.get("pull_request") or {}
     install_id, repo, pr_number = _pr_ids(payload)
@@ -579,10 +581,10 @@ def _enqueue_secondary_durable(
             repo=repo,
             pr_number=pr_number,
             persona=spec.rerun_persona,
-            dedup_key=f"webhook:{snapshot_id}",
+            dedup_key=f"webhook:{spec.rerun_persona}:{snapshot_id}",
             requested_head_sha=head_sha,
         )
-    except Exception as e:  # noqa: BLE001 - best-effort enqueue; caller falls back to self_recover_review
+    except Exception as e:  # noqa: BLE001 - best-effort enqueue; webhook_dispatch/dispatcher falls back to self_recover_review
         log.error(
             f"{spec.log_prefix}_enqueue_durable_error",
             extra={"delivery_id": delivery_id, "kind": type(e).__name__},

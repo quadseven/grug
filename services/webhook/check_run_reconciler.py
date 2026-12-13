@@ -383,6 +383,31 @@ def reconcile_repo(
     return dispatched, swept
 
 
+def _partition_recovery_personas(
+    missing: list[persona_registry.PersonaSpec],
+    requeue: list[persona_registry.PersonaSpec],
+) -> tuple[
+    set[str],
+    list[persona_registry.PersonaSpec],
+    set[str],
+    list[persona_registry.PersonaSpec],
+    set[str],
+]:
+    """Split missing/requeued personas into durable SQS vs inline dispatch."""
+    missing_elder = {s.key for s in missing if s.check_run_name == _ELDER_CHECK_RUN_NAME}
+    missing_secondary = [
+        s for s in missing if s.check_run_name in _DURABLE_MISSING_PERSONAS
+    ]
+    missing_durable = missing_elder | {s.key for s in missing_secondary}
+    inline_requeue = [
+        s for s in requeue if s.check_run_name not in _DURABLE_REQUEUE_PERSONAS
+    ]
+    to_run = ({spec.key for spec in missing} - missing_durable) | {
+        spec.key for spec in inline_requeue
+    }
+    return missing_elder, missing_secondary, missing_durable, inline_requeue, to_run
+
+
 def _reconcile_pr(
     token: str, installation_id: int, owner: str, repo: str, repo_id: int,
     pr: dict[str, Any], elder_blocking: Callable[[], bool],
@@ -418,17 +443,13 @@ def _reconcile_pr(
     )
     # Use the same snapshot claim as the webhook so a late delivery can
     # share the review already queued by the poller.
-    missing_elder = {s.key for s in missing if s.check_run_name == _ELDER_CHECK_RUN_NAME}
-    missing_secondary = [
-        s for s in missing if s.check_run_name in _DURABLE_MISSING_PERSONAS
-    ]
-    missing_durable = missing_elder | {s.key for s in missing_secondary}
-    inline_requeue = [
-        s for s in requeue if s.check_run_name not in _DURABLE_REQUEUE_PERSONAS
-    ]
-    to_run = ({spec.key for spec in missing} - missing_durable) | {
-        spec.key for spec in inline_requeue
-    }
+    (
+        missing_elder,
+        missing_secondary,
+        missing_durable,
+        inline_requeue,
+        to_run,
+    ) = _partition_recovery_personas(missing, requeue)
     if to_run:
         dispatch(
             "pull_request",

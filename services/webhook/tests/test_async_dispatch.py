@@ -942,9 +942,9 @@ def test_self_recover_log_extras_carry_persona(caplog):
 
 def test_enqueue_secondary_personas_use_durable_queue_when_enabled(monkeypatch):
     """When GRUG_SECONDARY_PERSONAS_DURABLE_QUEUE=1 is set, Guard, Smasher,
-    and Teller enqueue onto the durable SQS rerun lane with snapshot-derived
-    dedup_key `webhook:<snapshot_id>` and requested_head_sha, without spawning
-    pod-local daemon threads."""
+    and Teller enqueue onto the durable SQS rerun lane with persona- and
+    snapshot-derived dedup_key `webhook:<persona>:<snapshot_id>` and
+    requested_head_sha, without spawning pod-local daemon threads."""
     from personas.code_reviewer.elder_review import review_snapshot_id_from_pr
 
     monkeypatch.setenv("GRUG_SECONDARY_PERSONAS_DURABLE_QUEUE", "1")
@@ -970,7 +970,7 @@ def test_enqueue_secondary_personas_use_durable_queue_when_enabled(monkeypatch):
                 repo="quadseven/grug",
                 pr_number=7,
                 persona=expected_persona,
-                dedup_key=f"webhook:{expected_snapshot_id}",
+                dedup_key=f"webhook:{expected_persona}:{expected_snapshot_id}",
                 requested_head_sha="abc123",
             )
     mock_spawn.assert_not_called()
