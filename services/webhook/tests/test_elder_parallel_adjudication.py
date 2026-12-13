@@ -56,7 +56,7 @@ def _make_evidence(paths: tuple[str, ...] = ("src/app.py",)):
     return assemble_evidence(
         hunks,
         pr_context={
-            "repo": "example/repo",
+            "repo": "quadseven/grug",
             "pr_number": 42,
             "head_sha": "abcd1234",
             "base_sha": "base1234",
@@ -274,7 +274,7 @@ def test_judge_workers_inherit_review_deadline_and_spark_job(monkeypatch):
     _patch_plain_judge(monkeypatch, fake_judge)
     evidence = _make_evidence()
     outer_deadline = time.monotonic() + 300.0
-    pr_ctx = {"repo": "example/repo", "pr_number": 42, "repo_private": False}
+    pr_ctx = {"repo": "quadseven/grug", "pr_number": 42, "repo_private": False}
 
     with _spark_job_scope(pr_ctx), _review_deadline(outer_deadline):
         # 2 batches for grade_findings
@@ -288,7 +288,7 @@ def test_judge_workers_inherit_review_deadline_and_spark_job(monkeypatch):
         for seen_deadline, seen_job in observed:
             assert seen_deadline == outer_deadline
             assert seen_job is not None
-            assert seen_job.job == "example/repo#42"
+            assert seen_job.job == "quadseven/grug#42"
             assert seen_job.public is True
 
         # 2 batches for refute_with_outcome
@@ -298,7 +298,7 @@ def test_judge_workers_inherit_review_deadline_and_spark_job(monkeypatch):
         for seen_deadline, seen_job in observed:
             assert seen_deadline == outer_deadline
             assert seen_job is not None
-            assert seen_job.job == "example/repo#42"
+            assert seen_job.job == "quadseven/grug#42"
 
         # 2 findings for falsify_with_outcome: deadline clamped to earlier of
         # outer_deadline and now + _VERIFIER_BUDGET_SECONDS (120s < 300s).
@@ -310,7 +310,7 @@ def test_judge_workers_inherit_review_deadline_and_spark_job(monkeypatch):
             assert seen_deadline is not None
             assert seen_deadline < outer_deadline
             assert seen_job is not None
-            assert seen_job.job == "example/repo#42"
+            assert seen_job.job == "quadseven/grug#42"
 
 
 def test_falsify_with_outcome_clamps_to_earlier_outer_deadline_and_skips_queued(
@@ -428,7 +428,7 @@ def _lineage_inputs():
     evidence = assemble_evidence(
         [Hunk("src/auth/session.py", "+check = token == expected")],
         pr_context={
-            "repo": "example/repo",
+            "repo": "quadseven/grug",
             "pr_number": 9,
             "head_sha": "head123",
             "base_sha": "base123",
@@ -441,9 +441,9 @@ def _lineage_inputs():
     )
     run = SimpleNamespace(
         installation_id=11,
-        owner="example",
-        repo_name="repo",
-        pr_name="example/repo#9",
+        owner="quadseven",
+        repo_name="grug",
+        pr_name="quadseven/grug#9",
         pull_number=9,
         head_sha="head123",
         timing=SimpleNamespace(started=time.monotonic()),
@@ -596,7 +596,7 @@ def test_review_additional_lineages_runs_concurrently_and_propagates_context(
     )
 
     outer_deadline = time.monotonic() + 400.0
-    pr_ctx = {"repo": "example/repo", "pr_number": 9, "repo_private": False}
+    pr_ctx = {"repo": "quadseven/grug", "pr_number": 9, "repo_private": False}
     started = time.monotonic()
     with _spark_job_scope(pr_ctx), _review_deadline(outer_deadline):
         merged_eval, q_gap, config_note = cr_dispatch._review_additional_lineages(
@@ -618,7 +618,7 @@ def test_review_additional_lineages_runs_concurrently_and_propagates_context(
         assert seen_deadline is not None
         assert seen_deadline <= outer_deadline
         assert seen_job is not None
-        assert seen_job.job == "example/repo#9"
+        assert seen_job.job == "quadseven/grug#9"
     assert any(r["verdict"] == "second-only" and r["class"] == "timing-unsafe-compare" for r in ledger_rows)
 
 
