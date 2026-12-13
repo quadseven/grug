@@ -10,6 +10,7 @@ from ..dependencies import admin_required, get_config_manager
 from ..middleware import cache_response, clear_cache
 from ..models import AddDiscordTokenRequest, ConfigUpdateRequest, SetApiKeyRequest
 from ..redaction import redact_secrets
+from ..validation import validate_ollama_urls
 
 router = APIRouter(prefix="/api", tags=["config"])
 log = get_logger(__name__)
@@ -166,11 +167,16 @@ async def update_settings(request: Dict, config_manager: ConfigManager = Depends
 
         elif llm_provider == "ollama":
             # User selected Ollama - update URLs and models
-            ollama_urls = request.get("ollama", {}).get("urls")
-            if ollama_urls:
+            ollama_cfg = request.get("ollama") or {}
+            ollama_urls = ollama_cfg.get("urls")
+            if ollama_urls is not None:
+                try:
+                    validate_ollama_urls(ollama_urls)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
                 config_manager.set_env_var("OLLAMA_URLS", ollama_urls)
 
-            ollama_models = request.get("ollama", {}).get("models")
+            ollama_models = ollama_cfg.get("models")
             if ollama_models:
                 config_manager.set_env_var("OLLAMA_MODELS", ollama_models)
 
@@ -193,6 +199,8 @@ async def update_settings(request: Dict, config_manager: ConfigManager = Depends
         clear_cache()
 
         return {"status": "success", "message": "Settings updated successfully"}
+    except HTTPException:
+        raise
     except Exception as e:
         log.error("Failed to update settings", extra={"error": str(e)})
         raise HTTPException(status_code=500, detail=str(e))
