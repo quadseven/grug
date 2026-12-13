@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""Grounding attester: ops docs stay synced with k8s manifests and Makefile.
+
+Verifies that `docs/RUNBOOK.md` and `docs/NETWORK-TOPOLOGY.md`:
+  1. Cite only `make <target>` commands that exist in `Makefile`.
+  2. Contain no active retired monitoring CLI commands (`pup ...`) or live
+     `app.datadoghq.com` URLs outside clearly marked historical sections,
+     and do not list retired Datadog pillars as `live`.
+  3. Match live `k8s/` manifests (`api-deployment.yaml`,
+     `webhook-deployment.yaml`, `consumer-deployment.yaml`,
+     `poller-cronjob.yaml`) for replica counts, `grug-consumer` rollout
+     strategy, `GRUG_RERUN_WORKERS`, `GRUG_ELDER_SETTLE_SECONDS`,
+     `GRUG_REVIEW_DEPTH`, `GRUG_OPENROUTER_REVIEW_MODEL`, and
+     `GRUG_DISABLED_BACKENDS`.
+
+Pure Python 3.13 stdlib (no third-party dependencies).
+"""
+from __future__ import annotations
+
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+RUNBOOK_REL = "docs/RUNBOOK.md"
+TOPOLOGY_REL = "docs/NETWORK-TOPOLOGY.md"
+MAKEFILE_REL = "Makefile"
+API_MANIFEST_REL = "k8s/api-deployment.yaml"
+WEBHOOK_MANIFEST_REL = "k8s/webhook-deployment.yaml"
+CONSUMER_MANIFEST_REL = "k8s/consumer-deployment.yaml"
+POLLER_MANIFEST_REL = "k8s/poller-cronjob.yaml"
+
+OPS_DOCS = (RUNBOOK_REL, TOPOLOGY_REL)
+
+_MAKE_TARGET_DEF_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)\s*:(?!=)", re.M)
+_MAKE_INVOCATION_RE = re.compile(
+    r"\bmake\s+(?:-C\s+\S+\s+|-[A-Za-z]+\s+)*([A-Za-z0-9][A-Za-z0-9_.-]*)\b"
+)
+_FENCED_BLOCK_RE = re.compile(r"```.*?```", re.S)
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_HISTORICAL_HEADING_RE = re.compile(r"\bhistorical\b", re.I)
+_HISTORICAL_PARA_RE = re.compile(r"^\*\*Historical\b", re.I)
+
+_PUP_CLI_RE = re.compile(
+    r"\bpup\s+(?:metrics|monitors|logs|traces|dashboards|events|downtimes)\b"
+)
+_DD_APP_URL_RE = re.compile(r"app\.datadoghq\.com", re.I)
+_LIVE_PILLAR_RE = re.compile(
+    r"^\|\s*\*\*(?:APM traces|LLM Observability|Logs)\*\*\s*\|\s*live\s*\|",
+    re.I | re.M,
+)
+
+_FLOW_ENV_RE = re.compile(
+    r"^\s*-\s*\{\s*name:\s*([A-Z0-9_]+)\s*,\s*value:\s*(.+?)\s*\}\s*$"
+)
+_BLOCK_NAME_RE = re.compile(r"^\s*-\s*name:\s*([A-Z0-9_]+)\s*$")
+_BLOCK_VALUE_RE = re.compile(r"^\s*value:\s*(.+?)\s*$")
+
+
+@dataclass(frozen=True)
+class ManifestConfig:
+    """Subset of a k8s Deployment or CronJob manifest checked against ops docs."""
+
+    path: str
+    replicas: int | None
+    strategy_type: str | None
+    env: dict[str, str]
+
+
+def _strip_yaml_scalar(raw: str) -> str:
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def _parse_strategy(lines: list[str]) -> str | None:
+    in_strategy = False
+    strategy_indent = 0
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if re.match(r"^\s*strategy:\s*$", line):
+            in_strategy = True
+            strategy_indent = indent
+            continue
+        if in_strategy and indent <= strategy_indent:
+            in_strategy = False
+        if in_strategy:
+            match = re.match(r"^\s*type:\s*([A-Za-z0-9_-]+)\s*$", line)
+            if match:
+                return match.group(1)
+    return None
+
+
+def _parse_env_vars(lines: list[str]) -> dict[str, str]:
+    env: dict[str, str] = {}
+    pending_name: str | None = None
+    for line in lines:
+        flow_match = _FLOW_ENV_RE.match(line)
+        if flow_match:
+            env[flow_match.group(1)] = _strip_yaml_scalar(flow_match.group(2))
+            pending_name = None
+            continue
+        name_match = _BLOCK_NAME_RE.match(line)
+        if name_match:
+            pending_name = name_match.group(1)
+            continue
+        if pending_name is not None:
+            val_match = _BLOCK_VALUE_RE.match(line)
+            if val_match:
+                env[pending_name] = _strip_yaml_scalar(val_match.group(1))
+            pending_name = None
+    return env
+
+
+def parse_k8s_manifest(text: str, rel_path: str) -> ManifestConfig:
+    """Parse replicas, strategy.type, and env vars from the first YAML doc."""
+    primary_doc = text.split("\n---\n", 1)[0]
+    lines = primary_doc.splitlines()
+    replicas: int | None = None
+    for line in lines:
+        match = re.match(r"^\s*replicas:\s*(\d+)\s*$", line)
+        if match:
+            replicas = int(match.group(1))
+            break
+    return ManifestConfig(
+        path=rel_path,
+        replicas=replicas,
+        strategy_type=_parse_strategy(lines),
+        env=_parse_env_vars(lines),
+    )
+
+
+def extract_makefile_targets(makefile_text: str) -> set[str]:
+    """Return all targets defined in Makefile (rule definitions and .PHONY)."""
+    targets = {m.group(1) for m in _MAKE_TARGET_DEF_RE.finditer(makefile_text)}
+    joined = re.sub(r"\\\n", " ", makefile_text)
+    for line in joined.splitlines():
+        if line.startswith(".PHONY:"):
+            targets.update(line.split(":", 1)[1].split())
+    return targets
+
+
+def extract_cited_make_targets(doc_text: str) -> set[str]:
+    """Return all `make <target>` targets cited in code blocks or inline code."""
+    targets: set[str] = set()
+    for block in _FENCED_BLOCK_RE.finditer(doc_text):
+        for match in _MAKE_INVOCATION_RE.finditer(block.group(0)):
+            targets.add(match.group(1))
+    stripped = _FENCED_BLOCK_RE.sub("", doc_text)
+    for inline in _INLINE_CODE_RE.finditer(stripped):
+        for match in _MAKE_INVOCATION_RE.finditer(inline.group(1)):
+            targets.add(match.group(1))
+    return targets
+
+
+def active_lines(doc_text: str) -> list[tuple[int, str]]:
+    """Return (1-based line_no, text) excluding explicitly historical sections."""
+    result: list[tuple[int, str]] = []
+    hist_heading_level: int | None = None
+    in_hist_para = False
+    for idx, line in enumerate(doc_text.splitlines(), start=1):
+        heading = _HEADING_RE.match(line)
+        if heading:
+            level = len(heading.group(1))
+            in_hist_para = False
+            if hist_heading_level is not None and level <= hist_heading_level:
+                hist_heading_level = None
+            if _HISTORICAL_HEADING_RE.search(heading.group(2)):
+                hist_heading_level = level
+                continue
+        if hist_heading_level is not None:
+            continue
+        if _HISTORICAL_PARA_RE.match(line):
+            in_hist_para = True
+            continue
+        if in_hist_para:
+            if not line.strip():
+                in_hist_para = False
+            continue
+        result.append((idx, line))
+    return result
+
+
+def _check_make_targets(
+    docs: dict[str, str], makefile_targets: set[str]
+) -> list[str]:
+    failures: list[str] = []
+    for rel, text in docs.items():
+        for target in sorted(extract_cited_make_targets(text) - makefile_targets):
+            failures.append(
+                f"FAIL: {rel} cites undefined Makefile target 'make {target}'"
+            )
+    return failures
+
+
+def _check_retired_monitoring(docs: dict[str, str]) -> list[str]:
+    failures: list[str] = []
+    for rel, text in docs.items():
+        for line_no, line in active_lines(text):
+            if _PUP_CLI_RE.search(line):
+                failures.append(
+                    f"FAIL: {rel}:{line_no} contains retired monitoring CLI "
+                    f"command: {line.strip()}"
+                )
+            if _DD_APP_URL_RE.search(line):
+                failures.append(
+                    f"FAIL: {rel}:{line_no} contains live Datadog URL outside "
+                    f"a historical section: {line.strip()}"
+                )
+    topology = docs[TOPOLOGY_REL]
+    if _LIVE_PILLAR_RE.search(topology):
+        failures.append(
+            f"FAIL: {TOPOLOGY_REL} still marks a retired Datadog pillar as 'live'"
+        )
+    return failures
+
+
+def _check_replicas_and_strategy(
+    docs: dict[str, str], manifests: dict[str, ManifestConfig]
+) -> list[str]:
+    failures: list[str] = []
+    topology = docs[TOPOLOGY_REL]
+    for name, rel in (
+        ("grug-api", API_MANIFEST_REL),
+        ("grug-webhook", WEBHOOK_MANIFEST_REL),
+        ("grug-consumer", CONSUMER_MANIFEST_REL),
+    ):
+        expected = manifests[rel].replicas
+        pattern = re.compile(
+            rf"^\|\s*`{re.escape(name)}`\s*\|\s*Deployment\s*\((\d+)\s+replica",
+            re.M,
+        )
+        match = pattern.search(topology)
+        if not match:
+            failures.append(
+                f"FAIL: {TOPOLOGY_REL} missing Deployment replica row for {name}"
+            )
+        elif int(match.group(1)) != expected:
+            failures.append(
+                f"FAIL: {TOPOLOGY_REL} documents {name} replicas={match.group(1)}, "
+                f"expected {expected} from {rel}"
+            )
+
+    strategy = manifests[CONSUMER_MANIFEST_REL].strategy_type
+    if strategy:
+        row_re = re.compile(r"^\|\s*`grug-consumer`\s*\|([^|\n]+)\|", re.M)
+        row_match = row_re.search(topology)
+        if not row_match or strategy not in row_match.group(1):
+            failures.append(
+                f"FAIL: {TOPOLOGY_REL} grug-consumer row does not match "
+                f"strategy '{strategy}' from {CONSUMER_MANIFEST_REL}"
+            )
+        runbook_active = "\n".join(line for _, line in active_lines(docs[RUNBOOK_REL]))
+        if strategy != "Recreate" and re.search(
+            r"consumer\s*\(Recreate|strategy\s+Recreate", runbook_active
+        ):
+            failures.append(
+                f"FAIL: {RUNBOOK_REL} still describes grug-consumer as Recreate, "
+                f"expected '{strategy}' from {CONSUMER_MANIFEST_REL}"
+            )
+    return failures
+
+
+def _check_exact_env_var(
+    docs: dict[str, str],
+    key: str,
+    expected: str,
+    source_manifest: str,
+) -> list[str]:
+    failures: list[str] = []
+    token_re = re.compile(rf"\b{re.escape(key)}=([^\s`,;)'\"]+)")
+    for rel, text in docs.items():
+        active_text = "\n".join(line for _, line in active_lines(text))
+        found = token_re.findall(active_text)
+        if expected not in found:
+            failures.append(
+                f"FAIL: {rel} does not document {key}={expected} "
+                f"(from {source_manifest})"
+            )
+        wrong = sorted({val for val in found if val != expected})
+        if wrong:
+            failures.append(
+                f"FAIL: {rel} documents stale {key}={wrong} "
+                f"(expected {expected} from {source_manifest})"
+            )
+    return failures
+
+
+def _check_settle_seconds(
+    docs: dict[str, str], webhook: ManifestConfig
+) -> list[str]:
+    expected = webhook.env.get("GRUG_ELDER_SETTLE_SECONDS", "")
+    failures = _check_exact_env_var(
+        docs, "GRUG_ELDER_SETTLE_SECONDS", expected, webhook.path
+    )
+    settle_re = re.compile(r"\bsettle_seconds=(\d+)\b")
+    for rel, text in docs.items():
+        active_text = "\n".join(line for _, line in active_lines(text))
+        wrong = sorted({v for v in settle_re.findall(active_text) if v != expected})
+        if wrong:
+            failures.append(
+                f"FAIL: {rel} documents stale settle_seconds={wrong} "
+                f"(expected {expected} from {webhook.path})"
+            )
+    return failures
+
+
+def _check_elder_shared_env(
+    docs: dict[str, str], manifests: dict[str, ManifestConfig]
+) -> list[str]:
+    failures: list[str] = []
+    elder_rels = (WEBHOOK_MANIFEST_REL, CONSUMER_MANIFEST_REL, POLLER_MANIFEST_REL)
+    for key in (
+        "GRUG_REVIEW_DEPTH",
+        "GRUG_OPENROUTER_REVIEW_MODEL",
+        "GRUG_DISABLED_BACKENDS",
+    ):
+        values = {rel: manifests[rel].env.get(key, "") for rel in elder_rels}
+        unique = set(values.values())
+        if len(unique) != 1 or "" in unique:
+            failures.append(
+                f"FAIL: Elder manifests disagree on {key}: {values}"
+            )
+            continue
+        expected = next(iter(unique))
+        if key == "GRUG_OPENROUTER_REVIEW_MODEL":
+            failures.extend(
+                _check_exact_env_var(docs, key, expected, WEBHOOK_MANIFEST_REL)
+            )
+        elif key == "GRUG_REVIEW_DEPTH":
+            failures.extend(_check_review_depth(docs, expected))
+        else:
+            api_val = manifests[API_MANIFEST_REL].env.get(key, "")
+            failures.extend(_check_disabled_backends(docs, expected, api_val))
+    return failures
+
+
+def _check_review_depth(docs: dict[str, str], expected: str) -> list[str]:
+    failures: list[str] = []
+    token_re = re.compile(r"\bGRUG_REVIEW_DEPTH=([^\s`,;)'\"]+)")
+    for rel, text in docs.items():
+        active_text = "\n".join(line for _, line in active_lines(text))
+        found = token_re.findall(active_text)
+        if expected not in found:
+            failures.append(
+                f"FAIL: {rel} does not document GRUG_REVIEW_DEPTH={expected}"
+            )
+    topo_active = "\n".join(line for _, line in active_lines(docs[TOPOLOGY_REL]))
+    wrong = sorted({v for v in token_re.findall(topo_active) if v != expected})
+    if wrong:
+        failures.append(
+            f"FAIL: {TOPOLOGY_REL} documents stale GRUG_REVIEW_DEPTH={wrong} "
+            f"(expected {expected})"
+        )
+    return failures
+
+
+def _check_disabled_backends(
+    docs: dict[str, str], elder_expected: str, api_expected: str
+) -> list[str]:
+    failures: list[str] = []
+    allowed = {elder_expected, api_expected}
+    token_re = re.compile(r"\bGRUG_DISABLED_BACKENDS=([^\s`;)'\"]+)")
+    for rel, text in docs.items():
+        active_text = "\n".join(line for _, line in active_lines(text))
+        found = token_re.findall(active_text)
+        if elder_expected not in found:
+            failures.append(
+                f"FAIL: {rel} does not document Elder "
+                f"GRUG_DISABLED_BACKENDS={elder_expected}"
+            )
+        if api_expected and api_expected not in found:
+            failures.append(
+                f"FAIL: {rel} does not document API "
+                f"GRUG_DISABLED_BACKENDS={api_expected}"
+            )
+        wrong = sorted({v for v in found if v not in allowed})
+        if wrong:
+            failures.append(
+                f"FAIL: {rel} documents stale GRUG_DISABLED_BACKENDS={wrong} "
+                f"(expected one of {sorted(allowed)})"
+            )
+    return failures
+
+
+def check_repo(root: Path = REPO_ROOT) -> list[str]:
+    """Run all ops-docs sync checks against `root` and return failure messages."""
+    docs = {rel: (root / rel).read_text(encoding="utf-8") for rel in OPS_DOCS}
+    makefile_targets = extract_makefile_targets(
+        (root / MAKEFILE_REL).read_text(encoding="utf-8")
+    )
+    manifests = {
+        rel: parse_k8s_manifest((root / rel).read_text(encoding="utf-8"), rel)
+        for rel in (
+            API_MANIFEST_REL,
+            WEBHOOK_MANIFEST_REL,
+            CONSUMER_MANIFEST_REL,
+            POLLER_MANIFEST_REL,
+        )
+    }
+
+    failures: list[str] = []
+    failures.extend(_check_make_targets(docs, makefile_targets))
+    failures.extend(_check_retired_monitoring(docs))
+    failures.extend(_check_replicas_and_strategy(docs, manifests))
+    failures.extend(
+        _check_exact_env_var(
+            docs,
+            "GRUG_RERUN_WORKERS",
+            manifests[CONSUMER_MANIFEST_REL].env.get("GRUG_RERUN_WORKERS", ""),
+            CONSUMER_MANIFEST_REL,
+        )
+    )
+    failures.extend(_check_settle_seconds(docs, manifests[WEBHOOK_MANIFEST_REL]))
+    failures.extend(_check_elder_shared_env(docs, manifests))
+    return failures
+
+
+def main() -> int:
+    failures = check_repo(REPO_ROOT)
+    if failures:
+        print("\n".join(failures))
+        return 1
+    print(
+        "OK: ops docs synced with Makefile and live k8s manifests "
+        "(zero undefined make targets, zero retired monitoring commands/URLs)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
