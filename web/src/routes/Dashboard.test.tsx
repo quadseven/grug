@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
-import { Dashboard } from "./Dashboard";
+import { Dashboard, SKINS } from "./Dashboard";
 
 // grug#1206: the Personas panel must read each persona's mode from the
 // repo's real config and save a change with the config PUT, not with
@@ -246,5 +246,95 @@ describe("Activity panel lazy fetch", () => {
     const rail = await screen.findByText("Activity", { selector: ".lbl" });
     fireEvent.click(rail.closest("button")!);
     await waitFor(() => expect(activityCalls()).toHaveLength(1));
+  });
+});
+
+describe("Accessible button-based controls (WCAG 2.1.1 / 4.1.2)", () => {
+  it("renders header panel switchers and sign-out as native buttons with aria-current", async () => {
+    mount();
+    const header = (await screen.findByRole("banner"));
+    const nav = within(header).getByRole("navigation");
+
+    const dashBtn = within(nav).getByRole("button", { name: "Dashboard" });
+    const actBtn = within(nav).getByRole("button", { name: "Activity" });
+    const signOutBtn = within(header).getByRole("button", { name: "Sign out" });
+
+    expect(dashBtn.getAttribute("type")).toBe("button");
+    expect(dashBtn.getAttribute("aria-current")).toBe("page");
+    expect(actBtn.getAttribute("aria-current")).toBeNull();
+    expect(signOutBtn.getAttribute("type")).toBe("button");
+
+    fireEvent.click(actBtn);
+    expect(actBtn.getAttribute("aria-current")).toBe("page");
+    expect(dashBtn.getAttribute("aria-current")).toBeNull();
+  });
+
+  it("renders repository, notification, and disabled account switches as native button switches", async () => {
+    mount();
+    const guardSwitch = await screen.findByRole("switch", { name: "Toggle Guard for acme/app" });
+    expect(guardSwitch.tagName).toBe("BUTTON");
+    expect(guardSwitch.getAttribute("aria-checked")).toBe("true");
+
+    const mainSwitch = screen.getByRole("switch", { name: "Toggle Grug guard for acme/app" });
+    expect(mainSwitch.tagName).toBe("BUTTON");
+
+    const notifRail = await screen.findByText("Notifications", { selector: ".lbl" });
+    fireEvent.click(notifRail.closest("button")!);
+    const emailSwitch = screen.getByRole("switch", { name: "Toggle Email on block" });
+    expect(emailSwitch.tagName).toBe("BUTTON");
+    expect(emailSwitch.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(emailSwitch);
+    expect(emailSwitch.getAttribute("aria-checked")).toBe("false");
+
+    const accountRail = await screen.findByText("Account & org", { selector: ".lbl" });
+    fireEvent.click(accountRail.closest("button")!);
+    const pauseAllSwitch = screen.getByRole("switch", { name: "Pause all personas" }) as HTMLButtonElement;
+    expect(pauseAllSwitch.tagName).toBe("BUTTON");
+    expect(pauseAllSwitch.disabled).toBe(true);
+    expect(pauseAllSwitch.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("supports WAI-ARIA radio group keyboard navigation across skin cards in AppearancePanel", async () => {
+    mount();
+    const appearanceRail = await screen.findByText("Appearance", { selector: ".lbl" });
+    fireEvent.click(appearanceRail.closest("button")!);
+
+    const group = screen.getByRole("radiogroup", { name: "Active skin" });
+    const radios = within(group).getAllByRole("radio");
+    expect(radios).toHaveLength(SKINS.length);
+
+    const lastIdx = SKINS.length - 1;
+    const expectRovingState = (selectedIdx: number, checkFocus: boolean) => {
+      radios.forEach((radio, idx) => {
+        expect(radio.getAttribute("aria-checked")).toBe(String(idx === selectedIdx));
+        expect(radio.tabIndex).toBe(idx === selectedIdx ? 0 : -1);
+      });
+      if (checkFocus) {
+        expect(document.activeElement).toBe(radios[selectedIdx]);
+      }
+    };
+
+    expectRovingState(0, false);
+
+    radios[0].focus();
+    fireEvent.keyDown(radios[0], { key: "ArrowRight" });
+    expectRovingState(1, true);
+
+    fireEvent.keyDown(radios[1], { key: "ArrowLeft" });
+    expectRovingState(0, true);
+
+    // Wrap-around from first to last on ArrowLeft.
+    fireEvent.keyDown(radios[0], { key: "ArrowLeft" });
+    expectRovingState(lastIdx, true);
+
+    // Wrap-around from last to first on ArrowRight.
+    fireEvent.keyDown(radios[lastIdx], { key: "ArrowRight" });
+    expectRovingState(0, true);
+
+    fireEvent.keyDown(radios[0], { key: "End" });
+    expectRovingState(lastIdx, true);
+
+    fireEvent.keyDown(radios[lastIdx], { key: "Home" });
+    expectRovingState(0, true);
   });
 });

@@ -247,6 +247,7 @@ Write American English spelling: enroll, color, behavior, canceled, organize, no
 With Python 3.13 and uv:
 
 - Pre-PR check, as `.loom/validation.conf` runs it: `AWS_DEFAULT_REGION=us-east-1 AWS_ACCESS_KEY_ID=testing AWS_SECRET_ACCESS_KEY=testing make test`, then `python3 infra/scripts/attest_elder_evaluation_purity.py`. On a laptop it takes several minutes.
+- `make review-lint` runs Elder's own ruff selection (S, B, ASYNC, read from `lint.py`) on the lines you added against `origin/main`; `scripts-test` ends with it, so CI runs it too.
 - `make test` runs `webhook-test`, `api-test` and `scripts-test`. Without `GRUG_TEST_DATABASE_URL` the store tests skip, and without `opengrep` or `semgrep` the SAST rule tests skip. CI has both, so a local pass does not cover those.
 - `make pg-test` needs `GRUG_TEST_DATABASE_URL`.
 - All attesters: `for f in infra/scripts/attest_*.py; do python3 "$f" || echo "FAIL $f"; done`.
@@ -254,7 +255,7 @@ With Python 3.13 and uv:
 - Web, on Node 20: `cd web && npm ci && npm test && npm run build`.
 - `grugthink`: see `check.grugthink.yml`. It uses Python 3.12 and a pgvector Postgres.
 - PR body: `make chief-check REPO=quadseven/grug BODY=pr.md`. Exit 1 means Chief would hold it.
-- Leak check before a commit: `git config core.hooksPath .githooks` once per clone. The hook runs `scripts/check_private_leaks.py --staged`.
+- Leak check before a commit: `git config core.hooksPath .githooks` once per clone. The hook runs `scripts/check_private_leaks.py --staged`, which lacks the cross-repo-ref and signature rules CI applies; see Pitfalls for the full check.
 
 ## Checks
 
@@ -314,3 +315,10 @@ One line per trap that cost an agent a retry or a wrong turn: the trap, the symp
 - A broad `except Exception` around an HTTP read: Elder raises `broad-except-masks-bug`; catch the exceptions the call can raise, such as `httpx.HTTPError` and `ValueError`.
 - A Chief or Elder behavior change without its README line: Elder raises `doc-code-claim-drift` on the README; update the Contributing check table in the same PR.
 - A hand copy of the synced block: it drifts from the template and the next sync PR rewrites it; copy the block above the marker byte for byte from `templates/public-repo/AGENTS.md` in `quadseven/infra-public`.
+- A cross-repo ref such as `owner/name#N`, or a signature comment carrying `host=` or `session=`, in a PR body or diff: the commit hook passes it, then CI's leak scan fails `[private-issue-ref]` (24 runs on 14 PRs, #1949, #2030, #2123) or `[private-provenance]` (17 runs on 9 PRs, #2035, #2050, #2116); cite another repo only as a bare `name#N` listed in `allowed-repo-refs`, or by its shape, and run the shared scanner from a `quadseven/infra-public` checkout before pushing: `python3 <checkout>/.github/scripts/check_private_leaks.py --text-file pr.md`, then `--diff origin/main...HEAD`.
+- A claim in the PR body, a docstring or a comment that no hunk delivers: Elder raises `unsupported-claim` (26 findings on 16 PRs, #1940, #1952, #2065); point each claim at the hunk or test that proves it, and say plainly what the PR did not do, such as a baseline it did not re-record.
+- A new function over cyclomatic 15 or cognitive 25, or code the linter's security and bug rules reject: Elder raises `high-complexity` (14 findings on 13 PRs, #1949, #2063, #2081) or `lint-security` and `lint-bug` (14 findings on 5 PRs, #1952, #2007, #2042); `make review-lint` (also the last step of `scripts-test`) fails on the security, bug and async findings on the lines you added, and on a suppression with no reason (`# noqa: B904 - reason`); for complexity run `git diff --name-only --diff-filter=AM origin/main -- '*.py' | xargs -r uvx --from 'ruff>=0.16,<0.17' ruff check --isolated --output-format concise --select C901 --config 'lint.mccabe.max-complexity = 15'`. It scores cyclomatic only, so split a long nested function anyway.
+- A read, then a write of shared state outside the lock, or across pods without a conditional write: Elder raises `race-condition` (7 findings on 7 PRs, #1954, #2007, #2081); hold the lock across the write, or make the write conditional on the value read.
+- A new function whose only callers are tests: Elder raises `dead-code` (14 findings on 4 PRs, #1952, #1967, #2063); call it from the shipped path in the same PR, or name its entry point in the PR body.
+- A deleted test or assertion with no named replacement: Elder raises `weakened-test` (5 findings on 5 PRs, #1948, #2029, #2056); name in the PR body the test that now covers the behavior, or the ticket line that removes it.
+- A text sanitizer with no test that ordinary text survives: Elder raises `sanitizer-missing-negative-test` (5 findings on 4 PRs, #1973, #2069, #2158); add a case asserting plain text comes back unchanged.

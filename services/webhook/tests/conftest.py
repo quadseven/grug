@@ -287,3 +287,17 @@ def _mock_review_label_http(monkeypatch):
     fake = _LabelHttp()
     monkeypatch.setattr(review_label, "httpx", fake)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def _mock_rerun_install_allowlisted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Assume installations are allowlisted by default in rerun consumer tests.
+
+    `_run_one` checks `is_install_allowlisted(install_id)` before fetching the
+    PR or dispatching any persona. Existing rerun unit tests run offline
+    without Postgres; tests that specifically verify the allowlist gate patch
+    `rerun.is_install_allowlisted` themselves (innermost patch wins).
+    """
+    import rerun
+
+    monkeypatch.setattr(rerun, "is_install_allowlisted", lambda _install_id: True)

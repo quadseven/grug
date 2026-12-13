@@ -557,3 +557,36 @@ def test_benchmark_500_repo_dashboard_load_reduces_pagination_calls(monkeypatch)
             assert res["enforcement_state"] == "grug_managed"
 
     assert after_calls["count"] == expected_pages_per_scan  # 6 (501x reduction from 3,006)
+
+
+def test_fix_enforcement_non_allowlisted_install_returns_403(monkeypatch):
+    import installations as inst
+
+    called = False
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "100"})
+    monkeypatch.setattr(inst, "is_install_allowlisted", lambda _iid: False)
+
+    def _never(*_a, **_k):
+        nonlocal called
+        called = True
+        return {}
+
+    monkeypatch.setattr(inst, "with_install_token_retry", _never)
+    with pytest.raises(HTTPException) as exc:
+        inst.fix_enforcement(1, 2, user=_user("100"))
+    assert exc.value.status_code == 403
+    assert not called
+
+
+def test_fix_enforcement_admin_bypasses_install_allowlist(monkeypatch):
+    import installations as inst
+
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "999"})
+    monkeypatch.setattr(inst, "is_install_allowlisted", lambda _iid: False)
+    monkeypatch.setattr(
+        inst,
+        "with_install_token_retry",
+        lambda iid, fn, **_: {"repo_id": 2, "enforcement_state": "grug_managed"},
+    )
+    out = inst.fix_enforcement(1, 2, user=_user("100", role="admin"))
+    assert out == {"repo_id": 2, "enforcement_state": "grug_managed"}

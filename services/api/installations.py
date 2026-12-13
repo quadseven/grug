@@ -1,7 +1,9 @@
 """User-facing installation + per-repo config endpoints (Slice 7 #28).
 
-All session-cookie-authed (allowlist NOT required — users need to see
-their own installs even before admin allowlists them so they know to wait):
+Read-only routes use `require_authenticated` so non-allowlisted users can
+still see their own installs while awaiting approval. Execution and mutation
+routes (`rerun`, `rerun-all`, `PUT .../config`, `POST .../enforcement`)
+require `require_allowlisted` plus an allowlisted installation (admins bypass).
 
   GET  /api/v1/installations
        → INST# rows installed by the current user
@@ -43,6 +45,7 @@ from adapters.install_store import (
     get_installation,
     get_repo_config,
     get_repo_configs,
+    is_install_allowlisted,
     list_check_verdicts,
     list_ledger_rows,
     list_user_installations,
@@ -51,7 +54,7 @@ from adapters.install_store import (
 )
 from adapters.pg_base import DatabaseUrlMissingError
 from adapters.user_store import UserIdentity
-from auth.dependencies import require_authenticated
+from auth.dependencies import require_allowlisted, require_authenticated
 from fastapi import APIRouter, Depends, HTTPException, status
 from github_app_auth import TokenPurpose, with_install_token_retry
 from github_rest import _GH_API, GitHubMalformedPayload, paginate_all
@@ -254,6 +257,36 @@ def _ensure_can_access(install: dict[str, Any], user: UserIdentity) -> None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="not your installation",
+        )
+
+
+def _ensure_install_allowlisted(install_id: int, user: UserIdentity) -> None:
+    """Caller and installation must be allowlisted; admins bypass.
+
+    Fails closed with 503 if the allowlist lookup errors.
+    """
+    if user.role == "admin":
+        return
+    if not user.allowlisted:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="account not allowlisted",
+        )
+    try:
+        allowed = is_install_allowlisted(install_id)
+    except (psycopg.Error, OSError, RuntimeError) as e:
+        log.error(
+            "install_allowlist_lookup_failed",
+            extra={"install_id": install_id, "error": f"{type(e).__name__}: {e}"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="allowlist check unavailable",
+        ) from e
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="installation not allowlisted",
         )
 
 
@@ -556,7 +589,7 @@ def list_ledger(
 def rerun_check(
     install_id: int,
     body: RerunRequest,
-    user: Annotated[UserIdentity, Depends(require_authenticated)],
+    user: Annotated[UserIdentity, Depends(require_allowlisted)],
 ) -> dict[str, str]:
     """Re-run one persona's check on a PR (#305, ADR-0004). Enqueues to
     `grug-rerun-jobs` and returns 202; the webhook re-runs on the PR's CURRENT
@@ -568,6 +601,7 @@ def rerun_check(
     if not install:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="install not found")
     _ensure_can_access(install, user)
+    _ensure_install_allowlisted(install_id, user)
     if not _repo_belongs_to_install(install_id, install, body.repo):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="repo not found")
 
@@ -595,7 +629,7 @@ def rerun_check(
 )
 def rerun_all_errored(
     install_id: int,
-    user: Annotated[UserIdentity, Depends(require_authenticated)],
+    user: Annotated[UserIdentity, Depends(require_allowlisted)],
 ) -> dict[str, int]:
     """Re-run EVERY currently-`errored` row for an install (#306) — the
     outage-recovery move ("Elder failed on 12 PRs → one click"). Fans each
@@ -608,6 +642,7 @@ def rerun_all_errored(
     if not install:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="install not found")
     _ensure_can_access(install, user)
+    _ensure_install_allowlisted(install_id, user)
 
     from rerun import enqueue_rerun
 
@@ -685,13 +720,14 @@ def update_repo_config(
     install_id: int,
     repo_id: int,
     body: RepoConfigPayload,
-    user: Annotated[UserIdentity, Depends(require_authenticated)],
+    user: Annotated[UserIdentity, Depends(require_allowlisted)],
 ) -> dict[str, Any]:
     """Upsert per-repo persona toggle. Caller must own the install."""
     install = get_installation(install_id)
     if not install:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="install not found")
     _ensure_can_access(install, user)
+    _ensure_install_allowlisted(install_id, user)
 
     # Verify repo really belongs to the install — stops a caller from
     # setting overrides for repos they can't reach.
@@ -832,13 +868,14 @@ def get_enforcement(
 def fix_enforcement(
     install_id: int,
     repo_id: int,
-    user: Annotated[UserIdentity, Depends(require_authenticated)],
+    user: Annotated[UserIdentity, Depends(require_allowlisted)],
 ) -> dict[str, Any]:
     """Create Grug-managed enforcement ruleset (the "Fix" button)."""
     install = get_installation(install_id)
     if not install:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="install not found")
     _ensure_can_access(install, user)
+    _ensure_install_allowlisted(install_id, user)
 
     from enforcement import ensure_enforcement  # type: ignore
 

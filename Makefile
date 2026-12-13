@@ -18,7 +18,7 @@
 .PHONY: test webhook-test api-test pg-test pulumi-preview pulumi-up \
         tear-down rebuild smoke docker-build-webhook sast-benchmark \
         sast-candidate-counts review-latency elder-eval elder-eval-column elder-eval-races \
-        scripts-test chief-check lane-review-metrics
+        scripts-test review-lint chief-check lane-review-metrics
 
 # Admin seed values — the row (re)installed after a tear-down so the
 # allowlist gate works on the first PR after rebuild. NO DEFAULTS on
@@ -40,8 +40,18 @@ test: webhook-test api-test scripts-test
 # NEVER wired into CI before #498 - a test that never runs is fiction.
 # psycopg because chief_check imports Chief's persona, whose publish seam
 # pulls the activity log's Postgres store in at import time.
+#
+# It ends with review-lint, so CI's scripts-test step and `make test` both
+# fail on an Elder lint finding before Elder sees the PR.
 scripts-test:
 	uv run --python 3.13 --with pytest --with boto3 --with moto --with httpx --with pyjwt --with cryptography --with pyyaml --with 'psycopg[binary,pool]' pytest scripts/tests/ tests/ -q
+	$(MAKE) review-lint
+
+# Elder's own lint selection (ruff S, B, ASYNC from lint.py) on the lines
+# this change adds against origin/main; existing findings never fail it.
+# A suppression needs a reason: `# noqa: S310 - fixed https URL`.
+review-lint:
+	uv run -q --python 3.13 --no-project python scripts/review_lint.py
 
 # Chief's Hunt Plan checks on a PR body, before the PR exists (#1327). Same
 # evaluator Chief runs; reads tickets with your gh login. Exit 1 = Chief
