@@ -179,17 +179,23 @@ def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
 
 
 def diff_base(root: Path, base: str) -> str:
-    """The commit to diff the working tree against."""
-    found = _git(root, "merge-base", base, "HEAD", check=False)
-    if found.returncode == 0:
-        return found.stdout.strip()
-    # A shallow pull-request checkout: HEAD is the merge commit of the PR into
-    # the base branch's tip, so the base tip itself is the right side.
+    """The commit to diff the working tree against. `base` must name a
+    commit: a mistyped ref fails here instead of diffing the wrong history."""
+    known = _git(root, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}", check=False)
+    if known.returncode == 0:
+        found = _git(root, "merge-base", base, "HEAD", check=False)
+        if found.returncode == 0:
+            return found.stdout.strip()
+    # A shallow pull-request checkout has no origin/main and no merge-base:
+    # HEAD is the merge commit of the PR into the base branch's tip, so the
+    # base tip itself is the right side.
     base_ref = os.environ.get("GITHUB_BASE_REF", "")
     if base_ref:
         _git(root, "fetch", "--no-tags", "--depth=1", "origin", base_ref)
         return _git(root, "rev-parse", "FETCH_HEAD").stdout.strip()
-    raise SystemExit(f"review_lint: no merge-base with {base}: {found.stderr.strip()}")
+    if known.returncode != 0:
+        raise SystemExit(f"review_lint: --base {base!r} does not name a commit")
+    raise SystemExit(f"review_lint: no merge-base between {base} and HEAD")
 
 
 def changed(root: Path, base: str) -> dict[str, set[int]]:

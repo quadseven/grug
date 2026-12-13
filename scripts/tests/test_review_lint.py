@@ -19,6 +19,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import review_lint as rl  # noqa: E402
 
 FETCH = "import urllib.request\n\n\ndef get(url):\n    return urllib.request.urlopen(url).read()"
+SECOND = "\n\ndef get2(url):\n    return urllib.request.urlopen(url).read()\n"
+
+
+def urlopen_rows(text: str) -> list[int]:
+    """1-based rows of the `urlopen(` calls in a fixture, counted here and not
+    by the code under test: S310 is the rule for exactly that call."""
+    return [i for i, line in enumerate(text.splitlines(), 1) if "urlopen(" in line]
 
 
 def test_selection_is_read_from_elders_lint_module():
@@ -106,9 +113,12 @@ def test_the_base_stays_green_with_an_existing_finding(repo):
 @needs_tools
 def test_an_added_s310_fails_and_old_lines_do_not(repo):
     with open(repo / "old.py", "a") as fh:
-        fh.write("\n\ndef get2(url):\n    return urllib.request.urlopen(url).read()\n")
+        fh.write(SECOND)
+    old_row, new_row = urlopen_rows(FETCH + "\n" + SECOND)
     got = [(p.path, p.line, p.code) for p in rl.lint(repo, "main", rl.load_selection())]
-    assert got == [("old.py", 9, "S310")]
+    # Only the appended call counts; the one already on the base does not.
+    assert got == [("old.py", new_row, "S310")]
+    assert old_row not in [line for _, line, _ in got]
 
 
 @needs_tools
@@ -127,4 +137,11 @@ def test_the_cli_exits_1_and_names_the_rule(repo):
         [sys.executable, str(Path(rl.__file__)), "--base", "main", "--root", str(repo)],
         capture_output=True, text=True)
     assert proc.returncode == 1, proc.stderr
-    assert "new.py:5: S310" in proc.stdout
+    (row,) = urlopen_rows(FETCH)
+    assert f"new.py:{row}: S310" in proc.stdout
+
+
+def test_a_base_that_names_no_commit_fails(repo, monkeypatch):
+    monkeypatch.delenv("GITHUB_BASE_REF", raising=False)
+    with pytest.raises(SystemExit, match="does not name a commit"):
+        rl.diff_base(repo, "no-such-ref")
