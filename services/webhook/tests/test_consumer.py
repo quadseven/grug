@@ -818,6 +818,250 @@ def test_watchdog_hard_exits_for_an_uncancellable_review(monkeypatch, cleanup_fa
             worker.join(timeout=5)
 
 
+def test_release_active_review_leases_backs_off_only_stuck_jobs():
+    """Contract: stuck jobs release with a 60s SQS redelivery backoff while
+    unfinished healthy jobs stay at VisibilityTimeout=0 for immediate retry."""
+    stuck_job = consumer._register_active_review_job(
+        "https://q", "receipt-stuck-backoff", "message-stuck-backoff", now=1_000.0,
+    )
+    healthy_job = consumer._register_active_review_job(
+        "https://q", "receipt-healthy-zero", "message-healthy-zero", now=1_000.0,
+    )
+    stuck_job.stuck = True
+    seen: dict[str, int] = {}
+
+    def record_visibility(**kwargs):
+        seen[kwargs["ReceiptHandle"]] = kwargs["VisibilityTimeout"]
+
+    try:
+        with patch.object(
+            consumer._sqs_cleanup,
+            "change_message_visibility",
+            side_effect=record_visibility,
+        ):
+            assert consumer._release_active_review_leases() == 2
+        assert stuck_job.lease_stop.is_set()
+        assert healthy_job.lease_stop.is_set()
+        assert seen == {
+            "receipt-stuck-backoff": 60,
+            "receipt-healthy-zero": 0,
+        }
+    finally:
+        consumer._unregister_active_review_job("receipt-stuck-backoff")
+        consumer._unregister_active_review_job("receipt-healthy-zero")
+
+
+def test_watchdog_drains_healthy_sibling_before_hard_exit(monkeypatch):
+    """Contract: when one worker ignores cancellation past cancel_by, the
+    watchdog stops polling, drains healthy siblings so they delete their SQS
+    receipts, backs off only the stuck receipt by 60s, then hard-exits 1."""
+    monkeypatch.setattr(consumer, "_stop", threading.Event())
+    stuck_entered = threading.Event()
+    allow_sibling_receive = threading.Event()
+    sibling_entered = threading.Event()
+    allow_sibling_finish = threading.Event()
+    unblock_stuck = threading.Event()
+    clock = [100.0]
+    deleted: list[str] = []
+    visibility_changes: list[tuple[str, int]] = []
+    receive_lock = threading.Lock()
+    receive_idx = [0]
+
+    stuck_msg = {**_REVIEW_MSG, "MessageId": "m-stuck", "ReceiptHandle": "r-stuck"}
+    sibling_msg = {**_REVIEW_MSG, "MessageId": "m-sibling", "ReceiptHandle": "r-sibling"}
+
+    def receive(**_kwargs):
+        with receive_lock:
+            idx = receive_idx[0]
+            receive_idx[0] += 1
+        if idx == 0:
+            return {"Messages": [stuck_msg]}
+        if idx == 1:
+            assert allow_sibling_receive.wait(5)
+            return {"Messages": [sibling_msg]}
+        consumer._stop.wait(0.05)
+        return {"Messages": []}
+
+    def handler(event):
+        if event["Records"][0]["messageId"] == "m-stuck":
+            stuck_entered.set()
+            unblock_stuck.wait(5)
+        else:
+            sibling_entered.set()
+            allow_sibling_finish.wait(5)
+
+    spec = replace(_spec(False, handler, kind="rerun-jobs"), workers=2)
+    workers = consumer._consumer_threads([spec])
+    monkeypatch.setattr(consumer, "_consumer_threads", lambda _: workers)
+    monkeypatch.setattr(consumer, "_specs", lambda: [spec])
+    monkeypatch.setenv(spec.url_env, "https://queue.example.com/reviews")
+    monkeypatch.setenv("GRUG_REVIEW_JOB_TIMEOUT_S", "60")
+    monkeypatch.setattr(consumer, "_queue_arn", lambda _: "arn")
+    monkeypatch.setattr(consumer._sqs, "receive_message", receive)
+    monkeypatch.setattr(
+        consumer._sqs,
+        "delete_message",
+        lambda **kw: deleted.append(kw["ReceiptHandle"]),
+    )
+    def record_release(**kw):
+        if kw["VisibilityTimeout"] != consumer._REVIEW_VISIBILITY_TIMEOUT_S:
+            visibility_changes.append(
+                (kw["ReceiptHandle"], kw["VisibilityTimeout"]),
+            )
+
+    monkeypatch.setattr(
+        consumer._sqs_cleanup,
+        "change_message_visibility",
+        record_release,
+    )
+    monkeypatch.setattr(consumer, "_release_active_review_claims", lambda: 0)
+    monkeypatch.setattr(consumer, "_clear_active_board_notes", lambda: 0)
+    monkeypatch.setattr(consumer, "_warm_trace_writer", lambda: None)
+    monkeypatch.setattr(consumer, "_startup_check", lambda: None)
+    monkeypatch.setattr(consumer, "_telemetry_loop", lambda: None)
+    monkeypatch.setattr(consumer, "_label_sweep_loop", lambda: None)
+    monkeypatch.setattr(consumer.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(consumer, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    wait = consumer._stop.wait
+    monkeypatch.setattr(consumer._stop, "wait", lambda timeout: wait(0 if timeout == 5.0 else timeout))
+
+    real_drain = consumer._drain_healthy_workers
+
+    def drain_and_finish_sibling(threads, stuck_workers):
+        assert consumer._stop.is_set()
+        allow_sibling_finish.set()
+        real_drain(threads, stuck_workers)
+
+    def advance_watchdog():
+        if clock[0] < 160.0:
+            assert stuck_entered.wait(5)
+            clock[0] = 150.0
+            allow_sibling_receive.set()
+            assert sibling_entered.wait(5)
+            clock[0] = 160.0
+        else:
+            clock[0] = 185.0
+
+    def hard_exit(code: int) -> None:
+        assert deleted == ["r-sibling"]
+        raise SystemExit(code)
+
+    monkeypatch.setattr(consumer, "_drain_healthy_workers", drain_and_finish_sibling)
+    monkeypatch.setattr(consumer, "_flush_traces", advance_watchdog)
+    monkeypatch.setattr(consumer, "_hard_exit", hard_exit)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            consumer.main()
+        assert exc.value.code == 1
+        assert deleted == ["r-sibling"]
+        assert visibility_changes == [("r-stuck", 60)]
+    finally:
+        consumer._stop.set()
+        allow_sibling_receive.set()
+        allow_sibling_finish.set()
+        unblock_stuck.set()
+        for worker in workers:
+            worker.join(timeout=5)
+
+
+def test_watchdog_caps_sibling_drain_and_hard_exits(monkeypatch):
+    """Contract: when a healthy sibling outlives _SIBLING_DRAIN_TIMEOUT_S, the
+    watchdog still proceeds to release leases (60s for stuck, 0s for unfinished
+    healthy) and calls _hard_exit(1) before the 900s lease ceiling."""
+    monkeypatch.setattr(consumer, "_stop", threading.Event())
+    monkeypatch.setattr(consumer, "_SIBLING_DRAIN_TIMEOUT_S", 0.05)
+    stuck_entered = threading.Event()
+    allow_sibling_receive = threading.Event()
+    sibling_entered = threading.Event()
+    unblock_workers = threading.Event()
+    clock = [100.0]
+    deleted: list[str] = []
+    visibility_changes: dict[str, int] = {}
+    receive_lock = threading.Lock()
+    receive_idx = [0]
+
+    stuck_msg = {**_REVIEW_MSG, "MessageId": "m-stuck", "ReceiptHandle": "r-stuck"}
+    sibling_msg = {**_REVIEW_MSG, "MessageId": "m-sibling", "ReceiptHandle": "r-sibling"}
+
+    def receive(**_kwargs):
+        with receive_lock:
+            idx = receive_idx[0]
+            receive_idx[0] += 1
+        if idx == 0:
+            return {"Messages": [stuck_msg]}
+        if idx == 1:
+            assert allow_sibling_receive.wait(5)
+            return {"Messages": [sibling_msg]}
+        consumer._stop.wait(0.05)
+        return {"Messages": []}
+
+    def handler(event):
+        if event["Records"][0]["messageId"] == "m-stuck":
+            stuck_entered.set()
+        else:
+            sibling_entered.set()
+        unblock_workers.wait(5)
+
+    spec = replace(_spec(False, handler, kind="rerun-jobs"), workers=2)
+    workers = consumer._consumer_threads([spec])
+    monkeypatch.setattr(consumer, "_consumer_threads", lambda _: workers)
+    monkeypatch.setattr(consumer, "_specs", lambda: [spec])
+    monkeypatch.setenv(spec.url_env, "https://queue.example.com/reviews")
+    monkeypatch.setenv("GRUG_REVIEW_JOB_TIMEOUT_S", "60")
+    monkeypatch.setattr(consumer, "_queue_arn", lambda _: "arn")
+    monkeypatch.setattr(consumer._sqs, "receive_message", receive)
+    monkeypatch.setattr(
+        consumer._sqs,
+        "delete_message",
+        lambda **kw: deleted.append(kw["ReceiptHandle"]),
+    )
+    monkeypatch.setattr(
+        consumer._sqs_cleanup,
+        "change_message_visibility",
+        lambda **kw: visibility_changes.__setitem__(
+            kw["ReceiptHandle"], kw["VisibilityTimeout"],
+        ),
+    )
+    monkeypatch.setattr(consumer, "_release_active_review_claims", lambda: 0)
+    monkeypatch.setattr(consumer, "_clear_active_board_notes", lambda: 0)
+    monkeypatch.setattr(consumer, "_warm_trace_writer", lambda: None)
+    monkeypatch.setattr(consumer, "_startup_check", lambda: None)
+    monkeypatch.setattr(consumer, "_telemetry_loop", lambda: None)
+    monkeypatch.setattr(consumer, "_label_sweep_loop", lambda: None)
+    monkeypatch.setattr(consumer.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(consumer, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    wait = consumer._stop.wait
+    monkeypatch.setattr(consumer._stop, "wait", lambda timeout: wait(0 if timeout == 5.0 else timeout))
+
+    def advance_watchdog():
+        if clock[0] < 160.0:
+            assert stuck_entered.wait(5)
+            clock[0] = 150.0
+            allow_sibling_receive.set()
+            assert sibling_entered.wait(5)
+            clock[0] = 160.0
+        else:
+            clock[0] = 185.0
+
+    def hard_exit(code: int) -> None:
+        raise SystemExit(code)
+
+    monkeypatch.setattr(consumer, "_flush_traces", advance_watchdog)
+    monkeypatch.setattr(consumer, "_hard_exit", hard_exit)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            consumer.main()
+        assert exc.value.code == 1
+        assert deleted == []
+        assert visibility_changes == {"r-stuck": 60, "r-sibling": 0}
+    finally:
+        consumer._stop.set()
+        allow_sibling_receive.set()
+        unblock_workers.set()
+        for worker in workers:
+            worker.join(timeout=5)
+
+
 def test_shutdown_checks_stuck_workers_when_cleanup_raises(monkeypatch):
     consumer._stop.set()
     worker = MagicMock()

@@ -26,7 +26,7 @@ _DIRECTION_RULE_RE = re.compile(
 # Phrases that make any finding a direction claim. Narrow on purpose: "a
 # reverse proxy" or "reverse order of the list" are not claims about logic.
 _DIRECTION_TEXT_RE = re.compile(
-    r"\bbackwards?\b|\binverted\b|\bthe opposite\b"
+    r"\bbackwards?\b(?![- ]compat)|\binverted\b|\bthe opposite\b"
     r"|\bopposite (?:order|direction|sense|way|of)\b"
     r"|\bwrong (?:order|direction|way)\b|\breversed\b|\bflipped\b",
     re.IGNORECASE,
