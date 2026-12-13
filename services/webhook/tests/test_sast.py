@@ -833,11 +833,10 @@ def test_dispatch_guard_degrades_on_scanner_exception(monkeypatch):
     assert verdicts[0]["degraded_reason"] == "security_detection_failed"
 
 
-def test_dispatch_guard_degrades_on_file_or_candidate_truncation(monkeypatch):
-    """Per ADR-0003 ('no lies'), exceeding _MAX_CONTEXT_FILES (20) changed files
-    or _JUDGE_MAX_FINDINGS (25) candidates truncates coverage and must publish
-    conclusion='neutral' with the corresponding degraded_reason instead of 'success'."""
-    # Case 1: 21 changed files (> _MAX_CONTEXT_FILES = 20)
+def test_dispatch_guard_degrades_on_changed_files_cap(monkeypatch):
+    """Per ADR-0003 ('no lies'), exceeding MAX_CONTEXT_FILES (20) changed files
+    truncates file context and must publish conclusion='neutral' with
+    degraded_reason='security_files_truncated' instead of 'success'."""
     many_files_diff = "".join(
         f"diff --git a/f{i}.py b/f{i}.py\n--- a/f{i}.py\n+++ b/f{i}.py\n"
         f"@@ -0,0 +1,1 @@\n+x = {i}\n"
@@ -858,7 +857,11 @@ def test_dispatch_guard_degrades_on_file_or_candidate_truncation(monkeypatch):
     assert "Guard eyes clouded" in posted_check[0].title
     assert verdicts[0]["degraded_reason"] == "security_files_truncated"
 
-    # Case 2: fetch_file_contents failure
+
+def test_dispatch_guard_degrades_on_file_contents_fetch_error(monkeypatch):
+    """Per ADR-0003 ('no lies'), a fetch_file_contents failure truncates file
+    context and must publish conclusion='neutral' with
+    degraded_reason='security_files_truncated' instead of 'success'."""
     payload, posted_check, _posted_review, verdicts = _wire_guard_dispatch(monkeypatch)
 
     def _fetch_boom(*a, **kw):
@@ -877,7 +880,11 @@ def test_dispatch_guard_degrades_on_file_or_candidate_truncation(monkeypatch):
     assert "Guard eyes clouded" in posted_check[0].title
     assert verdicts[0]["degraded_reason"] == "security_files_truncated"
 
-    # Case 3: 26 suppressed candidates (> _JUDGE_MAX_FINDINGS = 25)
+
+def test_dispatch_guard_degrades_on_candidate_budget_truncation(monkeypatch):
+    """Per ADR-0003 ('no lies'), exceeding _JUDGE_MAX_FINDINGS (25) candidates
+    truncates coverage and must publish conclusion='neutral' with
+    degraded_reason='security_candidates_truncated' instead of 'success'."""
     payload, posted_check, _posted_review, verdicts = _wire_guard_dispatch(monkeypatch)
     cands = tuple(
         Candidate(CLEARTEXT_SECRET_LOG, "auth.py", 2, f"snippet-{i}")
