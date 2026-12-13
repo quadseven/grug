@@ -157,16 +157,22 @@ npm run dev        # local server on port 5173
 
 ## Configuration
 
-**Per repo**, an optional `.grug.yaml` at the repo root tunes Elder. Grug
-reads it from the PR's base commit, so a PR cannot loosen its own review.
+**Per repo**, an optional `.grug.yaml` at the repo root tunes Elder. On PRs
+targeting the default branch, Elder reads it from the PR's base commit; on PRs
+targeting any other branch, it reads from the default branch head (falling back
+to the default branch name or an empty ref if lookup fails), so author-writable
+steering files never load and a PR cannot loosen its own review.
 
 | Key | Effect |
 |---|---|
 | `ignore` | Path globs Elder never reviews |
 | `path_instructions` | Extra review instructions for files matching a path |
 | `min_inline_severity` | Findings below this level stay in the summary, with no inline comment |
-| `elder_mute_min_labeled`, `elder_mute_below_precision`, `elder_mute_locked_classes` | A finding class with enough labeled history (default 20) and a fixed-rate below the threshold (default 0.2) stops posting inline and shows on the board and summary as muted; high and critical findings and locked classes still post inline |
 | `skip_prs` | Skip Elder and Teller for PRs matching `authors`, `labels` or `title_patterns` |
+| `security_review_paths` | Path globs that replace the default sensitive-path list for the code-only security pass (an empty list turns the pass off for the repo) |
+| `elder_blocking_cap` | Max blocking model findings per PR that post inline (default `5`; `0` for no cap); requires `GRUG_COMMENT_BUDGET` on the deployment |
+| `elder_drip_feed` | Hold new below-critical model findings on unchanged lines in later review rounds (default `true`); requires `GRUG_COMMENT_BUDGET` on the deployment |
+| `elder_mute_min_labeled`, `elder_mute_below_precision`, `elder_mute_locked_classes` | A finding class with enough labeled history (default 20) and a fixed-rate below the threshold (default 0.2) stops posting inline and shows on the board and summary as muted; high and critical findings, locked classes, and security or SAST findings never mute, even below high severity |
 
 ```yaml
 ignore:
