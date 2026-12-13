@@ -653,4 +653,28 @@ describe("ARIA live regions for toasts and status messages (WCAG 2.2 SC 4.1.3)",
       expect(within(actPanel2).getByRole("alert").textContent).toContain("failed to load activity");
     });
   });
+
+  // WCAG 2.2 SC 2.2.2 (Pause, Stop, Hide; Techniques G4, G186) and SC 2.5.8:
+  // Dashboard ticker exposes accessible Pause/Play and Dismiss controls with
+  // localStorage persistence under grug_tape_paused and grug_tape_dismissed.
+  it("renders accessible Pause/Play and Dismiss controls on the dashboard ticker", async () => {
+    mount();
+
+    const pauseBtn = await screen.findByRole("button", { name: "Pause scrolling ticker" });
+    expect(pauseBtn.getAttribute("aria-pressed")).toBe("false");
+
+    const dismissBtn = screen.getByRole("button", { name: "Dismiss announcement ticker" });
+    expect(dismissBtn.tagName).toBe("BUTTON");
+    expect(dismissBtn.getAttribute("type")).toBe("button");
+
+    fireEvent.click(pauseBtn);
+    expect(pauseBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(pauseBtn.getAttribute("aria-label")).toBe("Play scrolling ticker");
+    expect(localStorage.getItem("grug_tape_paused")).toBe("1");
+    expect(document.querySelector(".tape")?.classList.contains("paused")).toBe(true);
+
+    fireEvent.click(dismissBtn);
+    expect(document.querySelector(".tape")).toBeNull();
+    expect(localStorage.getItem("grug_tape_dismissed")).toBe("1");
+  });
 });
