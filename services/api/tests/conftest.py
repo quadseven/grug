@@ -100,7 +100,13 @@ def _mock_api_install_allowlisted(monkeypatch: pytest.MonkeyPatch) -> None:
     `list_user_installations` without seeding Postgres; tests that verify the
     allowlist gate patch `installations.is_install_allowlisted` themselves
     (innermost patch wins).
+
+    `make pg-test` runs `test_pg_stores.py` in a minimal virtualenv without
+    `httpx`/`fastapi`, so skip patching when `installations` cannot be imported.
     """
-    import installations
+    try:
+        import installations
+    except ModuleNotFoundError:
+        return
 
     monkeypatch.setattr(installations, "is_install_allowlisted", lambda _install_id: True)
