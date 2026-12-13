@@ -21,7 +21,7 @@ A path is sensitive when it is on the code-only security pass's list (or the rep
 
 The decision reads only the changed paths, their line counts, the base-ref `.grug.yaml` and the labels. It never reads the title, body or any other text the author writes, so an author cannot declare their own change low risk. A `class:sensitive` label forces the full lane; no label makes a pull request fast. The decision is made on the whole base-to-head diff, never on a Living Hunt delta, so an earlier commit cannot move a sensitive change out of view, and a diff that cannot be read whole stays in the full lane.
 
-The lane is on by default. `elder_fast_lane: false` in `.grug.yaml`, read from the base ref like every other key, puts every pull request in the full lane. Every Elder summary names the lane and the rule that decided it, and each review logs `elder_review_lane`.
+The lane is on by default. `elder_fast_lane: false` in `.grug.yaml`, read from the base ref like every other key, puts every pull request in the full lane. `GRUG_ELDER_FAST_LANE=0` on the deployment does the same for every repository, as the rollback. Every Elder summary names the lane and the rule that decided it, and each review logs `elder_review_lane`.
 
 On the fast lane (#2224), Elder runs one shallow pass: the Tier-1 review with no deep pass and no call to the capped subscription lane. The Elder check is advisory: a review that read the code passes, and its findings post as review comments that the merge gate's answer-every-thread rule still covers. A degraded fast-lane review stays neutral and approves nothing, because nothing was reviewed. Chief, Guard, the leak scan and every other check stay exactly as blocking as before.
 

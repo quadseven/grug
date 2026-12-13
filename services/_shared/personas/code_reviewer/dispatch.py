@@ -175,7 +175,9 @@ from personas.code_reviewer.judge import (
 from personas.code_reviewer.comment_budget import (
     budget_enabled, drip_fed, held_lines, is_model_blocking, split_for_budget,
 )
-from personas.code_reviewer.review_lane import LaneDecision, decide_lane, lane_line
+from personas.code_reviewer.review_lane import (
+    LaneDecision, decide_lane, fast_lane_enabled, lane_line,
+)
 from personas.code_reviewer.quarantine import (
     SECOND_LINEAGE_MARK,
     SINGLE_LINEAGE_NOTE,
@@ -3010,6 +3012,10 @@ def _decide_review_lane(
     unread = LaneDecision(
         "full", "diff_unread", "the whole PR diff could not be read", 0, 0,
     )
+    if not fast_lane_enabled():
+        return LaneDecision(
+            "full", "deployment_off", "the fast lane is off on this deployment", 0, 0,
+        )
     if fallback_note:
         # The diff was too large to fetch whole, so it was rebuilt per file.
         return unread

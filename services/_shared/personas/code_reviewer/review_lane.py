@@ -9,13 +9,15 @@ other text the author writes, so an author cannot declare their own change
 low risk. A label can only raise the lane: `class:sensitive` forces full,
 and no label makes a PR fast.
 
-Pure: no IO. The caller passes `file_changes` of the whole base-to-head PR
+`decide_lane` is pure; `fast_lane_enabled` reads the deployment's switch,
+`GRUG_ELDER_FAST_LANE`. The caller passes `file_changes` of the whole base-to-head PR
 diff, never a Living Hunt delta, so an earlier commit cannot move a
 sensitive change out of view.
 """
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -96,6 +98,15 @@ _DEEP_PATH_MARKERS = (
     "kms", "credential", "/iam", "terraform", ".tf", "helm", "k8s/", "kubernetes",
     "dockerfile", "compose.yml", "compose.yaml",
 )
+
+
+_FALSE_VALUES = frozenset({"0", "false", "off", "no"})
+
+
+def fast_lane_enabled() -> bool:
+    """`GRUG_ELDER_FAST_LANE`, the deployment's switch: on unless set to
+    0, false, off or no, which puts every review in the full lane."""
+    return os.getenv("GRUG_ELDER_FAST_LANE", "on").strip().lower() not in _FALSE_VALUES
 
 
 @dataclass(frozen=True)

@@ -1321,7 +1321,12 @@ def test_dispatch_passes_identity_and_intent_to_review_diff(monkeypatch):
         cr_dispatch.dispatch_code_review(_payload(), blocking=False)
 
     assert len(captured) == 1
-    ctx = captured[0]
+    ctx = dict(captured[0])
+    # ADR-0029: the review lane rides along; its values have their own suites
+    # (test_review_lane, test_repo_config_dispatch).
+    lane = {k: ctx.pop(k) for k in ("review_lane", "review_lane_reason", "review_lane_line")}
+    assert lane["review_lane"] in ("fast", "full")
+    assert lane["review_lane_line"].startswith("Review lane: ")
     assert ctx == {
         "installation_id": 11,
         "repo": "myorg/myrepo",
