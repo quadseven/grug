@@ -1,0 +1,22 @@
+@@ -0,0 +1,21 @@
++package app.streaks
++
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++
++class StreakService(
++    private val repo: StreakRepository,
++    private val notifier: Notifier,
++) {
++    private val lock = Mutex()
++
++    suspend fun recordCheckIn(userId: String): Int {
++        val next = lock.withLock {
++            val n = repo.streak(userId) + 1
++            repo.setStreak(userId, n)
++            n
++        }
++        notifier.send(userId, "Day $next!")
++        return next
++    }
++}

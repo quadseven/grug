@@ -54,3 +54,25 @@ jobs:
             python3 -m elder_eval.change_gate --base "$base" --head "../../$BASELINE")
           echo "$report"
           echo "$report" >> "$GITHUB_STEP_SUMMARY"
+
+      # grug#2149: the state-and-concurrency race cases keep their own
+      # baseline in the same `backends` shape, so the same module reports
+      # how a re-recorded race run moved.
+      - name: Race-case deltas, base vs head
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASELINE: services/webhook/elder_eval/races_baseline.json
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth 1 origin "$BASE_SHA"
+          base="$RUNNER_TEMP/base-races-baseline.json"
+          if git cat-file -e "$BASE_SHA:$BASELINE"; then
+            git show "$BASE_SHA:$BASELINE" > "$base"
+          fi
+          report=$(cd services/webhook && PYTHONPATH=../_shared \
+            python3 -m elder_eval.change_gate --base "$base" --head "../../$BASELINE")
+          echo "$report"
+          {
+            echo "### State-and-concurrency race cases"
+            echo "$report"
+          } >> "$GITHUB_STEP_SUMMARY"

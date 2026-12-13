@@ -3,7 +3,15 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Grug - Grug crush bug. Grug guard code. Grug run project.</title>
+  <title>Grug — Review every PR before it merges</title>
+  <meta name="description" content="Open-source GitHub App for engineering teams and agent fleets. Reviews every pull request for plan, code, and security using native GitHub Check Runs and inline review comments." />
+  <meta property="og:title" content="Grug — Review every PR before it merges" />
+  <meta property="og:description" content="Open-source GitHub App for engineering teams and agent fleets. Reviews every pull request for plan, code, and security using native GitHub Check Runs and inline review comments." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://grug.lol/" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="Grug — Review every PR before it merges" />
+  <meta name="twitter:description" content="Open-source GitHub App for engineering teams and agent fleets. Reviews every pull request for plan, code, and security using native GitHub Check Runs and inline review comments." />
   <!-- Google tag (gtag.js) -->
   <script async src="https://www.googletagmanager.com/gtag/js?id=G-0T49Q7GFC6"></script>
   <script>
@@ -56,24 +64,9 @@
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/favicon-180.png">
   <meta name="theme-color" content="#faf6ee">
+  <link rel="stylesheet" href="/grug-tokens.css">
+  <link rel="stylesheet" href="/a11y-focus.css">
   <style>
-    :root{
-      --bg:#faf6ee;
-      --bg-2:#f3ecdb;
-      --ink:#181613;
-      --ink-2:#3a342c;
-      --muted:#7a7064;
-      --line:#181613;
-      --amber:#fbbf24;
-      --amber-deep:#d97706;
-      --tomato:#e0502a;
-      --moss:#3f6b3a;
-      --sky:#2e5d8a;
-      --paper:#fffbf2;
-      --shadow: 6px 6px 0 0 var(--ink);
-      --shadow-sm: 3px 3px 0 0 var(--ink);
-      --shadow-lg: 10px 10px 0 0 var(--ink);
-    }
     *{box-sizing:border-box}
     html,body{margin:0;padding:0}
     body{
@@ -87,19 +80,69 @@
     .mono{font-family:'JetBrains Mono', ui-monospace, monospace;}
     .serif{font-family:'Instrument Serif', 'Times New Roman', serif; font-weight:400; letter-spacing:-0.01em;}
 
+    /* ---------- Skip link (WCAG 2.2 SC 2.4.1) ---------- */
+    .skip-link{
+      position:fixed;
+      top:12px;
+      left:-9999px;
+      z-index:200;
+      padding:10px 16px;
+      background:var(--amber);
+      color:var(--ink);
+      border:2px solid var(--ink);
+      box-shadow:var(--shadow-sm);
+      font-family:'JetBrains Mono', ui-monospace, monospace;
+      font-size:12px;
+      font-weight:700;
+      letter-spacing:0.06em;
+      text-transform:uppercase;
+      text-decoration:none;
+    }
+    .skip-link:focus,
+    .skip-link:focus-visible{
+      left:12px;
+      outline:3px solid var(--ink);
+      outline-offset:2px;
+      box-shadow:0 0 0 2px var(--paper), var(--shadow-sm);
+    }
+
     /* ---------- Top tape ---------- */
     .tape{
       background:var(--ink); color:var(--bg);
       font-family:'JetBrains Mono', monospace;
       font-size:12px;
+      min-height:40px;
       padding:8px 0;
       overflow:hidden;
       white-space:nowrap;
       border-bottom:2px solid var(--ink);
+      position:relative;
+      display:flex;
+      align-items:center;
     }
     .tape-track{ display:inline-block; padding-left:100%; animation:scroll 40s linear infinite; }
-    .tape span{ margin:0 24px; }
+    .tape.paused .tape-track{ animation:none; animation-play-state:paused; padding-left:0; }
+    .tape-track span{ margin:0 24px; }
     .tape .dot{color:var(--amber); margin:0 12px;}
+    .tape-controls{
+      position:absolute; top:0; right:0; bottom:0;
+      display:flex; align-items:center; gap:6px;
+      padding:0 12px 0 32px;
+      background:linear-gradient(to left, var(--ink) 72%, transparent);
+      z-index:2;
+    }
+    .tape-toggle{
+      display:inline-flex; align-items:center; justify-content:center; gap:5px;
+      min-width:24px; min-height:24px;
+      padding:2px 10px;
+      background:var(--amber); color:var(--ink);
+      border:1.5px solid var(--bg);
+      font-family:'JetBrains Mono', monospace;
+      font-size:11px; font-weight:700; letter-spacing:0.04em; text-transform:uppercase;
+      line-height:1; cursor:pointer;
+    }
+    .tape-toggle span{ margin:0; }
+    .tape-toggle:hover{ background:var(--bg); color:var(--ink); }
     @keyframes scroll{ from{transform:translateX(0)} to{transform:translateX(-100%)} }
 
     /* ---------- Header ---------- */
@@ -147,6 +190,7 @@
       box-shadow:var(--shadow-sm);
       cursor:pointer;
       text-decoration:none;
+      white-space:nowrap;
       transition: transform .08s, box-shadow .08s;
     }
     .btn:hover{ transform:translate(-1px,-1px); box-shadow:4px 4px 0 0 var(--ink); }
@@ -154,7 +198,7 @@
     .btn.primary{ background:var(--amber); color:var(--ink); }
     .btn.ghost{ background:var(--bg); color:var(--ink); }
     .btn.lg{ padding:14px 22px; font-size:14px; box-shadow:var(--shadow); }
-    .btn .ico{ width:14px; height:14px; }
+    .btn .ico{ width:14px; height:14px; flex-shrink:0; }
 
     /* ---------- Layout ---------- */
     html, body{ overflow-x:hidden; }
@@ -175,7 +219,7 @@
     }
     .eyebrow .blob{
       width:8px; height:8px; background:var(--ink); border-radius:50%;
-      animation: blink 1.6s ease-in-out infinite;
+      animation: blink 1.6s ease-in-out 3;
     }
     @keyframes blink{ 0%,100%{opacity:1} 50%{opacity:0.2} }
 
@@ -200,7 +244,7 @@
       max-width:560px;
       color:var(--ink-2);
     }
-    .lede .grug-speak{ font-family:'JetBrains Mono', monospace; font-size:14px; background:var(--bg-2); padding:1px 6px; border:1px solid var(--ink); }
+    .lede .grug-speak{ font-family:'JetBrains Mono', monospace; font-size:14px; background:var(--bg-2); padding:1px 6px; border:1px solid var(--ink); white-space:nowrap; }
 
     /* ---------- HERO ---------- */
     .hero{
@@ -215,13 +259,19 @@
     .hero-cta{ display:flex; gap:14px; flex-wrap:wrap; margin-top:30px; }
     .hero-meta{
       margin-top:28px;
-      display:flex; gap:22px; flex-wrap:wrap;
+      display:flex; gap:14px 18px; flex-wrap:wrap; align-items:center;
       font-family:'JetBrains Mono', monospace; font-size:12px;
       color:var(--muted);
     }
     .hero-meta b{ color:var(--ink); font-weight:700; }
     .hero-meta .pill{
-      background:var(--bg-2); padding:6px 10px; border:1.5px solid var(--ink);
+      background:var(--bg-2); padding:5px 10px; border:1.5px solid var(--ink);
+      color:var(--ink); font-weight:700; white-space:nowrap;
+    }
+    .hero-access-note{
+      margin:10px 0 0;
+      font-family:'JetBrains Mono', monospace; font-size:12px; line-height:1.5;
+      color:var(--muted);
     }
 
     .hero-stage{
@@ -309,7 +359,7 @@
       width:18px;height:18px; border:2px solid var(--ink); display:inline-grid; place-items:center;
       background:var(--tomato); color:#fff; font-weight:700; font-size:12px;
     }
-    .dor-title h4{ margin:0; font-size:14px; font-weight:700; }
+    .dor-title .dor-heading{ margin:0; font-size:14px; font-weight:700; }
     .dor-title .stat{ margin-left:auto; font-size:12px; color:var(--ink-2); }
     .dor-title .stat b{color:var(--tomato);}
     .dor-table{ width:100%; border-collapse:collapse; font-family:'JetBrains Mono', monospace; font-size:12px; }
@@ -480,7 +530,7 @@
     }
     .skill .body{ padding:16px; display:flex; flex-direction:column; gap:6px; flex:1; }
     .skill .row1{ display:flex; align-items:center; gap:8px; }
-    .skill h4{ font-family:'Instrument Serif', serif; font-size:24px; font-weight:400; margin:0; line-height:1.05; }
+    .skill h3{ font-family:'Instrument Serif', serif; font-size:24px; font-weight:400; margin:0; line-height:1.05; }
     .skill .tag-mini{
       font-family:'JetBrains Mono', monospace; font-size:10px; padding:2px 6px;
       border:1.5px solid var(--ink); font-weight:700;
@@ -525,7 +575,7 @@
       display:block; font-family:'JetBrains Mono', monospace;
       font-size:11px; color:var(--amber); margin-bottom:10px;
     }
-    .manifesto-cell h5{
+    .manifesto-cell h2{
       margin:0 0 8px; font-family:'Instrument Serif', serif;
       font-size:24px; font-weight:400; letter-spacing:-0.01em;
     }
@@ -634,12 +684,12 @@
     }
     .dash-col{ padding:18px; border-right:2px solid var(--ink); }
     .dash-col:last-child{ border-right:none; }
-    .dash-col h5{
+    .dash-col h3{
       margin:0 0 14px; font-family:'JetBrains Mono', monospace;
       font-size:11px; letter-spacing:0.12em; text-transform:uppercase; color:var(--muted);
       display:flex; align-items:center; justify-content:space-between;
     }
-    .dash-col h5 .count{
+    .dash-col h3 .count{
       background:var(--amber); color:var(--ink); padding:2px 6px; border:1.5px solid var(--ink); font-size:10px;
     }
     .repo{
@@ -763,7 +813,7 @@
     .foot-top{ display:grid; grid-template-columns: 1.4fr 1fr 1fr 1fr; gap:32px; padding-bottom:48px; border-bottom:1px solid #3a342c; }
     .foot-brand{ font-family:'Instrument Serif', serif; font-size:64px; line-height:1; letter-spacing:-0.02em; }
     .foot-brand p{ font-family:'JetBrains Mono', monospace; font-size:12px; color:#cdc2ad; max-width:280px; margin:14px 0 0; line-height:1.5; }
-    .foot-col h6{ font-family:'JetBrains Mono', monospace; font-size:11px; letter-spacing:0.12em; text-transform:uppercase; color:var(--amber); margin:0 0 14px; }
+    .foot-col h2{ font-family:'JetBrains Mono', monospace; font-size:11px; letter-spacing:0.12em; text-transform:uppercase; color:var(--amber); margin:0 0 14px; }
     .foot-col a{ display:block; color:var(--bg); text-decoration:none; font-family:'JetBrains Mono', monospace; font-size:13px; padding:4px 0; }
     .foot-col a:hover{ color:var(--amber); }
     .foot-bottom{
@@ -771,7 +821,7 @@
       padding-top:20px; flex-wrap:wrap; gap:14px;
       font-family:'JetBrains Mono', monospace; font-size:11px; color:#cdc2ad;
     }
-    .foot-bottom a{ color:var(--amber); text-decoration:none; }
+    .foot-bottom a{ color:var(--amber); }
 
     /* ---------- responsive ---------- */
     @media (max-width: 760px){
@@ -794,7 +844,16 @@
       .foot-top{ grid-template-columns: 1fr 1fr; }
     }
     @media (max-width: 640px){
+      .nav-inner{ padding:10px 14px; gap:8px; }
+      .brand{ font-size:24px; gap:8px; margin-right:auto; }
+      .brand-mark{ width:28px; height:28px; }
+      .brand-mark img{ width:28px; height:28px; }
       nav.links{ display:none; }
+      header.nav .btn{ padding:7px 9px; font-size:11px; gap:5px; }
+      header.nav .btn .ico{ width:12px; height:12px; }
+      main{ padding:0 16px; }
+      .hero{ padding:36px 0 64px; gap:32px; }
+      .hero-stage{ margin-top:28px; aspect-ratio: 1 / 1.35; }
       section{ padding:56px 0; }
       .market-grid{ grid-template-columns: 1fr; }
       .price-grid{ grid-template-columns: 1fr; }
@@ -855,7 +914,7 @@
     .proster-list li > span:first-child{ flex:1 1 auto; min-width:0; overflow-wrap:anywhere; }
     .cap{ font-size:9px; letter-spacing:0.08em; font-weight:700; padding:1px 6px; border-radius:3px; flex:none; }
     .cap.live{ background:#1f7a3f; color:#fff; }
-    .cap.preview{ background:#b5820a; color:#fff; }
+    .cap.preview{ background:var(--preview-bg); color:#fff; }
     .cap.soon{ background:var(--bg-2); color:var(--muted); outline:1px solid var(--muted); }
     .proster-add{ background:var(--bg-2); }
     @media (max-width: 980px){
@@ -867,11 +926,18 @@
       .persona-roster{ grid-template-columns: 1fr; }
       .proster{ border-right:none !important; }
     }
+    @media (prefers-reduced-motion: reduce){
+      .tape-track{ animation:none; padding-left:0; }
+      .eyebrow .blob{ animation:none; }
+      .btn{ transition:none; }
+    }
   </style>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
   <!-- scrolling tape -->
-  <div class="tape">
+  <div class="tape" role="region" aria-label="Announcements">
     <div class="tape-track">
       <span>GRUG CRUSH BUG.</span><span class="dot">●</span>
       <span>GRUG BLOCK EVIL CVE.</span><span class="dot">●</span>
@@ -895,7 +961,7 @@
         <span class="brand-mark"><img src="assets/grug-angry.png" alt=""></span>
         <span>grug</span>
       </a>
-      <nav class="links">
+      <nav class="links" aria-label="Primary">
         <a href="#features">What Grug do</a>
         <a href="#personas">Personas</a>
         <a href="#skills">Skills</a>
@@ -903,41 +969,43 @@
         <a href="#free">Free</a>
         <a href="https://github.com/quadseven/grug">Docs</a>
       </nav>
-      <a class="btn" href="/signin">
+      <a class="btn" href="/signin" title="Sign in for allowlisted users">
         <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.92.58.11.79-.25.79-.56 0-.27-.01-1-.02-1.97-3.2.7-3.87-1.54-3.87-1.54-.52-1.32-1.27-1.67-1.27-1.67-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.75 2.69 1.24 3.34.95.1-.74.4-1.24.72-1.53-2.55-.29-5.24-1.27-5.24-5.66 0-1.25.45-2.27 1.18-3.07-.12-.29-.51-1.46.11-3.04 0 0 .96-.31 3.16 1.17a11 11 0 0 1 5.76 0c2.2-1.48 3.16-1.17 3.16-1.17.62 1.58.23 2.75.11 3.04.74.8 1.18 1.82 1.18 3.07 0 4.4-2.7 5.36-5.27 5.65.41.35.78 1.05.78 2.13 0 1.54-.01 2.78-.01 3.16 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
-        Sign in
+        Allowlist sign in
       </a>
-      <a class="btn primary" href="https://github.com/quadseven/grug">Get Grug →</a>
+      <a class="btn primary" href="https://github.com/quadseven/grug/blob/HEAD/docs/SELF_HOST.md">Self-host →</a>
     </div>
   </header>
 
   <!-- HERO -->
-  <main>
+  <main id="main-content" tabindex="-1">
     <section class="hero" id="hero">
       <div>
         <div class="eyebrow">v0.7.0</div>
         <h1 class="headline">
-          Grug <span class="strike">code monkey</span>.<br>
-          Grug <span class="em">whole <em class="serif" style="font-style:italic">cave</em></span>.
+          Review every PR<br>
+          <span class="em">before it merges.</span>
         </h1>
         <p class="lede">
-          One grumpy caveman. Whole software lifecycle. Grug crush bug, block evil CVE, gate weak code,
-          run project smooth like rock. <span class="grug-speak">Grug know SDLC.</span> Grug live in
-          GitHub, post Check Runs, never spam comments. <b>You ship. Grug guard.</b>
+          Grug is an open-source GitHub App for engineering teams and agent fleets.
+          It checks every pull request for plan, code, and security using native GitHub
+          Check Runs and inline review comments, not comment spam.
         </p>
         <div class="hero-cta">
-          <a class="btn primary lg" href="https://github.com/quadseven/grug">
+          <a class="btn primary lg" href="https://github.com/quadseven/grug/blob/HEAD/docs/SELF_HOST.md">
             <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.92.58.11.79-.25.79-.56 0-.27-.01-1-.02-1.97-3.2.7-3.87-1.54-3.87-1.54-.52-1.32-1.27-1.67-1.27-1.67-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.75 2.69 1.24 3.34.95.1-.74.4-1.24.72-1.53-2.55-.29-5.24-1.27-5.24-5.66 0-1.25.45-2.27 1.18-3.07-.12-.29-.51-1.46.11-3.04 0 0 .96-.31 3.16 1.17a11 11 0 0 1 5.76 0c2.2-1.48 3.16-1.17 3.16-1.17.62 1.58.23 2.75.11 3.04.74.8 1.18 1.82 1.18 3.07 0 4.4-2.7 5.36-5.27 5.65.41.35.78 1.05.78 2.13 0 1.54-.01 2.78-.01 3.16 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
-            Get Grug on GitHub
+            Self-host on GitHub
           </a>
-          <a class="btn ghost lg" href="#dashboard">Open dashboard →</a>
+          <a class="btn ghost lg" href="https://github.com/quadseven/grug#quick-start">Request hosted access →</a>
         </div>
         <div class="hero-meta">
-          <span class="pill">AGPL-3.0</span>
-          <span>Posts as GitHub <b>Check Runs</b></span>
-          <span>Many personas, one app</span>
-          <span><b>$0</b> to self-host</span>
+          <span class="pill">AGPL-3.0 · $0 self-hosted</span>
+          <span>Native GitHub <b>Check Runs</b></span>
+          <span>For teams &amp; agent fleets</span>
         </div>
+        <p class="hero-access-note">
+          Self-host on your infra, or open a GitHub issue for private hosted allowlist access.
+        </p>
       </div>
 
       <div class="hero-stage">
@@ -955,7 +1023,7 @@
           </div>
           <div class="dor-title">
             <span class="icn">×</span>
-            <h4>Grug · 4 of 5 personas blocking</h4>
+            <p class="dor-heading">Grug · 4 of 5 personas blocking</p>
             <span class="stat"><b>11/16 pass</b> · 3 blocking</span>
           </div>
           <table class="dor-table">
@@ -1011,22 +1079,22 @@
         <div class="manifesto-grid">
           <div class="manifesto-cell">
             <span class="num">01</span>
-            <h5>Grug crush bug</h5>
+            <h2>Grug crush bug</h2>
             <p>Static analysis, symbolic execution, and LLM diff review on every PR.</p>
           </div>
           <div class="manifesto-cell">
             <span class="num">02</span>
-            <h5>Grug block evil CVE</h5>
+            <h2>Grug block evil CVE</h2>
             <p>Vulnerable dependencies and known exploits get gated before merge.</p>
           </div>
           <div class="manifesto-cell">
             <span class="num">03</span>
-            <h5>Strong code only</h5>
+            <h2>Strong code only</h2>
             <p>Complexity, coverage, dead code, and review hygiene held to a line.</p>
           </div>
           <div class="manifesto-cell">
             <span class="num">04</span>
-            <h5>Grug run project</h5>
+            <h2>Grug run project</h2>
             <p>Stale PRs, sprint burndown, changelog drafts, semver hints. No yaml.</p>
           </div>
         </div>
@@ -1245,7 +1313,7 @@
             <div class="row1">
               <span class="tag-mini" style="background:var(--moss); color:#fff;">CAPABILITY</span>
             </div>
-            <h4>Terraform Reviewer</h4>
+            <h3>Terraform Reviewer</h3>
             <p>Grug reads your Terraform changes before you apply them. Yells if you're about to delete a database, change permissions, or break something already running.</p>
           </div>
           <div class="foot">
@@ -1260,7 +1328,7 @@
             <div class="row1">
               <span class="tag-mini" style="background:var(--moss); color:#fff;">CAPABILITY</span>
             </div>
-            <h4>API Breaking-Change Guard</h4>
+            <h3>API Breaking-Change Guard</h3>
             <p>Watches your GraphQL or OpenAPI schema. If a PR removes a field or renames a type that callers still use, Grug blocks the merge until someone owns the migration.</p>
           </div>
           <div class="foot">
@@ -1275,7 +1343,7 @@
             <div class="row1">
               <span class="tag-mini" style="background:var(--moss); color:#fff;">CAPABILITY</span>
             </div>
-            <h4>Accessibility Checker</h4>
+            <h3>Accessibility Checker</h3>
             <p>Renders any UI components your PR touched and checks contrast, labels, and screen-reader behaviour. Won't let you ship a button no one can read.</p>
           </div>
           <div class="foot">
@@ -1290,7 +1358,7 @@
             <div class="row1">
               <span class="tag-mini" style="background:var(--moss); color:#fff;">CAPABILITY</span>
             </div>
-            <h4>Database Migration Sitter</h4>
+            <h3>Database Migration Sitter</h3>
             <p>Reads your Postgres or MySQL migrations and warns about ones that lock big tables, can't be re-run, or have no rollback. Catches the migrations that take prod down at 2am.</p>
           </div>
           <div class="foot">
@@ -1309,7 +1377,7 @@
               <span class="tag-mini" style="background:var(--amber);">SKIN</span>
               <span class="tag-mini" style="background:var(--moss); color:#fff;">INCLUDED</span>
             </div>
-            <h4>Classic Grug</h4>
+            <h3>Classic Grug</h3>
             <p>Caveman. Wooden club. Orange polka-dot vest. The Grug your repo deserves.</p>
           </div>
           <div class="foot">
@@ -1327,7 +1395,7 @@
             <div class="row1">
               <span class="tag-mini" style="background:var(--ink); color:var(--bg);">SKIN</span>
             </div>
-            <h4>Professional Grug</h4>
+            <h3>Professional Grug</h3>
             <p>Suit and tie. Replaces caveman speak with passive-aggressive memos. For repos that take themselves seriously.</p>
           </div>
           <div class="foot">
@@ -1345,7 +1413,7 @@
             <div class="row1">
               <span class="tag-mini" style="background:var(--amber);">SKIN PACK</span>
             </div>
-            <h4>Mullet, Mohawk, Bald</h4>
+            <h3>Mullet, Mohawk, Bald</h3>
             <p>Three haircuts and a leather jacket. Includes a "club smash" reaction GIF.</p>
           </div>
           <div class="foot">
@@ -1363,7 +1431,7 @@
             <div class="row1">
               <span class="tag-mini" style="background:var(--tomato); color:#fff;">CUSTOM</span>
             </div>
-            <h4>Custom Reactions</h4>
+            <h3>Custom Reactions</h3>
             <p>Bring your own emoji set and override Grug's failure copy. For in-jokes and angrier teams.</p>
           </div>
           <div class="foot">
@@ -1397,7 +1465,7 @@
         <div class="dash-grid">
           <!-- Repos -->
           <div class="dash-col">
-            <h5>Installed repos <span class="count">7</span></h5>
+            <h3>Installed repos <span class="count">7</span></h3>
             <div class="repo on active">
               <div class="org">YO</div>
               <div class="name"><b>api-gateway</b><span>your-org/ · 142 PRs</span></div>
@@ -1428,7 +1496,7 @@
 
           <!-- Personas -->
           <div class="dash-col dash-mid">
-            <h5>Active personas <span class="count">api-gateway</span></h5>
+            <h3>Active personas <span class="count">api-gateway</span></h3>
 
             <div class="repo-banner">
               <span>📁</span>
@@ -1483,7 +1551,7 @@
 
           <!-- Config -->
           <div class="dash-col">
-            <h5>Grug configuration</h5>
+            <h3>Grug configuration</h3>
 
             <div class="config-card">
               <div class="label">Active skin</div>
@@ -1608,21 +1676,21 @@
           <p>Open-source GitHub App. Five caveman personas guarding your repo. Built for teams who keep merging PRs that aren't ready.</p>
         </div>
         <div class="foot-col">
-          <h6>Product</h6>
+          <h2>Product</h2>
           <a href="#features">Features</a>
           <a href="#skills">Skills</a>
           <a href="#dashboard">Dashboard</a>
           <a href="#free">Free</a>
         </div>
         <div class="foot-col">
-          <h6>Open source</h6>
+          <h2>Open source</h2>
           <a href="https://github.com/quadseven/grug">github.com/quadseven/grug</a>
           <a href="https://www.gnu.org/licenses/agpl-3.0.html">AGPL-3.0 license</a>
           <a href="https://github.com/quadseven/grug#self-hosting">Self-host guide</a>
           <a href="https://github.com/quadseven/grug/releases">Changelog</a>
         </div>
         <div class="foot-col">
-          <h6>Contact</h6>
+          <h2>Contact</h2>
           <a href="mailto:grug@grug.lol">grug@grug.lol</a>
           <a href="/privacy">Privacy</a>
           <a href="/terms">Terms</a>
@@ -1645,13 +1713,12 @@
       "accent": "sky",
       "background": "warm",
       "moodSticker": "ANGRY",
-      "headline": "caveman",
       "tapeOn": true
     }/*EDITMODE-END*/;
 
     const accents = {
-      amber: { '--amber':'#fbbf24', '--amber-deep':'#d97706' },
-      tomato:{ '--amber':'#e0502a', '--amber-deep':'#a8341a' },
+      amber: { '--amber':'#fbbf24', '--amber-deep':'#9a5204' },
+      tomato:{ '--amber':'#b83818', '--amber-deep':'#a8341a' },
       moss:  { '--amber':'#7aa15a', '--amber-deep':'#3f6b3a' },
       sky:   { '--amber':'#7fb0d6', '--amber-deep':'#2e5d8a' }
     };
@@ -1673,17 +1740,6 @@
       if(sticker) sticker.textContent = 'GRUG.MOOD = ' + (t.moodSticker||'ANGRY');
       const tape = document.querySelector('.tape');
       if(tape) tape.style.display = t.tapeOn ? '' : 'none';
-      // headline variant
-      const h1 = document.querySelector('h1.headline');
-      if(h1){
-        if(t.headline === 'plain'){
-          h1.innerHTML = 'Grug crush bug. Block CVE.<br><span class="em">Run whole cave</span>.';
-        } else if(t.headline === 'caveman'){
-          h1.innerHTML = 'Grug see bug.<br><span class="em">Grug crush</span>.';
-        } else {
-          h1.innerHTML = 'Grug <span class="strike">code monkey</span>.<br>Grug <span class="em">whole <em class="serif" style="font-style:italic">cave</em></span>.';
-        }
-      }
     }
 
     let state = {...TWEAKS};
@@ -1713,11 +1769,6 @@
           <div class="tw-row"><label>Background</label>
             <div class="tw-seg">
               ${['warm','paper','stone'].map(a=>`<button data-k="background" data-v="${a}" class="${state.background===a?'on':''}">${a}</button>`).join('')}
-            </div>
-          </div>
-          <div class="tw-row"><label>Headline</label>
-            <div class="tw-seg">
-              ${[['strikeout','strike'],['plain','plain'],['caveman','caveman']].map(([l,a])=>`<button data-k="headline" data-v="${a}" class="${state.headline===a?'on':''}">${l}</button>`).join('')}
             </div>
           </div>
           <div class="tw-row"><label>Mood sticker text</label>
@@ -1756,7 +1807,7 @@
         .tw-head .serif{ font-family:'Instrument Serif', serif; font-size:22px; }
         .tw-x{ background:#181613; color:#fffbf2; border:none; width:24px; height:24px; cursor:pointer; font-size:18px; line-height:1; font-family:inherit;}
         .tw-body{ padding:14px; display:grid; gap:14px; }
-        .tw-row label{ display:block; font-size:10px; letter-spacing:0.1em; text-transform:uppercase; color:#7a7064; margin-bottom:6px;}
+        .tw-row label{ display:block; font-size:10px; letter-spacing:0.1em; text-transform:uppercase; color:var(--muted); margin-bottom:6px;}
         .tw-seg{ display:flex; flex-wrap:wrap; gap:0; border:1.5px solid #181613;}
         .tw-seg button{ flex:1; padding:6px 8px; background:#fffbf2; border:none; border-right:1.5px solid #181613; cursor:pointer; font-family:inherit; font-size:11px; text-transform:uppercase;}
         .tw-seg button:last-child{ border-right:none;}
@@ -1778,5 +1829,6 @@
     try{ window.parent.postMessage({type:'__edit_mode_available'}, '*'); }catch(e){}
   })();
   </script>
+  <script src="/assets/ticker-controls.js" defer></script>
 </body>
 </html>

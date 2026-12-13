@@ -507,6 +507,19 @@ def _trusted_empty_cave_models() -> frozenset[str]:
     return named or _TRUSTED_EMPTY_CAVE_MODELS
 
 
+# A short empty answer kept until a second model confirms it (grug#1097).
+_LOW_CONFIDENCE_PREFIX = "low confidence: "
+
+
+def _is_low_confidence_empty(response: LlmReviewResponse | None) -> bool:
+    return (
+        response is not None
+        and response.kind == "reviewed"
+        and not response.findings
+        and response.error.startswith(_LOW_CONFIDENCE_PREFIX)
+    )
+
+
 def _cave_empty_is_trusted(outcome: "_ArmOutcome") -> bool:
     """A named, listed model that took a real look. A reply naming no model
     fails closed."""
@@ -523,9 +536,21 @@ class ChunkAttempt:
 
     skip: frozenset[tuple[str, str]] = frozenset()
     trail: list[_LadderAttempt] = field(default_factory=list)
+    # The Sparks cannot cover the chunks still to run: this attempt leaves the
+    # self-hosted arms out, so the walk goes on to the next tier instead of
+    # the chunk never being reached.
+    skip_self_hosted: bool = False
+    # A re-run after repeated degraded passes asks the strongest allowed tier
+    # (the subscription lane) before the free pool (grug#2119).
+    strongest_first: bool = False
+    # The self-hosted arms are left out only because this is a re-run's first
+    # attempt (grug#2119), not because the Sparks are too slow. A short empty
+    # answer from the cloud still asks them for the second opinion it needs.
+    rerun_skipped_self_hosted: bool = False
 
 
 _ROUTED_REVIEW_MODELS = frozenset({"spark:warm-any", "free-pool"})
+_SELF_HOSTED = frozenset({Backend.CAVE, Backend.CAVE_REASONER})
 
 
 @dataclass(slots=True)
@@ -554,6 +579,8 @@ class ReviewWalk:
             return f"{backend.value}: {model} is gated out by model family"
         if self.chunk is not None and (backend.value, model) in self.chunk.skip:
             return f"{backend.value}: {model} already failed on this chunk"
+        if self.chunk is not None and self.chunk.skip_self_hosted and backend in _SELF_HOSTED:
+            return f"{backend.value}: {model} is too slow for the chunks left"
         return ""
 
     def routed_model_gated(self, requested_model: str, served_model: str | None) -> bool:
@@ -611,15 +638,33 @@ def walk_review(
     A diff from a private repo walks the Sparks first: no free cloud model
     may read it, and the Cave path then asks the subscription lane, so the
     paid OpenCode Go plan comes last rather than first."""
+    def ask_sparks_again(low_confidence: LlmReviewResponse | None) -> bool:
+        """A re-run's first attempt leaves the Sparks out (grug#2119) and a
+        short empty answer is never retried, so without them the chunk ends
+        low confidence again on every re-run. Lift that skip, and only that
+        one: a chunk the Sparks are too slow for stays off them."""
+        if low_confidence is None or chunk is None or not chunk.rerun_skipped_self_hosted:
+            return False
+        chunk.skip_self_hosted = False
+        chunk.rerun_skipped_self_hosted = False
+        return True
+
     def sparks_first(walk: ReviewWalk) -> LlmReviewResponse:
         response = cave(walk)
-        if response.kind == "reviewed" or (cancel_event and cancel_event.is_set()):
+        if cancel_event and cancel_event.is_set():
+            return response
+        if response.kind == "reviewed" and not _is_low_confidence_empty(response):
             return response
         result = cloud(walk)
-        if result.answer is not None:
+        if result.answer is not None and (
+            result.answer.kind == "reviewed" or not _is_low_confidence_empty(response)
+        ):
             return result.answer
-        if result.low_confidence is not None and response.kind in ("all_failed", "parse_failed"):
-            return result.low_confidence
+        low_confidence = result.low_confidence
+        if ask_sparks_again(low_confidence):
+            response = cave(walk)
+        if low_confidence is not None and response.kind in ("all_failed", "parse_failed"):
+            return low_confidence
         return response
 
     def run(same_family_only: bool, walk_family: str | None = None) -> LlmReviewResponse:
@@ -636,8 +681,9 @@ def walk_review(
         result = cloud(walk) if priority != "cave" else _CloudPrimaryResult()
         if result.answer is not None:
             return result.answer
-        response = cave(walk)
         low_confidence = result.low_confidence
+        ask_sparks_again(low_confidence)
+        response = cave(walk)
         if low_confidence is None or response.kind not in ("all_failed", "parse_failed"):
             return response
         log.warning(

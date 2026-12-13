@@ -313,7 +313,10 @@ def scan_ruff(
     return _map_results(results, prefix, added, file_contents, policy, policy_dropped)
 
 
-def ruff_hits(file_contents: dict[str, str]) -> tuple[RuffHit, ...]:
+def ruff_hits(
+    file_contents: dict[str, str],
+    timeout_s: float | None = None,
+) -> tuple[RuffHit, ...]:
     """Every violation in the given Python files, whatever the diff touched.
 
     The deferred-finding re-check (#1477) measures a named file at the head,
@@ -325,7 +328,10 @@ def ruff_hits(file_contents: dict[str, str]) -> tuple[RuffHit, ...]:
         raise AnalyzerSkip("over-budget")
     if not kept:
         return ()
-    ran = _run_ruff(kept, _TIMEOUT_S, strict=True)
+    if timeout_s is not None and timeout_s < 5.0:
+        raise AnalyzerSkip("budget")
+    timeout = _TIMEOUT_S if timeout_s is None else min(_TIMEOUT_S, timeout_s)
+    ran = _run_ruff(kept, timeout, strict=True)
     if ran is None:
         raise AnalyzerSkip("error")
     results, prefix = ran

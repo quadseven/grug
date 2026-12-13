@@ -152,9 +152,14 @@ def test_score_counts_clean_cases_and_the_ones_flagged():
 
 
 def test_the_committed_baseline_renders():
-    """The workflow runs this against the real file; it must parse."""
+    """The workflow runs this against the real file; it must parse. A prompt
+    change drops a backend whose scores belong to the old prompt, so the
+    committed file need not carry `cave`."""
     from elder_eval.gate import load_baseline
 
     baseline = load_baseline()
+    report = render_report(baseline, baseline)
 
-    assert "| cave |" in render_report(baseline, baseline)
+    assert baseline["backends"]
+    for name in baseline["backends"]:
+        assert f"| {name} |" in report

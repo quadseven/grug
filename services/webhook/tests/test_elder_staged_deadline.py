@@ -283,3 +283,61 @@ def test_a_tight_share_still_asks_the_first_rungs(monkeypatch) -> None:
         with lc._cohort_share(0, 11):
             left = lc._RUNG_DEADLINE.get() - time.monotonic()
     assert 25.0 < left <= 30.0
+
+
+def test_run_staged_cohorts_respects_tighter_outer_review_deadline() -> None:
+    """An active outer _REVIEW_DEADLINE below reserve_seconds stops starting later cohorts."""
+    now = time.monotonic()
+    calls: list[int] = []
+    with lc._review_deadline(now + 40.0):
+        responses = lc._run_staged_cohorts(
+            cohort_count=2,
+            run_cohort=lambda idx: (
+                calls.append(idx),
+                LlmReviewResponse(kind="reviewed", findings=()),
+            )[1],
+            budget_seconds=700.0,
+            reserve_seconds=60.0,
+            cancel_event=None,
+        )
+    assert calls == [0]
+    assert responses[1].error.startswith(lc._SKIPPED_COHORT_PREFIX)
+
+
+def test_tier1_retry_and_split_respect_tighter_outer_review_deadline() -> None:
+    """_Tier1Review._can_retry and _split_budget_s obey a tighter outer _REVIEW_DEADLINE."""
+    review = lc._Tier1Review(
+        evidence=assemble_evidence([_big_hunk("src/a.py", "AAA")]),
+        installation_id=2,
+        voice="caveman",
+        cancel_event=None,
+    )
+    now = time.monotonic()
+    with lc._review_deadline(now + 20.0):
+        assert review._can_retry() is False
+        assert review._split_budget_s() is None
+    with lc._review_deadline(now + 300.0):
+        assert review._can_retry() is True
+        split_budget = review._split_budget_s()
+        assert split_budget is not None and split_budget <= 300.0
+
+
+def test_review_reasoner_diff_sets_deadline_without_extending_outer(monkeypatch) -> None:
+    """review_reasoner_diff runs inside _REVIEW_DEADLINE and never extends an outer deadline."""
+    seen: list[float | None] = []
+
+    def fake_once(*_args, **_kwargs) -> LlmReviewResponse:
+        seen.append(lc._REVIEW_DEADLINE.get())
+        return LlmReviewResponse(kind="reviewed", findings=())
+
+    monkeypatch.setattr(lc, "_review_reasoner_diff_once", fake_once)
+    evidence = assemble_evidence([_big_hunk("src/a.py", "AAA")])
+
+    lc.review_reasoner_diff(evidence, installation_id=2)
+    assert seen[0] is not None
+
+    outer = time.monotonic() + 90.0
+    with lc._review_deadline(outer):
+        lc.review_reasoner_diff(evidence, installation_id=2)
+    assert seen[1] == outer
+

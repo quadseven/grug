@@ -192,3 +192,59 @@ def test_get_repo_configs_batches_and_skips_unparsable_sk():
     assert result[20]["dep_watch_enabled"] is True
     assert result[20]["complexity_cyclomatic_cap"] == 12
     assert result[20]["tpm_enabled"] is True
+
+
+def test_install_repo_index_store_sql_shapes():
+    """Unit test for pg_install_store repo index cache helpers without
+    Postgres: verifies TTL_LIVE read filter, REPO_INDEX sort key,
+    replace/merge upsert SQL, and delete invalidation."""
+    from adapters import pg_install_store as store
+    from adapters.pg_base import TTL_LIVE
+
+    executed: list[tuple[str, object]] = []
+    next_fetchone = [
+        (
+            store._inst_pk(42),
+            store._REPO_INDEX_SK,
+            {"repos": {"10": {"full_name": "org/a", "default_branch": "develop"}, "bad": {"full_name": "x/y"}}},
+        )
+    ]
+
+    class _FakeCursor:
+        def fetchone(self):
+            return next_fetchone[0]
+
+    class _FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params):
+            executed.append((sql, params))
+            return _FakeCursor()
+
+    class _FakePool:
+        def connection(self):
+            return _FakeConn()
+
+    with patch.object(store, "get_pool", return_value=_FakePool()):
+        store.put_install_repo_index(42, {10: ("org/a", "develop")}, merge=False)
+        store.put_install_repo_index(42, {20: ("org/b", "main")}, merge=True)
+        got = store.get_install_repo_index(42)
+        store.delete_install_repo_index(42)
+
+    assert len(executed) == 4
+    # Replace upsert
+    assert "ON CONFLICT (pk, sk) DO UPDATE" in executed[0][0]
+    assert "jsonb_set" not in executed[0][0]
+    # Merge upsert preserves live rows using TTL_LIVE
+    assert "jsonb_set" in executed[1][0]
+    assert "grug_kv.ttl" in executed[1][0]
+    # Read filters by TTL_LIVE and decodes valid int repo_id entries
+    assert TTL_LIVE in executed[2][0]
+    assert got == {10: ("org/a", "develop")}
+    # Delete targets the installation PK and REPO_INDEX sort key
+    assert "DELETE FROM grug_kv" in executed[3][0]
+    assert executed[3][1] == (store._inst_pk(42), store._REPO_INDEX_SK)

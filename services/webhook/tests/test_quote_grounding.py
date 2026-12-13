@@ -241,10 +241,18 @@ def test_a_quote_at_its_anchor_is_untouched():
     assert out == (f,) and rows == ()
 
 
-def test_non_blocking_findings_are_out_of_scope():
+def test_non_blocking_findings_are_never_downgraded_or_reanchored():
+    # A medium quote a few lines off stays where it is, at its severity.
+    f = _finding(MOD_1811, 24015, MESSAGE_1881, None, "null-deref", severity="medium")
+    out, rows = downgrade_unanchored_quotes((f,), {MOD_1811: HEAD_1881}, hunks=(HUNK_1881,))
+    assert out == (f,) and rows == ()
+
+
+def test_a_non_blocking_quote_rooted_outside_the_file_is_held_back():
+    # #2142: `asyncio` is a name the poller never uses.
     f = _finding(POLLER, 1, MESSAGE_9342, None, "fire-and-forget-task", severity="medium")
     out, rows = downgrade_unanchored_quotes((f,), {POLLER: HEAD_9342})
-    assert out == (f,) and rows == ()
+    assert out == () and [r.action for r in rows] == ["held"]
 
 
 def test_dispatch_drops_a_held_finding_and_passes_the_review():

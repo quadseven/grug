@@ -5,7 +5,14 @@ import re
 
 import pytest
 
-from personas.code_reviewer.diff_parser import DiffHunk, DiffParseError, added_lines, parse_diff
+from personas.code_reviewer.diff_parser import (
+    DiffHunk,
+    DiffParseError,
+    added_lines,
+    diff_lines,
+    file_changes,
+    parse_diff,
+)
 
 
 _SIMPLE_DIFF = """diff --git a/src/x.py b/src/x.py
@@ -928,3 +935,70 @@ class TestSplitHeaderOldSide:
         )[0]
         heads = self._old_headers(hunk, len(hunk.body) // 3 + 200)
         assert all(h == ("5", "0") for h in heads)
+
+
+# A diff line ends only at a newline. `str.splitlines` also breaks at these
+# characters, which are ordinary file content inside a line.
+_IN_LINE_BREAKERS = (
+    "\x0c", "\x0b", "\r", "\x1c", "\x1d", "\x1e", "\x85", " ", " ",
+)
+
+
+def _four_line_diff(content: str) -> str:
+    return (
+        "diff --git a/m.py b/m.py\n"
+        "index abc..def 100644\n"
+        "--- a/m.py\n"
+        "+++ b/m.py\n"
+        "@@ -1,1 +1,4 @@\n"
+        " x = 1\n"
+        f"+{content}\n"
+        "+def f():\n"
+        "+    return 2\n"
+    )
+
+
+def test_a_form_feed_line_keeps_every_later_added_line_on_its_real_number() -> None:
+    """A form feed is a page break in Python, C and Lisp sources. Splitting
+    the diff there numbered every later added line one too high and left
+    the real line 3 out of `new_lines`, so a finding on it was dropped."""
+    (hunk,) = parse_diff(_four_line_diff("\x0c"))
+    assert hunk.new_lines == frozenset({2, 3, 4})
+    assert added_lines(hunk) == [(2, "\x0c"), (3, "def f():"), (4, "    return 2")]
+    assert hunk.body.split("\n")[2] == "+\x0c"
+
+
+@pytest.mark.parametrize("char", _IN_LINE_BREAKERS, ids=lambda c: f"U+{ord(c):04X}")
+def test_a_character_inside_a_line_never_splits_it(char: str) -> None:
+    diff = _four_line_diff(f"s = 'a{char}b'")
+    (hunk,) = parse_diff(diff)
+    assert hunk.new_lines == frozenset({2, 3, 4})
+    assert added_lines(hunk)[0] == (2, f"s = 'a{char}b'")
+    assert file_changes(diff)[0].added == 3
+
+
+def test_a_crlf_diff_still_parses_with_the_carriage_returns_removed() -> None:
+    crlf = _four_line_diff("y = 2").replace("\n", "\r\n")
+    (hunk,) = parse_diff(crlf)
+    assert hunk.new_lines == frozenset({2, 3, 4})
+    assert "\r" not in hunk.body
+    assert added_lines(hunk) == [(2, "y = 2"), (3, "def f():"), (4, "    return 2")]
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("", []),
+    ("a", ["a"]),
+    ("a\n", ["a"]),
+    ("a\nb", ["a", "b"]),
+    ("a\n\nb\n", ["a", "", "b"]),
+    ("a\r\nb\r\n", ["a", "b"]),
+    ("a\r", ["a"]),
+    ("\n", [""]),
+    ("\r\n", [""]),
+    ("a\rb\n", ["a\rb"]),
+    ("a\x0cb\u2028c\n", ["a\x0cb\u2028c"]),
+])
+def test_diff_lines_breaks_only_at_newlines(text: str, expected: list[str]) -> None:
+    """Newline and CRLF text split as `splitlines` split it, one carriage
+    return before a line end is removed, and nothing else ends a line."""
+    assert diff_lines(text) == expected

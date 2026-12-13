@@ -54,6 +54,10 @@ aws ssm put-parameter --name /grug/github-app-client-secret --value "<your_clien
 aws ssm put-parameter --name /grug/github-app-webhook-secret --value "<your_webhook_secret>" --type SecureString
 aws ssm put-parameter --name /grug/github-app-private-key --value "$(cat path/to/key.pem)" --type SecureString
 
+# LLM backend keys (shared cross-project paths read by Pulumi and Elder workloads)
+aws ssm put-parameter --name /infra/llm/openrouter_api_key --value "<your_openrouter_key>" --type SecureString
+aws ssm put-parameter --name /infra/llm/poolside_api_key --value "<your_poolside_key>" --type SecureString
+
 # Cloudflare
 aws ssm put-parameter --name /grug/cloudflare-api-token --value "<your_cf_token>" --type SecureString
 aws ssm put-parameter --name /grug/cloudflare-zone-id --value "<your_zone_id>" --type String
@@ -63,8 +67,10 @@ aws ssm put-parameter --name /grug/cloudflare-account-id --value "<your_account_
 aws ssm put-parameter --name /shared/pulumi-access-token --value "<pulumi_token>" --type SecureString
 ```
 
-CF token needs: Zone:DNS:Edit, Workers Scripts:Edit, Workers Routes:Edit,
-**Account → Cloudflare Pages: Edit** (this last one is easy to miss).
+CF token needs: `Zone:DNS:Edit`, `Workers Scripts:Edit`, `Workers Routes:Edit`,
+`Workers Secrets:Edit`, `Zone:Cache Purge`, `Account Settings:Read`,
+`User Memberships:Read`, and **Account → Cloudflare Pages:Edit** (this last one
+is easy to miss).
 
 ### 3. Configure your Pulumi stack
 
@@ -93,7 +99,7 @@ Repository variables:
 | --- | --- | --- | --- |
 | `GRUG_AWS_REGION` | no | all deploy workflows, `scripts/deploy_config.sh` | AWS region. Falls back to `aws:region` in `infra/pulumi/Pulumi.prod.yaml` (the hosted stack file; edit it or set the variable). |
 | `GRUG_DOMAIN` | no | all deploy workflows, `infra/cloudflare/*.sh`, Makefile `smoke`, api pods | Public apex domain. Falls back to `grug:domain` in the same stack file. It becomes the smoke URLs, the Worker routes, the SPA's `VITE_API_BASE`, and the api pods' `GRUG_DOMAIN` (OAuth return URL and CORS origin). |
-| `GRUG_ALLOWED_APP_BOT_LOGINS` | no | `deploy.k8s.yml` | Comma separated App bot logins allowed to run Elder re-run commands. Written to the `grug-webhook-config` ConfigMap each deploy. Unset on a fresh cluster means empty, which turns the feature off. |
+| `GRUG_ALLOWED_APP_BOT_LOGINS` | no | `deploy.k8s.yml` | Comma separated App bot logins allowed to run Elder re-run commands and `/grug recheck`. Written to the `grug-webhook-config` ConfigMap each deploy. Unset on a fresh cluster means empty, which turns the feature off. |
 | `DEPLOY_REGISTRY_HOST` | yes | `deploy.k8s.yml`, `preview.yml`, `grugthink.deploy.yml`, `check.image-build.yml` | Hostname of the image registry the deploy pushes to and pulls from. |
 | `K8S_API_PROXY` | no | `deploy.k8s.yml`, `preview.yml`, `grugthink.deploy.yml`, `deploy.rollback.yml` | Tailnet hostname of a cluster API proxy. When set and reachable the kubeconfig points at it. Empty uses the endpoint in the kubeconfig. |
 | `GRUG_DATADOG_ENABLED` | no | `web.deploy.yml` | `true` turns the web app's RUM on. Off by default. |
@@ -110,6 +116,10 @@ Secrets:
 
 Parameter store entries the deploy reads (account and region above):
 
+- `infra/pulumi/__main__.py` reads `/infra/llm/openrouter_api_key` and
+  `/infra/llm/poolside_api_key` (along with metadata for the five GitHub App
+  entries from step 2) and provisions `/grug/cf-shared-secret` and
+  `/grug/session-signing-secret`.
 - `deploy.k8s.yml` seeds the cluster Secrets from `/grug/database-url` (step 4)
   and `/grug/kms-cmk-arn` (the stack output `kms_cmk_arn` of the Pulumi
   program; store it in this parameter after step 5), reads
@@ -119,10 +129,13 @@ Parameter store entries the deploy reads (account and region above):
   `/infra/roles-anywhere/grug/role_arn` into the AWS config ConfigMap. Those
   ARNs carry the account id, so the repository only holds placeholders.
 - `infra/cloudflare/deploy.sh` reads `/grug/cloudflare-api-token`,
-  `/grug/cloudflare-account-id`, `/grug/cloudflare-zone-id`, and the upstream
-  hosts `/grug/webhook-upstream-host` and `/grug/api-upstream-host`.
-- `web.deploy.yml` reads `/grug/cloudflare-api-token` and
-  `/grug/cloudflare-account-id`, and `/grug/dd-rum-application-id` and
+  `/grug/cloudflare-account-id`, `/grug/cloudflare-zone-id`,
+  `/grug/cf-shared-secret` (provisioned by Pulumi for the `GRUG_CF_SECRET`
+  Worker binding), and the upstream hosts `/grug/webhook-upstream-host` and
+  `/grug/api-upstream-host`.
+- `web.deploy.yml` reads `/grug/cloudflare-api-token`,
+  `/grug/cloudflare-account-id`, and `/grug/cloudflare-zone-id` (for the
+  post-deploy cache purge), plus `/grug/dd-rum-application-id` and
   `/grug/dd-rum-client-token` only when `GRUG_DATADOG_ENABLED` is `true`.
 - `preview.yml` reads `/grug/database-url`.
 - The other GitHub App entries from step 2 (app id, client id, client secret,
@@ -130,18 +143,24 @@ Parameter store entries the deploy reads (account and region above):
 
 Order of first-time setup:
 
-1. Register the GitHub App (step 1) and load its SSM entries (step 2).
+1. Register the GitHub App (step 1) and load its SSM entries plus the shared
+   LLM keys and Cloudflare parameters (step 2).
 2. Edit `infra/pulumi/Pulumi.prod.yaml` or set `GRUG_AWS_REGION` and
    `GRUG_DOMAIN` (step 3), and set the Pulumi backend secret.
-3. Run `iac.deploy.yml` to create the AWS side (step 5). It creates the
+3. Provision Postgres and store `/grug/database-url` in SSM (step 4).
+4. Run `iac.deploy.yml` (or `pulumi up`) to create the AWS side (step 5),
+   then store the Pulumi stack output `kms_cmk_arn` in SSM as
+   `/grug/kms-cmk-arn` before running `deploy.k8s.yml`. It creates the
    `grug-gha-deploy` role, so the first run needs bootstrap credentials as
    described in step 5, and `AWS_ACCOUNT_ID` must be set before any later run.
-4. Create the `k8s-prod` and `k8s-preview` environments with their secrets,
+5. Create the `k8s-prod` and `k8s-preview` environments with their secrets,
    and set `DEPLOY_REGISTRY_HOST` (and optionally `K8S_API_PROXY`).
-5. Deploy the Cloudflare Workers with `infra/cloudflare/deploy.sh`, then run
-   `deploy.k8s.yml` (step 6) and `web.deploy.yml`.
-6. Point the App's webhook at your domain (step 7) and seed the admin (step 8).
-7. Optionally set `GRUG_ALLOWED_APP_BOT_LOGINS` and run `deploy.k8s.yml` again.
+6. Deploy the Cloudflare Workers with `infra/cloudflare/deploy.sh`, bootstrap
+   the Cloudflare Pages project once with `infra/cloudflare/pages-bootstrap.sh`
+   before the first `web.deploy.yml` run, then run `deploy.k8s.yml` (step 6)
+   and `web.deploy.yml`.
+7. Point the App's webhook at your domain (step 7) and seed the admin (step 8).
+8. Optionally set `GRUG_ALLOWED_APP_BOT_LOGINS` and run `deploy.k8s.yml` again.
 
 Where the hosted deployment is still named, on purpose: the hosted stack file
 `infra/pulumi/Pulumi.prod.yaml` (it is the hosted instance's configuration and
@@ -168,7 +187,7 @@ aws ssm put-parameter --name /grug/database-url \
 ```
 
 Schema (`pk`, `sk`, `data jsonb`, `gsi1pk`, `gsi1sk`, `ttl`) and the lazy
-pool live in `services/{api,webhook}/adapters/pg_base.py`.
+pool live in `services/_shared/adapters/pg_base.py`.
 
 ### 5. Deploy the AWS infra (Pulumi)
 
@@ -184,7 +203,6 @@ Creates the AWS-side infra (no Lambda, no ECR — those retired at #354):
 - IAM OIDC role for GitHub Actions (pods hold NO IAM users since #389 -
   they authenticate via the Roles Anywhere tenant role; see the
   infrastructure-side pki stack)
-- DD monitors + dashboard + RUM app
 - the legacy `grug-main` DynamoDB table (unused — kept in state pending a separate removal)
 
 ### 6. Deploy the app to Kubernetes
@@ -212,6 +230,7 @@ Go back to your App settings on GitHub:
 ### 8. Bootstrap the admin USER# row in Postgres
 
 ```bash
+GRUG_DATABASE_URL="postgresql://<user>:<pass>@<host>:5432/grug" \
 GRUG_ADMIN_USER_ID=<your_gh_user_id> \
 GRUG_ADMIN_LOGIN=<your_gh_login> \
 GRUG_ADMIN_INSTALL_ID=<install_id_after_first_install> \

@@ -1,0 +1,19 @@
+@@ -0,0 +1,18 @@
++import express from "express";
++import { audit } from "./audit";
++
++const tallies = new Map<string, number>();
++
++export const router = express.Router();
++
++router.post("/polls/:id/vote", async (req, res) => {
++  const pollId = req.params.id;
++  const current = tallies.get(pollId) ?? 0;
++  await audit.record({ pollId, voter: req.body.voter });
++  tallies.set(pollId, current + 1);
++  res.json({ pollId, votes: current + 1 });
++});
++
++router.get("/polls/:id", (req, res) => {
++  res.json({ pollId: req.params.id, votes: tallies.get(req.params.id) ?? 0 });
++});

@@ -34,6 +34,26 @@ class DiffParseError(ValueError):
     should catch and treat as `parse_failed` (advisory neutral)."""
 
 
+def diff_lines(text: str) -> list[str]:
+    """The lines of unified-diff text, split at newline characters only.
+
+    `str.splitlines` also breaks at a form feed, a vertical tab, a lone
+    carriage return, the file, group and record separators, U+0085, U+2028
+    and U+2029. Git ends a diff line only at a newline, and those other
+    characters are ordinary file content (a form feed is a page break in
+    Python, C and Lisp sources). Splitting there turned one added line into
+    two, numbered every later line of the hunk one too high, and dropped
+    the real line from `new_lines`. A carriage return just before the
+    newline (a CRLF file) is removed, as `splitlines` removed it. Pure."""
+    pieces = text.split("\n")
+    if pieces[-1] == "":
+        pieces.pop()
+    lines: list[str] = []
+    for line in pieces:
+        lines.append(line.removesuffix("\r"))
+    return lines
+
+
 @dataclass(frozen=True, slots=True)
 class DiffHunk:
     """One @@ ... @@ block in one file's portion of the diff.
@@ -160,7 +180,7 @@ def is_review_excluded_path(path: str) -> bool:
 
 def _ledger_append_lines(hunk: DiffHunk, change: FileChange) -> list[str] | None:
     """Return the candidate appended lines after checking the hunk and context."""
-    header, *lines = hunk.body.splitlines()
+    header, *lines = diff_lines(hunk.body)
     match = _HUNK_HEADER_RE.match(header)
     if match is None:
         return None
@@ -268,11 +288,11 @@ def _whole_new_file_content(hunk: DiffHunk) -> str | None:
     at worst excluding one boilerplate-shaped block from review - never a
     wrong finding, and always named in the board (#813 acceptance: no
     silent exclusion)."""
-    m = _OLD_SIDE_RE.match(hunk.body.splitlines()[0]) if hunk.body else None
+    m = _OLD_SIDE_RE.match(diff_lines(hunk.body)[0]) if hunk.body else None
     if not m or m.group(1) != "0" or m.group(2) != "0":
         return None
     lines: list[str] = []
-    for raw in hunk.body.splitlines()[1:]:
+    for raw in diff_lines(hunk.body)[1:]:
         if raw.startswith("\\"):
             continue
         if not raw.startswith("+"):
@@ -370,7 +390,7 @@ def _file_headers(unified_diff: str) -> list[list[str]]:
     `+++ b/x` or `index 0..1` cannot be mistaken for a header. Pure."""
     headers: list[list[str]] = []
     collecting = False
-    for line in unified_diff.splitlines():
+    for line in diff_lines(unified_diff):
         if line.startswith("diff --git "):
             headers.append([line])
             collecting = True
@@ -596,7 +616,7 @@ def _split_one_hunk(
     anchored: `new_lines` of the pieces partition the original's. Up to
     `_SPLIT_OVERLAP_LINES` trailing CONTEXT lines of a piece are repeated
     at the head of the next one (context only, never counted as added)."""
-    lines = hunk.body.splitlines()
+    lines = diff_lines(hunk.body)
     m = _OLD_SIDE_RE.match(lines[0]) if lines else None
     if m is None:
         return None
@@ -679,7 +699,7 @@ def added_lines(hunk: DiffHunk) -> list[tuple[int, str]]:
     """
     out: list[tuple[int, str]] = []
     lineno = hunk.new_start
-    for raw in hunk.body.splitlines():
+    for raw in diff_lines(hunk.body):
         if raw.startswith(("@@", chr(92))):
             continue  # header / no-newline marker - no new-side advance
         if raw.startswith("+"):
@@ -708,7 +728,7 @@ def pre_change_aliases(hunk: DiffHunk, new_line: int) -> frozenset[int]:
     Empty when `new_line` is not a new-side line of this hunk, or when the
     header does not parse. Each alias differs from `new_line` (a number
     equal to the head line needs no rewrite)."""
-    lines = hunk.body.splitlines()
+    lines = diff_lines(hunk.body)
     m = _OLD_SIDE_RE.match(lines[0]) if lines else None
     if m is None:
         return frozenset()
@@ -742,7 +762,7 @@ def parse_diff(unified_diff: str) -> tuple[DiffHunk, ...]:
     if not unified_diff:
         return ()
 
-    lines = unified_diff.splitlines()
+    lines = diff_lines(unified_diff)
     hunks: list[DiffHunk] = []
     current_file: str | None = None
     binary_skip = False
@@ -949,7 +969,7 @@ def file_changes(unified_diff: str) -> tuple[FileChange, ...]:
     already refuses malformed input on the same text."""
     out: list[FileChange] = []
     for block in re.split(r"(?m)^(?=diff --git )", unified_diff or ""):
-        lines = block.splitlines()
+        lines = diff_lines(block)
         m = _DIFF_GIT_RE.match(lines[0]) if lines else None
         if not m:
             continue
@@ -967,7 +987,7 @@ def deleted_file_hunks(unified_diff: str) -> tuple[DiffHunk, ...]:
     """Whole-file deletion evidence, with no line anchors on the new side."""
     out: list[DiffHunk] = []
     for block in re.split(r"(?m)^(?=diff --git )", unified_diff):
-        lines = block.splitlines()
+        lines = diff_lines(block)
         paths = _DIFF_GIT_RE.match(lines[0]) if lines else None
         if not paths:
             continue

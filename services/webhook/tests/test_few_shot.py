@@ -184,6 +184,25 @@ def test_ingest_refreshes_exemplars_beside_practices():
     assert any(d.get("finding") == "exemplar seed" for d in exemplar_calls[0][1])
 
 
+def test_block_masks_code_names_and_line_numbers():
+    """grug#2179: a verbatim exemplar was posted again on unrelated pull
+    requests, naming its helper and anchored at its line. The block keeps
+    the shape of the finding but carries no name or line to copy."""
+    finding = (
+        "Grug see a stone carved but never set. `hash_entry()` (lines 156-157) "
+        "is defined and never called; on line 146 `_await_marker` reads "
+        "`claim` unlocked, see tools/sync.py:88."
+    )
+    by_class = accepted_findings_by_class([_row(1203, "dead-code", finding=finding)])
+    block = exemplars_block(exemplars_from_rows(by_class))
+    for leaked in ("hash_entry", "_await_marker", "claim`", "156", "157", "146", ":88"):
+        assert leaked not in block
+    assert "stone carved but never set" in block
+    assert "`<code>`" in block
+    assert "masked" in block
+    assert "#1203" in block
+
+
 def test_block_strips_control_chars_and_caps_item_length():
     """Sanitizer parity with the #527 sibling (#541 lesson): control chars
     never reach the SYSTEM prompt, and one oversized finding is capped -

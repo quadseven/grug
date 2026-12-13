@@ -1,0 +1,20 @@
+@@ -0,0 +1,19 @@
++use std::time::Duration;
++
++use crate::kv::KvStore;
++
++pub struct Lease {
++    pub key: String,
++    pub holder: String,
++}
++
++pub async fn acquire(kv: &KvStore, key: &str, holder: &str, ttl: Duration) -> anyhow::Result<Option<Lease>> {
++    let won = kv.put_if_absent(key, holder.as_bytes(), ttl).await?;
++    if !won {
++        return Ok(None);
++    }
++    Ok(Some(Lease {
++        key: key.to_string(),
++        holder: holder.to_string(),
++    }))
++}

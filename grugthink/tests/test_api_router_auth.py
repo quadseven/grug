@@ -7,6 +7,7 @@ unmodified: no session is 401, an untrusted user is 403, a trusted user succeeds
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
@@ -146,3 +147,144 @@ def test_memories_permitted_user_errors(api):
     api.login(MEMORY_USER)
     assert api.client.post(f"/api/bots/{bot_id}/memories", json={"content": " "}).status_code == 400
     assert api.client.post("/api/bots/missing/memories", json={"content": "x"}).status_code == 404
+
+
+# --- system router -------------------------------------------------------
+
+
+def test_metrics_requires_login(api):
+    """Unauthenticated GET /api/metrics must return 401 when OAuth is enabled (matches /api/system/stats)."""
+    assert api.client.get("/api/metrics").status_code == 401
+
+
+def test_metrics_rejects_untrusted_user(api):
+    """Non-admin users outside TRUSTED_USER_IDS must receive 403 on GET /api/metrics."""
+    api.login(STRANGER)
+    assert api.client.get("/api/metrics").status_code == 403
+
+
+def test_metrics_rejects_memory_only_user(api):
+    """Memory-only users (TRUSTED_MEMORY_IDS) are not admins and must receive 403 on GET /api/metrics."""
+    api.login(MEMORY_USER)
+    assert api.client.get("/api/metrics").status_code == 403
+
+
+def test_metrics_admin_reads_metrics(api):
+    """Trusted admin users receive 200 and the fleet metric counts on GET /api/metrics."""
+    api.login(ADMIN)
+    r = api.client.get("/api/metrics")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["total_bots"] == 0
+    assert body["running_bots"] == 0
+    assert body["total_guilds"] == 0
+    assert "timestamp" in body
+
+
+def test_metrics_allows_access_when_oauth_disabled(api):
+    """When DISABLE_OAUTH=true, GET /api/metrics remains accessible without a session."""
+    api.cm.set_env_var("DISABLE_OAUTH", "true")
+    r = api.client.get("/api/metrics")
+    assert r.status_code == 200, r.text
+    assert r.json()["total_bots"] == 0
+
+
+# --- session cookie, OAuth state, and logout -----------------------------
+
+
+def _session_cookie_attrs(response) -> set[str]:
+    """Extract lowercase attribute tokens from the `session=` Set-Cookie header."""
+    set_cookies = response.headers.get_list("set-cookie")
+    session_headers = [h for h in set_cookies if h.lstrip().startswith("session=")]
+    assert session_headers, f"expected session Set-Cookie header, got {set_cookies!r}"
+    return {part.strip().lower() for part in session_headers[0].split(";")[1:] if part.strip()}
+
+
+def _configure_discord_oauth(cm: ConfigManager) -> None:
+    cm.set_env_var("DISCORD_CLIENT_ID", "test-client-id")
+    cm.set_env_var("DISCORD_CLIENT_SECRET", "test-client-secret")
+    cm.set_env_var("DISCORD_REDIRECT_URI", "https://example.com/callback")
+
+
+def test_login_sets_secure_and_samesite_lax_session_cookie_by_default(api):
+    """Per CWE-614 hardening (#1631), GET /login must emit Secure and SameSite=Lax on session cookies by default."""
+    _configure_discord_oauth(api.cm)
+    r = api.client.get("/login", follow_redirects=False)
+    assert r.status_code == 307
+    attrs = _session_cookie_attrs(r)
+    assert "secure" in attrs
+    assert "samesite=lax" in attrs
+
+
+def test_login_omits_secure_cookie_when_explicitly_disabled(tmp_path, monkeypatch):
+    """SESSION_COOKIE_SECURE=false explicitly disables Secure for local HTTP development while keeping SameSite=Lax."""
+    monkeypatch.setenv("GRUGTHINK_CONFIG_PATH", str(tmp_path / "grugthink_config.yaml"))
+    monkeypatch.setenv("GRUGBOT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("SESSION_SECRET_KEY", "test-session-secret")
+    monkeypatch.setenv("SESSION_COOKIE_SECURE", "false")
+    monkeypatch.delenv("DISABLE_OAUTH", raising=False)
+    monkeypatch.setattr("src.grugthink.config.watcher.create_observer_and_handler", lambda _cm: (None, None))
+    monkeypatch.setattr("src.grugthink.config.watcher.start_watching", lambda _cm: None)
+    monkeypatch.setattr("src.grugthink.config.watcher.stop_watching", lambda _cm: None)
+    cm = ConfigManager()
+    try:
+        cm.set_env_var("DISABLE_OAUTH", "false")
+        _configure_discord_oauth(cm)
+        bm = BotManager(config_manager=cm)
+        client = TestClient(create_app(bm, cm))
+        r = client.get("/login", follow_redirects=False)
+        assert r.status_code == 307
+        attrs = _session_cookie_attrs(r)
+        assert "secure" not in attrs
+        assert "samesite=lax" in attrs
+    finally:
+        cm.stop()
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "code=test-code",
+        "code=test-code&state=",
+        "code=test-code&state=wrong-state",
+    ],
+)
+def test_auth_callback_rejects_missing_empty_or_mismatched_state(api, query):
+    """OAuth callback CSRF check must reject missing, empty, or mismatched state values."""
+    _configure_discord_oauth(api.cm)
+    https_client = TestClient(api.client.app, base_url="https://testserver")
+    login_resp = https_client.get("/login", follow_redirects=False)
+    assert login_resp.status_code == 307
+    callback_resp = https_client.get(f"/callback?{query}", follow_redirects=False)
+    assert callback_resp.status_code == 200
+    assert callback_resp.json() == {"error": "Invalid OAuth state"}
+
+
+def test_logout_requires_post_and_clears_session(api, monkeypatch):
+    """Cross-site GET /logout must return 405 without clearing the session; POST /logout clears the session."""
+    _configure_discord_oauth(api.cm)
+    token_resp = MagicMock()
+    token_resp.json.return_value = {"access_token": "tok"}
+    user_resp = MagicMock()
+    user_resp.json.return_value = ADMIN
+    monkeypatch.setattr("src.grugthink.api.server.requests.post", lambda *args, **kwargs: token_resp)
+    monkeypatch.setattr("src.grugthink.api.server.requests.get", lambda *args, **kwargs: user_resp)
+
+    https_client = TestClient(api.client.app, base_url="https://testserver")
+    login_resp = https_client.get("/login", follow_redirects=False)
+    assert login_resp.status_code == 307
+    state = parse_qs(urlparse(login_resp.headers["location"]).query)["state"][0]
+
+    cb_resp = https_client.get(f"/callback?code=valid-code&state={state}", follow_redirects=False)
+    assert cb_resp.status_code == 307
+    assert https_client.get("/api/user").status_code == 200
+
+    # GET /logout must be rejected with 405 and leave the session intact.
+    assert https_client.get("/logout", follow_redirects=False).status_code == 405
+    assert https_client.get("/api/user").status_code == 200
+
+    # POST /logout clears the session and redirects to /.
+    logout_resp = https_client.post("/logout", follow_redirects=False)
+    assert logout_resp.status_code == 303
+    assert logout_resp.headers["location"] == "/"
+    assert https_client.get("/api/user").status_code == 401
