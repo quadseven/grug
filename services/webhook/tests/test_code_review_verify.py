@@ -1444,7 +1444,8 @@ def test_the_infra_9591_finding_is_downgraded_despite_resolving_context():
     assert len(kept) == 1
     assert kept[0].severity == "low"
     assert "Downgraded" in kept[0].message
-    assert downgraded[0].names == ("paces_by_engine",)
+    # The bare `pace_by_engine` ledger key resolves nowhere either (grug#2179).
+    assert downgraded[0].names == ("paces_by_engine", "pace_by_engine")
     assert downgraded[0].finding is f
 
 
@@ -1519,5 +1520,70 @@ def test_a_prose_file_is_out_of_scope_for_unresolved_symbols():
 def test_a_file_with_no_head_text_is_not_judged():
     f = _unresolved_finding()
     kept, downgraded = downgrade_unresolved_symbols((f,), {})
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+# --- grug#2179: a helper copied from a past finding ---------------------------
+#
+# Shape of the 2026-12-13 instance: a blocking race-condition finding copied
+# from another pull request's accepted finding. It names one private helper
+# the head does not hold, as a bare backticked name, beside plain words
+# (`once`, `claim`, `done`) the anchored file does use.
+
+_ECHO_PATH = "tools/preflight.py"
+_ECHO_HEAD = (
+    "import os\n"
+    "\n"
+    "def once(claim, done):\n"
+    "    # claim the work once, then mark it done\n"
+    "    fd = os.open(claim, os.O_CREAT | os.O_EXCL)\n"
+    "    os.close(fd)\n"
+    "    return done\n"
+)
+_ECHO_MESSAGE = (
+    "Grug see two hunters claim the same stone at once. `once` creates the "
+    "claim with O_EXCL; when `FileExistsError` it waits for the done file. "
+    "But on line 6 `_await_marker` reads `claim` and `done` without holding "
+    "any lock, so a second caller returns a verdict it never produced."
+)
+
+
+def _echo_finding(**kw) -> Finding:
+    base = dict(
+        file=_ECHO_PATH, line=6, severity="high", rule_name="race-condition",
+        message=_ECHO_MESSAGE,
+    )
+    base.update(kw)
+    return _finding(**base)
+
+
+def test_a_finding_naming_an_absent_private_function_is_not_blocking():
+    f = _echo_finding()
+    kept, downgraded = downgrade_unresolved_symbols((f,), {_ECHO_PATH: _ECHO_HEAD})
+    assert kept[0].severity not in ("high", "critical")
+    assert "Downgraded" in kept[0].message
+    assert downgraded[0].names == ("_await_marker",)
+
+
+def test_an_absent_snake_case_function_is_not_blocking():
+    f = _echo_finding(message=_ECHO_MESSAGE.replace("_await_marker", "wait_for_marker"))
+    kept, downgraded = downgrade_unresolved_symbols((f,), {_ECHO_PATH: _ECHO_HEAD})
+    assert kept[0].severity == "low"
+    assert downgraded[0].names == ("wait_for_marker",)
+
+
+def test_a_bare_private_name_the_head_file_holds_keeps_the_finding():
+    head = _ECHO_HEAD + "\n\ndef _await_marker(claim, done):\n    return done\n"
+    f = _echo_finding()
+    kept, downgraded = downgrade_unresolved_symbols((f,), {_ECHO_PATH: head})
+    assert kept == (f,)
+    assert downgraded == ()
+
+
+def test_plain_words_and_stdlib_names_alone_are_still_not_judged():
+    message = "`once` races: `FileExistsError` is caught but `done` is read unlocked."
+    f = _echo_finding(message=message)
+    kept, downgraded = downgrade_unresolved_symbols((f,), {_ECHO_PATH: _ECHO_HEAD})
     assert kept == (f,)
     assert downgraded == ()

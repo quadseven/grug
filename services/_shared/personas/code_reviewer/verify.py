@@ -1803,17 +1803,28 @@ def check_direction_claims(
 # still publishes, as a non-blocking note.
 
 _MIN_SYMBOL = 3
+# grug#2179: a bare backticked snake_case or private name such as
+# `_load_state` is not code-shaped to `_CODE_SHAPE_RE`, so a finding that
+# named a helper from another pull request, beside plain words, named nothing
+# and was never judged. Live instance 2026-12-13: a blocking race-condition
+# finding copied from a past review's few-shot exemplar. An underscore marks
+# a program name rather than an English word, so such a span counts.
+_SNAKE_NAME_RE = re.compile(r"_?[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+|_[A-Za-z]\w*")
 
 
 def _named_symbols(message: str) -> tuple[str, ...]:
-    """Identifiers the message names inside code-shaped spans, in order,
-    deduped, with one- and two-letter names dropped (an argument letter
-    proves nothing either way)."""
+    """Identifiers the message names inside code-shaped spans or as a bare
+    snake_case or private name, in order, deduped, with one- and two-letter
+    names dropped (an argument letter proves nothing either way)."""
     names: list[str] = []
     for span in _quoted_code_spans(message):
         for name in _IDENT_RE.findall(span):
             if len(name) >= _MIN_SYMBOL and name not in names:
                 names.append(name)
+    for span in _CODE_SPAN_RE.findall(message):
+        name = span.strip()
+        if _SNAKE_NAME_RE.fullmatch(name) and name not in names:
+            names.append(name)
     return tuple(names)
 
 
