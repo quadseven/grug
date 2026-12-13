@@ -129,25 +129,41 @@ def _const_str(node: ast.AST | None) -> str | None:
     return None
 
 
+def _extract_get_parameter_read(kw: dict[str, ast.expr]) -> set[str]:
+    name = _const_str(kw.get("name"))
+    if name and name.startswith("/"):
+        return {name}
+    return set()
+
+
+def _extract_reference_existing_reads(kw: dict[str, ast.expr]) -> set[str]:
+    prefix = _const_str(kw.get("name_prefix"))
+    param_list = kw.get("parameters")
+    if not prefix or not prefix.startswith("/") or not isinstance(param_list, (ast.List, ast.Tuple)):
+        return set()
+    base = prefix.rstrip("/")
+    items = (_const_str(elt) for elt in param_list.elts)
+    return {f"{base}/{item}" for item in items if item}
+
+
+def _extract_ssm_reads_from_call(node: ast.Call) -> set[str]:
+    if not isinstance(node.func, ast.Attribute):
+        return set()
+    attr = node.func.attr
+    if attr not in ("get_parameter", "reference_existing"):
+        return set()
+    kw = {k.arg: k.value for k in node.keywords if k.arg is not None}
+    if attr == "get_parameter":
+        return _extract_get_parameter_read(kw)
+    return _extract_reference_existing_reads(kw)
+
+
 def _extract_ssm_reads_from_python(text: str) -> set[str]:
     tree = ast.parse(text)
     params: set[str] = set()
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
-            continue
-        kw = {k.arg: k.value for k in node.keywords if k.arg is not None}
-        if node.func.attr == "get_parameter":
-            name = _const_str(kw.get("name"))
-            if name and name.startswith("/"):
-                params.add(name)
-        elif node.func.attr == "reference_existing":
-            prefix = _const_str(kw.get("name_prefix")) or ""
-            param_list = kw.get("parameters")
-            if prefix.startswith("/") and isinstance(param_list, (ast.List, ast.Tuple)):
-                for elt in param_list.elts:
-                    item = _const_str(elt)
-                    if item:
-                        params.add(f"{prefix.rstrip('/')}/{item}")
+        if isinstance(node, ast.Call):
+            params.update(_extract_ssm_reads_from_call(node))
     return params
 
 
