@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { Admin } from "./Admin";
@@ -118,5 +118,68 @@ describe("Admin accessible controls (WCAG 2.1.1 / 4.1.2)", () => {
 
     await waitFor(() => expect(patches).toHaveLength(1));
     expect(patches[0]).toEqual({ userId: 2, body: { role: "admin" } });
+  });
+});
+
+// WCAG 2.2 SC 4.1.3 (Status Messages, Techniques ARIA22 / ARIA19):
+// Users and Installations loading states must use role="status" and load
+// failure banners must use role="alert".
+describe("Admin ARIA status and alert regions (WCAG 2.2 SC 4.1.3)", () => {
+  function cardFor(title: string): HTMLElement {
+    const head = Array.from(document.querySelectorAll(".card-head")).find((el) =>
+      el.textContent?.trim().startsWith(title),
+    );
+    expect(head).toBeTruthy();
+    return head!.closest(".card") as HTMLElement;
+  }
+
+  it("renders role='status' for Users and Installations while loading", async () => {
+    const never = () => new Promise<Response>(() => {});
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        if (path === "/api/v1/admin/users" || path === "/api/v1/admin/installations") {
+          return never();
+        }
+        return mockAdminApi(input, init);
+      }),
+    );
+
+    mountAdmin();
+    await screen.findByRole("button", { name: "Sign out" });
+
+    const usersCard = cardFor("Users");
+    const installsCard = cardFor("Installations");
+
+    expect(within(usersCard).getByRole("status").textContent).toContain("loading");
+    expect(within(installsCard).getByRole("status").textContent).toContain("loading");
+  });
+
+  it("renders role='alert' when Users or Installations fail to load", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        if (path === "/api/v1/admin/users") {
+          return Promise.resolve(json({ detail: "users error" }, 500));
+        }
+        if (path === "/api/v1/admin/installations") {
+          return Promise.resolve(json({ detail: "installations error" }, 500));
+        }
+        return mockAdminApi(input, init);
+      }),
+    );
+
+    mountAdmin();
+    await screen.findByRole("button", { name: "Sign out" });
+
+    const usersCard = cardFor("Users");
+    const installsCard = cardFor("Installations");
+
+    await waitFor(() => {
+      expect(within(usersCard).getByRole("alert").textContent).toContain("failed to load users");
+      expect(within(installsCard).getByRole("alert").textContent).toContain("failed to load installations");
+    });
   });
 });
