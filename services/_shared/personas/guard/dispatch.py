@@ -44,8 +44,8 @@ from personas.code_reviewer.sast import judge_candidates, scan_candidates
 from personas.code_reviewer.sca import scan_dependencies
 from personas.code_reviewer.secret_scan import scan_secrets
 from personas.review_publish import (
+    MAX_CONTEXT_FILES,
     ReviewMode,
-    _MAX_CONTEXT_FILES,
     fetch_file_contents,
     fetch_pr_diff,
     plan_publish,
@@ -199,7 +199,7 @@ def dispatch_guard_review(
     # hunks - best-effort, diff-only on failure.
     changed_paths = tuple(dict.fromkeys(h.file_path for h in hunks))
     degraded_reason: str | None = (
-        "security_files_truncated" if len(changed_paths) > _MAX_CONTEXT_FILES else None
+        "security_files_truncated" if len(changed_paths) > MAX_CONTEXT_FILES else None
     )
     try:
         file_contents = with_install_token_retry(

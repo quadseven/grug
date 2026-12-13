@@ -40,6 +40,7 @@ __all__ = [
     "BENIGN_DEGRADATIONS",
     "DIFF_FETCH_TIMEOUT",
     "LOW_CONFIDENCE",
+    "MAX_CONTEXT_FILES",
     "PARTIAL_COVERAGE",
     "PUBLISHABLE_DEGRADATIONS",
     "PersonaResultStr",
@@ -309,7 +310,8 @@ def fetch_pr_diff_with_scope(
 # content for, so a sweeping PR can't fan out into dozens of API calls or blow
 # the LLM context budget. Files beyond the cap (and any that error) degrade to
 # diff-only - correctness is unchanged, only the extra context is skipped.
-_MAX_CONTEXT_FILES = 20
+MAX_CONTEXT_FILES = 20
+_MAX_CONTEXT_FILES = MAX_CONTEXT_FILES
 _FETCH_MAX_WORKERS = 8
 
 
@@ -468,9 +470,9 @@ def fetch_file_contents(
     a file GitHub says is not there is skipped, and any other failure raises,
     as does a path list truncated by the context cap (`ContextFilesTruncated`).
     """
-    target_paths = paths[:_MAX_CONTEXT_FILES] if limit_to_context else paths
+    target_paths = paths[:MAX_CONTEXT_FILES] if limit_to_context else paths
     if only_404_skips and len(target_paths) < len(paths):
-        raise ContextFilesTruncated(f"{len(paths)} paths over {_MAX_CONTEXT_FILES}")
+        raise ContextFilesTruncated(f"{len(paths)} paths over {MAX_CONTEXT_FILES}")
     if not target_paths:
         return {}
     try:
