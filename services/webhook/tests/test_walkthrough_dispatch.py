@@ -832,3 +832,84 @@ def test_teller_publish_failure_settles_the_placeholder_instead_of_leaving_it_wa
     assert "retry is queued" in patches[1]["output"]["summary"]
     mock_rerun.assert_called_once()
     mock_rcv.assert_not_called()
+
+
+_TOO_LARGE_406_BODY = (
+    '{"message":"Sorry, the diff exceeded the maximum number of lines (20000)",'
+    '"errors":[{"resource":"PullRequest","field":"diff","code":"too_large"}],'
+    '"status":"406"}'
+)
+
+
+def _status_error(status: int, body: str = "") -> httpx.HTTPStatusError:
+    req = httpx.Request("GET", "https://api.github.com/repos/o/r/pulls/7")
+    resp = httpx.Response(status, text=body, request=req)
+    return httpx.HTTPStatusError(str(status), request=req, response=resp)
+
+
+def test_dispatch_degrades_to_file_list_on_diff_406_too_large(monkeypatch, caplog):
+    """When GitHub returns HTTP 406 too_large for the PR diff, Teller skips
+    summarize_pr and _self_recover, fetches /files, publishes the Grug - Teller
+    check run, and returns degraded."""
+    monkeypatch.setattr(
+        wt_dispatch, "with_install_token_retry",
+        lambda inst_id, fn: fn("tok"),
+    )
+    posted: list[dict] = []
+
+    def fake_get(url, **kwargs):
+        if url.endswith("/files"):
+            return _files_response([
+                {"filename": "big.py", "additions": 25000, "deletions": 10},
+            ])
+        if "/comments" in url:
+            return _empty_comments_response()
+        if kwargs.get("headers", {}).get("Accept") == "application/vnd.github.diff":
+            raise _status_error(406, _TOO_LARGE_406_BODY)
+        return _diff_response()
+
+    def fake_post(url, **kwargs):
+        posted.append({"url": url, "json": kwargs["json"]})
+        r = MagicMock(spec=httpx.Response)
+        r.raise_for_status = MagicMock()
+        r.json = MagicMock(return_value={"id": 99})
+        return r
+
+    with patch("httpx.get", side_effect=fake_get), \
+         patch("httpx.post", side_effect=fake_post), \
+         patch("httpx.patch", return_value=_check_run_response(99)) as mock_patch, \
+         patch("personas.walkthrough.dispatch.record_check_verdict") as mock_rcv, \
+         patch("personas.walkthrough.dispatch._self_recover") as mock_recover, \
+         patch("llm_client.summarize_pr") as mock_summarize, \
+         caplog.at_level("INFO", logger="grug.persona.walkthrough"):
+        out = wt_dispatch.dispatch_walkthrough_review(_payload(), blocking=False)
+
+    assert out == {"persona": "walkthrough", "result": "degraded"}
+    mock_summarize.assert_not_called()
+    mock_recover.assert_not_called()
+    mock_rcv.assert_called_once()
+    assert "walkthrough_diff_too_large_degrading" in caplog.text
+    assert posted[0]["json"]["name"] == "Grug - Teller"
+    assert "big.py" in mock_patch.call_args.kwargs["json"]["output"]["summary"]
+
+
+def test_dispatch_still_retries_on_non_too_large_406(monkeypatch):
+    """A 406 without GitHub's errors[].code == 'too_large' (e.g. proxy or
+    media-type error) keeps the existing fetch_failed + _self_recover path."""
+    monkeypatch.setattr(
+        wt_dispatch, "with_install_token_retry",
+        lambda inst_id, fn: fn("tok"),
+    )
+
+    def fake_get(url, **kwargs):
+        if kwargs.get("headers", {}).get("Accept") == "application/vnd.github.diff":
+            raise _status_error(406, '{"message":"Unsupported media type","errors":[]}')
+        return _files_response([])
+
+    with patch("httpx.get", side_effect=fake_get), \
+         patch("personas.walkthrough.dispatch._self_recover") as mock_recover:
+        out = wt_dispatch.dispatch_walkthrough_review(_payload(), blocking=False)
+
+    assert out == {"persona": "walkthrough", "result": "fetch_failed"}
+    mock_recover.assert_called_once()
+

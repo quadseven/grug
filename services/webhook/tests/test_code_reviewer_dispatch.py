@@ -1459,6 +1459,17 @@ def test_dispatch_fetches_immutable_base_head_diff(monkeypatch):
 
     def capture_get(url, *, headers, timeout, params=None):
         captured.append({"url": url, "headers": headers, "timeout": timeout})
+        if "/compare/" in url and headers.get("Accept") == "application/vnd.github+json":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ahead",
+                    "ahead_by": 1,
+                    "behind_by": 0,
+                    "commits": [{"sha": "abcd1234efgh", "parents": [{"sha": "base5678ijkl"}]}],
+                },
+                request=httpx.Request("GET", url),
+            )
         return _diff_response()
 
     with patch("httpx.get", side_effect=capture_get):
@@ -1497,9 +1508,15 @@ def test_fetch_pr_diff_falls_back_when_immutable_compare_is_unavailable(
 
     assert diff == "fallback diff"
     assert "/compare/base...head" in get.call_args_list[0].args[0]
+    assert get.call_args_list[0].kwargs["headers"]["Accept"] == (
+        "application/vnd.github+json"
+    )
     assert get.call_args_list[1].args[0].endswith("/pulls/7")
-    assert get.call_args_list[0].kwargs["headers"] == (
-        get.call_args_list[1].kwargs["headers"]
+    assert get.call_args_list[1].kwargs["headers"]["Accept"] == (
+        "application/vnd.github.diff"
+    )
+    assert get.call_args_list[0].kwargs["headers"]["Authorization"] == (
+        get.call_args_list[1].kwargs["headers"]["Authorization"]
     )
 
 
@@ -4159,6 +4176,90 @@ def test_diff_over_githubs_size_limit_is_terminal_not_retried(monkeypatch):
     assert recorded["conclusion"] == "neutral"
     assert len(posted) == 1
     assert posted[0].conclusion == "neutral"
+    assert "HTTP 406" in posted[0].summary
+    assert "size limit" in posted[0].summary
+
+
+def test_diff_406_too_large_falls_back_to_pr_files_for_review(monkeypatch):
+    """When GitHub's diff endpoint returns HTTP 406 too_large, Elder falls back
+    to /pulls/{n}/files, reviews the reconstructed patches, and notes any
+    omitted patchless files in the summary."""
+    posted: list = []
+    monkeypatch.setattr(
+        cr_dispatch, "review_diff",
+        lambda *a, **kw: LlmReviewResponse(
+            kind="reviewed", findings=(), backend_used=Backend.POOLSIDE,
+        ),
+    )
+    monkeypatch.setattr(
+        cr_dispatch, "post_check_run",
+        lambda token, owner, repo, result, **kw: posted.append(result) or {},
+    )
+    monkeypatch.setattr(cr_dispatch, "post_review", lambda *a, **kw: {})
+    monkeypatch.setattr(cr_dispatch, "record_check_verdict", lambda **kw: None)
+
+    def fake_get(url: str, **kw):
+        if url.endswith("/files"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "filename": "src/app.py",
+                        "status": "modified",
+                        "patch": "@@ -1,1 +1,2 @@\n x = 1\n+y = 2",
+                    },
+                    {
+                        "filename": "assets/huge.bin",
+                        "status": "added",
+                    },
+                ],
+                request=httpx.Request("GET", url),
+            )
+        if "/pulls/" in url and kw.get("headers", {}).get("Accept") == "application/vnd.github.diff":
+            raise _diff_status_error(406, body=_TOO_LARGE_BODY)
+        if "/comments" in url or "/check-runs" in url:
+            return httpx.Response(200, json=[], request=httpx.Request("GET", url))
+        return httpx.Response(404, request=httpx.Request("GET", url))
+
+    with patch("httpx.get", side_effect=fake_get):
+        result = cr_dispatch.dispatch_code_review(_payload(), blocking=False)
+
+    assert result["result"] == "pass"
+    assert len(posted) == 1
+    assert "HTTP 406" in posted[0].summary
+    assert "assets/huge.bin" in posted[0].summary
+
+
+def test_diff_406_too_large_with_empty_files_patches_publishes_diff_too_large(monkeypatch):
+    """When /pulls/{n}/files returns only patchless entries (zero reviewable
+    patches), Elder re-raises the original 406 and posts terminal DIFF_TOO_LARGE
+    instead of a false clean pass."""
+    recorded: dict = {}
+    posted: list = []
+    monkeypatch.setattr(cr_dispatch, "record_check_verdict", lambda **kw: recorded.update(kw))
+    monkeypatch.setattr(
+        cr_dispatch, "post_check_run",
+        lambda token, owner, repo, result, **kw: posted.append(result) or {},
+    )
+
+    def fake_get(url: str, **kw):
+        if url.endswith("/files"):
+            return httpx.Response(
+                200,
+                json=[{"filename": "assets/huge.bin", "status": "added"}],
+                request=httpx.Request("GET", url),
+            )
+        if "/pulls/" in url and kw.get("headers", {}).get("Accept") == "application/vnd.github.diff":
+            raise _diff_status_error(406, body=_TOO_LARGE_BODY)
+        return httpx.Response(404, request=httpx.Request("GET", url))
+
+    with patch("httpx.get", side_effect=fake_get):
+        result = cr_dispatch.dispatch_code_review(_payload(), blocking=False)
+
+    assert result["result"] == "skipped"
+    assert result["degraded_reason"] == cr_dispatch.DIFF_TOO_LARGE
+    assert recorded["degraded_reason"] == cr_dispatch.DIFF_TOO_LARGE
+    assert len(posted) == 1
     assert "HTTP 406" in posted[0].summary
     assert "size limit" in posted[0].summary
 
