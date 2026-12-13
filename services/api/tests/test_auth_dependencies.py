@@ -26,13 +26,13 @@ import auth.dependencies as deps
 from adapters.user_store import UserIdentity
 
 
-def _user(*, role="user"):
+def _user(*, role="user", allowlisted=True):
     return UserIdentity(
         github_user_id="100",
         login="alice",
         role=role,
         tier="free",
-        allowlisted=True,
+        allowlisted=allowlisted,
         created_at="",
         allowlisted_at=None,
         allowlisted_by=None,
@@ -100,3 +100,34 @@ def test_require_admin_admin_user_passes_through():
     with patch.object(deps, "verify_active_session", return_value="100"):
         with patch.object(deps, "get_user", return_value=u):
             assert deps.require_admin("valid") is u
+
+
+def test_require_allowlisted_anonymous_raises_401():
+    with patch.object(deps, "verify_active_session", return_value=None):
+        with pytest.raises(HTTPException) as exc:
+            deps.require_allowlisted("")
+    assert exc.value.status_code == 401
+
+
+def test_require_allowlisted_non_allowlisted_user_raises_403():
+    u = _user(role="user", allowlisted=False)
+    with patch.object(deps, "verify_active_session", return_value="100"):
+        with patch.object(deps, "get_user", return_value=u):
+            with pytest.raises(HTTPException) as exc:
+                deps.require_allowlisted("valid")
+    assert exc.value.status_code == 403
+    assert "not allowlisted" in exc.value.detail
+
+
+def test_require_allowlisted_allowlisted_user_passes_through():
+    u = _user(role="user", allowlisted=True)
+    with patch.object(deps, "verify_active_session", return_value="100"):
+        with patch.object(deps, "get_user", return_value=u):
+            assert deps.require_allowlisted("valid") is u
+
+
+def test_require_allowlisted_admin_bypasses_allowlist_flag():
+    u = _user(role="admin", allowlisted=False)
+    with patch.object(deps, "verify_active_session", return_value="100"):
+        with patch.object(deps, "get_user", return_value=u):
+            assert deps.require_allowlisted("valid") is u

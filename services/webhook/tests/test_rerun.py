@@ -4020,3 +4020,64 @@ def test_a_run_that_stood_down_for_a_later_verdict_counts_as_done():
     assert not rerun._command_done({
         "persona": "code_reviewer", "result": "skipped", "degraded_reason": "pr_ineligible",
     })
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _job(install_id=101, persona="guard"),
+        _job(install_id=101, persona="smasher"),
+        _job(install_id=101, persona="elder"),
+        _job(install_id=101, kind="review"),
+        rerun_queue.encode_ask(
+            install_id=101, repo="myorg/myrepo", pr_number=7, comment_id=5, question="why?",
+        ).body,
+        json.dumps({
+            "schema_version": 1, "kind": "learn", "install_id": 101,
+            "repo": "myorg/myrepo", "pr_number": 7, "comment_id": 5001,
+            "parent_comment_id": 4000, "reply_text": "note", "author": "teammate",
+        }),
+    ],
+)
+def test_run_one_skips_non_allowlisted_install_before_fetch_or_dispatch(
+    monkeypatch, caplog, body,
+):
+    """Defense-in-depth: a non-allowlisted installation is skipped and acked
+    before fetching the PR or dispatching any persona or job kind."""
+    monkeypatch.setattr(rerun, "is_install_allowlisted", lambda _iid: False)
+    fetch = MagicMock(side_effect=AssertionError("_fetch_current_pr must not run"))
+    monkeypatch.setattr(rerun, "_fetch_current_pr", fetch)
+    guard = MagicMock(side_effect=AssertionError("guard must not run"))
+    monkeypatch.setattr(rerun, "dispatch_guard_review", guard)
+    smasher = MagicMock(side_effect=AssertionError("smasher must not run"))
+    monkeypatch.setattr(rerun, "dispatch_smasher_review", smasher)
+    elder = MagicMock(side_effect=AssertionError("elder must not run"))
+    monkeypatch.setattr(rerun, "dispatch_code_review", elder)
+    ask = MagicMock(side_effect=AssertionError("ask must not run"))
+    monkeypatch.setattr(ask_job, "run_ask_job", ask)
+    learn = MagicMock(side_effect=AssertionError("learn must not run"))
+    monkeypatch.setattr(learn_job, "run_learn_job", learn)
+
+    with caplog.at_level(logging.INFO):
+        status = rerun._run_one(body, receive_count=1, message_id="local-test-msg-1")
+
+    assert status == "skipped_not_allowlisted"
+    fetch.assert_not_called()
+    guard.assert_not_called()
+    smasher.assert_not_called()
+    elder.assert_not_called()
+    ask.assert_not_called()
+    learn.assert_not_called()
+    skipped_logs = [r for r in caplog.records if r.msg == "rerun_skipped_not_allowlisted"]
+    assert len(skipped_logs) == 1
+    assert skipped_logs[0].install_id == 101
+
+
+def test_handle_rerun_jobs_counts_non_allowlisted_as_skipped_without_raising(monkeypatch):
+    monkeypatch.setattr(rerun, "is_install_allowlisted", lambda _iid: False)
+    monkeypatch.setattr(
+        rerun, "_fetch_current_pr",
+        MagicMock(side_effect=AssertionError("_fetch_current_pr must not run")),
+    )
+    out = rerun.handle_rerun_jobs(_event(_job(install_id=101, persona="guard")))
+    assert out == {"records": 1, "dispatched": 0, "skipped": 1}
