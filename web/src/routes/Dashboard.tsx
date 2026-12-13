@@ -17,9 +17,9 @@ import {
 } from "../lib/installations";
 import { FormField } from "../components/FormField";
 import { NavActionButton } from "../components/NavActionButton";
+import { PageShell } from "../components/PageShell";
 import { SignOutButton } from "../components/SignOutButton";
 import { SkinRadioGroup } from "../components/SkinRadioGroup";
-import { TickerTape } from "../components/TickerTape";
 import { ToggleSwitch } from "../components/ToggleSwitch";
 import "./dashboard-grug.css";
 
@@ -190,8 +190,27 @@ export function Dashboard() {
     }
   });
 
+  const activePanelLabel = PANELS.find((p) => p.id === panel)?.label;
+  const pageTitle =
+    panel === "repos" || !activePanelLabel
+      ? "Dashboard - Grug"
+      : `${activePanelLabel} - Dashboard - Grug`;
+
   if (me.isLoading) {
-    return <div className="grug-dash"><div role="status" style={{ padding: "80px", textAlign: "center", fontFamily: "'JetBrains Mono',monospace", color: "var(--muted)" }}>loading…</div></div>;
+    return (
+      <PageShell
+        title="Dashboard - Grug"
+        navItems={
+          <>
+            <a href="/">Home</a>
+            <a href="https://github.com/quadseven/grug">Docs</a>
+          </>
+        }
+        footerNote="Grug remember your setting. Grug satisfied."
+      >
+        <div role="status" style={{ padding: "80px", textAlign: "center", fontFamily: "'JetBrains Mono',monospace", color: "var(--muted)" }}>loading…</div>
+      </PageShell>
+    );
   }
   if (!me.data?.authenticated) return <Navigate to="/signin" replace />;
 
@@ -199,92 +218,75 @@ export function Dashboard() {
   const installId = installList[0]?.install_id;
 
   return (
-    <div className="grug-dash">
-      {!tapeDismissed && (
-        <TickerTape
-          items={DASHBOARD_TAPE_ITEMS}
-          onDismiss={() => {
-            setTapeDismissed(true);
-            try {
-              localStorage.setItem("grug_tape_dismissed", "1");
-            } catch {
-              /* ignore */
-            }
-          }}
-        />
-      )}
-
-      <header className="nav">
-        <div className="nav-inner">
-          <a className="brand" href="/">
-            <span className="brand-mark"><img src="/assets/grug-angry.png" alt="" /></span>
-            <span>grug</span>
-          </a>
-          <nav className="links">
-            <NavActionButton active={panel !== "activity"} onClick={() => setPanel("repos")}>Dashboard</NavActionButton>
-            <NavActionButton active={panel === "activity"} onClick={() => setPanel("activity")}>Activity</NavActionButton>
-            {me.data.role === "admin" && <Link to="/admin">Admin</Link>}
-            <a href="https://github.com/quadseven/grug">Docs</a>
-          </nav>
-          <div className="userchip">
-            <div className="who"><b>@{me.data.login}</b><span>{me.data.role}</span></div>
-            <span className="av"><img src="/assets/grug-angry.png" alt="" /></span>
-            <SignOutButton />
-          </div>
+    <PageShell
+      title={pageTitle}
+      tapeItems={tapeDismissed ? undefined : DASHBOARD_TAPE_ITEMS}
+      onTapeDismiss={() => {
+        setTapeDismissed(true);
+        try {
+          localStorage.setItem("grug_tape_dismissed", "1");
+        } catch {
+          /* ignore */
+        }
+      }}
+      navItems={
+        <>
+          <NavActionButton active={panel !== "activity"} onClick={() => setPanel("repos")}>Dashboard</NavActionButton>
+          <NavActionButton active={panel === "activity"} onClick={() => setPanel("activity")}>Activity</NavActionButton>
+          {me.data.role === "admin" && <Link to="/admin">Admin</Link>}
+          <a href="https://github.com/quadseven/grug">Docs</a>
+        </>
+      }
+      userChip={
+        <div className="userchip">
+          <div className="who"><b>@{me.data.login}</b><span>{me.data.role}</span></div>
+          <span className="av"><img src="/assets/grug-angry.png" alt="" /></span>
+          <SignOutButton />
         </div>
-      </header>
-
-      <div className="shell">
-        <div className="pagehead">
-          <div>
-            <span className="eyebrow"><span className="blob"></span>signed in · cave control</span>
-            <h1>Grug <em>settings</em>.<br />You boss. Grug listen.</h1>
-          </div>
-          <p className="sub">// You land here after GitHub OAuth. Toggle personas, pick a skin, set the budget. <span className="ok">Grug remember everything</span> — no yaml, no save button.</p>
+      }
+      footerNote="Grug remember your setting. Grug satisfied."
+    >
+      <div className="pagehead">
+        <div>
+          <span className="eyebrow"><span className="blob"></span>signed in · cave control</span>
+          <h1>Grug <em>settings</em>.<br />You boss. Grug listen.</h1>
         </div>
-
-        <StatStrip installId={installId} />
-
-        <div className="layout">
-          <aside className="rail">
-            <div className="rail-nav">
-              {PANELS.map((p) => (
-                <button key={p.id} className={panel === p.id ? "active" : ""} onClick={() => { setPanel(p.id); window.scrollTo({ top: 0 }); }}>
-                  <span className="idx">{p.idx}</span><span className="lbl">{p.label}</span>
-                  {p.badge && <span className="badge">{p.badge}</span>}
-                </button>
-              ))}
-            </div>
-            {installList[0] && (
-              <div className="rail-foot">
-                <div className="plan">
-                  <span>{installList[0].account_type === "Organization" ? "ORG" : "USER"}</span>
-                  <b>{installList[0].account_login}</b>
-                </div>
-                <div className="muted">installed {new Date(installList[0].installed_at).toLocaleDateString()}</div>
-              </div>
-            )}
-          </aside>
-
-          <main className="main">
-            <ReposPanel show={panel === "repos"} installId={installId} reposLoading={installs.isLoading} fireToast={fireToast} />
-            <PersonasPanel show={panel === "personas"} installId={installId} fireToast={fireToast} />
-            <AppearancePanel show={panel === "appearance"} local={local} setLocal={setLocal} fireToast={fireToast} />
-            <UsagePanel show={panel === "usage"} />
-            <NotificationsPanel show={panel === "notifications"} notif={local.notif} toggle={(id) => setLocal({ notif: { ...local.notif, [id]: !local.notif[id] } })} />
-            <AccountPanel show={panel === "account"} me={{ login: me.data.login ?? "you", role: me.data.role ?? "user" }} />
-            <ActivityPanel show={panel === "activity"} installId={installId} />
-          </main>
-        </div>
+        <p className="sub">// You land here after GitHub OAuth. Toggle personas, pick a skin, set the budget. <span className="ok">Grug remember everything</span> — no yaml, no save button.</p>
       </div>
 
-      <footer>
-        <div className="foot-inner">
-          <span className="brand serif">grug.</span>
-          <span>AGPL-3.0. Made in a cave. <a href="/Privacy.html">Privacy</a> · <a href="/Terms.html">Terms</a></span>
-          <span>Grug remember your setting. Grug satisfied.</span>
+      <StatStrip installId={installId} />
+
+      <div className="layout">
+        <aside className="rail" aria-label="Dashboard sections">
+          <nav className="rail-nav" aria-label="Dashboard sections">
+            {PANELS.map((p) => (
+              <button key={p.id} className={panel === p.id ? "active" : ""} onClick={() => { setPanel(p.id); window.scrollTo({ top: 0 }); }}>
+                <span className="idx">{p.idx}</span><span className="lbl">{p.label}</span>
+                {p.badge && <span className="badge">{p.badge}</span>}
+              </button>
+            ))}
+          </nav>
+          {installList[0] && (
+            <div className="rail-foot">
+              <div className="plan">
+                <span>{installList[0].account_type === "Organization" ? "ORG" : "USER"}</span>
+                <b>{installList[0].account_login}</b>
+              </div>
+              <div className="muted">installed {new Date(installList[0].installed_at).toLocaleDateString()}</div>
+            </div>
+          )}
+        </aside>
+
+        <div className="main">
+          <ReposPanel show={panel === "repos"} installId={installId} reposLoading={installs.isLoading} fireToast={fireToast} />
+          <PersonasPanel show={panel === "personas"} installId={installId} fireToast={fireToast} />
+          <AppearancePanel show={panel === "appearance"} local={local} setLocal={setLocal} fireToast={fireToast} />
+          <UsagePanel show={panel === "usage"} />
+          <NotificationsPanel show={panel === "notifications"} notif={local.notif} toggle={(id) => setLocal({ notif: { ...local.notif, [id]: !local.notif[id] } })} />
+          <AccountPanel show={panel === "account"} me={{ login: me.data.login ?? "you", role: me.data.role ?? "user" }} />
+          <ActivityPanel show={panel === "activity"} installId={installId} />
         </div>
-      </footer>
+      </div>
 
       <div
         className={`toast${toast ? " show" : ""}`}
@@ -294,7 +296,7 @@ export function Dashboard() {
       >
         {toast && <span key={toast.id} dangerouslySetInnerHTML={{ __html: toast.html }} />}
       </div>
-    </div>
+    </PageShell>
   );
 }
 

@@ -183,3 +183,43 @@ describe("Admin ARIA status and alert regions (WCAG 2.2 SC 4.1.3)", () => {
     });
   });
 });
+
+// WCAG 2.2 SC 2.4.1 (Bypass Blocks), SC 2.4.2 (Page Titled / G88), and
+// SC 1.3.1 (Info and Relationships / ARIA11 / ARIA13): Admin renders inside
+// PageShell during both loading and loaded states.
+describe("Admin PageShell landmarks and document.title (WCAG 2.2 SC 2.4.1 / 2.4.2 / 1.3.1)", () => {
+  it("keeps PageShell landmarks, skip link, and document.title rendered while me.isLoading", () => {
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => {})));
+
+    mountAdmin();
+
+    expect(document.title).toBe("Admin - Grug");
+    expect(screen.getByRole("link", { name: "Skip to main content" }).getAttribute("href")).toBe("#main-content");
+    expect(screen.getByRole("banner")).toBeTruthy();
+    expect(screen.getByRole("navigation", { name: "Primary" })).toBeTruthy();
+    const mains = screen.getAllByRole("main");
+    expect(mains).toHaveLength(1);
+    expect(mains[0].id).toBe("main-content");
+    expect(within(mains[0]).getByRole("status").textContent).toContain("loading");
+    expect(screen.getByRole("contentinfo")).toBeTruthy();
+  });
+
+  it("renders skip link, Announcements region, single main, and Admin - Grug title when loaded", async () => {
+    mountAdmin();
+    await screen.findByRole("button", { name: "Sign out" });
+
+    expect(document.title).toBe("Admin - Grug");
+    expect(screen.getByRole("link", { name: "Skip to main content" }).getAttribute("href")).toBe("#main-content");
+    expect(screen.getByRole("region", { name: "Announcements" })).toBeTruthy();
+    expect(screen.getByRole("navigation", { name: "Primary" })).toBeTruthy();
+
+    const mains = screen.getAllByRole("main");
+    expect(mains).toHaveLength(1);
+    expect(mains[0].id).toBe("main-content");
+    expect(mains[0].getAttribute("tabindex")).toBe("-1");
+
+    const footer = screen.getByRole("contentinfo");
+    expect(within(footer).getByRole("link", { name: "Privacy" }).getAttribute("href")).toBe("/privacy");
+    expect(within(footer).getByRole("link", { name: "Terms" }).getAttribute("href")).toBe("/terms");
+  });
+});
