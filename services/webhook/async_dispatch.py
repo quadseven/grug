@@ -342,6 +342,7 @@ def _run_job(spec: _AsyncPersonaSpec, event: dict[str, Any]) -> dict[str, str]:
         )
 
     payload = event.get("payload") or {}
+    claimed_review_args: dict[str, Any] | None = None
 
     try:
         from adapters.install_store import claim_review
@@ -356,15 +357,16 @@ def _run_job(spec: _AsyncPersonaSpec, event: dict[str, Any]) -> dict[str, str]:
             snapshot_id = event.get("review_snapshot_id") or (
                 review_snapshot_id_from_pr(pr)
             )
-            if not claim_review(
-                install_id=install_id,
-                repo=repo,
-                pr_number=pr_number,
-                persona=spec.review_persona,
+            claim_args = {
+                "install_id": install_id,
+                "repo": repo,
+                "pr_number": pr_number,
+                "persona": spec.review_persona,
                 # Legacy store parameter name; this is the canonical input
                 # identity, not the actual commit SHA.
-                head_sha=snapshot_id,
-            ):
+                "head_sha": snapshot_id,
+            }
+            if not claim_review(**claim_args):
                 log.info(
                     f"{spec.log_prefix}_job_duplicate_snapshot_skipped",
                     extra={
@@ -374,6 +376,7 @@ def _run_job(spec: _AsyncPersonaSpec, event: dict[str, Any]) -> dict[str, str]:
                     },
                 )
                 return {"status": "skipped", "reason": "duplicate_snapshot"}
+            claimed_review_args = claim_args
     except Exception as e:  # noqa: BLE001 — claim is best-effort; degrade to running
         log.warning(
             f"{spec.log_prefix}_job_review_claim_failed_running_anyway",
@@ -395,8 +398,28 @@ def _run_job(spec: _AsyncPersonaSpec, event: dict[str, Any]) -> dict[str, str]:
             extra={"delivery_id": delivery_id, "kind": type(e).__name__},
             exc_info=True,
         )
+        if claimed_review_args is not None:
+            _release_review_claim_best_effort(spec, claimed_review_args, delivery_id)
         self_recover_review(payload, delivery_id, persona=spec.rerun_persona)
         return {"persona": spec.review_persona, "result": "unhandled_error"}
+
+
+def _release_review_claim_best_effort(
+    spec: _AsyncPersonaSpec,
+    claim_args: dict[str, Any],
+    delivery_id: str,
+) -> None:
+    """Release a claimed snapshot after an unhandled dispatch failure so a
+    recovery retry is not blocked by a stale claim."""
+    try:
+        from adapters.install_store import release_review_claim
+
+        release_review_claim(**claim_args)
+    except Exception as e:  # noqa: BLE001 - best-effort release in error recovery path
+        log.warning(
+            f"{spec.log_prefix}_job_review_claim_release_failed",
+            extra={"delivery_id": delivery_id, "kind": type(e).__name__},
+        )
 
 
 # --- Per-persona wrappers -------------------------------------------------
@@ -517,12 +540,77 @@ def run_elder_job(event: dict[str, Any]) -> dict[str, str]:
     return _run_job(_ASYNC_PERSONAS["code_reviewer"], event)
 
 
+def _secondary_durable_enabled() -> bool:
+    """True when Guard, Teller, and Smasher route onto the durable SQS lane."""
+    return os.getenv("GRUG_SECONDARY_PERSONAS_DURABLE_QUEUE", "").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def _enqueue_secondary_durable(
+    spec: _AsyncPersonaSpec,
+    *,
+    payload: dict[str, Any],
+    delivery_id: str,
+) -> bool:
+    """Enqueue a secondary persona onto the existing durable rerun FIFO lane.
+
+    Returns False (logged, never raised) on missing IDs or send failure so
+    the caller's `self_recover_review` fallback and ACK budget stay intact.
+    """
+    pr = payload.get("pull_request") or {}
+    install_id, repo, pr_number = _pr_ids(payload)
+    head_sha = str((pr.get("head") or {}).get("sha") or "")
+    if not (install_id and repo and pr_number and head_sha):
+        log.warning(
+            f"{spec.log_prefix}_enqueue_durable_missing_ids",
+            extra={"delivery_id": delivery_id},
+        )
+        return False
+
+    snapshot_id = review_snapshot_id_from_pr(pr)
+    try:
+        from rerun import enqueue_rerun
+
+        enqueue_rerun(
+            install_id=install_id,
+            repo=repo,
+            pr_number=pr_number,
+            persona=spec.rerun_persona,
+            dedup_key=f"webhook:{snapshot_id}",
+            requested_head_sha=head_sha,
+        )
+    except Exception as e:  # noqa: BLE001 - best-effort enqueue; caller falls back to self_recover_review
+        log.error(
+            f"{spec.log_prefix}_enqueue_durable_error",
+            extra={"delivery_id": delivery_id, "kind": type(e).__name__},
+            exc_info=True,
+        )
+        return False
+
+    log.info(
+        f"{spec.log_prefix}_enqueue_durable",
+        extra={
+            "delivery_id": delivery_id,
+            "repo": repo,
+            "pr": pr_number,
+            "head_sha": head_sha[:8],
+        },
+    )
+    return True
+
+
 def enqueue_guard_review(
     *, payload: dict[str, Any], delivery_id: str, blocking: bool,
 ) -> bool:
     """Offload the Guard security review (#466). Contract: `_enqueue_review`."""
+    spec = _ASYNC_PERSONAS["guard"]
+    if _secondary_durable_enabled():
+        return _enqueue_secondary_durable(spec, payload=payload, delivery_id=delivery_id)
     return _enqueue_review(
-        _ASYNC_PERSONAS["guard"],
+        spec,
         payload=payload, delivery_id=delivery_id, blocking=blocking,
     )
 
@@ -536,8 +624,11 @@ def enqueue_smasher_review(
     *, payload: dict[str, Any], delivery_id: str, blocking: bool,
 ) -> bool:
     """Offload the Smasher Trial (#469). Contract: `_enqueue_review`."""
+    spec = _ASYNC_PERSONAS["smasher"]
+    if _secondary_durable_enabled():
+        return _enqueue_secondary_durable(spec, payload=payload, delivery_id=delivery_id)
     return _enqueue_review(
-        _ASYNC_PERSONAS["smasher"],
+        spec,
         payload=payload, delivery_id=delivery_id, blocking=blocking,
     )
 
@@ -551,8 +642,11 @@ def enqueue_walkthrough_review(
     *, payload: dict[str, Any], delivery_id: str, blocking: bool,
 ) -> bool:
     """Offload the Teller PR walkthrough (#554). Contract: `_enqueue_review`."""
+    spec = _ASYNC_PERSONAS["walkthrough"]
+    if _secondary_durable_enabled():
+        return _enqueue_secondary_durable(spec, payload=payload, delivery_id=delivery_id)
     return _enqueue_review(
-        _ASYNC_PERSONAS["walkthrough"],
+        spec,
         payload=payload, delivery_id=delivery_id, blocking=blocking,
     )
 

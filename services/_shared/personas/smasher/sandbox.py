@@ -40,10 +40,18 @@ to /dev/termination-log.
 from __future__ import annotations
 
 import json
+import logging
+import os
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from personas.code_reviewer.diff_parser import DiffHunk
+
+log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.persona.smasher.sandbox")
+
+# Cap GRUG_TRIAL_TARGETS well below Linux's 128 KiB single-env-var limit so
+# large Python PRs cannot fail container exec with E2BIG.
+_MAX_TARGETS_JSON_BYTES = 64 * 1024
 
 # The namespace Trial Jobs run in — isolated from the credential-bearing `grug`
 # namespace (ADR-0013). No secrets, no privileged SAs live here.
@@ -279,6 +287,56 @@ def build_prep_job(
     return _job_shell(job_name, phase_label="prep", budget=total_budget_seconds, pod_spec=pod_spec)
 
 
+def _fit_target_lines(lines: list[int], max_bytes: int) -> list[int]:
+    """Return the longest sorted prefix of `lines` whose JSON list fits in `max_bytes`."""
+    sorted_lines = sorted(lines)
+    full_len = len(json.dumps(sorted_lines).encode("utf-8"))
+    if full_len <= max_bytes:
+        return sorted_lines
+    fitted: list[int] = []
+    used = 2  # "[]"
+    for lineno in sorted_lines:
+        token_len = len(str(lineno)) + (2 if fitted else 0)
+        if used + token_len > max_bytes:
+            break
+        fitted.append(lineno)
+        used += token_len
+    return fitted
+
+
+def _encode_bounded_targets(
+    targets: dict[str, list[int]],
+    *,
+    max_bytes: int = _MAX_TARGETS_JSON_BYTES,
+) -> tuple[str, bool]:
+    """Serialize `targets` as sorted JSON bounded to `max_bytes` UTF-8 bytes.
+
+    Returns `(json_str, truncated)`. When the full payload exceeds `max_bytes`,
+    paths are added in sorted order and lines are trimmed cleanly before the
+    byte budget is exceeded.
+    """
+    encoded = json.dumps(targets, sort_keys=True)
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return encoded, False
+
+    bounded: dict[str, list[int]] = {}
+    used = 2  # "{}"
+    for path in sorted(targets):
+        prefix = ", " if bounded else ""
+        key_bytes = len((prefix + json.dumps(path) + ": ").encode("utf-8"))
+        remaining = max_bytes - used - key_bytes
+        if remaining < 2:
+            break
+        fitted = _fit_target_lines(targets[path], remaining)
+        if not fitted and targets[path]:
+            break
+        bounded[path] = fitted
+        used += key_bytes + len(json.dumps(fitted).encode("utf-8"))
+        if len(fitted) < len(targets[path]):
+            break
+    return json.dumps(bounded, sort_keys=True), True
+
+
 def build_test_job(
     *,
     job_name: str,
@@ -293,7 +351,17 @@ def build_test_job(
     `grug-trial-phase: test` so the DENY-ALL-egress NetworkPolicy selects it -
     this is the phase that runs author code, and it is fully network-jailed (on
     a policy CNI) with NO token/secrets. Result via the termination message."""
-    targets_json = json.dumps(targets, sort_keys=True)
+    targets_json, targets_truncated = _encode_bounded_targets(targets)
+    if targets_truncated:
+        log.warning(
+            "smasher_targets_truncated",
+            extra={
+                "job_name": job_name,
+                "original_files": len(targets),
+                "encoded_bytes": len(targets_json.encode("utf-8")),
+                "max_bytes": _MAX_TARGETS_JSON_BYTES,
+            },
+        )
     # The pristine checkout + vendored deps are mounted READ-ONLY, so author
     # pytest (same UID, same PVC) CANNOT write to `/workspace/repo` or the deps
     # to poison the source of the per-mutant copies (codex peer-review PR #494 -
