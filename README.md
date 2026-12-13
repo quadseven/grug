@@ -289,11 +289,19 @@ one count. Each source needs a baseline known to emit in the window; a
 target is `missing` only when two checks 30 seconds apart both see the
 baseline live. Exit codes: 0 observed, 1 missing, 2 unverifiable.
 
+## Troubleshooting
+
+If Grug silently skips a PR, refuses a `/grug` command, blocks a merge with
+`diff_too_large`, defers a rerun on low GitHub API budget, or pauses after
+rapid pushes, see [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) for
+exact symptoms, causes, and recovery steps.
+
 ## Docs
 
 | Doc | What is in it |
 |---|---|
 | [`CONTEXT.md`](CONTEXT.md) | Glossary: every term in the code |
+| [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) | Common PR and slash-command errors, causes, and recovery steps |
 | [`docs/RUNBOOK.md`](docs/RUNBOOK.md) | Operations: first deploy, secret rotation, tear-down and rebuild |
 | [`docs/SELF_HOST.md`](docs/SELF_HOST.md) | Running your own Grug |
 | [`docs/HITL_PREREQUISITES.md`](docs/HITL_PREREQUISITES.md) | Registering the GitHub App |

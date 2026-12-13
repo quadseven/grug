@@ -204,6 +204,7 @@ export function Dashboard() {
           <>
             <a href="/">Home</a>
             <a href="https://github.com/quadseven/grug">Docs</a>
+            <a href="https://github.com/quadseven/grug/blob/HEAD/docs/TROUBLESHOOTING.md">Troubleshooting</a>
           </>
         }
         footerNote="Grug remember your setting. Grug satisfied."
@@ -235,6 +236,7 @@ export function Dashboard() {
           <NavActionButton active={panel === "activity"} onClick={() => setPanel("activity")}>Activity</NavActionButton>
           {me.data.role === "admin" && <Link to="/admin">Admin</Link>}
           <a href="https://github.com/quadseven/grug">Docs</a>
+          <a href="https://github.com/quadseven/grug/blob/HEAD/docs/TROUBLESHOOTING.md">Troubleshooting</a>
         </>
       }
       userChip={
