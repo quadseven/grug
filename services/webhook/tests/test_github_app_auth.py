@@ -197,6 +197,161 @@ def test_documented_app_permissions_match_runtime_inventory():
     }
 
 
+_AUTOMATIC_APP_LIFECYCLE_EVENTS = frozenset({"installation", "installation_repositories"})
+_PERMISSION_LEVEL_MAP = {
+    "read & write": "write",
+    "read": "read",
+}
+
+
+def _parse_hitl_permissions(doc_text: str) -> dict[str, tuple[str, bool]]:
+    """Parse `Repository permissions` rows from docs/HITL_PREREQUISITES.md."""
+    import re
+
+    permissions: dict[str, tuple[str, bool]] = {}
+    row_re = re.compile(
+        r"^\|\s*Repository permissions\s+[—-]\s+([^|]+?)\s*\|\s*\*\*([^*]+)\*\*([^|]*)\|"
+    )
+    for line in doc_text.splitlines():
+        match = row_re.match(line)
+        if not match:
+            continue
+        name = match.group(1).strip().lower().replace(" ", "_")
+        level_raw = match.group(2).strip().lower()
+        notes = match.group(3).lower()
+        permissions[name] = (_PERMISSION_LEVEL_MAP.get(level_raw, level_raw), "optional" in notes)
+    return permissions
+
+
+def _parse_hitl_subscribed_events(doc_text: str) -> set[str]:
+    """Parse backticked event names from the `Subscribe to events` row."""
+    import re
+
+    for line in doc_text.splitlines():
+        if not line.startswith("| Subscribe to events |"):
+            continue
+        value_cell = line.split("|", 3)[2]
+        event_list = value_cell.split("*(", 1)[0]
+        return set(re.findall(r"`([a-z][a-z0-9_]+)`", event_list))
+    return set()
+
+
+def _event_name_from_compare(node: object) -> str | None:
+    """Return `<event>` when `node` is `event_name == '<event>'`, else None."""
+    import ast
+
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1 or len(node.comparators) != 1:
+        return None
+    if not isinstance(node.ops[0], ast.Eq):
+        return None
+    if not (isinstance(node.left, ast.Name) and node.left.id == "event_name"):
+        return None
+    right = node.comparators[0]
+    if isinstance(right, ast.Constant) and isinstance(right.value, str):
+        return right.value
+    return None
+
+
+def _extract_dispatcher_events(source: str) -> set[str]:
+    """Extract webhook event names routed by `dispatch()` in dispatcher.py."""
+    import ast
+
+    tree = ast.parse(source)
+    dispatch_fn = next(
+        (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "dispatch"),
+        None,
+    )
+    if dispatch_fn is None:
+        return set()
+    events: set[str] = set()
+    for node in ast.walk(dispatch_fn):
+        event = _event_name_from_compare(node)
+        if event is not None:
+            events.add(event)
+    return events
+
+
+def test_hitl_prerequisites_permissions_match_runtime_inventory():
+    """Verify docs/HITL_PREREQUISITES.md permissions against live runtime
+    definitions (`REQUIRED_APP_PERMISSIONS` and `_PURPOSE_CEILINGS[TokenPurpose.RULESET]`
+    in services/_shared/github_app_auth/__init__.py)."""
+    from pathlib import Path
+    import github_app_auth as gh
+
+    hitl_text = (Path(__file__).resolve().parents[3] / "docs/HITL_PREREQUISITES.md").read_text()
+    documented = _parse_hitl_permissions(hitl_text)
+
+    for name, (level, _) in gh.REQUIRED_APP_PERMISSIONS.items():
+        assert documented.get(name) == (level, False), (
+            f"docs/HITL_PREREQUISITES.md permission {name!r} drifted: "
+            f"expected ({level!r}, False), got {documented.get(name)!r}"
+        )
+
+    optional_admin_level = gh._PURPOSE_CEILINGS[gh.TokenPurpose.RULESET]["administration"]
+    assert documented.get("administration") == (optional_admin_level, True), (
+        f"docs/HITL_PREREQUISITES.md must document optional Administration: {optional_admin_level}"
+    )
+    assert "app-permissions.md" in hitl_text
+
+
+def test_hitl_prerequisites_events_match_dispatcher():
+    """Verify docs/HITL_PREREQUISITES.md subscribes to every subscribable webhook
+    event routed in `dispatch()` of services/webhook/dispatcher.py (excluding
+    automatic GitHub App lifecycle events `installation` and `installation_repositories`)."""
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    hitl_text = (repo_root / "docs/HITL_PREREQUISITES.md").read_text()
+    dispatcher_src = (repo_root / "services/webhook/dispatcher.py").read_text()
+
+    routed = _extract_dispatcher_events(dispatcher_src)
+    subscribable = routed - _AUTOMATIC_APP_LIFECYCLE_EVENTS
+    assert subscribable, "expected subscribable events in services/webhook/dispatcher.py"
+
+    documented = _parse_hitl_subscribed_events(hitl_text)
+    missing = subscribable - documented
+    assert not missing, f"docs/HITL_PREREQUISITES.md missing webhook events: {sorted(missing)}"
+
+
+def test_hitl_prerequisites_drift_checks_catch_mutations():
+    """Negative/mutation test: verify doc-drift parsers detect permission
+    downgrades, dropped optional Administration, missing webhook events, and
+    newly routed dispatcher events."""
+    from pathlib import Path
+    import github_app_auth as gh
+
+    repo_root = Path(__file__).resolve().parents[3]
+    hitl_text = (repo_root / "docs/HITL_PREREQUISITES.md").read_text()
+    dispatcher_src = (repo_root / "services/webhook/dispatcher.py").read_text()
+
+    downgraded = hitl_text.replace(
+        "| Repository permissions — Contents | **Read & write**",
+        "| Repository permissions — Contents | **Read**",
+    )
+    assert _parse_hitl_permissions(downgraded)["contents"] != (
+        gh.REQUIRED_APP_PERMISSIONS["contents"][0],
+        False,
+    )
+
+    without_admin = "\n".join(
+        line for line in hitl_text.splitlines() if "Repository permissions — Administration" not in line
+    )
+    assert "administration" not in _parse_hitl_permissions(without_admin)
+
+    without_ruleset_event = hitl_text.replace(", `repository_ruleset`", "")
+    subscribable = _extract_dispatcher_events(dispatcher_src) - _AUTOMATIC_APP_LIFECYCLE_EVENTS
+    assert "repository_ruleset" in (subscribable - _parse_hitl_subscribed_events(without_ruleset_event))
+
+    mutated_dispatcher = dispatcher_src.replace(
+        '    if event_name == "repository_ruleset":',
+        '    if event_name == "deployment":\n        return {}\n    if event_name == "repository_ruleset":',
+    )
+    mutated_subscribable = (
+        _extract_dispatcher_events(mutated_dispatcher) - _AUTOMATIC_APP_LIFECYCLE_EVENTS
+    )
+    assert "deployment" in (mutated_subscribable - _parse_hitl_subscribed_events(hitl_text))
+
+
 def test_get_install_token_force_refresh_invalidates_then_refetches(_stub_secrets):
     """force_refresh=True drops the cached entry + hits HTTP again."""
     import github_app_auth as gh
