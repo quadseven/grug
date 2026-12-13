@@ -2071,3 +2071,145 @@ def test_poll_once_sets_shared_review_deadline_below_watchdog(monkeypatch):
     assert len(seen_deadlines) == 2
     assert llm_client._REVIEW_DEADLINE.get() is None
 
+
+def test_durable_review_includes_elder_rerun_and_excludes_other_personas():
+    """Elder reruns (elder and code_reviewer aliases) qualify for durable review
+    lifecycle guards; guard, smasher, teller, ask, and learn remain excluded."""
+    spec = _spec(False, MagicMock(), kind="rerun-jobs")
+    elder_rerun = {
+        **_MSG,
+        "Body": rerun_queue.encode_rerun(
+            install_id=11, repo="a/b", pr_number=7, persona="elder",
+        ).body,
+    }
+    alias_rerun = {
+        **_MSG,
+        "Body": rerun_queue.encode_rerun(
+            install_id=11, repo="a/b", pr_number=7, persona="code_reviewer",
+        ).body,
+    }
+    guard_rerun = {
+        **_MSG,
+        "Body": rerun_queue.encode_rerun(
+            install_id=11, repo="a/b", pr_number=7, persona="guard",
+        ).body,
+    }
+    smasher_rerun = {
+        **_MSG,
+        "Body": rerun_queue.encode_rerun(
+            install_id=11, repo="a/b", pr_number=7, persona="smasher",
+        ).body,
+    }
+    teller_rerun = {
+        **_MSG,
+        "Body": rerun_queue.encode_rerun(
+            install_id=11, repo="a/b", pr_number=7, persona="teller",
+        ).body,
+    }
+    ask_job = {
+        **_MSG,
+        "Body": rerun_queue.encode_ask(
+            install_id=11, repo="a/b", pr_number=7, comment_id=1, question="q",
+        ).body,
+    }
+    learn_job = {
+        **_MSG,
+        "Body": rerun_queue.encode_learn(
+            install_id=11, repo="a/b", pr_number=7,
+            comment_id=2, parent_comment_id=1, reply_text="noted",
+        ).body,
+    }
+    assert consumer._durable_review(spec, _REVIEW_MSG) is not None
+    assert consumer._durable_review(spec, elder_rerun) is not None
+    assert consumer._durable_review(spec, alias_rerun) is not None
+    assert consumer._durable_review(spec, guard_rerun) is None
+    assert consumer._durable_review(spec, smasher_rerun) is None
+    assert consumer._durable_review(spec, teller_rerun) is None
+    assert consumer._durable_review(spec, ask_job) is None
+    assert consumer._durable_review(spec, learn_job) is None
+
+
+def test_poll_once_tracks_watchdog_heartbeat_and_cancellation_for_elder_rerun(
+    monkeypatch,
+):
+    """_poll_once must register active watchdog tracking, start visibility
+    heartbeat renewal, and bind review_job_cancellation for Elder KIND_RERUN."""
+    elder_rerun = {
+        **_MSG,
+        "ReceiptHandle": "r-elder-rerun",
+        "Body": rerun_queue.encode_rerun(
+            install_id=11, repo="a/b", pr_number=7, persona="elder",
+        ).body,
+    }
+    hb_started = []
+    hb_stopped = []
+    fake_hb = object()
+    monkeypatch.setattr(
+        consumer,
+        "_start_review_visibility_heartbeat",
+        lambda *a, **kw: hb_started.append((a, kw)) or fake_hb,
+    )
+    monkeypatch.setattr(
+        consumer,
+        "_stop_review_visibility_heartbeat",
+        lambda hb: hb_stopped.append(hb),
+    )
+
+    observed = {}
+
+    def handler(_event):
+        with consumer._ACTIVE_REVIEW_JOBS_LOCK:
+            observed["tracked"] = "r-elder-rerun" in consumer._ACTIVE_REVIEW_JOBS
+        observed["cancellation"] = consumer.review_job_cancellation.get()
+
+    with (
+        patch.object(
+            consumer._sqs, "receive_message", return_value={"Messages": [elder_rerun]},
+        ),
+        patch.object(consumer._sqs, "delete_message"),
+    ):
+        handled = consumer._poll_once(
+            _spec(False, handler, kind="rerun-jobs"), "https://q", "arn",
+        )
+
+    assert handled == 1
+    assert observed["tracked"] is True
+    assert observed["cancellation"] is not None
+    assert len(hb_started) == 1
+    assert hb_stopped == [fake_hb]
+    assert consumer.review_job_cancellation.get() is None
+    with consumer._ACTIVE_REVIEW_JOBS_LOCK:
+        assert "r-elder-rerun" not in consumer._ACTIVE_REVIEW_JOBS
+
+
+def test_announce_terminal_failure_closes_check_for_elder_rerun_without_head_sha(
+    monkeypatch,
+):
+    """Final-attempt failure on an Elder KIND_RERUN without requested_head_sha
+    resolves the current PR head SHA and closes the check as degraded (ADR-0023)."""
+    seen = {}
+    monkeypatch.setattr(
+        rerun, "_complete_elder_check_open", lambda **kw: seen.update(kw) or True,
+    )
+    monkeypatch.setattr(rerun, "elder_blocking_for", lambda *a: True)
+    monkeypatch.setattr(
+        rerun,
+        "_fetch_current_pr",
+        lambda *a: {"head": {"sha": "abc123def456"}},
+    )
+    msg = {
+        "MessageId": "m-rerun",
+        "ReceiptHandle": "r-rerun",
+        "Attributes": {"ApproximateReceiveCount": "5"},
+        "Body": rerun_queue.encode_rerun(
+            install_id=11, repo="o/r", pr_number=42, persona="elder",
+        ).body,
+    }
+    consumer._announce_terminal_failure(
+        types.SimpleNamespace(kind="rerun-jobs"), msg, RuntimeError("boom"),
+    )
+    assert seen["pr_number"] == 42
+    assert seen["head_sha"] == "abc123def456"
+    assert seen["conclusion"] == "failure"
+
+
