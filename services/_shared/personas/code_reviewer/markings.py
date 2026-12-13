@@ -26,7 +26,9 @@ from typing import Any, Literal
 from model_family import ReviewFamilies
 from code_review_prompt import RULES
 from github_checks_client import CheckConclusion
-from github_reviews_client import InlineComment, ReviewEvent, ReviewResult, SpanComment
+from github_reviews_client import (
+    InlineComment, ReviewEvent, ReviewResult, SpanComment, truncate_review_body,
+)
 from llm_client import PrContext
 from review_types import EFFORTS, SEVERITIES
 from personas.review_publish import (
@@ -1656,7 +1658,7 @@ def _verdict_only_review(
     return ReviewResult(
         commit_id=head_sha,
         event=event,
-        body=(
+        body=truncate_review_body(
             f'<img src="{_PERSONA_PORTRAIT}" width="46" align="left" alt="Grug {_PERSONA}" />'
             f"\n\n{_review_verdict_line(head_sha, event, count)}"
             + (f"\n\n{pin_line(head_sha)}" if head_sha else "")
@@ -1669,6 +1671,16 @@ def _verdict_only_review(
 
 
 _BLOCKING_SEVERITIES = frozenset({"high", "critical"})
+_MAX_INLINE_COMMENTS = 50
+_SEVERITY_RANK: dict[str, int] = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+
+def _cap_inline_findings(findings: tuple[Finding, ...]) -> tuple[Finding, ...]:
+    """Prioritize higher-severity findings and cap inline comments at `_MAX_INLINE_COMMENTS`."""
+    if len(findings) <= _MAX_INLINE_COMMENTS:
+        return findings
+    ordered = sorted(findings, key=lambda f: _SEVERITY_RANK.get(f.severity, 99))
+    return tuple(ordered[:_MAX_INLINE_COMMENTS])
 
 
 def _blocking_reasons(
@@ -1808,6 +1820,7 @@ def build_review_result(
             f for f in new_findings
             if finding_key(f.file, f.line, f.rule_name) not in held_back
         )
+    new_findings = _cap_inline_findings(new_findings)
     if not posts_verdict:
         withheld = ""
     blocks = (
@@ -1841,7 +1854,7 @@ def build_review_result(
     return ReviewResult(
         commit_id=head_sha,
         event=event,
-        body=(
+        body=truncate_review_body(
             f'<img src="{_PERSONA_PORTRAIT}" width="46" align="left" alt="Grug {_PERSONA}" />'
             f"\n\n{verdict_line}"
             + (f"\n\n{pin_line(head_sha)}" if head_sha else "")

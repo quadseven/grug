@@ -196,7 +196,7 @@ def test_dispatch_advisory_mode_posts_neutral_check_and_approve_review(monkeypat
         posted_check.append({"owner": owner, "repo": repo, "result": result})
         return {"id": 1}
 
-    def _fake_post_review(install_token, owner, repo, *, pull_number, result):
+    def _fake_post_review(install_token, owner, repo, *, pull_number, result, timeout=10.0):
         posted_review.append({"pull_number": pull_number, "result": result})
         return {"id": 2}
 
@@ -2781,7 +2781,7 @@ def test_dispatch_suggestion_survives_pipe_to_inline_comment(monkeypatch):
                         lambda *a, **k: {"id": 1})
     monkeypatch.setattr(
         cr_dispatch, "post_review",
-        lambda t, o, r, *, pull_number, result: posted_review.append(result) or {"id": 2},
+        lambda t, o, r, *, pull_number, result, timeout=10.0: posted_review.append(result) or {"id": 2},
     )
     # The suggestion gate compares the diff with raw Python at the head ref.
     head_text = "def allowed_to_run(enabled):\n    allowed = not enabled\n    return allowed\n"
@@ -3936,7 +3936,9 @@ def test_dispatch_review_publish_422_is_rejected_not_publish_failed(monkeypatch,
         )
 
     assert out["result"] == "review_rejected"
-    assert attempts == 1
+    # Attempt 1 posts inline comments (422); attempt 2 retries body-only (also 422)
+    # and stops without looping.
+    assert attempts == 2
     records = [
         r for r in caplog.records
         if r.message == "code_review_review_publish_failed"
@@ -5088,7 +5090,7 @@ def _run_rerun_dedup(
     )
     monkeypatch.setattr(
         cr_dispatch, "post_review",
-        lambda _tok, _o, _r, *, pull_number, result: posted_reviews.append(result) or {"id": 99},
+        lambda _tok, _o, _r, *, pull_number, result, timeout=10.0: posted_reviews.append(result) or {"id": 99},
     )
     monkeypatch.setattr(cr_dispatch, "list_reviews", lambda *a, **kw: [])
     monkeypatch.setattr(
@@ -5332,3 +5334,143 @@ def test_a_failed_review_listing_does_not_stop_a_run(monkeypatch):
         out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
     assert out["result"] in ("pass", "fail")
     post_check.assert_called()
+
+
+def _blocking_finding_llm() -> LlmReviewResponse:
+    return LlmReviewResponse(
+        kind="reviewed",
+        findings=(
+            LlmFinding(
+                path="src/x.py",
+                line=2,
+                rule="null-deref",
+                severity="high",  # type: ignore[arg-type]
+                message="value may be None here",
+            ),
+        ),
+        backend_used=Backend.POOLSIDE,
+        model_name="laguna",
+    )
+
+
+def test_tier1_review_422_falls_back_to_body_only_verdict(monkeypatch, caplog):
+    """When GitHub 422s a Tier-1 review with inline comments, retry once body-only
+    so REQUEST_CHANGES still publishes, log the fallback, and skip comment capture."""
+    monkeypatch.setattr(cr_dispatch, "review_diff", lambda *a, **kw: _blocking_finding_llm())
+    monkeypatch.setattr(cr_dispatch, "post_check_run", lambda *a, **kw: {"id": 1})
+    capture_called: list[int] = []
+    monkeypatch.setattr(
+        cr_dispatch, "_capture_review_comments",
+        lambda **kw: capture_called.append(1) or {},
+    )
+    attempts: list[tuple[cr_dispatch.ReviewResult, float]] = []
+
+    def _post(token, owner, repo, *, pull_number, result, timeout=10.0):
+        attempts.append((result, timeout))
+        if len(attempts) == 1:
+            raise _review_status_error(
+                422, '{"message":"Unprocessable Entity","errors":["line not in diff"]}',
+            )
+        return {"id": 88, "state": "CHANGES_REQUESTED"}
+
+    monkeypatch.setattr(cr_dispatch, "post_review", _post)
+    with caplog.at_level("WARNING"), patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+
+    assert out["result"] == "fail"
+    assert len(attempts) == 2
+    first_result, first_timeout = attempts[0]
+    second_result, second_timeout = attempts[1]
+    assert len(first_result.comments) == 1
+    assert first_timeout == 30.0
+    assert second_result.event == "REQUEST_CHANGES"
+    assert second_result.comments == ()
+    assert second_timeout == 10.0
+    assert capture_called == []
+    assert any(r.message == "code_review_review_fallback_body_only" for r in caplog.records)
+
+
+def test_tier1_review_timeout_adopts_existing_review_by_publish_key(monkeypatch, caplog):
+    """On httpx.TimeoutException, list_reviews checks for an already-committed review
+    carrying the publish key and adopts it instead of reporting publish_failed."""
+    monkeypatch.setattr(cr_dispatch, "review_diff", lambda *a, **kw: _blocking_finding_llm())
+    monkeypatch.setattr(cr_dispatch, "post_check_run", lambda *a, **kw: {"id": 1})
+    monkeypatch.setattr(cr_dispatch, "get_review_comments", lambda *a, **kw: [])
+    posted_bodies: list[str] = []
+
+    def _timeout_post(token, owner, repo, *, pull_number, result, timeout=10.0):
+        posted_bodies.append(result.body)
+        raise httpx.ReadTimeout("timed out waiting for GitHub")
+
+    monkeypatch.setattr(cr_dispatch, "post_review", _timeout_post)
+    monkeypatch.setattr(
+        cr_dispatch, "list_reviews",
+        lambda token, owner, repo, *, pull_number: (
+            [{"id": 505, "body": posted_bodies[0], "state": "CHANGES_REQUESTED"}]
+            if posted_bodies else []
+        ),
+    )
+    with caplog.at_level("INFO"), patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+
+    assert out["result"] == "fail"
+    assert any(r.message == "code_review_review_adopted_after_timeout" for r in caplog.records)
+
+
+def test_tier1_review_timeout_returns_publish_failed_when_list_reviews_fails(monkeypatch, caplog):
+    """If list_reviews fails during timeout recovery, log a warning and return publish_failed."""
+    monkeypatch.setattr(cr_dispatch, "review_diff", lambda *a, **kw: _blocking_finding_llm())
+    monkeypatch.setattr(cr_dispatch, "post_check_run", lambda *a, **kw: {"id": 1})
+
+    def _timeout_post(*a, **kw):
+        raise httpx.ReadTimeout("timed out")
+
+    def _list_boom(*a, **kw):
+        raise httpx.ConnectError("list failed")
+
+    monkeypatch.setattr(cr_dispatch, "post_review", _timeout_post)
+    monkeypatch.setattr(cr_dispatch, "list_reviews", _list_boom)
+    with caplog.at_level("WARNING"), patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+
+    assert out["result"] == "publish_failed"
+    assert any(r.message == "code_review_timeout_recovery_list_failed" for r in caplog.records)
+
+
+def test_with_body_note_truncates_at_max_body_chars():
+    """Appending a body note to a near-limit ReviewResult truncates to <= 65,536 chars
+    without raising ValueError and preserves the trailing persona tag."""
+    tag = "\n\n<!-- grug:review persona=elder -->"
+    near_limit = ("x" * (65536 - len(tag) - 10)) + tag
+    review = cr_dispatch.ReviewResult(
+        commit_id="abcd1234efgh", event="REQUEST_CHANGES", body=near_limit, comments=(),
+    )
+    updated = cr_dispatch._with_body_note(review, "Carried finding note " * 20)
+    assert updated is not None
+    assert len(updated.body) <= 65536
+    assert updated.body.endswith(tag)
+    assert "\n\n...(review body truncated)" in updated.body
+
+
+def test_tier1_projection_value_error_falls_back_to_verdict_only(monkeypatch, caplog):
+    """If _project_tier1 raises ValueError, dispatch logs code_review_review_projection_failed
+    and still posts a verdict-only review instead of crashing."""
+    monkeypatch.setattr(cr_dispatch, "review_diff", lambda *a, **kw: _blocking_finding_llm())
+    monkeypatch.setattr(cr_dispatch, "post_check_run", lambda *a, **kw: {"id": 1})
+    monkeypatch.setattr(
+        cr_dispatch, "_project_tier1",
+        lambda *a, **kw: (_ for _ in ()).throw(ValueError("body too large")),
+    )
+    posted: list[cr_dispatch.ReviewResult] = []
+    monkeypatch.setattr(
+        cr_dispatch, "post_review",
+        lambda token, owner, repo, *, pull_number, result, timeout=10.0: posted.append(result) or {"id": 91},
+    )
+    with caplog.at_level("ERROR"), patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+
+    assert out["result"] == "fail"
+    assert len(posted) == 1
+    assert posted[0].event == "REQUEST_CHANGES"
+    assert posted[0].comments == ()
+    assert any(r.message == "code_review_review_projection_failed" for r in caplog.records)
