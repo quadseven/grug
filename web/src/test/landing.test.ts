@@ -215,4 +215,55 @@ describe("static landing page (web/public/index.html)", () => {
       expect(doc.getElementById(targetId), `missing target for ${href}`).not.toBeNull();
     }
   });
+
+  it("styles #free as a two-column framed .tier-grid with plus-prefixed lists and clean mobile stacking", async () => {
+    // Source: #free section layout contract — two equal desktop columns in a
+    // framed .tier-grid, monospace plus-prefixed feature lists, and stacked
+    // mobile cards with no stray right border or last-child bottom border.
+    const doc = parseLandingDocument(await loadLandingHtml());
+    const css = Array.from(doc.querySelectorAll("style"))
+      .map((s) => s.textContent ?? "")
+      .join("\n");
+
+    const tiers = Array.from(doc.querySelectorAll("#free .tier-grid > .tier"));
+    expect(tiers).toHaveLength(2);
+    for (const tier of tiers) {
+      expect(tier.querySelectorAll("ul > li").length).toBeGreaterThanOrEqual(4);
+      expect(tier.querySelector("a.btn.pick")).not.toBeNull();
+    }
+
+    expect(css).toMatch(/\.tier-grid\{[^}]*grid-template-columns:\s*repeat\(2,\s*1fr\)/s);
+    expect(css).toMatch(/\.tier\s+ul\{[^}]*font-family:\s*'JetBrains Mono'/s);
+    expect(css).toMatch(/\.tier\s+ul\s+li::before\{[^}]*content:\s*"\+"/s);
+    expect(css).not.toMatch(/\.tier:nth-child\((odd|even)\)/);
+
+    const tabletBlock = css.match(/@media\s*\(max-width:\s*760px\)\{([\s\S]*?)\n\s*\}/)?.[1] ?? "";
+    expect(tabletBlock).toMatch(/\.tier-grid\{[^}]*grid-template-columns:\s*1fr/);
+    expect(tabletBlock).toMatch(/\.tier\{[^}]*border-right:\s*none[^}]*border-bottom:\s*2px solid/);
+    expect(tabletBlock).toMatch(/\.tier:last-child\{[^}]*border-bottom:\s*none/);
+
+    const mobileBlock = css.match(/@media\s*\(max-width:\s*640px\)\{([\s\S]*?)\n\s*\}/)?.[1] ?? "";
+    expect(mobileBlock).toMatch(/\.pricing\{[^}]*margin:\s*0 -16px/);
+  });
+
+  it("uses a responsive .cta-grid on the bottom CTA strip that stacks to one column under 760px", async () => {
+    // Source: web/public/Privacy.html (.cta-grid pattern switching from
+    // 1fr auto to 1fr on narrow viewports so mobile headings stay full-width).
+    const doc = parseLandingDocument(await loadLandingHtml());
+    const css = Array.from(doc.querySelectorAll("style"))
+      .map((s) => s.textContent ?? "")
+      .join("\n");
+
+    const ctaContainer = doc.querySelector("main section:last-of-type > .cta-grid");
+    expect(ctaContainer).not.toBeNull();
+    expect(ctaContainer?.getAttribute("style")).toBeNull();
+    expect(ctaContainer?.querySelector("h2")?.textContent?.replace(/\s+/g, " ").trim()).toMatch(
+      /Stop merging half-baked PRs\./,
+    );
+    expect(ctaContainer?.querySelectorAll("a.btn")).toHaveLength(2);
+
+    expect(css).toMatch(/\.cta-grid\{[^}]*grid-template-columns:\s*1fr auto/);
+    const tabletBlock = css.match(/@media\s*\(max-width:\s*760px\)\{([\s\S]*?)\n\s*\}/)?.[1] ?? "";
+    expect(tabletBlock).toMatch(/\.cta-grid\{[^}]*grid-template-columns:\s*1fr/);
+  });
 });
