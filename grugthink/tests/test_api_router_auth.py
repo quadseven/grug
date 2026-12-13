@@ -146,3 +146,43 @@ def test_memories_permitted_user_errors(api):
     api.login(MEMORY_USER)
     assert api.client.post(f"/api/bots/{bot_id}/memories", json={"content": " "}).status_code == 400
     assert api.client.post("/api/bots/missing/memories", json={"content": "x"}).status_code == 404
+
+
+# --- system router -------------------------------------------------------
+
+
+def test_metrics_requires_login(api):
+    """Unauthenticated GET /api/metrics must return 401 when OAuth is enabled (matches /api/system/stats)."""
+    assert api.client.get("/api/metrics").status_code == 401
+
+
+def test_metrics_rejects_untrusted_user(api):
+    """Non-admin users outside TRUSTED_USER_IDS must receive 403 on GET /api/metrics."""
+    api.login(STRANGER)
+    assert api.client.get("/api/metrics").status_code == 403
+
+
+def test_metrics_rejects_memory_only_user(api):
+    """Memory-only users (TRUSTED_MEMORY_IDS) are not admins and must receive 403 on GET /api/metrics."""
+    api.login(MEMORY_USER)
+    assert api.client.get("/api/metrics").status_code == 403
+
+
+def test_metrics_admin_reads_metrics(api):
+    """Trusted admin users receive 200 and the fleet metric counts on GET /api/metrics."""
+    api.login(ADMIN)
+    r = api.client.get("/api/metrics")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["total_bots"] == 0
+    assert body["running_bots"] == 0
+    assert body["total_guilds"] == 0
+    assert "timestamp" in body
+
+
+def test_metrics_allows_access_when_oauth_disabled(api):
+    """When DISABLE_OAUTH=true, GET /api/metrics remains accessible without a session."""
+    api.cm.set_env_var("DISABLE_OAUTH", "true")
+    r = api.client.get("/api/metrics")
+    assert r.status_code == 200, r.text
+    assert r.json()["total_bots"] == 0
