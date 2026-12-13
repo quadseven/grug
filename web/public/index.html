@@ -536,7 +536,7 @@
     .proster-list li::before{ content:"+"; position:absolute; left:0; color:var(--amber-deep); font-weight:700; }
 
     /* ---------- Self-host / Free ---------- */
-    .pricing{ background:var(--bg-2); }
+    .pricing{ background:var(--bg-2); margin:0 -28px; padding-left:28px; padding-right:28px; }
     .tier-grid{
       display:grid; grid-template-columns: repeat(2, 1fr); gap:0;
       border:2px solid var(--ink); box-shadow:var(--shadow);
@@ -560,6 +560,9 @@
     .tier ul li{ display:flex; gap:8px; align-items:flex-start; }
     .tier ul li::before{ content:"+"; font-weight:700; color:var(--amber-deep); }
     .tier .pick{ margin-top:auto; align-self:flex-start; }
+
+    /* ---------- Bottom CTA strip ---------- */
+    .cta-grid{ display:grid; grid-template-columns: 1fr auto; gap:32px; align-items:center; }
 
     /* ---------- Footer ---------- */
     footer{
@@ -603,6 +606,7 @@
       .tier-grid{ grid-template-columns: 1fr; }
       .tier{ border-right:none; border-bottom:2px solid var(--ink); }
       .tier:last-child{ border-bottom:none; }
+      .cta-grid{ grid-template-columns: 1fr; }
       .foot-top{ grid-template-columns: 1fr 1fr; }
     }
     @media (max-width: 640px){
@@ -614,6 +618,7 @@
       header.nav .btn{ padding:7px 9px; font-size:11px; gap:5px; }
       header.nav .btn .ico{ width:12px; height:12px; }
       main{ padding:0 16px; }
+      .pricing{ margin:0 -16px; padding-left:16px; padding-right:16px; }
       .hero{ padding:36px 0 80px; gap:32px; }
       .hero-stage{ margin-top:28px; aspect-ratio: 1 / 1.4; }
       .dor-table td.k{ width:auto; }
@@ -1000,7 +1005,7 @@
     </section>
 
     <!-- FREE / OPEN SOURCE -->
-    <section id="free" class="pricing" style="margin: 0 -28px; padding-left:28px; padding-right:28px;">
+    <section id="free" class="pricing">
       <div class="sec-head">
         <div>
           <span class="eyebrow">03 · self-host</span>
@@ -1036,7 +1041,7 @@
 
     <!-- CTA STRIP -->
     <section style="border-bottom:none; padding:96px 0 80px;">
-      <div style="display:grid; grid-template-columns: 1fr auto; gap:32px; align-items:center; flex-wrap:wrap;">
+      <div class="cta-grid">
         <h2 class="serif" style="font-size:clamp(48px, 6vw, 88px); line-height:0.95; margin:0; max-width:14ch;">
           Stop merging <em style="font-style:italic; color:var(--amber-deep)">half-baked</em> PRs.
         </h2>
