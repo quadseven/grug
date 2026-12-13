@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 from unittest.mock import patch
 
 import httpx
@@ -478,7 +479,7 @@ def test_past_the_even_line_and_the_floor_the_review_goes_to_the_cave_not_anothe
     _review(http, _Counter(used=2), _PRIVATE)
     assert _PAID not in http.models
     assert urls, "the Cave was never asked"
-    assert all(url.startswith("http://cave.test") for url in urls), urls
+    assert all(urlsplit(url).hostname == "cave.test" for url in urls), urls
 
 
 def test_a_model_off_the_list_may_read_a_public_diff(monkeypatch) -> None:
