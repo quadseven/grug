@@ -40,7 +40,7 @@ export function PageShell({
         <div className="nav-inner">
           <a className="brand" href="/">
             <span className="brand-mark">
-              <img src="/assets/grug-angry.png" alt="" />
+              <img src="/assets/thumb/grug-angry.webp" alt="" decoding="async" />
             </span>
             <span>grug</span>
           </a>

@@ -126,8 +126,7 @@
 .grug-dash .rail-foot .meter i{ display:block; height:100%; background:var(--amber); }
 .grug-dash .rail-foot .muted{ color:#cdc2ad; }
 
-.grug-dash .panel{ display:none; }
-.grug-dash .panel.show{ display:block; }
+.grug-dash .panel{ display:block; }
 .grug-dash .panel-head{ display:flex; align-items:flex-end; justify-content:space-between; gap:18px; flex-wrap:wrap; margin-bottom:20px; }
 .grug-dash .panel-head h2{ font-family:'Instrument Serif', serif; font-weight:400; font-size:40px; line-height:0.98; letter-spacing:-0.02em; margin:0; }
 .grug-dash .panel-head h2 em{ color:var(--amber-deep); font-style:italic; }

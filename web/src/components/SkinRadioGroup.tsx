@@ -60,7 +60,12 @@ export function SkinRadioGroup({
             onKeyDown={(e) => handleKeyDown(e, index)}
           >
             <span className="art">
-              <img src={`/assets/${option.img}`} alt="" />
+              <img
+                src={option.img.startsWith("/") ? option.img : `/assets/${option.img}`}
+                alt=""
+                loading="lazy"
+                decoding="async"
+              />
             </span>
             <span className="cap">{option.cap}</span>
           </button>
