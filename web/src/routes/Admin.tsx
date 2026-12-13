@@ -8,8 +8,18 @@ import {
   type AdminUser,
 } from "../lib/admin";
 import { SignOutButton } from "../components/SignOutButton";
+import { TickerTape } from "../components/TickerTape";
 import { ToggleSwitch } from "../components/ToggleSwitch";
 import "./dashboard-grug.css";
+
+const ADMIN_TAPE_ITEMS = [
+  "GRUG SEE ALL.",
+  "GRUG GUARD THE TRIBE.",
+  "ADMIN IS BIG GRUG.",
+  "GRUG SEE ALL.",
+  "GRUG GUARD THE TRIBE.",
+  "ADMIN IS BIG GRUG.",
+] as const;
 
 export function Admin() {
   const me = useMe();
@@ -19,7 +29,7 @@ export function Admin() {
   const revoke = useRevokeUserSessions();
 
   if (me.isLoading) {
-    return <div className="grug-dash"><div style={{ padding: 80, textAlign: "center", fontFamily: "'JetBrains Mono',monospace", color: "var(--muted)" }}>loading…</div></div>;
+    return <div className="grug-dash"><div role="status" style={{ padding: 80, textAlign: "center", fontFamily: "'JetBrains Mono',monospace", color: "var(--muted)" }}>loading…</div></div>;
   }
   if (!me.data?.authenticated) return <Navigate to="/signin" replace />;
   if (me.data.role !== "admin") return <Navigate to="/dashboard" replace />;
@@ -29,14 +39,7 @@ export function Admin() {
 
   return (
     <div className="grug-dash">
-      <div className="tape">
-        <div className="tape-track">
-          {["GRUG SEE ALL.", "GRUG GUARD THE TRIBE.", "ADMIN IS BIG GRUG.",
-            "GRUG SEE ALL.", "GRUG GUARD THE TRIBE.", "ADMIN IS BIG GRUG."].map((t, i) => (
-            <span key={i}>{t}<span className="dot"> ● </span></span>
-          ))}
-        </div>
-      </div>
+      <TickerTape items={ADMIN_TAPE_ITEMS} />
 
       <header className="nav">
         <div className="nav-inner">
@@ -70,8 +73,8 @@ export function Admin() {
           <div className="card">
             <div className="card-head">Users <span className="count">{userList.length}</span></div>
             <div className="card-body">
-              {users.isLoading && <div className="mono" style={{ fontSize: 12, color: "var(--muted)" }}>loading…</div>}
-              {users.isError && <div className="err">⚠ failed to load users</div>}
+              {users.isLoading && <div role="status" className="mono" style={{ fontSize: 12, color: "var(--muted)" }}>loading…</div>}
+              {users.isError && <div role="alert" className="err">⚠ failed to load users</div>}
               {userList.length > 0 && (
                 <table className="gtable">
                   <thead><tr><th>login</th><th>id</th><th>role</th><th>tier</th><th>allowlisted</th><th>last login</th><th>sessions</th></tr></thead>
@@ -93,8 +96,8 @@ export function Admin() {
           <div className="card">
             <div className="card-head">Installations <span className="count">{installList.length}</span></div>
             <div className="card-body">
-              {installs.isLoading && <div className="mono" style={{ fontSize: 12, color: "var(--muted)" }}>loading…</div>}
-              {installs.isError && <div className="err">⚠ failed to load installations</div>}
+              {installs.isLoading && <div role="status" className="mono" style={{ fontSize: 12, color: "var(--muted)" }}>loading…</div>}
+              {installs.isError && <div role="alert" className="err">⚠ failed to load installations</div>}
               {installList.length > 0 && (
                 <table className="gtable">
                   <thead><tr><th>install id</th><th>account</th><th>type</th><th>installed by</th><th>installed at</th></tr></thead>

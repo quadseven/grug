@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Navigate, Link, useNavigate } from "react-router-dom";
 import { useMe } from "../lib/me";
 import { API_BASE } from "../lib/api";
@@ -19,8 +19,22 @@ import { FormField } from "../components/FormField";
 import { NavActionButton } from "../components/NavActionButton";
 import { SignOutButton } from "../components/SignOutButton";
 import { SkinRadioGroup } from "../components/SkinRadioGroup";
+import { TickerTape } from "../components/TickerTape";
 import { ToggleSwitch } from "../components/ToggleSwitch";
 import "./dashboard-grug.css";
+
+const DASHBOARD_TAPE_ITEMS = [
+  "GRUG GUARD THIS REPO.",
+  "GRUG WATCH EVERY PR.",
+  "YOU TOGGLE. GRUG OBEY.",
+  "NO YAML IN CAVE.",
+  "GRUG REMEMBER SETTING.",
+  "GRUG GUARD THIS REPO.",
+  "GRUG WATCH EVERY PR.",
+  "YOU TOGGLE. GRUG OBEY.",
+  "NO YAML IN CAVE.",
+  "GRUG REMEMBER SETTING.",
+] as const;
 
 // ── Grug Caveman Editorial dashboard (design bundle Dashboard.html). The
 // Repositories panel is wired to the real API (installs / tpm toggle /
@@ -157,18 +171,27 @@ export function Dashboard() {
   const setLocal = (patch: Partial<ReturnType<typeof loadLocal>>) =>
     setLocalState((s: ReturnType<typeof loadLocal>) => { const next = { ...s, ...patch }; try { localStorage.setItem(LS, JSON.stringify(next)); } catch { /* ignore */ } return next; });
 
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ id: number; html: string } | null>(null);
+  const toastId = useRef(0);
   const toastT = useRef<number | undefined>(undefined);
   const fireToast = (html: string) => {
-    setToast(html); window.clearTimeout(toastT.current);
+    window.clearTimeout(toastT.current);
+    toastId.current += 1;
+    setToast({ id: toastId.current, html });
     toastT.current = window.setTimeout(() => setToast(null), 1700);
   };
+  useEffect(() => () => window.clearTimeout(toastT.current), []);
 
-  const [tapeDismissed, setTapeDismissed] = useState(
-    () => localStorage.getItem("grug_tape_dismissed") === "1");
+  const [tapeDismissed, setTapeDismissed] = useState(() => {
+    try {
+      return localStorage.getItem("grug_tape_dismissed") === "1";
+    } catch {
+      return false;
+    }
+  });
 
   if (me.isLoading) {
-    return <div className="grug-dash"><div style={{ padding: "80px", textAlign: "center", fontFamily: "'JetBrains Mono',monospace", color: "var(--muted)" }}>loading…</div></div>;
+    return <div className="grug-dash"><div role="status" style={{ padding: "80px", textAlign: "center", fontFamily: "'JetBrains Mono',monospace", color: "var(--muted)" }}>loading…</div></div>;
   }
   if (!me.data?.authenticated) return <Navigate to="/signin" replace />;
 
@@ -178,15 +201,17 @@ export function Dashboard() {
   return (
     <div className="grug-dash">
       {!tapeDismissed && (
-        <div className="tape">
-          <div className="tape-track">
-            {["GRUG GUARD THIS REPO.", "GRUG WATCH EVERY PR.", "YOU TOGGLE. GRUG OBEY.", "NO YAML IN CAVE.", "GRUG REMEMBER SETTING.",
-              "GRUG GUARD THIS REPO.", "GRUG WATCH EVERY PR.", "YOU TOGGLE. GRUG OBEY.", "NO YAML IN CAVE.", "GRUG REMEMBER SETTING."].map((t, i) => (
-              <span key={i}>{t}<span className="dot"> ● </span></span>
-            ))}
-          </div>
-          <button className="tape-x" title="Dismiss" onClick={() => { setTapeDismissed(true); try { localStorage.setItem("grug_tape_dismissed", "1"); } catch { /* ignore */ } }}>×</button>
-        </div>
+        <TickerTape
+          items={DASHBOARD_TAPE_ITEMS}
+          onDismiss={() => {
+            setTapeDismissed(true);
+            try {
+              localStorage.setItem("grug_tape_dismissed", "1");
+            } catch {
+              /* ignore */
+            }
+          }}
+        />
       )}
 
       <header className="nav">
@@ -261,7 +286,14 @@ export function Dashboard() {
         </div>
       </footer>
 
-      {toast && <div className="toast show" dangerouslySetInnerHTML={{ __html: toast }} />}
+      <div
+        className={`toast${toast ? " show" : ""}`}
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {toast && <span key={toast.id} dangerouslySetInnerHTML={{ __html: toast.html }} />}
+      </div>
     </div>
   );
 }
@@ -322,8 +354,8 @@ function ReposPanel({ show, installId, reposLoading, fireToast }: { show: boolea
             </div>
             <a className="btn sm primary" href="https://github.com/apps/grug-tribe/installations/new">+ Add repository</a>
           </div>
-          {(reposLoading || repos.isLoading) && <div className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>loading repos…</div>}
-          {repos.isError && <div className="mono" style={{ fontSize: 12, color: "var(--tomato)", padding: 8 }}>failed to load repos</div>}
+          {(reposLoading || repos.isLoading) && <div role="status" className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>loading repos…</div>}
+          {repos.isError && <div role="alert" className="mono" style={{ fontSize: 12, color: "var(--tomato)", padding: 8 }}>failed to load repos</div>}
           {!repos.isLoading && filtered.map((r) => (
             <RepoRow key={r.repo_id} repo={r} installId={installId!}
               onToggle={(enabled) => { setConfig.mutate({ repo_id: r.repo_id, tpm_enabled: enabled }); const nm = esc(r.full_name.split("/")[1] ?? ""); fireToast(enabled ? `Grug now guard <span class="am">${nm}</span>.` : `Grug sleep on <span class="am">${nm}</span>.`); }}
@@ -338,7 +370,7 @@ function ReposPanel({ show, installId, reposLoading, fireToast }: { show: boolea
             />
           ))}
           {!repos.isLoading && !repos.isError && filtered.length === 0 && (
-            <div className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>No repo match. Grug shrug.</div>
+            <div role="status" className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>No repo match. Grug shrug.</div>
           )}
         </div>
       </div>
@@ -380,8 +412,8 @@ function RepoRow({ repo, installId, onToggle, onGuardToggle, onDepWatchToggle, o
       <div className="name"><b>{name}</b><span>{owner}/ · {repo.private ? "private" : "public"}</span></div>
       {enf && <span className={`state ${enf.cls}`} title={enf.title}>{enf.label}</span>}
       {on && state === "none" && !fixPending && <button className="fixbtn" onClick={onFix} title="Create a branch ruleset that REQUIRES Grug's check to pass before a PR can merge.">fix</button>}
-      {fixPending && <span className="state paused">fixing…</span>}
-      {fixError && !fixPending && <span className="fixerr" title={fixError}>⚠ fix failed</span>}
+      {fixPending && <span role="status" className="state paused">fixing…</span>}
+      {fixError && !fixPending && <span role="alert" className="fixerr" title={fixError}>⚠ fix failed</span>}
       <span className={`state ${guardOn ? "live" : "paused"}`} title={guardOn ? "GUARD ON: Guard watches the cave mouth (secrets, SAST, sick deps, IaC) on every PR." : "GUARD OFF: no Guard check-run on this repo's PRs."}>{guardOn ? "GUARD" : "GUARD OFF"}</span>
       <ToggleSwitch checked={guardOn} onChange={onGuardToggle} aria-label={`Toggle Guard for ${repo.full_name}`} title="Toggle the Guard (security) persona for this repo" />
       <span className={`state ${on ? "live" : "paused"}`} title={on ? "GUARDED: Grug watches this repo and posts a Check Run on every PR. Toggle off to silence Grug here." : "PAUSED: Grug is asleep on this repo. Toggle on to guard it."}>{on ? "GUARDED" : "PAUSED"}</span>
@@ -442,10 +474,10 @@ function PersonasPanel({ show, installId, fireToast }: { show: boolean; installI
           </span>
         </div>
         <div className="card-body">
-          {repos.isLoading && <div className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>loading repos...</div>}
-          {repos.isError && <div className="mono" style={{ fontSize: 12, color: "var(--tomato)", padding: 8 }}>failed to load repos - modes unknown</div>}
-          {!repos.isLoading && !repos.isError && !repo && <div className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>No repo installed. Modes are set per repo.</div>}
-          {repo && !repo.config.tpm_enabled && <div className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>Grug is PAUSED on this repo; modes are saved but take effect once it is GUARDED.</div>}
+          {repos.isLoading && <div role="status" className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>loading repos...</div>}
+          {repos.isError && <div role="alert" className="mono" style={{ fontSize: 12, color: "var(--tomato)", padding: 8 }}>failed to load repos - modes unknown</div>}
+          {!repos.isLoading && !repos.isError && !repo && <div role="status" className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>No repo installed. Modes are set per repo.</div>}
+          {repo && !repo.config.tpm_enabled && <div role="status" className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>Grug is PAUSED on this repo; modes are saved but take effect once it is GUARDED.</div>}
           {PERSONAS.map((p) => {
             const flags = p.flags;
             const mode = repo && flags ? modeFromConfig(flags, repo.config) : undefined;
@@ -740,8 +772,8 @@ function ActivityPanel({ show, installId }: { show: boolean; installId?: number 
               </button>
             )}
           </div>
-          {activity.isLoading && <div className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>loading…</div>}
-          {activity.isError && <div className="mono" style={{ fontSize: 12, color: "var(--tomato)", padding: 8 }}>failed to load activity</div>}
+          {activity.isLoading && <div role="status" className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>loading…</div>}
+          {activity.isError && <div role="alert" className="mono" style={{ fontSize: 12, color: "var(--tomato)", padding: 8 }}>failed to load activity</div>}
           {!activity.isLoading && rows.map((a) => (
             <div className="afeed-row" key={`${a.head_sha}-${a.persona}`}>
               <div className={`vico ${a.verdict}`}>{_VERDICT_SYM[a.verdict] ?? "•"}</div>
@@ -750,13 +782,13 @@ function ActivityPanel({ show, installId }: { show: boolean; installId?: number 
               <span className="ago mono">{a.head_sha.slice(0, 7)}</span>
               {a.verdict === "errored" && (
                 rerunning.has(_rerunKey(a))
-                  ? <span className="rerunning mono" title="Re-run queued">RE-RUNNING…</span>
+                  ? <span role="status" className="rerunning mono" title="Re-run queued">RE-RUNNING…</span>
                   : <button className="rerun-btn" title="Re-run this check" aria-label="Re-run" onClick={() => doRerun(a)}>↻</button>
               )}
             </div>
           ))}
           {!activity.isLoading && !activity.isError && rows.length === 0 && (
-            <div className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8, lineHeight: 1.7 }}>
+            <div role="status" className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8, lineHeight: 1.7 }}>
               Grug calm. No runs yet.<br />
               // The Check-Run feed lights up here once Grug start posting verdicts on your PRs.
             </div>

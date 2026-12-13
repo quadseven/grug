@@ -1,6 +1,16 @@
 import { useEffect } from "react";
 import { API_BASE } from "../lib/api";
+import { TickerTape } from "../components/TickerTape";
 import "./dashboard-grug.css";
+
+const SIGNIN_TAPE_ITEMS = [
+  "GRUG GUARD YOUR CAVE.",
+  "ONE GITHUB APP. MANY GRUGS.",
+  "NO YAML IN CAVE.",
+  "GRUG GUARD YOUR CAVE.",
+  "ONE GITHUB APP. MANY GRUGS.",
+  "NO YAML IN CAVE.",
+] as const;
 
 export function Signin() {
   const loginUrl = `${API_BASE}/api/v1/auth/github/login`;
@@ -13,14 +23,7 @@ export function Signin() {
 
   return (
     <div className="grug-dash">
-      <div className="tape">
-        <div className="tape-track">
-          {["GRUG GUARD YOUR CAVE.", "ONE GITHUB APP. MANY GRUGS.", "NO YAML IN CAVE.",
-            "GRUG GUARD YOUR CAVE.", "ONE GITHUB APP. MANY GRUGS.", "NO YAML IN CAVE."].map((t, i) => (
-            <span key={i}>{t}<span className="dot"> ● </span></span>
-          ))}
-        </div>
-      </div>
+      <TickerTape items={SIGNIN_TAPE_ITEMS} />
 
       <header className="nav">
         <div className="nav-inner">

@@ -401,3 +401,280 @@ describe("Accessible button-based controls (WCAG 2.1.1 / 4.1.2)", () => {
     expectRovingState(0, true);
   });
 });
+
+// WCAG 2.2 SC 4.1.3 (Status Messages, Techniques ARIA22 / ARIA19 / G199):
+// toasts must use a pre-mounted polite live region, and async loading/empty/
+// paused/fixing/error notices must expose role="status" or role="alert".
+describe("ARIA live regions for toasts and status messages (WCAG 2.2 SC 4.1.3)", () => {
+  function panelSection(heading: RegExp): HTMLElement {
+    return screen.getByRole("heading", { name: heading }).closest("section.panel") as HTMLElement;
+  }
+
+  it("mounts the toast live region initially, re-announces identical messages, clears after 1700ms, and cleans up on unmount", async () => {
+    const view = mount();
+    const guardSwitch = await screen.findByRole("switch", { name: "Toggle Grug guard for acme/app" });
+
+    // ARIA22 / G199: toast container is pre-mounted with live region attributes before any toast fires.
+    const toastEl = document.querySelector(".toast") as HTMLElement;
+    expect(toastEl).not.toBeNull();
+    expect(toastEl.getAttribute("role")).toBe("status");
+    expect(toastEl.getAttribute("aria-live")).toBe("polite");
+    expect(toastEl.getAttribute("aria-atomic")).toBe("true");
+    expect(toastEl.classList.contains("show")).toBe(false);
+    expect(toastEl.textContent).toBe("");
+
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(guardSwitch);
+      expect(toastEl.classList.contains("show")).toBe(true);
+      expect(toastEl.textContent).toContain("app");
+      const firstSpan = toastEl.querySelector("span");
+      const firstMessage = toastEl.textContent;
+      expect(firstSpan).not.toBeNull();
+
+      // Still visible before 1700ms elapses.
+      act(() => { vi.advanceTimersByTime(1000); });
+      expect(toastEl.classList.contains("show")).toBe(true);
+
+      // Repeated identical fireToast replaces the keyed inner span and resets the 1700ms timer.
+      fireEvent.click(guardSwitch);
+      const secondSpan = toastEl.querySelector("span");
+      expect(secondSpan).not.toBeNull();
+      expect(secondSpan).not.toBe(firstSpan);
+      expect(toastEl.textContent).toBe(firstMessage);
+
+      // 1000ms after the second call (2000ms after the first), the toast is still visible.
+      act(() => { vi.advanceTimersByTime(1000); });
+      expect(toastEl.classList.contains("show")).toBe(true);
+
+      // After the full 1700ms from the second call, the toast hides while the live region stays mounted.
+      act(() => { vi.advanceTimersByTime(700); });
+      expect(toastEl.classList.contains("show")).toBe(false);
+      expect(toastEl.textContent).toBe("");
+      expect(document.body.contains(toastEl)).toBe(true);
+
+      // Unmounting while a toast timer is pending clears the timeout cleanly.
+      fireEvent.click(guardSwitch);
+      expect(toastEl.classList.contains("show")).toBe(true);
+      view.unmount();
+      act(() => { vi.advanceTimersByTime(2000); });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("escapes dynamic HTML in toast messages while keeping plain repo names intact", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        if (path === "/api/v1/installations/1/repos") {
+          return Promise.resolve(json({
+            repos: [
+              { repo_id: REPO_ID, full_name: "acme/plain-repo", private: false, default_branch: "main", config: configs[REPO_ID] },
+              { repo_id: OTHER_REPO_ID, full_name: "acme/<img alt=x>", private: false, default_branch: "main", config: configs[OTHER_REPO_ID] },
+            ],
+          }));
+        }
+        return mockApi(input, init);
+      }),
+    );
+
+    mount();
+    const toastEl = (await screen.findByRole("switch", { name: "Toggle Grug guard for acme/plain-repo" }))
+      .closest(".grug-dash")!
+      .querySelector(".toast") as HTMLElement;
+
+    fireEvent.click(screen.getByRole("switch", { name: "Toggle Grug guard for acme/plain-repo" }));
+    expect(toastEl.textContent).toContain("plain-repo");
+
+    fireEvent.click(screen.getByRole("switch", { name: "Toggle Grug guard for acme/<img alt=x>" }));
+    expect(toastEl.querySelector("img")).toBeNull();
+    expect(toastEl.textContent).toContain("<img alt=x>");
+  });
+
+  it("exposes role='status' for loading, empty, and paused states in ReposPanel and PersonasPanel", async () => {
+    let resolveRepos!: (res: Response) => void;
+    const deferredRepos = new Promise<Response>((resolve) => { resolveRepos = resolve; });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        if (path === "/api/v1/installations/1/repos") {
+          return deferredRepos;
+        }
+        return mockApi(input, init);
+      }),
+    );
+
+    const first = mount();
+    await screen.findByRole("heading", { name: /Repositories/i });
+
+    const reposPanel = panelSection(/Repositories/i);
+    const personasPanel = panelSection(/Many Grugs/i);
+
+    await waitFor(() => {
+      expect(within(reposPanel).getByRole("status").textContent).toContain("loading repos");
+      expect(within(personasPanel).getByRole("status").textContent).toContain("loading repos");
+    });
+
+    // Empty install list -> both panels expose role="status" empty notices.
+    resolveRepos(json({ repos: [] }));
+    await waitFor(() => {
+      expect(within(reposPanel).getByRole("status").textContent).toContain("No repo match");
+      expect(within(personasPanel).getByRole("status").textContent).toContain("No repo installed");
+    });
+
+    first.unmount();
+
+    // Paused repo -> PersonasPanel exposes role="status" paused notice, and unmatched search in ReposPanel exposes role="status".
+    configs[REPO_ID] = baseConfig({ tpm_enabled: false });
+    vi.stubGlobal("fetch", vi.fn(mockApi));
+    mount();
+    await screen.findByRole("switch", { name: "Toggle Grug guard for acme/app" });
+
+    const reposPanel2 = panelSection(/Repositories/i);
+    const personasPanel2 = panelSection(/Many Grugs/i);
+
+    expect(within(personasPanel2).getByRole("status").textContent).toContain("PAUSED");
+
+    const searchInput = screen.getByLabelText("Search repositories");
+    fireEvent.change(searchInput, { target: { value: "does-not-exist" } });
+    expect(within(reposPanel2).getByRole("status").textContent).toContain("No repo match");
+  });
+
+  it("exposes role='alert' when repository loading fails in ReposPanel and PersonasPanel", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        if (path === "/api/v1/installations/1/repos") {
+          return Promise.resolve(json({ detail: "boom" }, 500));
+        }
+        return mockApi(input, init);
+      }),
+    );
+
+    mount();
+    await screen.findByRole("heading", { name: /Repositories/i });
+
+    const reposPanel = panelSection(/Repositories/i);
+    const personasPanel = panelSection(/Many Grugs/i);
+
+    await waitFor(() => {
+      expect(within(reposPanel).getByRole("alert").textContent).toContain("failed to load repos");
+      expect(within(personasPanel).getByRole("alert").textContent).toContain("failed to load repos");
+    });
+  });
+
+  it("exposes role='status' while fixing enforcement and role='alert' when fix fails in RepoRow", async () => {
+    let resolveFix!: (res: Response) => void;
+    const deferredFix = new Promise<Response>((resolve) => { resolveFix = resolve; });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (path === `/api/v1/installations/1/repos/${REPO_ID}/enforcement` && method === "GET") {
+          return Promise.resolve(json({ repo_id: REPO_ID, enforcement_state: "none" }));
+        }
+        if (path === `/api/v1/installations/1/repos/${REPO_ID}/enforcement` && method === "POST") {
+          return deferredFix;
+        }
+        return mockApi(input, init);
+      }),
+    );
+
+    mount();
+    const fixBtn = await screen.findByRole("button", { name: "fix" });
+    const row = fixBtn.closest(".repo") as HTMLElement;
+
+    fireEvent.click(fixBtn);
+    await waitFor(() => {
+      expect(within(row).getByRole("status").textContent).toContain("fixing");
+    });
+
+    resolveFix(json({ detail: "ruleset denied" }, 500));
+    await waitFor(() => {
+      expect(within(row).getByRole("alert").textContent).toContain("fix failed");
+    });
+  });
+
+  it("exposes role='status' for loading/empty states and role='alert' for errors in ActivityPanel", async () => {
+    let resolveActivity!: (res: Response) => void;
+    const deferredActivity = new Promise<Response>((resolve) => { resolveActivity = resolve; });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        if (path === "/api/v1/installations/1/activity") {
+          return deferredActivity;
+        }
+        return mockApi(input, init);
+      }),
+    );
+
+    const first = mount();
+    const actRail = await screen.findByText("Activity", { selector: ".lbl" });
+    fireEvent.click(actRail.closest("button")!);
+
+    const actPanel = panelSection(/What Grug/i);
+    await waitFor(() => {
+      expect(within(actPanel).getByRole("status").textContent).toContain("loading");
+    });
+
+    resolveActivity(json({ activity: [] }));
+    await waitFor(() => {
+      expect(within(actPanel).getByRole("status").textContent).toContain("No runs yet");
+    });
+
+    first.unmount();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        if (path === "/api/v1/installations/1/activity") {
+          return Promise.resolve(json({ detail: "activity down" }, 500));
+        }
+        return mockApi(input, init);
+      }),
+    );
+
+    mount();
+    const actRail2 = await screen.findByText("Activity", { selector: ".lbl" });
+    fireEvent.click(actRail2.closest("button")!);
+
+    const actPanel2 = panelSection(/What Grug/i);
+    await waitFor(() => {
+      expect(within(actPanel2).getByRole("alert").textContent).toContain("failed to load activity");
+    });
+  });
+
+  // WCAG 2.2 SC 2.2.2 (Pause, Stop, Hide; Techniques G4, G186) and SC 2.5.8:
+  // Dashboard ticker exposes accessible Pause/Play and Dismiss controls with
+  // localStorage persistence under grug_tape_paused and grug_tape_dismissed.
+  it("renders accessible Pause/Play and Dismiss controls on the dashboard ticker", async () => {
+    mount();
+
+    const pauseBtn = await screen.findByRole("button", { name: "Pause scrolling ticker" });
+    expect(pauseBtn.getAttribute("aria-pressed")).toBe("false");
+
+    const dismissBtn = screen.getByRole("button", { name: "Dismiss announcement ticker" });
+    expect(dismissBtn.tagName).toBe("BUTTON");
+    expect(dismissBtn.getAttribute("type")).toBe("button");
+
+    fireEvent.click(pauseBtn);
+    expect(pauseBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(pauseBtn.getAttribute("aria-label")).toBe("Play scrolling ticker");
+    expect(localStorage.getItem("grug_tape_paused")).toBe("1");
+    expect(document.querySelector(".tape")?.classList.contains("paused")).toBe(true);
+
+    fireEvent.click(dismissBtn);
+    expect(document.querySelector(".tape")).toBeNull();
+    expect(localStorage.getItem("grug_tape_dismissed")).toBe("1");
+  });
+});

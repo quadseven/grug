@@ -65,6 +65,7 @@
   <link rel="apple-touch-icon" sizes="180x180" href="/favicon-180.png">
   <meta name="theme-color" content="#faf6ee">
   <link rel="stylesheet" href="/grug-tokens.css">
+  <link rel="stylesheet" href="/a11y-focus.css">
   <style>
     *{box-sizing:border-box}
     html,body{margin:0;padding:0}
@@ -92,14 +93,38 @@
       background:var(--ink); color:var(--bg);
       font-family:'JetBrains Mono', monospace;
       font-size:12px;
+      min-height:40px;
       padding:8px 0;
       overflow:hidden;
       white-space:nowrap;
       border-bottom:2px solid var(--ink);
+      position:relative;
+      display:flex;
+      align-items:center;
     }
     .tape-track{ display:inline-block; padding-left:100%; animation:scroll 40s linear infinite; }
-    .tape span{ margin:0 24px; }
+    .tape.paused .tape-track{ animation:none; animation-play-state:paused; padding-left:0; }
+    .tape-track span{ margin:0 24px; }
     .tape .dot{color:var(--amber); margin:0 12px;}
+    .tape-controls{
+      position:absolute; top:0; right:0; bottom:0;
+      display:flex; align-items:center; gap:6px;
+      padding:0 12px 0 32px;
+      background:linear-gradient(to left, var(--ink) 72%, transparent);
+      z-index:2;
+    }
+    .tape-toggle{
+      display:inline-flex; align-items:center; justify-content:center; gap:5px;
+      min-width:24px; min-height:24px;
+      padding:2px 10px;
+      background:var(--amber); color:var(--ink);
+      border:1.5px solid var(--bg);
+      font-family:'JetBrains Mono', monospace;
+      font-size:11px; font-weight:700; letter-spacing:0.04em; text-transform:uppercase;
+      line-height:1; cursor:pointer;
+    }
+    .tape-toggle span{ margin:0; }
+    .tape-toggle:hover{ background:var(--bg); color:var(--ink); }
     @keyframes scroll{ from{transform:translateX(0)} to{transform:translateX(-100%)} }
 
     /* ---------- Header ---------- */
@@ -174,6 +199,11 @@
       background:var(--amber);
       border:2px solid var(--ink);
     }
+    .eyebrow .blob{
+      width:8px; height:8px; background:var(--ink); border-radius:50%;
+      animation: blink 1.6s ease-in-out 3;
+    }
+    @keyframes blink{ 0%,100%{opacity:1} 50%{opacity:0.2} }
 
     h1.headline{
       font-family:'Instrument Serif', serif;
@@ -564,6 +594,11 @@
       section{ padding:56px 0; }
       .persona-roster, .persona-roster.roster-5{ grid-template-columns: 1fr; }
       .proster{ border-right:none !important; }
+    }
+    @media (prefers-reduced-motion: reduce){
+      .tape-track{ animation:none; padding-left:0; }
+      .eyebrow .blob{ animation:none; }
+      .btn{ transition:none; }
     }
   </style>
 </head>
@@ -1019,5 +1054,6 @@
       </div>
     </div>
   </footer>
+  <script src="/assets/ticker-controls.js" defer></script>
 </body>
 </html>
