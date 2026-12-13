@@ -78,6 +78,53 @@ def test_review_body_is_byte_identical_to_the_v1_wire_format():
     )
 
 
+def test_encode_review_with_not_before_and_requeue_of_produces_distinct_dedup_id():
+    """Rate-limit deferral contract: default v1 review bodies omit not_before
+    and stay byte-identical, while deferred copies carry not_before in the body
+    and hash not_before and requeue_of into distinct FIFO dedup IDs."""
+    base = rq.encode_review(
+        install_id=11, repo="myorg/myrepo", pr_number=7,
+        requested_head_sha="head-1", requested_snapshot_id="snap-1",
+        settle_seconds=90, redrive_count=0,
+    )
+    deferred = rq.encode_review(
+        install_id=11, repo="myorg/myrepo", pr_number=7,
+        requested_head_sha="head-1", requested_snapshot_id="snap-1",
+        settle_seconds=90, redrive_count=0,
+        not_before=2000.0,
+    )
+    requeued_1 = rq.encode_review(
+        install_id=11, repo="myorg/myrepo", pr_number=7,
+        requested_head_sha="head-1", requested_snapshot_id="snap-1",
+        settle_seconds=90, redrive_count=0,
+        not_before=2000.0, requeue_of="msg-1",
+    )
+    requeued_2 = rq.encode_review(
+        install_id=11, repo="myorg/myrepo", pr_number=7,
+        requested_head_sha="head-1", requested_snapshot_id="snap-1",
+        settle_seconds=90, redrive_count=0,
+        not_before=2000.0, requeue_of="msg-2",
+    )
+
+    assert "not_before" not in json.loads(base.body)
+    assert json.loads(deferred.body)["not_before"] == 2000.0
+    assert json.loads(requeued_1.body)["not_before"] == 2000.0
+    assert base.group_id == deferred.group_id == requeued_1.group_id
+
+    expected_deferred_material = "11\x1fmyorg/myrepo\x1f7\x1felder\x1fsnap-1\x1fnotbefore2000"
+    assert deferred.dedup_id == (
+        "elder-review:" + hashlib.sha256(expected_deferred_material.encode("utf-8")).hexdigest()
+    )
+    expected_requeued_material = (
+        "11\x1fmyorg/myrepo\x1f7\x1felder\x1fsnap-1\x1fnotbefore2000\x1frequeuemsg-1"
+    )
+    assert requeued_1.dedup_id == (
+        "elder-review:" + hashlib.sha256(expected_requeued_material.encode("utf-8")).hexdigest()
+    )
+    assert len({base.dedup_id, deferred.dedup_id, requeued_1.dedup_id, requeued_2.dedup_id}) == 4
+    assert len(requeued_1.dedup_id) <= 128
+
+
 def test_ask_body_is_byte_identical_to_the_v1_wire_format():
     job = rq.encode_ask(
         install_id=11, repo="myorg/myrepo", pr_number=7, comment_id=5,
