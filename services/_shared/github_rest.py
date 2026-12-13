@@ -26,6 +26,7 @@ shape audit.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -109,6 +110,27 @@ def _log_rate_limit(exc: httpx.HTTPStatusError) -> None:
     )
 
 
+def _extract_page_batch(
+    body: Any,
+    *,
+    url: str,
+    page: int,
+    item_key: str | None,
+) -> list[dict[str, Any]]:
+    if item_key is None:
+        if not isinstance(body, list):
+            raise GitHubMalformedPayload(
+                f"expected a list body at {url} page {page}, "
+                f"got {type(body).__name__}"
+            )
+        return body
+    if not isinstance(body, dict) or item_key not in body:
+        raise GitHubMalformedPayload(
+            f"missing {item_key!r} key in {url} page {page} body"
+        )
+    return body[item_key] or []
+
+
 def paginate_all(
     token: str,
     url: str,
@@ -118,6 +140,7 @@ def paginate_all(
     per_page: int = _DEFAULT_PER_PAGE,
     max_pages: int | None = _DEFAULT_MAX_PAGES,
     timeout: float = _DEFAULT_TIMEOUT,
+    stop_when: Callable[[dict[str, Any]], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch every page of a GitHub list endpoint.
 
@@ -125,10 +148,11 @@ def paginate_all(
     (e.g. `"repositories"`). Pass `item_key=None` when the body itself is
     a list (e.g. the PR reviews / review-comments endpoints).
 
-    Stops on a short page, or when `max_pages` is reached - in which case
-    a `github_rest_pagination_cap` warning is logged and the items
-    collected so far are returned. `max_pages=None` scans every page with
-    no cap.
+    Stops on a short page, when `stop_when(item)` returns True for any item
+    on the current page (returning all items collected through that page),
+    or when `max_pages` is reached - in which case a
+    `github_rest_pagination_cap` warning is logged and the items collected
+    so far are returned. `max_pages=None` scans every page with no cap.
 
     Raises `GitHubMalformedPayload` when a page's shape doesn't match
     `item_key` (never silently returns an empty list for an upstream
@@ -147,21 +171,12 @@ def paginate_all(
                 params=req_params,
             )
             resp.raise_for_status()
-            body = resp.json() or {}
-            if item_key is None:
-                if not isinstance(body, list):
-                    raise GitHubMalformedPayload(
-                        f"expected a list body at {url} page {page}, "
-                        f"got {type(body).__name__}"
-                    )
-                batch: list[Any] = body
-            else:
-                if not isinstance(body, dict) or item_key not in body:
-                    raise GitHubMalformedPayload(
-                        f"missing {item_key!r} key in {url} page {page} body"
-                    )
-                batch = body[item_key] or []
+            batch = _extract_page_batch(
+                resp.json() or {}, url=url, page=page, item_key=item_key
+            )
             items.extend(batch)
+            if stop_when is not None and any(stop_when(item) for item in batch):
+                break
             if len(batch) < per_page:
                 break
             page += 1
