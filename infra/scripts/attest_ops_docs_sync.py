@@ -444,6 +444,7 @@ def check_repo(root: Path = REPO_ROOT) -> list[str]:
 
 
 def main() -> int:
+    """CLI entry point: verify ops docs stay synced with manifests and Makefile."""
     failures = check_repo(REPO_ROOT)
     if failures:
         print("\n".join(failures))

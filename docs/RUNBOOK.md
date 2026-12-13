@@ -462,12 +462,15 @@ Elder ships in advisory mode by default. After a deploy that changes
 readable by the Elder workloads; `code_reviewer_enabled=True` and
 `code_reviewer_blocking=False` on the test repo's RepoConfig (defaults).
 Production manifests must show `GRUG_ELDER_DURABLE_QUEUE=1` and
-`GRUG_ELDER_SETTLE_SECONDS=5` on `grug-webhook`, plus
-`GRUG_REVIEW_DEPTH=tiered` (or `deep` only during a deliberate dual-arm
+`GRUG_ELDER_SETTLE_SECONDS=5` on `grug-webhook` (`k8s/webhook-deployment.yaml`),
+plus `GRUG_REVIEW_DEPTH=tiered` (or `deep` only during a deliberate dual-arm
 rollback), `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`,
 and `GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool` on
-`grug-webhook`, `grug-consumer`, and `grug-poller` (`grug-api` sets
-`GRUG_DISABLED_BACKENDS=openrouter:paid`).
+`grug-webhook`, `grug-consumer`, and `grug-poller`
+(`k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`,
+`k8s/poller-cronjob.yaml`), while `grug-api` (`k8s/api-deployment.yaml`) sets
+`GRUG_DISABLED_BACKENDS=openrouter:paid` (parity with live manifests is
+enforced in CI by `infra/scripts/attest_ops_docs_sync.py`).
 
 **Steps:** open a small PR on a Grug-installed repo and leave its head unchanged
 for at least the settle window. Verify via `kubectl -n grug logs` (1) webhook
@@ -554,9 +557,10 @@ and check the anchor with `kubectl -n grug get configmap grug-last-good -o yaml`
 <a id="elder-async-offload"></a>
 
 **Queue-depth inspection (#379):** the consumer polls SQS attributes for all
-six grug queues every ~60s and feeds the kept `grug.sqs.messages_visible` and
-`grug.sqs.stalled` signals (Datadog monitors were retired in #1223). Inspect
-queue depth and DLQs directly with AWS CLI:
+six grug queues (defined in `infra/pulumi/__main__.py` and probed in
+`services/webhook/consumer.py`) every ~60s and feeds the kept
+`grug.sqs.messages_visible` and `grug.sqs.stalled` signals (Datadog monitors
+were retired in #1223). Inspect queue depth and DLQs directly with AWS CLI:
 
 ```bash
 aws sqs get-queue-attributes --queue-url <queue-url> \
@@ -573,7 +577,8 @@ Off the webhook ACK path (#272, k8s mechanics #368): the sync handler ACKs
 GitHub in under 10 seconds after writing a snapshot-scoped `kind=review`
 message to `grug-rerun-jobs.fifo`. Snapshot identity covers base SHA, head SHA,
 title, and body; FIFO ordering is per PR. The webhook stamps a 5-second settle
-duration (`GRUG_ELDER_SETTLE_SECONDS=5`). The consumer fetches the current PR
+duration (`GRUG_ELDER_SETTLE_SECONDS=5` in `k8s/webhook-deployment.yaml`). The
+consumer fetches the current PR
 and leases that snapshot, waits, then fetches it again. If code, base, or
 intent changed, the consumer enqueues the freshly fetched eligible snapshot,
 releases the stale lease, and publishes nothing from stale input. A stable
@@ -584,10 +589,11 @@ publication. Review messages renew both their SQS visibility and ownership-token
 database leases every 120 seconds. A dead worker's expired lease is reclaimable;
 a completed snapshot leaves a 30-day tombstone. Model, freshness-check, or
 publication failures release the owned lease and raise so SQS redrives the
-message. Three bounded workers per pod (`GRUG_RERUN_WORKERS=3`, 6 total across
-2 `grug-consumer` replicas) consume separate per-PR FIFO groups, so one large
-review cannot globally block unrelated reviews or `/grug ask`. Repeated
-failures reach the rerun DLQ.
+message. Three bounded workers per pod (`GRUG_RERUN_WORKERS=3` across
+`replicas: 2` in `k8s/consumer-deployment.yaml`, 6 total; parity enforced in CI
+by `infra/scripts/attest_ops_docs_sync.py`) consume separate per-PR FIFO groups,
+so one large review cannot globally block unrelated reviews or `/grug ask`.
+Repeated failures reach the rerun DLQ.
 
 - **Elder async-offload failures (`elder_enqueue_failed`):** inspect
   `kubectl -n grug logs deploy/grug-webhook | grep elder_enqueue_failed`. If
@@ -1288,9 +1294,11 @@ review chain, the overload fallback, the judge and Teller / ask / learn all
 skip a listed backend. To re-enable one, delete its entry from that line and
 let the deploy roll it out. The deployed value is
 `GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool` on the Elder
-workloads (`grug-webhook`, `grug-consumer`, `grug-poller`) and
-`GRUG_DISABLED_BACKENDS=openrouter:paid` on `grug-api` (OpenCode Go is back on
-after grug#1575 / grug#1225). An entry that names no known backend or pool logs
+workloads (`k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`,
+`k8s/poller-cronjob.yaml`) and `GRUG_DISABLED_BACKENDS=openrouter:paid` on
+`grug-api` (`k8s/api-deployment.yaml`; parity with live manifests is enforced in
+CI by `infra/scripts/attest_ops_docs_sync.py`, and OpenCode Go is back on after
+grug#1575 / grug#1225). An entry that names no known backend or pool logs
 `grug_disabled_backends_unknown_entry` and disables nothing.
 
 With `GRUG_OPENCODE_GO_FREE_DISCOVERY` enabled, Elder tries live-listed free

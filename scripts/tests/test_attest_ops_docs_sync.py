@@ -24,6 +24,7 @@ _MOD = runpy.run_path(str(ATTESTER))
 CHECK_REPO = _MOD["check_repo"]
 EXTRACT_CITED_MAKE_TARGETS = _MOD["extract_cited_make_targets"]
 PARSE_MANIFEST = _MOD["parse_k8s_manifest"]
+STRIP_YAML_SCALAR = _MOD["_strip_yaml_scalar"]
 
 _SYNCED_FILES = (
     "Makefile",
@@ -278,3 +279,35 @@ def test_extract_cited_make_targets_handles_flags_and_avoids_backtracking():
     assert EXTRACT_CITED_MAKE_TARGETS(pathological) == set()
     elapsed = time.perf_counter() - start
     assert elapsed < 0.5, f"expected linear-time parsing, took {elapsed:.3f}s"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ('"tiered"', "tiered"),
+        ("'5'", "5"),
+        ('  "openrouter:paid,poolside,free-pool"  ', "openrouter:paid,poolside,free-pool"),
+        ("  'hello world'  ", "hello world"),
+        ("  plain-value  ", "plain-value"),
+    ],
+)
+def test_strip_yaml_scalar_strips_matching_quotes_and_whitespace(raw: str, expected: str):
+    """Matching single/double quotes are unwrapped and surrounding whitespace trimmed."""
+    assert STRIP_YAML_SCALAR(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "tiered",
+        "ordinary unquoted text",
+        "openrouter:paid,poolside,free-pool",
+        "a | b",
+        "'foo\"",
+        "\"bar'",
+        '"',
+    ],
+)
+def test_strip_yaml_scalar_preserves_unquoted_and_mismatched_values(raw: str):
+    """Ordinary text, values with pipes/colons/commas, and mismatched quotes pass through unchanged."""
+    assert STRIP_YAML_SCALAR(raw) == raw
