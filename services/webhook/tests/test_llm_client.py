@@ -6538,6 +6538,96 @@ def test_low_confidence_multifile_review_stays_degraded_when_recheck_cannot_cove
     assert evaluate_diff((), out).degraded_reason == reason
 
 
+# --- grug#2164: a large one-file chunk's short empty is rechecked in windows ---
+
+
+_BIG_FILE_ROWS = 400
+
+
+def _big_new_file_hunk() -> Hunk:
+    """One new file of about 20k diff chars in a single hunk, like the
+    markdown and script files that left a private PR low confidence on
+    every pass."""
+    rows = [f"+row {n:04d} " + "x" * 40 for n in range(1, _BIG_FILE_ROWS + 1)]
+    return _hunk("src/big.py", f"@@ -0,0 +1,{_BIG_FILE_ROWS} @@\n" + "\n".join(rows))
+
+
+def _run_windowed_recheck(monkeypatch, window_model):
+    model = "fixture-coder"
+    monkeypatch.setenv("GRUG_CAVE_REVIEW_MODEL", model)
+    monkeypatch.setenv("GRUG_CAVE_TRUSTED_EMPTY_MODELS", model)
+    monkeypatch.setenv("GRUG_REVIEW_BACKEND_PRIORITY", "cave")
+    monkeypatch.setenv("GRUG_REVIEW_DEPTH", "tiered")
+    monkeypatch.setenv("GRUG_REVIEW_COHORT_CHARS", "32000")
+    monkeypatch.setenv(
+        "GRUG_DISABLED_BACKENDS", "cave-reasoner,free-pool,opencode-go,openrouter,poolside,subscription",
+    )
+    hunk = _big_new_file_hunk()
+    assert len(hunk.body) > 2 * lc._DEGENERATE_MIN_DIFF_CHARS
+    window_sizes: list[int] = []
+
+    def review_reply(url, **kwargs):
+        prompt = kwargs["json"]["messages"][1]["content"]
+        whole = "row 0001" in prompt and f"row {_BIG_FILE_ROWS:04d}" in prompt
+        if whole:
+            return _cohort_reply(model)
+        window_sizes.append(len(prompt))
+        findings = []
+        if "+row 0300 " in prompt:
+            findings = [{
+                "path": "src/big.py", "line": 300, "rule": "logic-error",
+                "severity": "medium", "message": "Row 300 is wrong",
+            }]
+        return _cohort_reply(window_model or model, findings=findings)
+
+    with patch.object(httpx, "post", side_effect=review_reply):
+        out = review_diff(assemble_evidence([hunk]), installation_id=1)
+    return out, window_sizes
+
+
+def test_low_confidence_one_file_chunk_is_rechecked_in_windows_under_the_short_empty_floor(
+    monkeypatch,
+) -> None:
+    out, window_sizes = _run_windowed_recheck(monkeypatch, window_model=None)
+
+    assert len(window_sizes) >= 3
+    assert out.kind == "reviewed"
+    assert out.error == ""
+    assert [(f.path, f.line) for f in out.findings] == [("src/big.py", 300)]
+    assert out.coverage is not None and out.coverage.complete
+    assert evaluate_diff((), out).degraded_reason is None
+
+
+def test_windowed_recheck_keeps_the_low_confidence_chunk_when_a_window_is_untrusted(
+    monkeypatch,
+) -> None:
+    out, window_sizes = _run_windowed_recheck(monkeypatch, window_model="unlisted-coder")
+
+    assert window_sizes
+    assert out.kind == "reviewed"
+    assert out.error.startswith("low confidence:")
+    assert out.findings == ()
+    assert evaluate_diff((), out).degraded_reason == "low_confidence_review"
+
+
+def test_recheck_windows_stay_under_the_short_empty_floor_and_cover_every_line() -> None:
+    hunk = _big_new_file_hunk()
+    cohort = ReviewCohort(
+        label="all changes", hunk_indexes=(0,), paths=("src/big.py",),
+        diff_chars=len(hunk.body), oversized=False, layers=(),
+    )
+
+    windows, pieces = lc._empty_recheck_windows(cohort, [hunk], lc._MAX_EMPTY_RECHECK_WINDOWS)
+
+    assert all(window.diff_chars < lc._DEGENERATE_MIN_DIFF_CHARS for window in windows)
+    added = [
+        line for piece in pieces for line in piece.body.splitlines()[1:]
+        if line.startswith("+")
+    ]
+    assert added == hunk.body.splitlines()[1:]
+    assert lc._empty_recheck_windows(cohort, [hunk], 1) is None
+
+
 def test_deepseek_degenerate_then_a_garbled_cave_reaches_the_subscription_lane(
     monkeypatch,
 ) -> None:
@@ -6628,7 +6718,9 @@ def test_short_empty_answer_on_a_small_diff_is_a_trusted_clean_review(monkeypatc
 
 def test_short_empty_answer_on_a_large_diff_is_still_low_confidence(monkeypatch) -> None:
     """grug#1642 regression: the same answer on a 20,000-character diff is
-    still untrusted, and with no later model answering it is low confidence."""
+    still untrusted, and with no later model answering it is low confidence.
+    The window recheck (grug#2164) is off here, so this pins the rule itself."""
+    monkeypatch.setattr(lc, "_MAX_EMPTY_RECHECK_WINDOWS", 0)
     lanes, respond = _only_the_lane_answers(monkeypatch, 23_000)
     large = _hunk(body="@@ -1 +1 @@\n+" + "x = 1\n" * 3_334)
     assert len(large.body) >= 20_000
@@ -6640,6 +6732,22 @@ def test_short_empty_answer_on_a_large_diff_is_still_low_confidence(monkeypatch)
     assert out.findings == ()
     assert out.error.startswith("low confidence:")
     assert evaluate_diff((), out).degraded_reason == "low_confidence_review"
+
+
+def test_cloud_short_empty_on_a_large_diff_is_rechecked_in_windows(monkeypatch) -> None:
+    """grug#2164: the same large diff with the window recheck on. The whole
+    diff's short empty is still untrusted, so it is asked again in windows
+    under the floor, and their short empties are the review."""
+    lanes, respond = _only_the_lane_answers(monkeypatch, 23_000)
+    large = _hunk(body="@@ -1 +1 @@\n+" + "x = 1\n" * 3_334)
+    with patch.object(httpx, "post", side_effect=respond):
+        out = review_diff(assemble_evidence([large]), installation_id=1)
+
+    assert len(lanes) > 2
+    assert out.kind == "reviewed"
+    assert out.findings == ()
+    assert out.error == ""
+    assert evaluate_diff((), out).degraded_reason is None
 
 
 def test_small_diff_empty_answer_ends_the_cloud_chain_at_its_first_tier(monkeypatch) -> None:
@@ -6775,7 +6883,9 @@ def test_mechanical_diff_short_empty_answer_is_a_trusted_verdict(monkeypatch) ->
 
 def test_logic_diff_of_the_same_size_is_still_low_confidence(monkeypatch) -> None:
     """The classifier's conservative side: a diff of the same size whose
-    hunks carry real logic keeps the strict rule."""
+    hunks carry real logic keeps the strict rule. The window recheck
+    (grug#2164) is off here, so this pins the rule itself."""
+    monkeypatch.setattr(lc, "_MAX_EMPTY_RECHECK_WINDOWS", 0)
     hunks = _logic_hunks()
     assert _changed_chars(hunks) >= review_ladder._DEGENERATE_MIN_DIFF_CHARS
     lanes, respond = _only_the_lane_answers(monkeypatch, 23_000)

@@ -391,6 +391,11 @@ def test_invalid_response_cannot_trigger_a_fallback(case, monkeypatch):
 @pytest.mark.parametrize(("completion_tokens", "expected_status"), [(9, "invalid"), (64, "scored")])
 def test_fixed_model_distinguishes_empty_discovery_outcomes(case, monkeypatch, completion_tokens, expected_status):
     _case_runner(monkeypatch)
+    import llm_client
+
+    # The window recheck (grug#2164) would re-ask the short empty in smaller
+    # pieces; this pins how one answer on the whole diff is classified.
+    monkeypatch.setattr(llm_client, "_MAX_EMPTY_RECHECK_WINDOWS", 0)
     root = Path(case["root"])
     fixture_value = "example text " * 8
     fixture_lines = "".join(

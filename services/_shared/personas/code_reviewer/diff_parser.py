@@ -637,6 +637,25 @@ def _split_one_hunk(
     return _checked(pieces, max_chars)
 
 
+_NEW_SIDE_START_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)")
+
+
+def split_hunk_text(
+    path: str, body: str, max_chars: int, max_pieces: int,
+) -> tuple[str, ...] | None:
+    """`body` cut at line boundaries into hunk texts of at most `max_chars`,
+    each with a recomputed `@@` header, by the same rules as
+    `split_large_hunks` (grug#2164). `None` when the header does not parse
+    or the cut needs more than `max_pieces` pieces (or one line alone is
+    over the budget). Pure."""
+    m = _NEW_SIDE_START_RE.match(body)
+    if not path or m is None or int(m.group(1)) < 1:
+        return None
+    hunk = DiffHunk(file_path=path, new_start=int(m.group(1)), new_lines=frozenset(), body=body)
+    pieces = _split_one_hunk(hunk, max_chars, max_pieces)
+    return None if pieces is None else tuple(piece.body for piece in pieces)
+
+
 def _checked(pieces: list[DiffHunk], max_chars: int) -> tuple[DiffHunk, ...] | None:
     ok = bool(pieces) and all(len(p.body) <= max_chars for p in pieces)
     return tuple(pieces) if ok else None
