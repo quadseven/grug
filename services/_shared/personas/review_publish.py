@@ -813,7 +813,7 @@ class PublishOutcome:
 def verdict_event(
     evaluation: CodeReviewEvaluation, *, conclusion: CheckConclusion,
     carried_blocking: bool = False, vouched: bool = True,
-    superseded: bool = False,
+    superseded: bool = False, lane_advisory: bool = False,
 ) -> ReviewEvent:
     """Elder's formal review state for one head (#1758).
 
@@ -837,9 +837,14 @@ def verdict_event(
     - `vouched=False` means the run could not confirm that nothing earlier
       still stands (the carry-forward listing failed, or a lock file went
       unread), so a clean pass is `COMMENT`, not `APPROVE`.
+    - `lane_advisory` (ADR-0029, the fast lane): findings never request
+      changes, so a vouched head is `APPROVE` with its findings as
+      comments. Degraded, superseded and unvouched runs still never approve.
     """
     if superseded or evaluation.degraded_reason:
         return "COMMENT"
+    if lane_advisory:
+        return "APPROVE" if vouched else "COMMENT"
     if (
         evaluation.conclusion == "failure"
         or conclusion == "failure"
@@ -854,6 +859,7 @@ def verdict_event(
 def plan_publish(
     evaluation: CodeReviewEvaluation, *, mode: ReviewMode,
     degraded_fails_closed: bool = False, outage_advisory: bool = False,
+    lane_advisory: bool = False,
 ) -> PublishOutcome:
     """Single source of truth for the advisory-vs-blocking gate.
 
@@ -874,7 +880,21 @@ def plan_publish(
     review is a sustained backend outage: the fail-closed `failure` becomes
     `neutral`, and the caller labels the check as an advisory. It changes
     nothing unless the review is a fail-closed degraded one.
+
+    `lane_advisory` (ADR-0029) is Elder's fast lane: a review that read
+    the code concludes `success` whatever it found, and its findings post
+    as comments; a degraded one concludes `neutral`, since nothing was
+    reviewed. Mode and the fail-closed rule do not apply to it.
     """
+    if lane_advisory:
+        conclusion: CheckConclusion = (
+            "neutral" if evaluation.degraded_reason else "success"
+        )
+        return PublishOutcome(
+            conclusion=conclusion, event="COMMENT",
+            eval_degraded_reason=evaluation.degraded_reason,
+            passed=evaluation.passed,
+        )
     conclusion, event = _gate(
         evaluation, mode, degraded_fails_closed, outage_advisory,
     )

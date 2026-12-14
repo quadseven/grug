@@ -220,7 +220,8 @@ def lane_line(decision: LaneDecision) -> str:
     """The one summary line every Elder review carries."""
     if decision.fast:
         return (
-            f"Review lane: fast ({decision.summary}; no sensitive path). "
-            "See ADR-0029."
+            f"Review lane: fast ({decision.summary}; no sensitive path). Elder is "
+            "advisory on this lane: one shallow pass, and its findings post as "
+            "comments to answer but do not fail this check. See ADR-0029."
         )
     return f"Review lane: full ({decision.summary}). See ADR-0029."

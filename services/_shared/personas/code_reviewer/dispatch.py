@@ -3030,6 +3030,10 @@ def _decide_review_lane(
     return decide_lane(file_changes(diff_text), config, run.labels)
 
 
+def _on_fast_lane(run: _ReviewRun) -> bool:
+    return run.pr_context.get("review_lane") == "fast"
+
+
 def _record_review_lane(run: _ReviewRun, decision: LaneDecision) -> None:
     run.pr_context["review_lane"] = decision.lane
     run.pr_context["review_lane_reason"] = decision.reason
@@ -4190,7 +4194,7 @@ def _render_tier1_summary(
         living_delta_empty=diff.living.empty_range,
         review_phase=tier1_phase,
         defensive_dropped_count=assessment.funnel.defensive_dropped,
-        blocking=run.blocking and not outage_advisory,
+        blocking=run.blocking and not outage_advisory and not _on_fast_lane(run),
         muted=comments.muted,
     )
     if assessment.lock_check.unreviewed and conclusion == "success":
@@ -4257,9 +4261,13 @@ def _plan_tier1_publication(
 ) -> _Tier1Publication:
     evaluation = assessment.evaluation
     outage = observe_outage(evaluation, blocking=run.blocking)
+    # ADR-0029: the fast lane is advisory. Its findings post as comments and
+    # never fail the check or request changes; a carried finding from an
+    # earlier head does not either.
+    fast = _on_fast_lane(run)
     outcome = plan_publish(
         evaluation, mode=run.mode, degraded_fails_closed=True,
-        outage_advisory=outage.advisory,
+        outage_advisory=outage.advisory, lane_advisory=fast,
     )
     depth_now = os.getenv("GRUG_REVIEW_DEPTH", "tiered").strip().lower()
     tier1_phase: Literal["tier1", "dual"] = (
@@ -4271,14 +4279,14 @@ def _plan_tier1_publication(
         outage_advisory=outage.advisory,
     )
     conclusion, title, summary, listed_threads, carried = _carry_into_check(
-        action=run.action, evaluation=evaluation, mode=run.mode,
+        action=run.action, evaluation=evaluation, mode="advisory" if fast else run.mode,
         installation_id=run.installation_id, owner=run.owner, repo_name=run.repo_name,
         pull_number=run.pull_number, head_sha=run.head_sha, conclusion=conclusion,
         title=title, summary=summary,
         threads=assessment.review_threads,
         remeasured=run.pr_context.get("lane_work_measured", frozenset()),
     )
-    carried_blocking = any(c.blocking for c in carried)
+    carried_blocking = any(c.blocking for c in carried) and not fast
     # #1758: the review state is the verdict, whatever the mode. A clean
     # pass vouches for the head only when the carry-forward fold ran (or
     # there was nothing earlier to fold), every lock file was read, and the
@@ -4292,7 +4300,7 @@ def _plan_tier1_publication(
     vouched = read_whole_head and threads_listed
     verdict = _own_pr_event(run.author_login, verdict_event(
         evaluation, conclusion=conclusion, carried_blocking=carried_blocking,
-        vouched=vouched,
+        vouched=vouched, lane_advisory=fast,
     ))
     # A clean head left unvouched says why it is not approved, in the
     # closure and in a review, so a passing check never reads as a go.
@@ -4300,6 +4308,7 @@ def _plan_tier1_publication(
         _withheld_reason(diff, assessment, threads_listed=threads_listed)
         if not vouched and verdict_event(
             evaluation, conclusion=conclusion, carried_blocking=carried_blocking,
+            lane_advisory=fast,
         ) == "APPROVE"
         else ""
     )
