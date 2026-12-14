@@ -65,8 +65,11 @@ To make Grug gate merges, add `Grug - Elder` (and `Grug - Chief` if you
 want the Hunt Plan enforced) as required status checks on the branch.
 
 To run your own Grug instead (it is AGPL-3.0), follow
-[`docs/SELF_HOST.md`](docs/SELF_HOST.md); Configuration below lists what you
-must bring.
+[`docs/SELF_HOST.md`](docs/SELF_HOST.md). The checked-in `infra/pulumi/`,
+`k8s/`, and `.github/workflows/` files target the hosted `quadseven/grug`
+fleet and require completing the fork customization checklist in
+[`docs/SELF_HOST.md`](docs/SELF_HOST.md); Configuration below summarizes what
+you must bring.
 
 ## How it works
 
@@ -172,6 +175,7 @@ steering files never load and a PR cannot loosen its own review.
 | `security_review_paths` | Path globs that replace the default sensitive-path list for the code-only security pass (an empty list turns the pass off for the repo) |
 | `elder_blocking_cap` | Max blocking model findings per PR that post inline (default `5`; `0` for no cap); requires `GRUG_COMMENT_BUDGET` on the deployment |
 | `elder_drip_feed` | Hold new below-critical model findings on unchanged lines in later review rounds (default `true`); requires `GRUG_COMMENT_BUDGET` on the deployment |
+| `elder_fast_lane` | Let a low-risk PR (docs only, tests only, or a small diff off sensitive paths, judged from the diff alone) take Elder's fast review lane (default `true`); `false` puts every PR in the full lane. Each Elder summary names the lane and why (ADR-0029) |
 | `elder_mute_min_labeled`, `elder_mute_below_precision`, `elder_mute_locked_classes` | A finding class with enough labeled history (default 20) and a fixed-rate below the threshold (default 0.2) stops posting inline and shows on the board and summary as muted; high and critical findings, locked classes, and security or SAST findings never mute, even below high severity |
 
 ```yaml
@@ -188,20 +192,26 @@ min_inline_severity: medium
 personas run, and whether Elder and Guard block, is set per repo in the
 dashboard.
 
-**Self-hosting**, you supply:
+**Self-hosting**: the checked-in `infra/pulumi/`, `k8s/`, and
+`.github/workflows/` files target the hosted `quadseven/grug` fleet and
+require fork edits before deploying to your own account and cluster (complete
+the [fork customization checklist](docs/SELF_HOST.md#fork-customization-checklist)
+in [`docs/SELF_HOST.md`](docs/SELF_HOST.md)). You supply:
 
 | Setting | Where | What it does |
 |---|---|---|
 | GitHub App ID, private key, webhook secret, OAuth client ID and secret | SSM under `/grug/` | Your own App; [`docs/HITL_PREREQUISITES.md`](docs/HITL_PREREQUISITES.md) registers it |
 | Database URL | SSM `/grug/database-url` | Your Postgres for the `grug_kv` table |
-| Domain, AWS region, Cloudflare zone and token | Pulumi stack config, from [`Pulumi.dev.yaml.example`](infra/pulumi/Pulumi.dev.yaml.example) | Provisions SQS, KMS, S3 and DNS |
-| LLM API keys | SSM, named by the `*_SSM` env vars in [`k8s/`](k8s/) | Elder's model backends |
+| Domain, AWS region, Cloudflare zone and token | Pulumi stack config (`Pulumi.prod.yaml` for `iac.deploy.yml`, or `Pulumi.dev.yaml` from [`Pulumi.dev.yaml.example`](infra/pulumi/Pulumi.dev.yaml.example) for local `make pulumi-*`) | Provisions SQS, KMS, S3 and IAM |
+| LLM API keys | SSM, named by the `*_SSM` env vars in [`k8s/`](k8s/) and read by `infra/pulumi/__main__.py` | Elder's model backends |
 | `GRUG_APP_FOOTER_AUTHORS` | Env of the webhook, consumer, and poller | Comma-separated GitHub App bot logins whose Loom footer supplies Elder's author family, for example `example-lane[bot]`. Logins match exactly, ignoring case. Other Apps can use `GRUG_APP_AUTHOR_FAMILIES` with semicolon-separated `login:family` pairs. |
 | `GRUG_DATADOG_ENABLED` | Env of each Deployment and CronJob (services), and a repository Actions variable read by `web.deploy.yml` (web RUM) | Off unless truthy; see [`docs/SELF_HOST.md`](docs/SELF_HOST.md). Datadog has been off on the hosted instance since 2026-10-05. |
 
 Not in this repo: an AWS account, a Cloudflare account with a tunnel, a
-Kubernetes cluster with arm64 nodes and an image registry, and a Postgres
-server. [`docs/SELF_HOST.md`](docs/SELF_HOST.md) walks through each step.
+Kubernetes cluster with arm64 nodes, `cert-manager` (`pki-intermediate`
+`ClusterIssuer` for Roles Anywhere) and an image registry, and a Postgres
+server. [`docs/SELF_HOST.md`](docs/SELF_HOST.md) walks through each step and
+lists every required fork edit.
 
 ## Status
 

@@ -183,7 +183,7 @@ def _run_tier1(monkeypatch, *, blocking: bool) -> dict[str, str]:
 
 _TIER1_ADVISORY = {
     "check_conclusion": "7e2372f4115c43bac7248772d891df3dbc830a85aa27eeed933688f61c44226c",
-    "check_summary": "42435c557aaf5a74a9b8ccf7179a519d3f0407f9a7b682a97fcf97fba20028c2",
+    "check_summary": "66998c72c6a804d0af011635e0a6e3a498341b64517b5417195e3ee9ee2c438a",
     "check_title": "7cf6a676e13d159f078db78bff68d4e5f006fcfae772ead6dddafbc718e9eda9",
     "inline_0": "d75fa7bd23c3d1538a3cefb6f2013e2a257ac21d819b7538afaf83e532e8af54",
     "inline_1": "08e04aef8a1b3f7a566b8105191e8d08e412352ee496b3527905ddd7d6b447d0",
@@ -197,7 +197,7 @@ _TIER1_ADVISORY = {
 
 _TIER1_BLOCKING = {
     "check_conclusion": "16d34b5e7bcb341ee6cb3d16495d90e93fbe57c46d3827432613210a24ebca30",
-    "check_summary": "22b59a062418c4cadae14e5002ec69e5f2b3504262ffb4dd54e839565882f888",
+    "check_summary": "59d0cc9e8f4d19dbd4892dc66d7d6192c22951c98344a4501282aeeee87ae989",
     "check_title": "bad94850bce26b970a0876c55916601c869ead8d195cd0c7277ac576cc318157",
     "inline_0": "d75fa7bd23c3d1538a3cefb6f2013e2a257ac21d819b7538afaf83e532e8af54",
     "inline_1": "08e04aef8a1b3f7a566b8105191e8d08e412352ee496b3527905ddd7d6b447d0",

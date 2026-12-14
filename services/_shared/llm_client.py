@@ -6231,6 +6231,12 @@ def decide_deep_escalation(
             escalate=True, reasons=("class_sensitive",), added_lines=added,
         )
 
+    # ADR-0029: a fast-lane review is one shallow pass, never a deep one.
+    if _fast_lane(pr_context):
+        return DeepEscalationDecision(
+            escalate=False, reasons=("fast_lane",), added_lines=added,
+        )
+
     if _deep_escalation_mode() == "on_demand":
         if _explicit_deep_request(pr_context):
             reasons.append("explicit_deep_review")
@@ -6261,6 +6267,12 @@ def decide_deep_escalation(
 
 
 _REVIEW_BACKEND_PRIORITY_VALUES = ("cave", "cloud", "subscription")
+
+
+def _fast_lane(pr_context: PrContext | None) -> bool:
+    """Whether dispatch put this review in the fast lane (ADR-0029). An
+    unset lane is a caller that never decided one, which reviews fully."""
+    return (pr_context or {}).get("review_lane") == "fast"
 
 
 def _engine_private(pr_context: PrContext | None) -> bool:
@@ -6777,8 +6789,17 @@ def _run_subscription_fallback(
     *, walk: ReviewWalk,
     cancel_event: threading.Event | None = None,
 ) -> Optional[LlmReviewResponse]:
-    """Tier 3: Try operator's subscription fallback as last resort (grug#1276)."""
+    """Tier 3: Try operator's subscription fallback as last resort (grug#1276).
+
+    A fast-lane review (ADR-0029) never asks it: the lane's daily cap is
+    kept for full-lane reviews, and a fast-lane review that no other tier
+    answers publishes as a degraded advisory instead."""
     if cancel_event is not None and cancel_event.is_set():
+        return None
+    if _fast_lane(pr_context):
+        log.info("elder_subscription_skipped_fast_lane", extra={
+            "installation_id": installation_id, **pr_tags,
+        })
         return None
     sub_config = _subscription_fallback_config(walk.author_family)
     status = availability.subscription_status(sub_config)

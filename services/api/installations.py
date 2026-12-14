@@ -526,12 +526,10 @@ def list_activity(
     # the route stays directly callable in unit tests — the repo's endpoint
     # tests invoke route fns directly, where a Query() default wouldn't resolve.
     limit = max(1, min(limit, 200))
-    # Fetch the FULL (TTL-bounded) partition — the store materializes + sorts it
-    # all regardless — so the re-derive + `?verdict=` filter run across every
-    # row before we cap. Capping the fetch would let a sparse filter under-return
-    # (matches stranded past the cap). A time-ordered GSI is the noted scale
-    # upgrade if an install ever outgrows a single in-memory partition load.
-    fetched = list_check_verdicts(install_id, limit=None)
+    # Push both verdict and limit into SQL so Postgres returns at most `limit`
+    # matching rows newest-first; the loop still re-derives the badge from raw
+    # facts (ADR-0003) and enforces the filter defensively.
+    fetched = list_check_verdicts(install_id, limit=limit, verdict=verdict)
     out: list[dict[str, Any]] = []
     for r in fetched:
         v = derive_verdict(
@@ -650,7 +648,7 @@ def rerun_all_errored(
     # Fetched at most once, and only if some row's owner does not match.
     visible: set[str] | None = None
     queued = 0
-    for r in list_check_verdicts(install_id, limit=None):
+    for r in list_check_verdicts(install_id, limit=None, verdict="errored"):
         v = derive_verdict(
             conclusion=r["conclusion"],
             findings_count=r["findings_count"],

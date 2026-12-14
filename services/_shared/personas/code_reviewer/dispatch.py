@@ -175,6 +175,9 @@ from personas.code_reviewer.judge import (
 from personas.code_reviewer.comment_budget import (
     budget_enabled, drip_fed, held_lines, is_model_blocking, split_for_budget,
 )
+from personas.code_reviewer.review_lane import (
+    LaneDecision, decide_lane, fast_lane_enabled, lane_line,
+)
 from personas.code_reviewer.quarantine import (
     SECOND_LINEAGE_MARK,
     SINGLE_LINEAGE_NOTE,
@@ -2940,6 +2943,9 @@ def _review_pass(
         finally:
             run.publish_timing()
 
+    _record_review_lane(run, _decide_review_lane(
+        run, diff_text, living, fallback_note, full_pr_diff, base_repo_config,
+    ))
     assessment = _assess_review(run, diff, voice)
     run.timing.advance("post")
 
@@ -2994,6 +3000,49 @@ def _review_pass(
     if evaluation.degraded_reason:
         response["degraded_reason"] = evaluation.degraded_reason
     return response
+
+
+def _decide_review_lane(
+    run: _ReviewRun, diff_text: str, living: _LivingRange, fallback_note: str,
+    full_pr_diff: Callable[[], str], config: RepoConfig,
+) -> LaneDecision:
+    """ADR-0029: the lane, from the whole base-to-head PR diff. A Living
+    Hunt delta is not the whole PR, so the full diff is read for it; a diff
+    that cannot be read whole keeps the PR in the full lane."""
+    unread = LaneDecision(
+        "full", "diff_unread", "the whole PR diff could not be read", 0, 0,
+    )
+    if not fast_lane_enabled():
+        return LaneDecision(
+            "full", "deployment_off", "the fast lane is off on this deployment", 0, 0,
+        )
+    if fallback_note:
+        # The diff was too large to fetch whole, so it was rebuilt per file.
+        return unread
+    if living.prior_sha:
+        try:
+            diff_text = full_pr_diff()
+        except httpx.HTTPError as e:
+            log.info("elder_review_lane_diff_unread", extra={
+                "pr": run.pr_name, "kind": type(e).__name__,
+            })
+            return unread
+    return decide_lane(file_changes(diff_text), config, run.labels)
+
+
+def _on_fast_lane(run: _ReviewRun) -> bool:
+    return run.pr_context.get("review_lane") == "fast"
+
+
+def _record_review_lane(run: _ReviewRun, decision: LaneDecision) -> None:
+    run.pr_context["review_lane"] = decision.lane
+    run.pr_context["review_lane_reason"] = decision.reason
+    run.pr_context["review_lane_line"] = lane_line(decision)
+    log.info("elder_review_lane", extra={
+        "pr": run.pr_name, "head_sha": run.head_sha, "lane": decision.lane,
+        "reason": decision.reason, "changed_lines": decision.changed_lines,
+        "files": decision.files,
+    })
 
 
 def _start_review_run(
@@ -4145,7 +4194,7 @@ def _render_tier1_summary(
         living_delta_empty=diff.living.empty_range,
         review_phase=tier1_phase,
         defensive_dropped_count=assessment.funnel.defensive_dropped,
-        blocking=run.blocking and not outage_advisory,
+        blocking=run.blocking and not outage_advisory and not _on_fast_lane(run),
         muted=comments.muted,
     )
     if assessment.lock_check.unreviewed and conclusion == "success":
@@ -4171,6 +4220,9 @@ def _render_tier1_summary(
     summary += _analyzer_skip_note(assessment.analyzer_skips)
     summary += f"\n\n{comments.budget.note}" if comments.budget.note else ""
     summary += assessment.config_note
+    # ADR-0029: every review names its lane and why.
+    lane = str(run.pr_context.get("review_lane_line") or "")
+    summary += f"\n\n{lane}" if lane else ""
     summary += assessment.deletion_note
     summary += assessment.lock_check.note
     summary += _linked_issue_summary_note(
@@ -4209,9 +4261,13 @@ def _plan_tier1_publication(
 ) -> _Tier1Publication:
     evaluation = assessment.evaluation
     outage = observe_outage(evaluation, blocking=run.blocking)
+    # ADR-0029: the fast lane is advisory. Its findings post as comments and
+    # never fail the check or request changes; a carried finding from an
+    # earlier head does not either.
+    fast = _on_fast_lane(run)
     outcome = plan_publish(
         evaluation, mode=run.mode, degraded_fails_closed=True,
-        outage_advisory=outage.advisory,
+        outage_advisory=outage.advisory, lane_advisory=fast,
     )
     depth_now = os.getenv("GRUG_REVIEW_DEPTH", "tiered").strip().lower()
     tier1_phase: Literal["tier1", "dual"] = (
@@ -4223,14 +4279,14 @@ def _plan_tier1_publication(
         outage_advisory=outage.advisory,
     )
     conclusion, title, summary, listed_threads, carried = _carry_into_check(
-        action=run.action, evaluation=evaluation, mode=run.mode,
+        action=run.action, evaluation=evaluation, mode="advisory" if fast else run.mode,
         installation_id=run.installation_id, owner=run.owner, repo_name=run.repo_name,
         pull_number=run.pull_number, head_sha=run.head_sha, conclusion=conclusion,
         title=title, summary=summary,
         threads=assessment.review_threads,
         remeasured=run.pr_context.get("lane_work_measured", frozenset()),
     )
-    carried_blocking = any(c.blocking for c in carried)
+    carried_blocking = any(c.blocking for c in carried) and not fast
     # #1758: the review state is the verdict, whatever the mode. A clean
     # pass vouches for the head only when the carry-forward fold ran (or
     # there was nothing earlier to fold), every lock file was read, and the
@@ -4244,7 +4300,7 @@ def _plan_tier1_publication(
     vouched = read_whole_head and threads_listed
     verdict = _own_pr_event(run.author_login, verdict_event(
         evaluation, conclusion=conclusion, carried_blocking=carried_blocking,
-        vouched=vouched,
+        vouched=vouched, lane_advisory=fast,
     ))
     # A clean head left unvouched says why it is not approved, in the
     # closure and in a review, so a passing check never reads as a go.
@@ -4252,6 +4308,7 @@ def _plan_tier1_publication(
         _withheld_reason(diff, assessment, threads_listed=threads_listed)
         if not vouched and verdict_event(
             evaluation, conclusion=conclusion, carried_blocking=carried_blocking,
+            lane_advisory=fast,
         ) == "APPROVE"
         else ""
     )

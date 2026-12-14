@@ -383,9 +383,10 @@ def test_review_reasoner_diff_uses_deadline_and_runs_cohorts_past_370s(monkeypat
     assert out.coverage.unattempted_cohorts == ()
     assert len(timeouts) == 3
     # Cohort 1 at t=0 (700s left), cohort 2 at t=200 (500s left), cohort 3 at t=400 (300s left).
+    # Allow 1e-9s tolerance for IEEE-754 rounding on (t0 + 700.0) - (t0 + 400.0).
     assert timeouts[0] <= 330.0
     assert timeouts[1] <= 330.0
-    assert timeouts[2] <= 300.0
+    assert timeouts[2] <= 300.0 + 1e-9
     assert all(header is not None for header in seen_job_headers)
 
 

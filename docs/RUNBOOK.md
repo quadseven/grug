@@ -1289,6 +1289,19 @@ backends and since when. It is not an `Elder clear`, and nothing was reviewed.
 - Find advisories: check runs titled `Elder advisory: review backends down`.
   After the outage, re-run any PR that merged on one.
 
+## Elder fast lane (ADR-0029)
+
+- A low-risk PR (docs only, tests only, or at most 50 changed lines across at
+  most 5 files, with no sensitive path) takes the fast lane: one Tier-1 pass,
+  no deep pass, no subscription-lane call, and an advisory check that passes
+  with findings posted as comments. Every Elder summary has a `Review lane:`
+  line naming the lane and the rule.
+- Each review logs `elder_review_lane` (lane, reason, changed lines, files).
+  A skipped subscription call logs `elder_subscription_skipped_fast_lane`.
+- Switch off for one repo with `elder_fast_lane: false` in its `.grug.yaml`.
+  Switch off for the deployment with `GRUG_ELDER_FAST_LANE=0` on webhook and
+  consumer; every review then names `the fast lane is off on this deployment`.
+
 ## Grug could not review (`elder_could_not_review`)
 
 An author reads "Grug could not review this pass ... an operator has been
@@ -1375,8 +1388,10 @@ may have billed it. Past the floor grug logs `opencode_go_paced`, holds
 paid Go for 5 minutes, and the review moves to the next tier. With the shipped
 switches (`openrouter:paid,poolside,free-pool` off) that next tier is the Cave
 (`test_past_the_even_line_and_the_floor_the_review_goes_to_the_cave_not_another_cloud_tier`).
-The shipped floor of 60 calls a day costs about 1 point of the month a day at
-the measured rate of 1 point per 57 served reviews, against an even line that
+The shipped floor of 240 calls a day costs about 1 point of the month a day at
+the measured rate of 1 point per 228 served reviews (the Go plan allowance
+quadrupled on 2026-12-14, so a point buys four times the reviews it did),
+against an even line that
 rises about 3.3 points a day. Free Go models
 are never gated. Unset means no gate; a value that is not a number leaves only
 the meter.
