@@ -450,7 +450,7 @@ def test_reconcile_installs_yields_to_reviews_when_budget_is_low(monkeypatch):
     monkeypatch.setattr(reconciler, "budget_is_low", lambda install_id: install_id == 1)
     with patch("check_run_reconciler.list_check_run_reconcile_repos",
                return_value=[{"id": 9, "full_name": "o/r"}]) as mock_repos, \
-         patch("check_run_reconciler.with_install_token_retry", return_value=[(2, 1)]):
+         patch("check_run_reconciler.with_install_token_retry", return_value=(2, 1)):
         total, failed = reconciler.reconcile_installs([1, 2])
     assert (total, failed) == (3, 0)
     mock_repos.assert_called_once_with(2)
@@ -459,7 +459,7 @@ def test_reconcile_installs_yields_to_reviews_when_budget_is_low(monkeypatch):
 def test_reconcile_installs_sums_dispatched_and_swept_across_repos():
     with patch("check_run_reconciler.list_check_run_reconcile_repos",
                return_value=[{"id": 9, "full_name": "o/r"}]), \
-         patch("check_run_reconciler.with_install_token_retry", return_value=[(2, 1)]):
+         patch("check_run_reconciler.with_install_token_retry", return_value=(2, 1)):
         total, failed = reconciler.reconcile_installs([1])
     assert (total, failed) == (3, 0)
 
@@ -468,7 +468,7 @@ def test_reconcile_installs_one_install_failure_does_not_abort_the_cron():
     with patch(
         "check_run_reconciler.list_check_run_reconcile_repos",
         side_effect=[RuntimeError("boom"), [{"id": 9, "full_name": "o/r"}]],
-    ), patch("check_run_reconciler.with_install_token_retry", return_value=[(1, 0)]):
+    ), patch("check_run_reconciler.with_install_token_retry", return_value=(1, 0)):
         total, failed = reconciler.reconcile_installs([1, 2])
     assert total == 1
     assert failed == 1
@@ -483,7 +483,7 @@ def test_reconcile_installs_emits_dense_stuck_count_metric_when_nothing_stuck():
     emitted: list[tuple[str, float]] = []
     with patch("check_run_reconciler.list_check_run_reconcile_repos",
                return_value=[{"id": 9, "full_name": "o/r"}]), \
-         patch("check_run_reconciler.with_install_token_retry", return_value=[(1, 0)]), \
+         patch("check_run_reconciler.with_install_token_retry", return_value=(1, 0)), \
          patch.object(observability, "emit_gauge",
                       lambda metric, value, **_kw: emitted.append((metric, value))):
         reconciler.reconcile_installs([1])
@@ -498,7 +498,7 @@ def test_reconcile_installs_emits_stuck_count_metric_summed_across_repos():
     emitted: list[tuple[str, float]] = []
     with patch("check_run_reconciler.list_check_run_reconcile_repos",
                return_value=[{"id": 9, "full_name": "o/r"}, {"id": 10, "full_name": "o/r2"}]), \
-         patch("check_run_reconciler.with_install_token_retry", return_value=[(0, 2), (1, 1)]), \
+         patch("check_run_reconciler.with_install_token_retry", side_effect=[(0, 2), (1, 1)]), \
          patch.object(observability, "emit_gauge",
                       lambda metric, value, **_kw: emitted.append((metric, value))):
         reconciler.reconcile_installs([1])
@@ -846,12 +846,11 @@ def test_reconcile_pr_enqueues_missing_guard_and_smasher_on_rerun_lane(monkeypat
     with patch(
         "check_run_reconciler.expected_personas",
         return_value=[_CHIEF, _ELDER, _GUARD, smasher],
-    ), patch("check_run_reconciler.list_check_runs_for_ref", return_value=runs), \
-         patch("rerun.enqueue_rerun") as mock_enqueue, \
+    ), patch("rerun.enqueue_rerun") as mock_enqueue, \
          patch("dispatcher.dispatch") as mock_dispatch:
         dispatched, swept = reconciler._reconcile_pr(
             "tok", 1, "o", "r", 2, pr, lambda: False,
-            reconciler.StaleNeutralBudget(10),
+            reconciler.StaleNeutralBudget(10), runs,
         )
 
     assert (dispatched, swept) == (1, 0)
@@ -893,7 +892,6 @@ def test_reconcile_pr_sweeps_and_requeues_stuck_teller_run(monkeypatch):
         stuck_teller,
     ]
     with patch("check_run_reconciler.expected_personas", return_value=[_CHIEF, _ELDER]), \
-         patch("check_run_reconciler.list_check_runs_for_ref", return_value=runs), \
          patch(
              "check_run_reconciler.is_persona_enabled",
              side_effect=lambda _iid, _rid, key: key == "walkthrough",
@@ -903,7 +901,7 @@ def test_reconcile_pr_sweeps_and_requeues_stuck_teller_run(monkeypatch):
          patch("dispatcher.dispatch") as mock_dispatch:
         dispatched, swept = reconciler._reconcile_pr(
             "tok", 1, "o", "r", 2, pr, lambda: False,
-            reconciler.StaleNeutralBudget(10),
+            reconciler.StaleNeutralBudget(10), runs,
         )
 
     assert (dispatched, swept) == (1, 1)
@@ -919,3 +917,139 @@ def test_reconcile_pr_sweeps_and_requeues_stuck_teller_run(monkeypatch):
     result = mock_patch.call_args.args[4]
     assert result.conclusion == "failure"
     assert "re-queued a fresh review" in result.summary
+
+
+def _listing(status, *ids):
+    import httpx
+
+    return httpx.Response(
+        status, request=httpx.Request("GET", "https://api.github.com/repos/o/old/pulls"),
+        headers={"Location": "https://example.invalid/untrusted"},
+        json=[{"base": {"repo": {"id": rid}}, "head": {"sha": "abc"}, "number": i}
+              for i, rid in enumerate(ids, 1)],
+    )
+
+
+def test_rename_uses_installed_id_and_current_name():
+    with patch("httpx.get", side_effect=[_listing(301), _listing(200, 9)]) as get, \
+         patch("github_rest.paginate_all", return_value=[
+             {"id": 8, "full_name": "o/old"}, {"id": 9, "full_name": "o/new"},
+         ]) as lookup, patch.object(reconciler, "list_check_runs_for_ref", return_value=[]), \
+         patch.object(reconciler, "_reconcile_pr", return_value=(1, 0)) as dispatch:
+        assert reconciler.reconcile_repo("tok", 1, "o", "old", 9) == (1, 0)
+    assert [call.args[0] for call in get.call_args_list] == [
+        "https://api.github.com/repos/o/old/pulls", "https://api.github.com/repos/o/new/pulls",
+    ]
+    assert lookup.call_args.args[1] == "https://api.github.com/installation/repositories"
+    assert dispatch.call_args.args[2:5] == ("o", "new", 9)
+
+
+@pytest.mark.parametrize("ids", [[], [8], [9, 8]])
+def test_unverified_rename_never_dispatches(ids):
+    with patch("httpx.get", side_effect=[_listing(301), _listing(200, *ids)]) as get, \
+         patch("github_rest.paginate_all", return_value=[
+             {"id": 9 if ids else 8, "full_name": "o/new"},
+         ]), patch.object(reconciler, "_reconcile_pr") as dispatch, pytest.raises(ValueError):
+        reconciler.reconcile_repo("tok", 1, "o", "old", 9)
+    assert get.call_count == (2 if ids else 1)
+    dispatch.assert_not_called()
+
+
+def test_partial_install_retains_sweeps_and_continues(caplog):
+    repos = [{"id": i, "full_name": f"o/r{i}"} for i in range(4)]
+    with patch.object(reconciler, "list_check_run_reconcile_repos", return_value=repos), \
+         patch.object(reconciler, "with_install_token_retry", side_effect=lambda iid, fn: fn("tok")), \
+         patch.object(reconciler, "reconcile_repo", side_effect=[
+             (1, 2), ValueError("missing"), _status_error(404), (3, 4),
+         ]) as run, patch.object(reconciler, "_emit_stuck_check_run_metric") as gauge:
+        assert reconciler.reconcile_installs([1]) == (10, 1)
+    assert [c.args[4] for c in run.call_args_list] == [0, 1, 2, 3]
+    gauge.assert_called_once_with(6)
+    assert [r.repo_id for r in caplog.records if r.msg == "check_run_reconcile_repo_failed"] == [1, 2]
+
+
+def _status_error(status, message=None):
+    import httpx
+
+    messages = {401: "Bad credentials", 403: "API rate limit exceeded",
+                404: "Not Found", 429: "You have exceeded a secondary rate limit"}
+    response = httpx.Response(
+        status, request=httpx.Request("GET", "https://api.github.com/repos/o/r/pulls"),
+        json={"message": message or messages[status], "status": str(status)},
+    )
+    with pytest.raises(httpx.HTTPStatusError) as failure:
+        response.raise_for_status()
+    return failure.value
+
+
+def test_auth_retry_does_not_replay_earlier_repositories():
+    repos = [{"id": 9, "full_name": "o/a"}, {"id": 10, "full_name": "o/b"}]
+    with patch.object(reconciler, "list_check_run_reconcile_repos", return_value=repos), \
+         patch("github_app_auth.get_install_token", return_value="tok") as token, \
+         patch.object(reconciler, "reconcile_repo", side_effect=[
+             (1, 0), _status_error(401), (2, 0),
+         ]) as run:
+        assert reconciler.reconcile_installs([1]) == (3, 0)
+    assert token.call_args.kwargs["force_refresh"]
+    assert [c.args[4] for c in run.call_args_list] == [9, 10, 10]
+    assert len({id(c.kwargs["stale_budget"]) for c in run.call_args_list}) == 1
+
+
+@pytest.mark.parametrize("status", [401, 429, 403])
+def test_exhausted_install_stops_only_its_own_pass(status):
+    failure = _status_error(status)
+    if status == 403:
+        failure.response.headers["X-RateLimit-Remaining"] = "0"
+    repos = [{"id": 9, "full_name": "o/a"}, {"id": 10, "full_name": "o/b"}]
+    with patch.object(reconciler, "list_check_run_reconcile_repos", side_effect=[repos, repos[:1]]), \
+         patch.object(reconciler, "with_install_token_retry", side_effect=[failure, (1, 0)]) as retry:
+        assert reconciler.reconcile_installs([1, 2]) == (1, 1)
+    assert [c.args[0] for c in retry.call_args_list] == [1, 2]
+
+
+def test_secondary_limit_on_listing_stops_before_next_repo():
+    failure = _status_error(403, "You have exceeded a secondary rate limit")
+    failure.response.headers.update({"X-RateLimit-Remaining": "200", "Retry-After": "30"})
+    repos = [{"id": 9, "full_name": "o/a"}, {"id": 10, "full_name": "o/b"}]
+    with patch.object(reconciler, "list_check_run_reconcile_repos", return_value=repos), \
+         patch.object(reconciler, "with_install_token_retry", side_effect=failure) as retry:
+        assert reconciler.reconcile_installs([1]) == (0, 1)
+    retry.assert_called_once()
+
+
+def test_check_read_limit_retains_prior_work_without_replaying_dispatch():
+    repos = [{"id": 9, "full_name": "o/a"}, {"id": 10, "full_name": "o/b"}]
+    prs = [{"number": i, "head": {"sha": str(i)}} for i in (1, 2, 3)]
+    with patch.object(reconciler, "list_check_run_reconcile_repos", return_value=repos), \
+         patch.object(reconciler, "_list_open_pull_requests", return_value=prs) as listing, \
+         patch("github_app_auth.get_install_token", return_value="tok"), \
+         patch.object(reconciler, "list_check_runs_for_ref", side_effect=[[], _status_error(429)]) as read, \
+         patch.object(reconciler, "expected_personas", return_value=[_CHIEF]), \
+         patch("dispatcher.dispatch") as dispatch:
+        assert reconciler.reconcile_installs([1]) == (1, 1)
+    listing.assert_called_once()
+    assert read.call_count == 2
+    dispatch.assert_called_once()
+
+
+def test_expired_check_read_refreshes_before_dispatch():
+    prs = [{"number": i, "head": {"sha": str(i)}} for i in (1, 2)]
+    with patch.object(reconciler, "_list_open_pull_requests", return_value=prs), \
+         patch.object(reconciler, "get_install_token", return_value="fresh"), \
+         patch.object(reconciler, "list_check_runs_for_ref", side_effect=[[], _status_error(401), []]) as read, \
+         patch.object(reconciler, "expected_personas", return_value=[_CHIEF]), \
+         patch("dispatcher.dispatch") as dispatch:
+        assert reconciler.reconcile_repo("old", 1, "o", "a", 9) == (2, 0)
+    assert [c.args[3] for c in read.call_args_list] == ["1", "2", "2"]
+    assert read.call_args.args[0] == "fresh"
+    assert dispatch.call_count == 2
+
+
+@pytest.mark.parametrize(("message", "blocked"), [
+    ("You have exceeded a secondary rate limit", True),
+    ("Resource not accessible by integration", False),
+])
+def test_403_without_retry_header_distinguishes_permission_from_throttling(message, blocked):
+    error = _status_error(403, message)
+    assert error.response.json()["message"] == message
+    assert reconciler._installation_blocked(error) is blocked

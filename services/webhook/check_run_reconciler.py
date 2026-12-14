@@ -59,6 +59,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
 
+import github_rest
 import httpx
 
 from adapters.install_store import (
@@ -69,7 +70,7 @@ from adapters.install_store import (
     list_check_run_reconcile_repos,
     release_stale_neutral_requeue,
 )
-from github_app_auth import with_install_token_retry
+from github_app_auth import get_install_token, is_github_permission_denied, with_install_token_retry
 from github_budget import budget_is_low
 from github_checks_client import CheckRunResult, list_check_runs_for_ref, patch_check_run
 from personas import registry as persona_registry
@@ -116,7 +117,7 @@ class StaleNeutralBudget:
         return self.requeued < self.limit
 
 
-def _list_open_pull_requests(token: str, owner: str, repo: str) -> list[dict[str, Any]]:
+def _list_open_pull_requests(token: str, owner: str, repo: str, repo_id: int) -> list[dict[str, Any]]:
     """Open PRs for one repo, paginated. Each element carries at least
     `number`, `head.sha`, `body`."""
     headers = {
@@ -134,6 +135,10 @@ def _list_open_pull_requests(token: str, owner: str, repo: str) -> list[dict[str
         )
         resp.raise_for_status()
         batch = resp.json() or []
+        # A former slug can be reused. Validate the entire listing before
+        # dispatching anything under the configured repository's policies.
+        if any(((pr.get("base") or {}).get("repo") or {}).get("id") != repo_id for pr in batch):
+            raise ValueError("pull request base does not match configured repository")
         out.extend(batch)
         if len(batch) < 100:
             break
@@ -347,6 +352,24 @@ def enqueue_missing_elder_review(
         return False
 
 
+def _installation_blocked(error: Exception) -> bool:
+    if not isinstance(error, httpx.HTTPStatusError):
+        return False
+    response = error.response
+    return response.status_code in (401, 429) or (
+        response.status_code == 403 and not is_github_permission_denied(response)
+    )
+
+
+class _InterruptedPass(Exception):
+    """Stop the installation without retrying completed PRs or losing counts."""
+
+    def __init__(self, dispatched: int, swept: int):
+        super().__init__("installation unavailable during check recovery")
+        self.dispatched = dispatched
+        self.swept = swept
+
+
 def reconcile_repo(
     token: str, installation_id: int, owner: str, repo: str, repo_id: int,
     *, stale_budget: StaleNeutralBudget | None = None,
@@ -360,19 +383,46 @@ def reconcile_repo(
     swept = 0
     budget = stale_budget or StaleNeutralBudget(_STALE_NEUTRAL_REQUEUE_MAX_PER_TICK)
     elder_blocking = _elder_blocking_reader(installation_id, repo_id)
-    for pr in _list_open_pull_requests(token, owner, repo):
+    try:
+        pulls = _list_open_pull_requests(token, owner, repo, repo_id)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 301:
+            raise
+        # Never send credentials to Location. Only a rename needs discovery,
+        # and a public repository lookup alone cannot prove membership.
+        installed = github_rest.paginate_all(
+            token, f"{_GH_API}/installation/repositories", item_key="repositories",
+            max_pages=None, stop_when=lambda row: row["id"] == repo_id,
+        )
+        current = next((row for row in installed if row["id"] == repo_id), None)
+        if not current:
+            raise ValueError("repository absent from installation") from exc
+        owner, repo = current["full_name"].split("/")
+        pulls = _list_open_pull_requests(token, owner, repo, repo_id)
+    for pr in pulls:
         head_sha = (pr.get("head") or {}).get("sha")
         pr_number = pr.get("number")
         if not head_sha or not pr_number:
             continue
         try:
+            # Only the check read is safe to repeat. Refresh once here so
+            # subsequent checks and writes use the same replacement token.
+            try:
+                runs = list_check_runs_for_ref(token, owner, repo, str(head_sha))
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 401:
+                    raise
+                token = get_install_token(installation_id, force_refresh=True)
+                runs = list_check_runs_for_ref(token, owner, repo, str(head_sha))
             pr_dispatched, pr_swept = _reconcile_pr(
                 token, installation_id, owner, repo, repo_id, pr,
-                elder_blocking, budget,
+                elder_blocking, budget, runs,
             )
             dispatched += pr_dispatched
             swept += pr_swept
         except Exception as e:  # noqa: BLE001 — one PR must not abort the repo pass
+            if _installation_blocked(e):
+                raise _InterruptedPass(dispatched, swept) from e
             log.warning(
                 "check_run_reconcile_pr_failed",
                 extra={
@@ -411,7 +461,7 @@ def _partition_recovery_personas(
 def _reconcile_pr(
     token: str, installation_id: int, owner: str, repo: str, repo_id: int,
     pr: dict[str, Any], elder_blocking: Callable[[], bool],
-    stale_budget: StaleNeutralBudget,
+    stale_budget: StaleNeutralBudget, runs: list[dict[str, Any]],
 ) -> tuple[int, int]:
     """One PR: sweep its stuck runs, re-queue a stuck Elder/Chief once
     (grug#1275), re-queue a stale NEUTRAL Elder once (grug#1872), and
@@ -421,7 +471,6 @@ def _reconcile_pr(
 
     head_sha = str((pr.get("head") or {}).get("sha"))
     pr_number = int(pr["number"])
-    runs = list_check_runs_for_ref(token, owner, repo, head_sha)
     expected = expected_personas(installation_id, repo_id)
     missing, present_keys, stuck = _split_missing_present_stuck(runs, expected)
     requeue = _queue_stuck_durable(
@@ -760,25 +809,39 @@ def reconcile_installs(installs: list[int]) -> tuple[int, int]:
             continue
         try:
             repos = list_check_run_reconcile_repos(install_id)
-            if not repos:
-                continue
-            results = with_install_token_retry(
-                install_id,
-                lambda token, iid=install_id, rs=repos: [
-                    reconcile_repo(token, iid, r["full_name"].split("/", 1)[0],
-                                    r["full_name"].split("/", 1)[1], r["id"],
-                                    stale_budget=stale_budget)
-                    for r in rs
-                ],
-            ) or []
-            total += sum(dispatched + swept for dispatched, swept in results)
-            total_swept += sum(swept for _, swept in results)
-        except Exception as e:  # noqa: BLE001 — one install must not abort the cron
-            log.warning(
+        except Exception as e:  # noqa: BLE001 - isolate store failures by installation
+            log.exception(
                 "check_run_reconcile_install_failed",
                 extra={"install_id": install_id, "kind": type(e).__name__},
             )
             failed += 1
+            continue
+        partial = False
+        for row in repos:
+            try:
+                owner, repo = row["full_name"].split("/")
+                dispatched, swept = with_install_token_retry(
+                    install_id,
+                    lambda token, iid=install_id, org=owner, name=repo, rid=row["id"]: reconcile_repo(
+                        token, iid, org, name, rid, stale_budget=stale_budget,
+                    ),
+                )
+            except Exception as e:  # noqa: BLE001 - retain progress and count partial installs once
+                partial = True
+                log.exception(
+                    "check_run_reconcile_repo_failed",
+                    extra={"install_id": install_id, "repo_id": row.get("id"), "kind": type(e).__name__},
+                )
+                if isinstance(e, _InterruptedPass):
+                    total += e.dispatched + e.swept
+                    total_swept += e.swept
+                    break
+                if _installation_blocked(e):
+                    break
+                continue
+            total += dispatched + swept
+            total_swept += swept
+        failed += int(partial)
     _emit_stuck_check_run_metric(total_swept)
     log.info(
         "check_run_stale_neutral_tick",

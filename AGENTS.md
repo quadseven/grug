@@ -309,6 +309,8 @@ The section `How work moves here` above is synced. These lines are where this re
 
 ## Pitfalls
 
+- A renamed repository returns a redirect on the open pull request list. Resolve the stored ID within the installation and scope retries to one repository so a stale name cannot stop check recovery for its neighbors.
+
 - A test path can contain prose or quoted assertions. Check the added syntax in the head file before exempting verification work (#2240).
 One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
 
