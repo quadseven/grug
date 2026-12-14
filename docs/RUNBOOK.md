@@ -1388,7 +1388,7 @@ may have billed it. Past the floor grug logs `opencode_go_paced`, holds
 paid Go for 5 minutes, and the review moves to the next tier. With the shipped
 switches (`openrouter:paid,poolside,free-pool` off) that next tier is the Cave
 (`test_past_the_even_line_and_the_floor_the_review_goes_to_the_cave_not_another_cloud_tier`).
-The shipped floor of 240 calls a day costs about 1 point of the month a day at
+The shipped floor of 480 calls a day costs about 2 points of the month a day at
 the measured rate of 1 point per 228 served reviews (the Go plan allowance
 quadrupled on 2026-12-14, so a point buys four times the reviews it did),
 against an even line that
