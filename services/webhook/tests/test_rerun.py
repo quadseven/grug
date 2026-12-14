@@ -3638,6 +3638,77 @@ def test_a_held_command_keeps_its_first_hold_start(monkeypatch):
     assert requeue.call_args.kwargs["hold_started_at"] == 1_050.0
 
 
+def _scheduled_rerun_check(age_s: float, *, now: float = 1_100.0) -> dict:
+    """Elder's own pending check after a degraded pass of this head: the
+    `grug-cr:` run that carries the re-run-scheduled marker (grug#1494)."""
+    run = _elder_run(age_s, now=now)
+    run.update({
+        "app": {"slug": "grug-tribe"},
+        "external_id": "grug-cr:myorg/myrepo#7:abc123",  # leak-guard-allow: test fixture
+        "output": {"summary": f"This pass was degraded.\n\n{rerun.RERUN_SCHEDULED_MARKER}"},
+    })
+    return run
+
+
+def test_a_redelivered_command_runs_the_rerun_its_own_pass_scheduled(monkeypatch):
+    """grug#2254: a command whose pass degraded raised for the queue re-run.
+    Its redelivery found the pending check that same pass posted and held
+    behind it; nothing else concludes that check, so the hold ran to the cap
+    and the command was dropped. The redelivery runs the re-run instead."""
+    own = _scheduled_rerun_check(300)
+    dispatch, requeue, _ = _command_fixture(monkeypatch, run=own)
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *a: [own])
+
+    status = rerun._run_one(
+        _command_job(), message_id="m-20", receive_count=2,
+        first_received_at=1_100.0 - 900,
+    )
+
+    assert status == "dispatched"
+    dispatch.assert_called_once()
+    requeue.assert_not_called()
+
+
+def test_a_first_delivery_command_still_waits_behind_a_scheduled_rerun(monkeypatch):
+    """A new command is not the job that owes the re-run, so it waits behind
+    the pending check as before (grug#1430)."""
+    dispatch, requeue, _ = _command_fixture(monkeypatch, run=_scheduled_rerun_check(300))
+
+    status = rerun._run_one(_command_job(), message_id="m-21", receive_count=1)
+
+    assert status == "rerun_held_behind_review"
+    dispatch.assert_not_called()
+    requeue.assert_called_once()
+
+
+def test_a_redelivered_command_waits_behind_a_scheduled_rerun_older_than_itself(monkeypatch):
+    """A pending re-run check posted before this message was first received
+    belongs to another job, which still owes that re-run."""
+    dispatch, requeue, _ = _command_fixture(monkeypatch, run=_scheduled_rerun_check(1_200))
+
+    status = rerun._run_one(
+        _command_job(), message_id="m-22", receive_count=2,
+        first_received_at=1_100.0 - 900,
+    )
+
+    assert status == "rerun_held_behind_review"
+    dispatch.assert_not_called()
+
+
+def test_a_redelivered_command_waits_behind_a_first_pass_in_flight(monkeypatch):
+    """A first pass in flight carries no re-run marker, so a redelivered
+    command still waits for it."""
+    dispatch, requeue, _ = _command_fixture(monkeypatch, run=_elder_run(300))
+
+    status = rerun._run_one(
+        _command_job(), message_id="m-23", receive_count=2,
+        first_received_at=1_100.0 - 900,
+    )
+
+    assert status == "rerun_held_behind_review"
+    dispatch.assert_not_called()
+
+
 def test_a_held_command_runs_once_the_review_ends(monkeypatch):
     dispatch, requeue, recorded = _command_fixture(monkeypatch, running=False)
     status = rerun._run_one(_command_job(hold_started_at=1_050.0), message_id="m-3")
