@@ -166,6 +166,64 @@ def test_repo_config_defaults_sparse_update_and_enforcement_remove(pg):
     assert store.get_repo_config(1, 2)["tpm_enabled"] is False
 
 
+def test_name_refresh_preserves_newer_configuration(pg):
+    """#2250: the rename refresh is UPDATE-only and touches only the
+    stored full name, so a configuration edit that landed after the old
+    name was read survives, another installation's row for the same
+    numeric ID is untouched, and deleted or expired rows stay gone."""
+    from adapters import pg_install_store as store
+
+    for install_id, repo_id in ((1, 9), (2, 9), (1, 11), (1, 12)):
+        store.set_repo_config(
+            install_id=install_id, repo_id=repo_id, repo_full_name="o/old",
+            updated_by_user_id="9", check_run_reconcile_enabled=True,
+        )
+    # The newer operator edit and the enforcement writer both land after
+    # the stale name was read and before the refresh.
+    store.set_repo_config(
+        install_id=1, repo_id=9, repo_full_name="o/old",
+        updated_by_user_id="7", tpm_enabled=False,
+    )
+    store.set_enforcement_id(1, 9, 123)
+    with pg.get_pool().connection() as conn:
+        conn.execute(
+            "DELETE FROM grug_kv WHERE pk = %s AND sk = %s",
+            (store._inst_pk(1), store._repo_sk(11)),
+        )
+        conn.execute(
+            "UPDATE grug_kv SET ttl = EXTRACT(EPOCH FROM now())::bigint - 10 "
+            "WHERE pk = %s AND sk = %s",
+            (store._inst_pk(1), store._repo_sk(12)),
+        )
+        (before,) = conn.execute(
+            "SELECT data FROM grug_kv WHERE pk = %s AND sk = %s",
+            (store._inst_pk(1), store._repo_sk(9)),
+        ).fetchone()
+
+    assert store.refresh_repo_name(1, 9, "o/old", "o/new") is True
+    # A second pass holding the stale name cannot overwrite the newer one.
+    assert store.refresh_repo_name(1, 9, "o/old", "o/stale") is False
+    assert store.refresh_repo_name(1, 11, "o/old", "o/new") is False
+    assert store.refresh_repo_name(1, 12, "o/old", "o/new") is False
+
+    assert store.list_check_run_reconcile_repos(1) == [
+        {"id": 9, "full_name": "o/new"}
+    ]
+    assert store.list_check_run_reconcile_repos(2) == [
+        {"id": 9, "full_name": "o/old"}
+    ]
+    cfg = store.get_repo_config(1, 9)
+    assert cfg["tpm_enabled"] is False
+    assert cfg["enforcement_ruleset_id"] == 123
+    assert set(store.get_repo_configs(1)) == {9}
+    with pg.get_pool().connection() as conn:
+        (after,) = conn.execute(
+            "SELECT data FROM grug_kv WHERE pk = %s AND sk = %s",
+            (store._inst_pk(1), store._repo_sk(9)),
+        ).fetchone()
+    assert after == {**before, "repo_full_name": "o/new"}
+
+
 def test_get_repo_configs_batches_install_rows(pg):
     from adapters import pg_install_store as store
 
