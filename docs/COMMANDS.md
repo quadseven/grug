@@ -28,32 +28,41 @@ handle belongs to an unrelated account.
 | --- | --- | --- | --- | --- |
 | `/grug recheck` | — | Chief | PR author, write+ collaborator, or allowed App bot | Re-runs Chief's Hunt Plan checks on the current PR head. |
 | `/grug improve` | — | Elder | PR author, write+ collaborator, or allowed App bot | Queues an Elder re-review and re-posts its findings. Adds the `grug:reviewing` label while running (or queues behind an in-flight review) and flips the eyes reaction to +1 (verdict posted) or -1 (degraded or not run). |
-| `/grug ask <question>` | `/grug <question>` | Elder | PR author or write+ collaborator | Answers a scoped question about the PR diff as a reply. Posts a placeholder reply and updates it in place; the eyes reaction flips to +1 (answered) or -1 (no answer). |
-| `/grug test-gaps` | `/grug test_gaps` | Elder | PR author or write+ collaborator | Runs Smasher's test-gap analysis on demand. Checks the repository's **Elder** toggle before dispatching **Smasher**. The eyes reaction flips to +1 (verdict posted) or -1 (none posted). |
-| `/grug resume` | — | Elder | PR author, write+ collaborator, or allowed App bot | Lifts Elder's auto-pause (five pushes in ten minutes) and reviews changes since the last look. The eyes reaction flips to +1 (verdict posted) or -1 (none posted). |
-| `/grug review` | — | Elder | PR author, write+ collaborator, or allowed App bot | Runs one Elder review now while keeping auto-pause active. The eyes reaction flips to +1 (verdict posted) or -1 (none posted). |
+| `/grug ask <question>` | `/grug <question>` | Elder | PR author or write+ collaborator | Answers a scoped question about the PR diff as a reply. Works in both PR conversation comments and inline review threads (both thread replies and new inline thread roots, with thread and diff-hunk context). Posts a placeholder reply and updates it in place; the eyes reaction flips to +1 (answered) or -1 (no answer). |
+| `/grug test-gaps` | `/grug test_gaps` | Elder | PR author or write+ collaborator | Runs Smasher's test-gap analysis on demand. Checks the repository's **Elder** toggle before dispatching **Smasher**, and Smasher also enforces deployment-wide fail-closed gates (`get_smasher_enabled()` and `get_smasher_network_policy_enforced()`). The eyes reaction flips to +1 (verdict posted) or -1 (none posted, including when a Smasher deployment gate is off and no check run is created). |
+| `/grug resume` | — | Elder | PR author, write+ collaborator, or allowed App bot | Lifts Elder's auto-pause (five pushes in ten minutes) and reviews changes since the last look. Posts an acknowledgment reply comment on receipt (not an eyes reaction) and settles the command comment with +1 (verdict posted) or -1 (none posted) when finished. |
+| `/grug review` | — | Elder | PR author, write+ collaborator, or allowed App bot | Runs one Elder review now while keeping auto-pause active. Posts an acknowledgment reply comment on receipt (not an eyes reaction) and settles the command comment with +1 (verdict posted) or -1 (none posted) when finished. |
 | `/grug learnings list` / `/grug learnings delete <digest>` | — | Elder | `list`: any commenter; `delete`: write+ collaborator | Lists active remembered markings for the repository (hiding teacher logins below write access) or forgets one marking by digest. |
 | `/grug accept-removal <path> <sha>` | `/grug accept_removal` | Elder | Repo admin or SSM-listed trusted operator (human `User` only) | Accepts a flagged deletion of a guarded path (`removed-guarded-path`) on the exact 40-character head SHA and queues an Elder re-review. Reacts with eyes when accepted. |
-| `/grug walkthrough` | — | Teller | PR author or write+ collaborator | Adds the `grug:walkthrough` opt-in label and queues a Teller walkthrough on the current head (and on later pushes while the label remains). |
-| `/grug fix` | — | Elder | PR author or write+ collaborator | Applies all unresolved committable review suggestions as one bot commit on the PR branch. Refuses fork PRs. |
-| `/grug docstrings` | — | Elder | PR author or write+ collaborator | Generates docstrings for changed public functions as one bot commit on the PR branch. Refuses fork PRs. |
-| `/grug tests` | — | Elder | PR author or write+ collaborator | Generates unit tests for uncovered changed Python paths as one bot commit on the PR branch. Refuses fork PRs. |
+| `/grug walkthrough` | — | Teller | PR author or write+ collaborator | Adds the `grug:walkthrough` opt-in label and queues a Teller walkthrough immediately on the current head (and on later pushes while the label remains). |
+| `/grug fix` | — | Elder | PR author or write+ collaborator | Applies all unresolved committable review suggestions as one bot commit on the PR branch. Refuses fork PRs. Adds an eyes reaction on receipt and settles it to +1 (completed or no-op) or -1 (skipped or failed). |
+| `/grug docstrings` | — | Elder | PR author or write+ collaborator | Generates docstrings for changed public functions in `.py` files only as one bot commit on the PR branch. Refuses fork PRs. Adds an eyes reaction on receipt and settles it to +1 (completed or no-op) or -1 (skipped or failed). |
+| `/grug tests` | — | Elder | PR author or write+ collaborator | Generates unit tests for uncovered changed Python paths as one bot commit on the PR branch. Refuses fork PRs. Adds an eyes reaction on receipt and settles it to +1 (completed or no-op) or -1 (skipped or failed). |
 
 ## Persona toggles
 
 Every slash command checks the repository toggle for its required persona before
 running. If that persona is turned off for the repository, Grug refuses the
 command and replies naming the disabled persona (no reply is posted to bot
-accounts or label triggers). Other personas' toggles do not affect the command.
+accounts, label triggers, or inline review-thread `/grug ask` comments, which
+silently `no_op` when Elder is disabled). Other personas' toggles do not affect
+the command.
 
 - **Chief** gates `/grug recheck`.
 - **Elder** gates `/grug improve`, `/grug ask`, `/grug test-gaps`,
   `/grug resume`, `/grug review`, `/grug learnings`, `/grug accept-removal`,
   `/grug fix`, `/grug docstrings`, and `/grug tests`. Note that `/grug test-gaps`
-  checks the repository's **Elder** toggle first before dispatching **Smasher**.
+  checks the repository's **Elder** toggle first before dispatching **Smasher**,
+  and Smasher also enforces deployment-wide fail-closed gates
+  (`get_smasher_enabled()` and `get_smasher_network_policy_enforced()`): when
+  either gate is off, `/grug test-gaps` settles to `-1` without posting a check
+  run.
 - **Teller** gates `/grug walkthrough`. Teller is enabled on repositories by
-  default, but only runs on pull requests that opt in via `/grug walkthrough` or
-  the `grug:walkthrough` label.
+  default, but only runs on pull requests that opt in via `/grug walkthrough`
+  (which adds the `grug:walkthrough` label and queues Teller immediately) or
+  manually applying the `grug:walkthrough` label (which takes effect on the next
+  push or reopen, because `pull_request` `labeled` events only trigger
+  `grug:improve` and `grug:recheck`).
 
 ## Authorization gates
 
@@ -103,6 +112,9 @@ the pull request branch:
   only commits to branches in the same repository.
 - They claim the triggering comment before committing so webhook redeliveries
   never create duplicate commits.
+- `/grug docstrings` and `/grug tests` target `.py` files only.
+- On receipt, Grug adds an `eyes` reaction to the command comment and settles it
+  to `+1` (completed or no-op) or `-1` (skipped or failed) once the job finishes.
 
 ## PR label triggers
 
@@ -120,7 +132,9 @@ add comment reactions for them.
 
 Two other `grug:*` labels are used for PR state rather than one-shot triggers:
 
-- `grug:walkthrough`: Persistent per-PR opt-in label for Teller (added by
-  `/grug walkthrough` or manually; kept on the PR across pushes).
+- `grug:walkthrough`: Persistent per-PR opt-in label for Teller (kept on the PR
+  across pushes). `/grug walkthrough` adds the label and queues Teller
+  immediately; manually applying `grug:walkthrough` does not trigger on the
+  `labeled` event and takes effect on the next push or reopen.
 - `grug:reviewing`: Temporary status label shown while Elder is re-reviewing and
   removed once the check concludes.

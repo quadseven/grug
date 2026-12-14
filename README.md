@@ -22,8 +22,9 @@ Each part of the review is a persona with its own check run, named
 Also on by default:
 
 - **Teller** (`Grug - Teller`) is enabled on repositories by default, but
-  requires per-PR opt-in via `/grug walkthrough` or the `grug:walkthrough`
-  label to write a walkthrough into its check run and the PR's board comment.
+  requires per-PR opt-in via `/grug walkthrough` (queues immediately) or
+  manually adding the `grug:walkthrough` label (runs on the next push or
+  reopen) to write a walkthrough into its check run and the PR's board comment.
 - **Haunt** comments once when a PR closes over an unresolved critical
   finding.
 

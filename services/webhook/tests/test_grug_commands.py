@@ -128,6 +128,58 @@ _ALLOWED_APP_BOT_PHRASE = "allowed App bot"
 _ACCEPT_REMOVAL_AUTH_PHRASES = ("admin", "trusted operator")
 
 
+def _normalize_ws(text: str) -> str:
+    """Collapse runs of whitespace to single spaces for wrap-insensitive matching."""
+    return " ".join(text.split()).lower()
+
+
+def _check_command_behavior_contracts(
+    markdown: str, verb_descriptions: dict[str, str],
+) -> list[str]:
+    """Verify key runtime command contracts stay documented in `docs/COMMANDS.md`."""
+    errors: list[str] = []
+    md_norm = _normalize_ws(markdown)
+
+    row_contracts: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+        ("ask", ("inline review threads", "thread replies", "new inline thread roots", "diff-hunk"), ()),
+        ("docstrings", (".py", "eyes", "+1", "-1"), ()),
+        ("fix", ("eyes", "+1", "-1"), ()),
+        ("tests", ("eyes", "+1", "-1"), ()),
+        ("test-gaps", ("get_smasher_enabled()", "get_smasher_network_policy_enforced()", "-1", "no check run"), ()),
+        ("resume", ("acknowledgment reply comment", "+1", "-1"), ("the eyes reaction flips",)),
+        ("review", ("acknowledgment reply comment", "+1", "-1"), ("the eyes reaction flips",)),
+    )
+    for verb, required, forbidden in row_contracts:
+        desc = _normalize_ws(verb_descriptions.get(verb, ""))
+        missing = [p for p in required if p.lower() not in desc]
+        if missing:
+            errors.append(f"Contract drift for `{verb}` row in docs/COMMANDS.md: missing {missing}")
+        present_bad = [p for p in forbidden if p.lower() in desc]
+        if present_bad:
+            errors.append(f"Contract drift for `{verb}` row in docs/COMMANDS.md: stale phrase {present_bad}")
+
+    doc_contracts: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("inline ask disabled no_op", ("inline review-thread", "no_op", "elder is disabled")),
+        ("manual grug:walkthrough timing", ("queues a teller walkthrough immediately", "next push or reopen", "labeled")),
+    )
+    for label, required in doc_contracts:
+        missing = [p for p in required if p.lower() not in md_norm]
+        if missing:
+            errors.append(f"Contract drift for {label} in docs/COMMANDS.md: missing {missing}")
+
+    return errors
+
+
+def _check_readme_walkthrough_timing(readme: str) -> list[str]:
+    """Verify `README.md` documents manual `grug:walkthrough` next-push/reopen timing."""
+    norm = _normalize_ws(readme)
+    required = ("/grug walkthrough", "grug:walkthrough", "immediately", "next push or reopen")
+    missing = [p for p in required if p.lower() not in norm]
+    if missing:
+        return [f"README.md Teller walkthrough timing drift: missing {missing}"]
+    return []
+
+
 def _parse_markdown_section_table(markdown: str, heading: str) -> list[list[str]]:
     """Return data rows (list of stripped cell strings) from the first table under `heading`."""
     lines = markdown.splitlines()
@@ -154,20 +206,15 @@ def _parse_markdown_section_table(markdown: str, heading: str) -> list[list[str]
     return rows
 
 
-def _check_commands_doc_drift(markdown: str) -> list[str]:
-    """Compare `docs/COMMANDS.md` tables against `grug_commands` and `grug_command_labels`.
-
-    Returns a list of human-readable drift messages (empty when in sync).
-    """
+def _parse_documented_verbs(
+    markdown: str,
+) -> tuple[dict[str, tuple[str, str, str]], dict[str, str]]:
+    """Parse `## Slash commands` table rows into metadata and description maps."""
     import re
-    from grug_command_labels import _LABELS
-    from grug_commands import BOT_RERUN_VERBS, VERB_PERSONA, VERBS, _CANON
 
-    errors: list[str] = []
-
-    cmd_rows = _parse_markdown_section_table(markdown, "## Slash commands")
     documented_verbs: dict[str, tuple[str, str, str]] = {}
-    for row in cmd_rows:
+    verb_descriptions: dict[str, str] = {}
+    for row in _parse_markdown_section_table(markdown, "## Slash commands"):
         if len(row) < 4:
             continue
         m = re.search(r"`/grug\s+([a-z0-9-]+)\b", row[0])
@@ -175,7 +222,45 @@ def _check_commands_doc_drift(markdown: str) -> list[str]:
             continue
         verb = m.group(1)
         documented_verbs[verb] = (row[1], row[2], row[3])
+        verb_descriptions[verb] = row[4] if len(row) > 4 else ""
+    return documented_verbs, verb_descriptions
 
+
+def _check_verb_auth_drift(
+    documented_verbs: dict[str, tuple[str, str, str]],
+) -> list[str]:
+    """Compare documented bot-rerun and accept-removal authorization gates."""
+    from grug_commands import BOT_RERUN_VERBS
+
+    errors: list[str] = []
+    documented_bot_verbs = {
+        verb for verb, (_, _, who) in documented_verbs.items()
+        if _ALLOWED_APP_BOT_PHRASE.lower() in who.lower()
+    }
+    if documented_bot_verbs != set(BOT_RERUN_VERBS):
+        errors.append(
+            f"Bot rerun verbs drift: docs has {sorted(documented_bot_verbs)}, "
+            f"expected {sorted(BOT_RERUN_VERBS)}"
+        )
+
+    accept_removal_entry = documented_verbs.get("accept-removal")
+    if accept_removal_entry:
+        who_lower = accept_removal_entry[2].lower()
+        missing_auth = [p for p in _ACCEPT_REMOVAL_AUTH_PHRASES if p not in who_lower]
+        if missing_auth:
+            errors.append(
+                f"Authorization gate drift for `accept-removal`: missing {missing_auth} in `Who can run` cell"
+            )
+    return errors
+
+
+def _check_verb_table_drift(
+    documented_verbs: dict[str, tuple[str, str, str]],
+) -> list[str]:
+    """Compare documented slash command verbs, aliases, personas, and auth gates."""
+    from grug_commands import VERB_PERSONA, VERBS, _CANON
+
+    errors: list[str] = []
     missing_verbs = sorted(set(VERBS) - set(documented_verbs))
     extra_verbs = sorted(set(documented_verbs) - set(VERBS))
     if missing_verbs:
@@ -205,24 +290,20 @@ def _check_commands_doc_drift(markdown: str) -> list[str]:
                 f"Persona mismatch for `{verb}`: docs has `{entry[1]}`, expected `{expected_persona}`"
             )
 
-    documented_bot_verbs = {
-        verb for verb, (_, _, who) in documented_verbs.items()
-        if _ALLOWED_APP_BOT_PHRASE.lower() in who.lower()
-    }
-    if documented_bot_verbs != set(BOT_RERUN_VERBS):
-        errors.append(
-            f"Bot rerun verbs drift: docs has {sorted(documented_bot_verbs)}, "
-            f"expected {sorted(BOT_RERUN_VERBS)}"
-        )
+    errors.extend(_check_verb_auth_drift(documented_verbs))
+    return errors
 
-    accept_removal_entry = documented_verbs.get("accept-removal")
-    if accept_removal_entry:
-        who_lower = accept_removal_entry[2].lower()
-        missing_auth = [p for p in _ACCEPT_REMOVAL_AUTH_PHRASES if p not in who_lower]
-        if missing_auth:
-            errors.append(
-                f"Authorization gate drift for `accept-removal`: missing {missing_auth} in `Who can run` cell"
-            )
+
+def _check_commands_doc_drift(markdown: str) -> list[str]:
+    """Compare `docs/COMMANDS.md` tables against `grug_commands` and `grug_command_labels`.
+
+    Returns a list of human-readable drift messages (empty when in sync).
+    """
+    import re
+    from grug_command_labels import _LABELS
+
+    documented_verbs, verb_descriptions = _parse_documented_verbs(markdown)
+    errors = _check_verb_table_drift(documented_verbs)
 
     label_rows = _parse_markdown_section_table(markdown, "## PR label triggers")
     documented_labels = {
@@ -241,6 +322,7 @@ def _check_commands_doc_drift(markdown: str) -> list[str]:
                 f"Raw internal persona key `{raw_key}` must not appear in user-facing docs/COMMANDS.md"
             )
 
+    errors.extend(_check_command_behavior_contracts(markdown, verb_descriptions))
     return errors
 
 
@@ -315,4 +397,46 @@ def test_commands_doc_drift_detector_catches_missing_entries():
         line for line in baseline.splitlines() if not line.startswith("| `grug:recheck`")
     )
     assert any("PR trigger labels drift" in e for e in _check_commands_doc_drift(no_label))
+
+
+def test_readme_walkthrough_timing_matches_runtime():
+    """Pin `README.md` Teller opt-in wording so manual `grug:walkthrough`
+    next-push/reopen timing cannot drift back to implying immediate trigger."""
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    readme = (repo_root / "README.md").read_text(encoding="utf-8")
+    assert _check_readme_walkthrough_timing(readme) == []
+
+    stale_readme = readme.replace("next push or\n  reopen", "the PR")
+    assert stale_readme != readme
+    assert _check_readme_walkthrough_timing(stale_readme) != []
+
+
+def test_commands_doc_drift_detector_catches_contract_regressions():
+    """Verify the drift detector fails when any documented runtime command
+    contract (inline ask, .py-only docstrings, mutating reactions, Smasher
+    global gates, resume/review reply receipts, or walkthrough timing) is removed."""
+    import re
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    baseline = (repo_root / "docs" / "COMMANDS.md").read_text(encoding="utf-8")
+
+    mutations = [
+        (r"inline review threads", "PR comments", "`ask` row"),
+        (r"`no_op`", "skip", "inline ask disabled no_op"),
+        (r"in `\.py` files only", "", "`docstrings` row"),
+        (r"Adds an eyes reaction on receipt and settles it to \+1 \(completed or no-op\) or -1 \(skipped or failed\)\.", "", "`fix` row"),
+        (r"get_smasher_enabled\(\)", "smasher_flag", "`test-gaps` row"),
+        (r"Posts an acknowledgment reply comment on receipt \(not an eyes reaction\)", "The eyes reaction flips", "`resume` row"),
+        (r"next\s+push\s+or\s+reopen", "immediately", "manual grug:walkthrough timing"),
+    ]
+    for pattern, replacement, expected_fragment in mutations:
+        mutated, count = re.subn(pattern, replacement, baseline)
+        assert count > 0, f"mutation pattern not found: {pattern!r}"
+        errors = _check_commands_doc_drift(mutated)
+        assert any(expected_fragment in e for e in errors), (
+            f"expected {expected_fragment!r} in drift errors, got {errors}"
+        )
 
