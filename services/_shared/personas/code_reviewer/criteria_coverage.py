@@ -916,13 +916,13 @@ def _anchor(hunks: tuple[DiffHunk, ...], dead: list[_NewDef]) -> tuple[str, int]
     return None
 
 
-def _parse_production(
-    production: list[DiffHunk], file_contents: dict[str, str],
+def _parse_files(
+    hunks: list[DiffHunk], file_contents: dict[str, str],
 ) -> tuple[dict[str, _ParsedFile], str]:
-    """Parsed Python production files, and the joined text of the rest."""
+    """Parsed Python files, and the joined text of the rest."""
     added_by_path: dict[str, set[int]] = {}
     edited_by_path: dict[str, set[str]] = {}
-    for hunk in production:
+    for hunk in hunks:
         added_by_path.setdefault(hunk.file_path, set()).update(
             n for n, _ in added_lines(hunk)
         )
@@ -1034,6 +1034,8 @@ _VERIFICATION_STEPS = (
 def _verification_step(text: str) -> bool:
     """Reject embedded runtime clauses even when the outer shape matches."""
     normalized = " ".join(text.split())
+    if len(normalized) > 256 or _LIVE_STATE_RE.search(normalized):
+        return False
     for pattern in _VERIFICATION_STEPS:
         match = pattern.fullmatch(normalized)
         if match:
@@ -1045,6 +1047,28 @@ def _verification_step(text: str) -> bool:
     return False
 
 
+def _is_assertion(node: ast.AST) -> bool:
+    return isinstance(node, ast.Assert) or (
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name) and node.func.value.id == "self"
+        and node.func.attr.startswith("assert")
+    )
+
+
+def _adds_test_assertion(
+    hunks: tuple[DiffHunk, ...], file_contents: dict[str, str],
+) -> bool:
+    """Require an added assertion in a test body, never a quoted example."""
+    tests = [h for h in hunks if h.file_path.endswith(".py") and is_test_file(h.file_path)]
+    parsed, _ = _parse_files(tests, file_contents)
+    return any(
+        _is_assertion(node) and node.lineno in file.added
+        for file in parsed.values()
+        for func, _ in _defs(file.tree) if func.name.startswith("test_")
+        for statement in func.body for node in ast.walk(statement)
+    )
+
+
 def _state_criteria(
     criteria: tuple[LinkedCriterion, ...], renamed: tuple[tuple[str, str], ...],
     hunks: tuple[DiffHunk, ...] = (),
@@ -1054,15 +1078,9 @@ def _state_criteria(
     happens only after the merge (#1509), less a citation a doc hunk adds
     (#2156), and less the untaken branch of an if/else pair whose other
     branch needs no runtime change (#1752)."""
-    added_test = any(
-        re.match(r"\s*(?:(?:async )?def test_\w+\s*\(|assert\s+|self\.assert\w*\s*\()", line)
-        for hunk in hunks if is_test_file(hunk.file_path)
-        for _, line in added_lines(hunk)
-    )
     state = [
         c for c in criteria
         if (_is_runtime_criterion(c.text) or _is_live_criterion(c.text))
-        and not (added_test and _verification_step(c.text))
         and not _met_by_rename(c.text, renamed)
         and not is_future_post_merge_observation(c.text)
         and not _cited_by_doc_hunk(c.text, hunks)
@@ -1125,7 +1143,7 @@ def scan_criteria_coverage(
     module's behavior kept is met (#1379). Empty keeps the #1179
     behavior."""
     production = [h for h in hunks if is_production_path(h.file_path)]
-    parsed, other_text = _parse_production(production, file_contents)
+    parsed, other_text = _parse_files(production, file_contents)
     py_refs = {path: list(_references(p.tree)) for path, p in parsed.items()}
     dead = sorted(
         _dead_defs(parsed, py_refs, other_text, pr_body or ""),
@@ -1137,6 +1155,9 @@ def scan_criteria_coverage(
     ]
     # None (past the scan bounds) means not evaluated: nothing is inert.
     inert = unreferenced_new_files(new_files, hunks, pr_body or "") or frozenset()
+    verification = {c for c in criteria if _verification_step(c.text)}
+    if verification and _adds_test_assertion(hunks, file_contents):
+        criteria = tuple(c for c in criteria if c not in verification)
     unmet = _unmet_criteria_finding(
         criteria, hunks, production, parsed, dead, inert, new_files, pr_title,
         removed_files, renamed,

@@ -1034,3 +1034,30 @@ def test_verification_needs_test_code_and_cannot_exempt_a_runtime_clause():
         for suffix in (" and the handler rejects missing fields.", "; enable the handler."):
             finding, = _mismatches(_test_only_diff(), (text.rstrip(".") + suffix,))
             assert finding.severity == "high"
+
+
+def test_suite_verification_cannot_exempt_live_state():
+    text = "Run the parser suite against servers in production and record the passing result."
+    finding, = _mismatches(_test_only_diff(), (text,))
+    assert finding.severity == "high"
+
+
+def test_verification_requires_an_added_assertion_inside_a_test():
+    for path, lines in (
+        ("tests/README.md", ["assert result"]),
+        ("tests/test_parser.py", ['"""Example', 'assert result', '"""']),
+        ("tests/test_parser.py", ["def helper():", "    assert result"]),
+        ("tests/test_parser.py", ["def test_parser():", "    pass"]),
+    ):
+        diff = ((_hunk(path, 1, lines),), {path: "\n".join(lines) + "\n"})
+        finding, = _mismatches(diff, (_FIXTURE_OUTPUT,))
+        assert finding.severity == "high"
+
+
+def test_assertion_added_to_existing_method_counts_only_on_the_changed_line():
+    path = "tests/test_parser.py"
+    assertion = "        self.assertEqual(result, expected)"
+    lines = ["class TestParser:", "    def test_example(self):", assertion, "        # Example"]
+    head = {path: "\n".join(lines) + "\n"}
+    assert not _mismatches(((_hunk(path, 3, [assertion]),), head), (_FIXTURE_OUTPUT,))
+    assert _mismatches(((_hunk(path, 4, [lines[-1]]),), head), (_FIXTURE_OUTPUT,))
