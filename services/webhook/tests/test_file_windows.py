@@ -53,14 +53,15 @@ def test_one_line_over_the_limit_renders_a_window_around_the_change():
 def test_windows_merge_where_they_touch_and_split_where_they_do_not():
     src = _module(600)
     near = assemble_evidence(
-        [_hunk("m.py", 100), _hunk("m.py", 100 + 2 * ev.FILE_WINDOW_LINES + 1)],
+        [_hunk("m.py", 100), _hunk("m.py", 181)],
         file_contents={"m.py": src},
     )
     far = assemble_evidence(
         [_hunk("m.py", 100), _hunk("m.py", 400)], file_contents={"m.py": src},
     )
 
-    assert f"lines 60-{181 + ev.FILE_WINDOW_LINES} of 600" in _diff_text(near)
+    # 40 lines either side: 100 gives 60-140 and 181 gives 141-221, which touch.
+    assert "lines 60-221 of 600" in _diff_text(near)
     assert "lines 60-140, 360-440 of 600" in _diff_text(far)
     # One block for the path, on its first hunk; the second hunk adds none.
     assert _diff_text(far).count("FILE CONTEXT (") == 1
