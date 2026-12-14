@@ -1,8 +1,15 @@
 # Self-host Grug
 
 Grug is AGPL-3.0 — you can deploy your own instance against your own AWS
-account. The hosted SaaS at https://grug.lol is the convenience path; this
-doc covers running it yourself.
+account and Kubernetes cluster. The hosted SaaS at https://grug.lol is the
+convenience path; this doc covers running it yourself.
+
+> **Fork customization required:** The checked-in `infra/pulumi/`, `k8s/`, and
+> `.github/workflows/` files target the hosted `quadseven/grug` fleet. They
+> are not drop-in generic templates: before deploying from a fork, complete
+> the [Fork customization checklist](#fork-customization-checklist) below so
+> OIDC trust, workload env vars, cluster prerequisites, and deploy workflows
+> point at your own repository, cluster, and LLM backends.
 
 ## What you'll need
 
@@ -74,19 +81,94 @@ is easy to miss).
 
 ### 3. Configure your Pulumi stack
 
-```bash
-cd infra/pulumi
-pulumi login                    # if using Pulumi Cloud
-pulumi stack init dev
-pulumi config set env dev
-pulumi config set domain <your-domain>   # e.g. grug.example.com
-```
+Stack naming differs between CI and the local `Makefile` helpers:
+
+- `.github/workflows/iac.deploy.yml` hardcodes `stack=prod` and
+  `scripts/deploy_config.sh` defaults to `infra/pulumi/Pulumi.prod.yaml`
+  unless `GRUG_STACK` is set.
+- `Makefile` (`make pulumi-preview`, `make pulumi-up`, `make tear-down`,
+  `make rebuild`) and `infra/pulumi/Pulumi.dev.yaml.example` target stack
+  `dev`.
+
+Pick one stack name and use it consistently:
+
+- **Using `iac.deploy.yml` as-is (recommended for GitHub Actions deploys):**
+  initialize `prod` (or replace `infra/pulumi/Pulumi.prod.yaml` with your own
+  region and domain):
+
+  ```bash
+  cd infra/pulumi
+  pulumi login                    # Pulumi Cloud or your S3 PULUMI_BACKEND_URL
+  pulumi stack init prod
+  pulumi config set aws:region <your-aws-region>
+  pulumi config set env prod
+  pulumi config set domain <your-domain>   # e.g. grug.example.com
+  ```
+
+- **Using the local `Makefile` / `Pulumi.dev.yaml.example` (`dev` stack):**
+  copy `infra/pulumi/Pulumi.dev.yaml.example` to a local `Pulumi.dev.yaml`
+  (gitignored) inside `infra/pulumi/`, initialize `dev` (`pulumi stack init dev`,
+  `pulumi config set env dev`, `pulumi config set domain <your-domain>`), set
+  `GRUG_STACK=dev` when calling `scripts/deploy_config.sh`, and update
+  `stack=prod` in `.github/workflows/iac.deploy.yml` if you deploy from GitHub
+  Actions.
+
+## Fork customization checklist
+
+Because `infra/pulumi/`, `k8s/`, and `.github/workflows/` run the hosted
+`quadseven/grug` fleet directly, audit and customize every item below in your
+fork before your first deploy. A read-only doc-drift test in
+`scripts/tests/test_deploy_config.py` verifies that every hosted-fleet
+identifier below stays documented here.
+
+### Pulumi IaC (`infra/pulumi/__main__.py`)
+
+| File | Key / Resource | Hosted value | Required fork change |
+| --- | --- | --- | --- |
+| `infra/pulumi/__main__.py` | `oidc_role.create(name="grug-gha-deploy", repo=...)` | `repo="quadseven/grug"` | Change to `"<your-org>/<your-repo>"` so your fork's GitHub Actions workflows can assume `grug-gha-deploy`. |
+| `infra/pulumi/__main__.py` | `oidc_role.create(name="grug-gha-deploy", immutable_repo=...)` | `immutable_repo="quadseven@59060157/grug@1227364190"` | Replace with your fork's `<owner>@<owner_id>/<repo>@<repo_id>` (or remove if your GitHub OIDC sub template does not embed numeric IDs). |
+| `infra/pulumi/__main__.py` | `aws.ssm.get_parameter` LLM API keys | `/infra/llm/openrouter_api_key`, `/infra/llm/poolside_api_key` | Pre-create both SSM `SecureString` parameters in your AWS account before running `pulumi preview` / `pulumi up` (both are read unconditionally by top-level `aws.ssm.get_parameter` calls in `infra/pulumi/__main__.py`), or change the parameter paths in `infra/pulumi/__main__.py` and the matching `*_SSM` env vars in `k8s/`. |
+
+### Kubernetes workload env vars (`k8s/*.yaml`)
+
+| File(s) | Env var | Hosted value (from `k8s/*.yaml`) | Required fork change |
+| --- | --- | --- | --- |
+| `k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`, `k8s/api-deployment.yaml`, `k8s/poller-cronjob.yaml` | `GRUG_BOT_SLUG` | *(omitted; defaults to `grug-tribe`)* | Add `GRUG_BOT_SLUG` set to your GitHub App's slug (`github.com/apps/<slug>`) on all four workloads. |
+| `k8s/consumer-deployment.yaml`, `k8s/api-deployment.yaml`, `k8s/poller-cronjob.yaml` | `GRUG_OPERATOR_ALERT_REPO` | `quadseven/grug` | Set to your own `<owner>/<repo>` (or remove to disable operator alert issues; see `services/_shared/operator_alert.py`). |
+| `k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`, `k8s/poller-cronjob.yaml` | `GRUG_REVIEW_BACKEND_PRIORITY` | `subscription` | Change to a priority mode defined in `services/_shared/llm_client.py` (for example `cloud` or `cave`) unless you run an in-cluster subscription forwarder. |
+| `k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`, `k8s/poller-cronjob.yaml`, `k8s/api-deployment.yaml` | `GRUG_DISABLED_BACKENDS` | `openrouter:paid,poolside,free-pool` (webhook, consumer, poller); `openrouter:paid` (api) | Remove any backend you want enabled for your own LLM keys (or add backends you do not configure). |
+| `k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml` | `GRUG_CAVE_GATEWAY_URL` | `http://spark-gateway.spark-gateway.svc:8080` | Point to your own in-cluster/local inference gateway URL, or remove if you only use cloud LLM backends. |
+| `k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml` | `GRUG_SUBSCRIPTION_URL` | `http://forward.subscription-lane.svc:8080/v1/chat/completions` | Point to your own subscription forwarder (and update the companion `GRUG_SUBSCRIPTION_*` env vars in those two manifests), or remove if unused. |
+| `k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`, `k8s/poller-cronjob.yaml` | `GRUG_APP_AUTHOR_FAMILIES` | `agent-anthropic-claude-code[bot]:claude;agent-openai-codex[bot]:gpt;agent-zai-glm[bot]:glm;agent-nvidia-spark[bot]:nemotron` | Replace with your own semicolon-separated `login:family` App bot mappings, or remove. |
+| `k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`, `k8s/poller-cronjob.yaml` | `GRUG_APP_FOOTER_AUTHORS` | `loom-lanes[bot],loom-brain[bot]` | Replace with your own comma-separated bot logins whose footers supply author families, or remove. |
+| `k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`, `k8s/api-deployment.yaml`, `k8s/poller-cronjob.yaml` | `GRUG_OPENROUTER_API_KEY_SSM`, `GRUG_POOLSIDE_API_KEY_SSM` | `/infra/llm/openrouter_api_key`, `/infra/llm/poolside_api_key` | Pre-create both SSM parameters or update the paths to match your own SSM layout (keep in sync with `infra/pulumi/__main__.py`). |
+| `k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`, `k8s/poller-cronjob.yaml` | `GRUG_OPENCODE_GO_API_KEY_SSM` | `/infra/llm/opencode_go_api_key` | Create this SSM parameter if using OpenCode Go, or disable/remove the backend if unused. |
+
+### Kubernetes cluster prerequisites (`k8s/pki-certificate.yaml`, `k8s/networkpolicy.yaml`)
+
+| File | Resource / Selector | Hosted prerequisite | Required fork change |
+| --- | --- | --- | --- |
+| `k8s/pki-certificate.yaml` | `cert-manager.io/v1` `Certificate` (`issuerRef`: `ClusterIssuer` `pki-intermediate`) | Cluster has `cert-manager` installed with a `ClusterIssuer` named `pki-intermediate` trusted by AWS IAM Roles Anywhere (`grug-pki-tls` Secret). | Install `cert-manager` and provision a `pki-intermediate` `ClusterIssuer` (or change `issuerRef` / replace Roles Anywhere with your own AWS workload auth). |
+| `k8s/networkpolicy.yaml` | `allow-http-ingress` (`namespaceSelector`: `cloudflared`, `podSelector`: `app: cloudflared`) | Inbound HTTP on port 8080 only from pods labeled `app: cloudflared` in the `cloudflared` namespace. | Run `cloudflared` in the `cloudflared` namespace with `app: cloudflared`, or update the ingress rule to match your ingress/tunnel namespace and labels. |
+| `k8s/networkpolicy.yaml` | `allow-egress-scoped` (`namespaceSelector`: `databases`, `spark-gateway`, `subscription-lane`) | Egress to Postgres in `databases` (`5432`), `spark-gateway` (`app: spark-gateway`, `8080`), and `subscription-lane` (`app: forward`, `8080`). | Update the egress namespace/pod selectors to match where your Postgres and optional local LLM services run (see CNI enforcement notes in `k8s/networkpolicy.yaml`). |
+
+### GitHub Actions workflows (`.github/workflows/iac.deploy.yml`, `.github/workflows/web.deploy.yml`)
+
+| File | Setting / Reference | Hosted value | Required fork change |
+| --- | --- | --- | --- |
+| `.github/workflows/iac.deploy.yml` | `Stack name` step (`stack=prod`) | `prod` | Initialize a `prod` Pulumi stack, or edit `stack=prod` to match your chosen stack (e.g. `dev` if following `Makefile` / `Pulumi.dev.yaml.example`). |
+| `.github/workflows/iac.deploy.yml` | `smoke` job `uses:` | `quadseven/infra-public/.github/workflows/_reusable.smoke-test.yml` | Ensure your fork allows calling public cross-repo reusable workflows, or replace with your own smoke-test job. |
+| `.github/workflows/web.deploy.yml` | `wrangler pages deploy` `--project-name` | `grug-web` | Create a Cloudflare Pages project named `grug-web`, or change `--project-name` to your Pages project name. |
+| `.github/workflows/web.deploy.yml` | `source CTA` smoke endpoint `contains:` | `quadseven/grug` | Update the `contains` string if your fork changes the landing page's source repository link. |
+| `.github/workflows/web.deploy.yml` | `smoke` job `uses:` | `quadseven/infra-public/.github/workflows/_reusable.smoke-test.yml` | Ensure your fork allows calling public cross-repo reusable workflows, or replace with your own smoke-test job. |
 
 ### Deployment values you set
 
-Every value below is read by the workflow, script or manifest named beside
-it; a deploy path that reads a name not listed here is a bug in this document. Names only; never commit a
-value. GitHub Actions has three places for them: repository variables
+Every GitHub Actions variable, secret, and SSM parameter below is read by the
+named workflow, script, or manifest (in addition to the fork edits listed in
+the [Fork customization checklist](#fork-customization-checklist) above).
+Names only; never commit a value. GitHub Actions has three places for them:
+repository variables
 (`Settings > Secrets and variables > Actions > Variables`), repository or
 environment secrets, and the two environments the deploy jobs run in
 (`k8s-prod` for `deploy.k8s.yml`, `grugthink.deploy.yml` and
@@ -162,17 +244,25 @@ Order of first-time setup:
 7. Point the App's webhook at your domain (step 7) and seed the admin (step 8).
 8. Optionally set `GRUG_ALLOWED_APP_BOT_LOGINS` and run `deploy.k8s.yml` again.
 
-Where the hosted deployment is still named, on purpose: the hosted stack file
-`infra/pulumi/Pulumi.prod.yaml` (it is the hosted instance's configuration and
-the fallback above); the product's public pages and legal text under
-`web/public/` and the README (the hosted service is the product's address);
-the documentation under `docs/` that describes the hosted topology; image URLs
-for the persona portraits and the default `GRUG_DOMAIN` in the api code (both
-only matter when the environment does not set them; the deploy sets
-`GRUG_DOMAIN`); and the dummy `us-east-1` that four offline CI lanes pass to
-boto3 so it can import. `scripts/tests/test_deploy_config.py` fails if the
-hosted domain, region, tailnet name or an account id appears anywhere else in
-the workflows, composite actions, manifests, deploy scripts or the Makefile.
+Where the hosted deployment is still named, on purpose:
+
+- **Deploy-config boundaries (`test_deploy_config.py`):** `scripts/tests/test_deploy_config.py`
+  fails if the hosted domain, AWS region, tailnet name, or an AWS account ID
+  ARN appears outside the hosted stack file `infra/pulumi/Pulumi.prod.yaml`
+  and the four offline CI workflows that pass dummy `us-east-1` credentials so
+  `boto3` can import.
+- **Public product pages and code defaults:** `web/public/`, `README.md`, and
+  `docs/` reference the hosted service address; persona portrait URLs and the
+  default `GRUG_DOMAIN` in `services/api/` only apply when unset (deploys set
+  `GRUG_DOMAIN`).
+- **Hosted-fleet IaC, manifests, and workflows:** `infra/pulumi/__main__.py`,
+  `k8s/*.yaml`, `.github/workflows/iac.deploy.yml`, and
+  `.github/workflows/web.deploy.yml` intentionally carry the hosted fleet's
+  OIDC trust, LLM backend routing, cluster PKI/network-policy selectors, and
+  workflow targets listed in the
+  [Fork customization checklist](#fork-customization-checklist) above; a
+  doc-drift test in `scripts/tests/test_deploy_config.py` fails if those
+  hosted-fleet identifiers are not documented here.
 
 ### 4. Provision the Postgres store
 
@@ -191,8 +281,12 @@ pool live in `services/_shared/adapters/pg_base.py`.
 
 ### 5. Deploy the AWS infra (Pulumi)
 
+Use the same stack name you initialized in step 3 (`prod` to match
+`.github/workflows/iac.deploy.yml` and `scripts/deploy_config.sh`, or `dev`
+if using `Makefile` / `Pulumi.dev.yaml.example`):
+
 ```bash
-pulumi up --stack dev --yes
+pulumi up --stack prod --yes   # or --stack dev if you initialized dev
 ```
 
 Creates the AWS-side infra (no Lambda, no ECR — those retired at #354):

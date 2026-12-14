@@ -87,9 +87,10 @@ from reviewability import (
     assess_reviewability,
     dimension_score,
 )
-from review_evidence import Hunk, ElderEvidence, seal
+from review_evidence import ElderEvidence, Hunk, seal
 from model_family import ReviewFamilies, model_family, review_families
 from datadog_switch import datadog_enabled
+from personas.code_reviewer.diff_parser import split_hunk_text
 import call_report
 import review_ladder
 from review_ladder import (
@@ -293,6 +294,10 @@ class PrContext(TypedDict, total=False):
     incremental_diff: bool
     review_scope: str
     sensitive_review: bool
+    # Elder's review lane, "fast" or "full", and its reason (ADR-0029).
+    review_lane: str
+    review_lane_reason: str
+    review_lane_line: str
     # A quarantined pass reads no text the PR's author could write (grug#1569).
     code_only: bool
     # The falsification verifier's fresh context (grug#1567).
@@ -2111,6 +2116,47 @@ def _review_system_prompt(
     return system
 
 
+# A rough chars-per-token ratio for code and English prose, used only to
+# make the composition log readable; the provider's own count is the truth.
+_CHARS_PER_TOKEN = 4
+
+
+def prompt_composition(
+    system: str, *, base: str, system_blocks: dict[str, str], user: dict[str, int],
+) -> dict[str, int]:
+    """Chars per section of one review prompt (grug#2223), keyed
+    `system_<name>` and `user_<name>`. `system` is the rendered system
+    prompt, `base` its static rules and contract, and `system_blocks` the
+    repo-specific blocks appended to it; whatever else the system prompt
+    carries (the trust framing and output notes) is `system_framing`.
+    `user` is the evidence's `reviewer_composition`, so the values sum to
+    the length of both messages before redaction. Pure, so an offline
+    harness can print the same breakdown."""
+    out = {"system_base": len(base)}
+    for name, block in system_blocks.items():
+        if block:
+            # Its blank-line separator counts as framing.
+            out[f"system_{name}"] = len(block)
+    framing = len(system) - sum(out.values())
+    if framing:
+        out["system_framing"] = framing
+    for name, chars in user.items():
+        out[f"user_{name}"] = chars
+    return out
+
+
+def _log_prompt_composition(
+    sections: dict[str, int], pr_context: Optional[PrContext],
+) -> None:
+    total = sum(sections.values())
+    log.info("elder_prompt_composition", extra={
+        **_llmobs_tags(pr_context),
+        **{f"chars_{name}": chars for name, chars in sections.items()},
+        "chars_total": total,
+        "approx_tokens_total": total // _CHARS_PER_TOKEN,
+    })
+
+
 def _build_messages(
     evidence: ElderEvidence,
     variant: PromptVariant,
@@ -2144,6 +2190,15 @@ def _build_messages(
             "For caller-not-updated, put the caller or test location in this field. "
             "Describe the breakage in the message without repeating the citation."
         )
+    _log_prompt_composition(prompt_composition(
+        system,
+        base=(_SYSTEM_PROMPTS_SAGE if voice == "sage" else _SYSTEM_PROMPTS)[variant],
+        system_blocks={
+            "practices": team_practices, "few_shot": few_shot_examples,
+            "learnings": learnings, "guidelines": guidelines,
+        },
+        user=evidence.reviewer_composition(review_map),
+    ), evidence.pr_context)
     # The review prompt is redacted on EVERY backend, Cave included (#438):
     # a PR diff can carry a committed credential, and the Elder reviews code
     # structure, not the literal secret value, so masking does not cost
@@ -4575,7 +4630,8 @@ def _file_split_targets(
     return [
         index
         for index, (cohort, response) in enumerate(zip(plan.cohorts, responses, strict=True))
-        if len(cohort.paths) > 1
+        # A one-file cohort can still be rechecked in windows (grug#2164).
+        if (len(cohort.paths) > 1 or _is_low_confidence_review(response))
         and not cohort.oversized
         and (
             _is_retryable_cohort_failure(response)
@@ -4641,6 +4697,68 @@ def _can_recheck_empty_cohort(cohort: ReviewCohort, files: tuple[ReviewCohort, .
     )
 
 
+# grug#2164: both private-safe models answer a clean chunk with the bare empty
+# findings object (7 to 9 output tokens, reasoning off), so on a chunk of
+# `_DEGENERATE_MIN_DIFF_CHARS` or more that answer is always low confidence,
+# and a re-run asks the same prompt and gets the same answer. The rule already
+# trusts a short empty on a smaller chunk, so a low-confidence chunk whose
+# files are too big for the per-file recheck is rechecked in line-anchored
+# windows under that size. Past `_MAX_EMPTY_RECHECK_WINDOWS` windows in one
+# pass the chunk stays low confidence.
+_EMPTY_RECHECK_WINDOW_CHARS = _DEGENERATE_MIN_DIFF_CHARS - 1
+_MAX_EMPTY_RECHECK_WINDOWS = 24
+
+
+def _empty_recheck_windows(
+    cohort: ReviewCohort, hunks: Sequence[Hunk], max_windows: int,
+) -> tuple[tuple[ReviewCohort, ...], tuple[Hunk, ...]] | None:
+    """Windows under `_DEGENERATE_MIN_DIFF_CHARS` that cover every line of
+    `cohort`, as (windows indexing the returned hunks, hunks), or None when
+    a hunk cannot be cut or more than `max_windows` windows are needed."""
+    if max_windows < 1:
+        return None
+    pieces: list[Hunk] = []
+    for index in cohort.hunk_indexes:
+        hunk = hunks[index]
+        if len(hunk.body) <= _EMPTY_RECHECK_WINDOW_CHARS:
+            pieces.append(hunk)
+            continue
+        bodies = split_hunk_text(hunk.path, hunk.body, _EMPTY_RECHECK_WINDOW_CHARS, max_windows)
+        if bodies is None:
+            return None
+        pieces.extend(Hunk(path=hunk.path, body=body) for body in bodies)
+    plan = plan_review(
+        pieces,
+        max_cohort_chars=_EMPTY_RECHECK_WINDOW_CHARS,
+        max_cohort_paths=1,
+        max_cohorts=max_windows,
+    )
+    if plan.total_cohorts_planned > len(plan.cohorts) or any(
+        window.diff_chars >= _DEGENERATE_MIN_DIFF_CHARS for window in plan.cohorts
+    ):
+        return None
+    windows = tuple(
+        replace(window, label=f"{cohort.label} / window {number}")
+        for number, window in enumerate(plan.cohorts, start=1)
+    )
+    return windows, tuple(pieces)
+
+
+def _windows_or_parent(
+    windows: tuple[ReviewCohort, ...],
+    results: Sequence[LlmReviewResponse],
+    parent: ReviewCohort,
+    parent_response: LlmReviewResponse,
+) -> tuple[tuple[ReviewCohort, ...], list[LlmReviewResponse]]:
+    """The window results when every window ended a full review; otherwise
+    the parent chunk and its low-confidence answer, unchanged, so a window
+    that failed or never ran cannot turn a low-confidence chunk into a
+    partial one."""
+    if all(result.kind == "reviewed" and not result.error for result in results):
+        return windows, list(results)
+    return (parent,), [parent_response]
+
+
 def _with_parent_attempts(
     response: LlmReviewResponse, parent: LlmReviewResponse,
 ) -> LlmReviewResponse:
@@ -4683,9 +4801,11 @@ def _splice_file_chunks(
     responses: Sequence[LlmReviewResponse],
     chunks: dict[int, tuple[ReviewCohort, ...]],
     sub_responses: Sequence[LlmReviewResponse],
+    windowed: frozenset[int] = frozenset(),
 ) -> tuple[ReviewPlan, list[LlmReviewResponse]]:
     """Replace each split cohort, in place, with its file chunks and results,
-    so coverage counts and names the chunks that actually ran."""
+    so coverage counts and names the chunks that actually ran. A `windowed`
+    cohort keeps its windows only when every window ended a full review."""
     pending = iter(sub_responses)
     cohorts: list[ReviewCohort] = []
     merged: list[LlmReviewResponse] = []
@@ -4694,12 +4814,17 @@ def _splice_file_chunks(
             cohorts.append(cohort)
             merged.append(response)
             continue
-        cohorts.extend(chunks[index])
         results = [
             _with_parent_attempts(next(pending), response) for _ in chunks[index]
         ]
+        if index in windowed:
+            kept, kept_results = _windows_or_parent(chunks[index], results, cohort, response)
+            cohorts.extend(kept)
+            merged.extend(kept_results)
+            continue
+        cohorts.extend(chunks[index])
         merged.extend(_with_capped_parent(chunks[index], results, response))
-    added = sum(len(files) for files in chunks.values()) - len(chunks)
+    added = len(cohorts) - len(plan.cohorts)
     return ReviewPlan(
         cohorts=tuple(cohorts),
         total_diff_chars=plan.total_diff_chars,
@@ -4881,6 +5006,7 @@ class _Tier1Review:
 
     def _run_cohort(
         self, cohort: ReviewCohort, index: int, count: int, review_map: str, chunk: ChunkAttempt,
+        *, hunks: Sequence[Hunk] | None = None,
     ) -> LlmReviewResponse:
         oversized = _oversized_cohort_failure(
             cohort,
@@ -4893,10 +5019,11 @@ class _Tier1Review:
         if oversized is not None:
             return oversized
         evidence = self.evidence
+        source = evidence.hunks if hunks is None else hunks
         return self._dispatch(
             replace(
                 evidence.scoped_to(
-                    cohort.paths, [evidence.hunks[i] for i in cohort.hunk_indexes],
+                    cohort.paths, [source[i] for i in cohort.hunk_indexes],
                 ),
                 pr_context=_cohort_pr_context(
                     evidence.pr_context, phase="tier1", index=index + 1, count=count,
@@ -5055,13 +5182,40 @@ class _Tier1Review:
             )
             return plan, responses
         chunks = {}
+        # Windows are new hunks, appended after the evidence's own so every
+        # existing index still names the same hunk (grug#2164).
+        pool = list(self.evidence.hunks)
+        windowed: set[int] = set()
         for index in targets:
             cohort = plan.cohorts[index]
             files = _file_chunks(cohort, self.evidence.hunks)
             if not _is_low_confidence_review(responses[index]) or _can_recheck_empty_cohort(cohort, files):
                 chunks[index] = files
+                continue
+            spare = _MAX_EMPTY_RECHECK_WINDOWS - sum(len(chunks[i]) for i in windowed)
+            found = _empty_recheck_windows(cohort, self.evidence.hunks, spare)
+            if found is None:
+                continue
+            windows, pieces = found
+            offset = len(pool)
+            pool.extend(pieces)
+            chunks[index] = tuple(
+                replace(window, hunk_indexes=tuple(offset + i for i in window.hunk_indexes))
+                for window in windows
+            )
+            windowed.add(index)
         if not chunks:
             return plan, responses
+        if windowed:
+            log.info(
+                "llm_review_empty_recheck_windows",
+                extra={
+                    "cohorts": sorted(index + 1 for index in windowed),
+                    "windows": sum(len(chunks[index]) for index in windowed),
+                    "repo": ctx.get("repo"),
+                    "pr_number": ctx.get("pr_number"),
+                },
+            )
         flat = [chunk for files in chunks.values() for chunk in files]
         review_map = render_review_map(
             ReviewPlan(cohorts=tuple(flat), total_diff_chars=sum(c.diff_chars for c in flat)),
@@ -5079,12 +5233,16 @@ class _Tier1Review:
         )
         sub_responses = self._schedule(
             flat,
-            lambda index, chunk: self._run_cohort(flat[index], index, len(flat), review_map, chunk),
+            lambda index, chunk: self._run_cohort(
+                flat[index], index, len(flat), review_map, chunk, hunks=pool,
+            ),
             budget,
         )
         if len(sub_responses) != len(flat):
             return plan, responses
-        return _splice_file_chunks(plan, responses, chunks, sub_responses)
+        return _splice_file_chunks(
+            plan, responses, chunks, sub_responses, frozenset(windowed),
+        )
 
 
 def review_diff(
@@ -6073,6 +6231,12 @@ def decide_deep_escalation(
             escalate=True, reasons=("class_sensitive",), added_lines=added,
         )
 
+    # ADR-0029: a fast-lane review is one shallow pass, never a deep one.
+    if _fast_lane(pr_context):
+        return DeepEscalationDecision(
+            escalate=False, reasons=("fast_lane",), added_lines=added,
+        )
+
     if _deep_escalation_mode() == "on_demand":
         if _explicit_deep_request(pr_context):
             reasons.append("explicit_deep_review")
@@ -6103,6 +6267,12 @@ def decide_deep_escalation(
 
 
 _REVIEW_BACKEND_PRIORITY_VALUES = ("cave", "cloud", "subscription")
+
+
+def _fast_lane(pr_context: PrContext | None) -> bool:
+    """Whether dispatch put this review in the fast lane (ADR-0029). An
+    unset lane is a caller that never decided one, which reviews fully."""
+    return (pr_context or {}).get("review_lane") == "fast"
 
 
 def _engine_private(pr_context: PrContext | None) -> bool:
@@ -6244,7 +6414,7 @@ def _cloud_chain_exhausted(
         },
     )
     # No answer: the caller falls through to the unmodified Cave path.
-    return _CloudPrimaryResult(low_confidence=low_confidence)
+    return _CloudPrimaryResult(low_confidence=low_confidence, error=last_error)
 
 
 def _try_cloud_primary(
@@ -6413,9 +6583,11 @@ def _review_cloud_primary(
         # its plan windows and says so with a refusal, and the chain below
         # then serves the chunk. It is not asked again in this walk.
         lane = _run_subscription_fallback(
-            messages, variant, pr_tags, list(evidence.hunks), pr_context, installation_id, walk=walk,
+            messages, variant, pr_tags, list(evidence.hunks), pr_context, installation_id,
+            walk=walk, **({"cancel_event": cancel_event} if cancel_event is not None else {}),
         )
         walk.lane_asked = True
+        walk.lane_spent = lane is not None and lane.kind == "subscription_limit_reached"
         if lane is not None and lane.kind == "reviewed":
             if not (lane.error or "").startswith(_LOW_CONFIDENCE_PREFIX):
                 return _CloudPrimaryResult(answer=lane)
@@ -6440,6 +6612,7 @@ def _run_free_provider_fallback(
     pr_context: Optional[PrContext],
     installation_id: int,
     *, walk: ReviewWalk,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[
     Optional[LlmReviewResponse],
     Optional[tuple[Backend, Optional[str], str]],
@@ -6459,6 +6632,8 @@ def _run_free_provider_fallback(
     low_confidence: Optional[LlmReviewResponse] = None
     last_error = ""
     for config in _gateway_outage_order(_free_provider_fallback_configs(), walk.gateway_calls):
+        if cancel_event is not None and cancel_event.is_set():
+            break
         backend = config.backend
         attempt = _run_llm_attempt(
             backend=backend,
@@ -6466,6 +6641,7 @@ def _run_free_provider_fallback(
             messages=messages,
             variant=variant,
             pr_tags=pr_tags,
+            cancel_event=cancel_event,
             walk=walk,
             transport_log_event="llm_saas_overload_fallback_transport_failed",
         )
@@ -6560,6 +6736,7 @@ def _ask_subscription_lanes(
     pr_tags: dict[str, str],
     installation_id: int,
     *, walk: ReviewWalk,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[AttemptOutcome, str]:
     """Ask each subscription lane in order until one answers (grug#1811).
 
@@ -6577,6 +6754,7 @@ def _ask_subscription_lanes(
             messages=messages,
             variant=variant,
             pr_tags=pr_tags,
+            cancel_event=cancel_event,
             walk=walk,
             transport_log_event="llm_subscription_fallback_transport_failed",
         )
@@ -6584,7 +6762,7 @@ def _ask_subscription_lanes(
     for index, (lane, url) in enumerate(lanes[:-1]):
         attempt = ask(url)
         reason = _lane_failover_reason(attempt)
-        if not reason or _deadline_passed():
+        if not reason or _deadline_passed() or (cancel_event is not None and cancel_event.is_set()):
             return attempt, lane
         log.info("elder_subscription_lane_failover", extra={
             "lane": lane, "next_lane": lanes[index + 1][0], "reason": reason,
@@ -6609,8 +6787,20 @@ def _run_subscription_fallback(
     pr_context: Optional[PrContext],
     installation_id: int,
     *, walk: ReviewWalk,
+    cancel_event: threading.Event | None = None,
 ) -> Optional[LlmReviewResponse]:
-    """Tier 3: Try operator's subscription fallback as last resort (grug#1276)."""
+    """Tier 3: Try operator's subscription fallback as last resort (grug#1276).
+
+    A fast-lane review (ADR-0029) never asks it: the lane's daily cap is
+    kept for full-lane reviews, and a fast-lane review that no other tier
+    answers publishes as a degraded advisory instead."""
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    if _fast_lane(pr_context):
+        log.info("elder_subscription_skipped_fast_lane", extra={
+            "installation_id": installation_id, **pr_tags,
+        })
+        return None
     sub_config = _subscription_fallback_config(walk.author_family)
     status = availability.subscription_status(sub_config)
     if status == "unavailable" or sub_config is None:
@@ -6634,7 +6824,8 @@ def _run_subscription_fallback(
         )
 
     attempt, lane = _ask_subscription_lanes(
-        sub_config, messages, variant, pr_tags, installation_id, walk=walk,
+        sub_config, messages, variant, pr_tags, installation_id,
+        walk=walk, cancel_event=cancel_event,
     )
     if attempt.error_kind in ("config", "transport"):
         return LlmReviewResponse(
@@ -6805,11 +6996,14 @@ def _run_go_last_resort(
     pr_context: Optional[PrContext],
     installation_id: int,
     *, walk: ReviewWalk,
+    cancel_event: threading.Event | None = None,
 ) -> Optional[LlmReviewResponse]:
     """Tier 4: a paid OpenCode Go model called from the cluster, after the
     subscription lane. It needs no operator machine, so a sleeping laptop and
     absent Sparks still leave Elder a non-free verdict. None when the tier is
     off or cannot answer; a miss is a miss and the walk goes on."""
+    if cancel_event is not None and cancel_event.is_set():
+        return None
     config = _go_last_resort_config()
     if config is None:
         return None
@@ -6819,6 +7013,7 @@ def _run_go_last_resort(
         messages=messages,
         variant=variant,
         pr_tags=pr_tags,
+        cancel_event=cancel_event,
         walk=walk,
         transport_log_event="llm_go_last_resort_transport_failed",
     )
@@ -6900,6 +7095,7 @@ def review_second_lineage(
     response = _run_subscription_fallback(
         messages, "v2", _llmobs_tags(pr_context), list(evidence.hunks),
         pr_context, installation_id, walk=walk,
+        **({"cancel_event": cancel_event} if cancel_event is not None else {}),
     )
     if response is None:
         return LlmReviewResponse(kind="all_failed", error="subscription lane unavailable")
@@ -7104,6 +7300,7 @@ def _review_cave_primary(
         free_deferred = _rung_deadline_spent() or (
             walk.chunk is not None and walk.chunk.strongest_first
         )
+        cancel_kw = {"cancel_event": cancel_event} if cancel_event is not None else {}
         free_tier = partial(
             _run_free_provider_fallback,
             messages=messages,
@@ -7113,6 +7310,7 @@ def _review_cave_primary(
             pr_context=pr_context,
             installation_id=installation_id,
             walk=walk,
+            **cancel_kw,
         )
         free_resp, free_parse_fail, free_err, free_low_confidence = (
             (None, None, "", None) if (free_deferred or private) else free_tier()
@@ -7137,6 +7335,7 @@ def _review_cave_primary(
             pr_context=pr_context,
             installation_id=installation_id,
             walk=walk,
+            **cancel_kw,
         )
         # The lane's own failure outranks only a walk with nothing better to
         # report; a parse failure stays the more specific answer below.
@@ -7168,6 +7367,7 @@ def _review_cave_primary(
                 None if private else _run_go_last_resort(
                     messages=messages, variant=variant, pr_tags=pr_tags, hunks=hunks,
                     pr_context=pr_context, installation_id=installation_id, walk=walk,
+                    **cancel_kw,
                 )
             )
             if go_resp is not None and go_resp.kind == "reviewed":
@@ -7179,6 +7379,12 @@ def _review_cave_primary(
             if low_confidence is not None:
                 return low_confidence
             if sub_resp is not None:
+                if sub_resp.kind == "subscription_limit_reached" and last_error:
+                    # A spent lane is one skipped tier: the reason also names
+                    # the tiers that were asked before it.
+                    return replace(
+                        sub_resp, error=f"{sub_resp.error}; other tiers: {last_error}",
+                    )
                 return sub_resp
 
     if successes:
@@ -7629,6 +7835,7 @@ def judge_findings(
     config: "BackendConfig | None" = None,
     redact: bool = False,
     refute: bool = False,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[FindingJudgement, ...]:
     """Second LLM call: grade each finding as real-bug vs false-positive.
 
@@ -7641,7 +7848,7 @@ def judge_findings(
     `elder_judge`) so the judge's prompt/latency/token-cost is traceable
     separately from the review call.
     """
-    if not findings_repr:
+    if not findings_repr or (cancel_event is not None and cancel_event.is_set()):
         return ()
     if len(findings_repr) > _JUDGE_MAX_FINDINGS:
         # Cost guard — don't double the LLM spend grading a firehose
@@ -7734,7 +7941,11 @@ def judge_findings(
             # The judge runs outside the review's deadline, so it sets the
             # Cave job itself.
             with _spark_job_scope(pr_context):
-                resp = _call_backend(config, messages)
+                resp = (
+                    _call_backend(config, messages, cancel_event)
+                    if cancel_event is not None
+                    else _call_backend(config, messages)
+                )
         except (_BackendConfigError, httpx.RequestError, httpx.TimeoutException) as e:
             log.warning(
                 "judge_backend_failed",

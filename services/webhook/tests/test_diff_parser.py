@@ -434,9 +434,35 @@ class TestReviewExclusionSplit:
         assert excluded == ("data/rows.tsv",)
 
     def test_all_excluded_yields_empty_kept(self):
-        kept, excluded = split_reviewable_hunks((self._hunk("x.lock"),))
+        kept, excluded = split_reviewable_hunks((self._hunk("uv.lock"),))
         assert kept == ()
-        assert excluded == ("x.lock",)
+        assert excluded == ("uv.lock",)
+
+    def test_small_hand_written_lock_is_reviewed(self):
+        # A pin list named `runtime.lock` was never reviewed, so a clean head
+        # could never be approved (#2233).
+        hunks = (self._hunk("travel/runtime.lock"), self._hunk("services/x/uv.lock"))
+        kept, excluded = split_reviewable_hunks(hunks)
+        assert [h.file_path for h in kept] == ["travel/runtime.lock"]
+        assert excluded == ("services/x/uv.lock",)
+
+    def test_every_package_manager_lock_stays_excluded_when_small(self):
+        names = ("package-lock.json", "yarn.lock", "pnpm-lock.yaml", "uv.lock",
+                 "poetry.lock", "Cargo.lock", "go.sum", "Gemfile.lock", "composer.lock",
+                 "flake.lock", "Pipfile.lock", "Podfile.lock", "mix.lock", "pubspec.lock",
+                 "bun.lock", "deno.lock", "conan.lock", "renv.lock")
+        kept, excluded = split_reviewable_hunks(tuple(self._hunk(f"a/{n}") for n in names))
+        assert kept == ()
+        assert excluded == tuple(f"a/{n}" for n in names)
+
+    def test_large_hand_written_lock_stays_excluded(self):
+        hunk = DiffHunk(
+            file_path="pins/big.lock", new_start=1, new_lines=frozenset({1}),
+            body="@@ -1 +1 @@\n+" + ("x" * 5000),
+        )
+        kept, excluded = split_reviewable_hunks((hunk,))
+        assert kept == ()
+        assert excluded == ("pins/big.lock",)
 
 
 # --- oversized-hunk split ---------------------------------------------------

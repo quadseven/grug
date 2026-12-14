@@ -95,14 +95,24 @@ def bounded_dedup_id(plain: str) -> str:
 
 
 def review_dedup_id(
-    install_id: int, repo: str, pr_number: int, requested_snapshot_id: str,
+    install_id: int,
+    repo: str,
+    pr_number: int,
+    requested_snapshot_id: str,
+    *,
+    not_before: float = 0.0,
+    requeue_of: str = "",
 ) -> str:
     """Bounded, full-snapshot FIFO dedup ID for a normal Elder review."""
-    return _sha(
-        "elder-review:",
+    material = (
         f"{install_id}\x1f{repo}\x1f{pr_number}\x1felder\x1f"
-        f"{requested_snapshot_id}",
+        f"{requested_snapshot_id}"
     )
+    if not_before > 0:
+        material += f"\x1fnotbefore{int(not_before)}"
+    if requeue_of:
+        material += f"\x1frequeue{requeue_of}"
+    return _sha("elder-review:", material)
 
 
 @dataclass(frozen=True)
@@ -187,9 +197,11 @@ def encode_review(
     requested_snapshot_id: str,
     settle_seconds: int,
     redrive_count: int = 0,
+    not_before: float = 0.0,
+    requeue_of: str = "",
 ) -> EncodedJob:
     """A normal Elder review, deduplicated on the complete review input."""
-    body = json.dumps({
+    job: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "kind": KIND_REVIEW,
         "install_id": install_id,
@@ -200,12 +212,19 @@ def encode_review(
         "requested_snapshot_id": requested_snapshot_id,
         "settle_seconds": settle_seconds,
         "redrive_count": redrive_count,
-    })
+    }
+    if not_before > 0:
+        job["not_before"] = float(not_before)
     return EncodedJob(
-        body=body,
+        body=json.dumps(job),
         group_id=review_group_id(install_id, repo, pr_number),
         dedup_id=review_dedup_id(
-            install_id, repo, pr_number, requested_snapshot_id,
+            install_id,
+            repo,
+            pr_number,
+            requested_snapshot_id,
+            not_before=not_before,
+            requeue_of=requeue_of,
         ),
     )
 

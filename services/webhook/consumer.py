@@ -48,7 +48,9 @@ from personas.code_reviewer.elder_review import (
     ReviewJobCancellation,
     review_job_cancellation,
 )
+from rerun_personas import CODE_REVIEWER
 from rerun_queue import (
+    KIND_RERUN,
     KIND_REVIEW,
     InvalidJob,
     JobNotDue,
@@ -474,8 +476,13 @@ def _esm_event(arn: str, message: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_elder_review_job(job: QueueJob) -> bool:
+    """Return whether this queue job runs a potentially long Elder review."""
+    return job.kind in (KIND_REVIEW, KIND_RERUN) and job.persona in CODE_REVIEWER
+
+
 def _durable_review(spec: QueueSpec, message: dict[str, Any]) -> QueueJob | None:
-    """Identify messages that can own an automatic Elder check."""
+    """Identify messages that own a potentially long Elder pass."""
     if spec.kind != "rerun-jobs":
         return None
     try:
@@ -483,7 +490,7 @@ def _durable_review(spec: QueueSpec, message: dict[str, Any]) -> QueueJob | None
     except InvalidJob:
         # The handler rejects and acks it at once: no long pass to lease.
         return None
-    return job if job.kind == KIND_REVIEW else None
+    return job if _is_elder_review_job(job) else None
 
 
 def _extend_review_visibility(
@@ -847,10 +854,10 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
             spec.handler(_esm_event(arn, message))
     except JobNotDue as e:
         # A deferred job arrived early. Hiding it for the remaining delay
-        # spends this one receive; it is not a failure, so no redrive
-        # warning and no DLQ announcement.
+        # spends this one receive; it is not a failure unless this is the
+        # final SQS attempt before dead-lettering.
         delete = False
-        _hide_until_due(spec, queue_url, receipt, message, e.delay_seconds)
+        _handle_job_not_due(spec, queue_url, receipt, message, e)
     except Exception as e:  # noqa: BLE001 — the rerun contract REQUIRES surviving a raise
         requeue = active_review is not None and active_review.cancellation.deadline.is_set()
         delete = spec.delete_on_error and not requeue
@@ -893,6 +900,28 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
                 extra={"queue": spec.kind, "kind": type(e).__name__},
             )
     return 1
+
+
+def _handle_job_not_due(
+    spec: QueueSpec, queue_url: str, receipt: str, message: dict,
+    error: JobNotDue,
+) -> None:
+    """Hide a not-yet-due message until due, or announce terminal failure when
+    this receive is already the final SQS attempt before dead-lettering."""
+    receive_count = _receive_count(message)
+    if _is_final_attempt(queue_url, receive_count):
+        log.warning(
+            "consumer_job_not_due_final_attempt",
+            extra={
+                "queue": spec.kind,
+                "message_id": message.get("MessageId", ""),
+                "receive_count": receive_count,
+                "delay_s": int(error.delay_seconds),
+            },
+        )
+        _announce_terminal_failure(spec, message, error)
+        return
+    _hide_until_due(spec, queue_url, receipt, message, error.delay_seconds)
 
 
 def _hide_until_due(
@@ -986,11 +1015,15 @@ def _announce_terminal_failure(spec: QueueSpec, message: dict, error: Exception)
             job = decode_job(str(message.get("Body", "")))
         except InvalidJob:
             return
-        if job.kind != KIND_REVIEW or job.persona != "elder":
+        if not _is_elder_review_job(job):
             return
         owner, _, repo_name = job.repo.partition("/")
         # local: avoids import cycle
-        from rerun import _complete_elder_check_open, elder_blocking_for
+        from rerun import (
+            _complete_elder_check_open,
+            _fetch_current_pr,
+            elder_blocking_for,
+        )
         from personas.code_reviewer.degraded_gate import (
             degraded_conclusion,
             lead_with_degraded_line,
@@ -998,13 +1031,17 @@ def _announce_terminal_failure(spec: QueueSpec, message: dict, error: Exception)
 
         install_id = job.install_id
         pr_number = job.pr_number
+        head_sha = str(job.payload.get("requested_head_sha", "") or "")
+        if not head_sha:
+            pr = _fetch_current_pr(install_id, owner, repo_name, pr_number)
+            head_sha = str((pr.get("head") or {}).get("sha") or "")
         blocking = elder_blocking_for(install_id, owner, repo_name, pr_number)
         _complete_elder_check_open(
             install_id=install_id,
             owner=owner,
             repo_name=repo_name,
             pr_number=pr_number,
-            head_sha=str(job.payload.get("requested_head_sha", "")),
+            head_sha=head_sha,
             title="Elder could not review this diff",
             summary=lead_with_degraded_line(
                 "Grug tried and failed. The review job exhausted its retries "

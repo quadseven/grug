@@ -1,5 +1,15 @@
 import { useRef, type KeyboardEvent } from "react";
 
+const FALLBACK_SKIN_IMG = "/assets/thumb/grug-angry.webp";
+const SAFE_BASENAME_RE = /^[a-zA-Z0-9_-]+\.(?:png|webp)$/;
+const SAFE_ASSET_PATH_RE = /^\/assets\/(?:thumb\/)?[a-zA-Z0-9_-]+\.(?:png|webp)$/;
+
+function resolveSkinImageSrc(img: string): string {
+  if (SAFE_ASSET_PATH_RE.test(img)) return img;
+  if (SAFE_BASENAME_RE.test(img)) return `/assets/${img}`;
+  return FALLBACK_SKIN_IMG;
+}
+
 export interface SkinOption {
   id: string;
   cap: string;
@@ -60,7 +70,12 @@ export function SkinRadioGroup({
             onKeyDown={(e) => handleKeyDown(e, index)}
           >
             <span className="art">
-              <img src={`/assets/${option.img}`} alt="" />
+              <img
+                src={resolveSkinImageSrc(option.img)}
+                alt=""
+                loading="lazy"
+                decoding="async"
+              />
             </span>
             <span className="cap">{option.cap}</span>
           </button>

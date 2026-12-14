@@ -184,7 +184,7 @@ def test_a_mixed_clean_diff_still_skips_the_lock_for_the_model(monkeypatch):
     assert seen["checks"][-1].conclusion == "success"
 
 
-def test_an_unlisted_lock_name_is_still_skipped(monkeypatch):
+def test_a_tool_written_lock_the_check_cannot_parse_is_still_skipped(monkeypatch):
     seen = _review_pr(monkeypatch, full=_added("tools/flake.lock", ["x"]), files={})
     assert seen["reviewed"] == []
     assert seen["checks"][-1].conclusion != "success"

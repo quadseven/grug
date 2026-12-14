@@ -321,7 +321,7 @@ def test_subscription_daily_call_cap_stops_processing(monkeypatch) -> None:
         resp3 = review_diff(evidence, installation_id=1)
 
     assert resp3.kind == "subscription_limit_reached"
-    assert resp3.error == "subscription limit reached"
+    assert resp3.error.startswith("subscription limit reached")
     assert resp3.tier_served == "subscription"
 
     # Evaluates to degraded reason subscription_limit_reached with neutral conclusion (never paid)

@@ -137,14 +137,22 @@ _HUNK_BOUNDARY_PREFIXES: tuple[str, ...] = (
 # `_pb2_grpc.py`, not any `*_grpc.py`, so a hand-written `my_grpc.py` stays
 # reviewed. A hand edit inside generated output is still a path named in
 # the check summary, never silently dropped.
+# Lock files a package manager or build tool writes. Excluded at any size;
+# the lock check reads the ones it can parse. Any other `.lock` is treated as
+# hand-written and reviewed when small (#2233).
+_PACKAGE_LOCK_PATTERN = (
+    r"(?:^|/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|"
+    r"poetry\.lock|Cargo\.lock|go\.sum|Gemfile\.lock|composer\.lock|"
+    r"flake\.lock|Pipfile\.lock|Podfile\.lock|mix\.lock|pubspec\.lock|"
+    r"bun\.lock|deno\.lock|conan\.lock|renv\.lock)$"
+)
 _REVIEW_EXCLUDED_PATH_RE = re.compile(
     r"(?:^|/)("
     r"node_modules|vendor|__snapshots__|dist|__generated__|"
     r"openapi_client|openapi_server"
     r")/"
     r"|\.(?:jsonl|csv|tsv|parquet|min\.js|min\.css|svg|map|lock)$"
-    r"|(?:^|/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|"
-    r"poetry\.lock|Cargo\.lock|go\.sum|Gemfile\.lock|composer\.lock)$"
+    r"|" + _PACKAGE_LOCK_PATTERN +
     r"|\.pb\.(?:go|cc|h|swift|rb|php)$"
     r"|_pb2(?:_grpc)?\.pyi?$"
     r"|\.(?:graphql|generated)\.(?:ts|js)$"
@@ -156,14 +164,25 @@ _REVIEW_EXCLUDED_PATH_RE = re.compile(
 # A `.tsv` this small is usually a hand-written table that code or a workflow
 # reads (a deploy target list), not a data dump. Excluding it leaves the head
 # unapprovable (#1781) and makes the model claim the change is not in the diff.
+# A `.lock` this small that is not a package manager's lock file is the same
+# shape: a hand-written pin list (#2233). The named package-manager lock files
+# stay excluded at any size; the lock check covers those.
 _SMALL_TABLE_MAX_BYTES = 4 * 1024
+_PACKAGE_LOCK_RE = re.compile(_PACKAGE_LOCK_PATTERN)
+
+
+def _small_reviewable_path(path: str) -> bool:
+    """A `.tsv`, or a `.lock` no package manager writes: kept for review when small."""
+    if path.endswith(".tsv"):
+        return True
+    return path.endswith(".lock") and _PACKAGE_LOCK_RE.search(path) is None
 
 
 def _small_table_paths(hunks: tuple[DiffHunk, ...]) -> frozenset[str]:
-    """The `.tsv` paths whose hunks together are small enough to review."""
+    """The small `.tsv` and hand-written `.lock` paths, whose hunks together fit."""
     sizes: dict[str, int] = {}
     for h in hunks:
-        if h.file_path.endswith(".tsv"):
+        if _small_reviewable_path(h.file_path):
             sizes[h.file_path] = sizes.get(h.file_path, 0) + len(h.body.encode("utf-8"))
     return frozenset(p for p, size in sizes.items() if size <= _SMALL_TABLE_MAX_BYTES)
 
@@ -238,7 +257,8 @@ def split_reviewable_hunks(
     """Partition hunks into (reviewable, excluded_paths).
 
     Excluded paths are deduped, order-preserving, so the check summary can
-    name exactly what the LLM did not see. A small `.tsv` stays reviewable.
+    name exactly what the LLM did not see. A small `.tsv`, and a small `.lock`
+    that no package manager writes, stay reviewable.
     Review preparation can admit a
     bounded append from the canonical ledger's matching file change. The
     metadata-only delta check omits that exception. Pure."""
@@ -635,6 +655,25 @@ def _split_one_hunk(
         pieces.append(_build_piece(hunk, body, cursors, head, start, end))
         start = end
     return _checked(pieces, max_chars)
+
+
+_NEW_SIDE_START_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)")
+
+
+def split_hunk_text(
+    path: str, body: str, max_chars: int, max_pieces: int,
+) -> tuple[str, ...] | None:
+    """`body` cut at line boundaries into hunk texts of at most `max_chars`,
+    each with a recomputed `@@` header, by the same rules as
+    `split_large_hunks` (grug#2164). `None` when the header does not parse
+    or the cut needs more than `max_pieces` pieces (or one line alone is
+    over the budget). Pure."""
+    m = _NEW_SIDE_START_RE.match(body)
+    if not path or m is None or int(m.group(1)) < 1:
+        return None
+    hunk = DiffHunk(file_path=path, new_start=int(m.group(1)), new_lines=frozenset(), body=body)
+    pieces = _split_one_hunk(hunk, max_chars, max_pieces)
+    return None if pieces is None else tuple(piece.body for piece in pieces)
 
 
 def _checked(pieces: list[DiffHunk], max_chars: int) -> tuple[DiffHunk, ...] | None:

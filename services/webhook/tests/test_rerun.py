@@ -10,6 +10,7 @@ import json
 import logging
 import threading
 import time
+import types
 from unittest.mock import ANY, MagicMock, patch
 
 import httpx
@@ -886,6 +887,141 @@ def test_persona_rerun_held_until_budget_reset_when_pr_read_hits_primary_limit(
 
     assert 900 <= held.value.delay_seconds <= 900 + rerun._BUDGET_RESET_SLACK_S
     assert posted == []
+
+
+def test_hot_review_primary_rate_limit_requeues_deferred_copy_with_not_before(monkeypatch):
+    """Rate-limit deferral contract: when a hot review hits a primary rate
+    limit with message_id and _RERUN_QUEUE_URL present, it enqueues a fresh
+    deferred copy with not_before = reset + _BUDGET_RESET_SLACK_S and
+    requeue_of=message_id instead of burning SQS receives or posting a new
+    check-run."""
+    now = 1_800_000_000.0
+    reset = int(now) + 600
+    monkeypatch.setattr(rerun, "_now", lambda: now)
+    monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/jobs.fifo")
+    response = httpx.Response(
+        403,
+        headers={
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": str(reset),
+            "X-RateLimit-Resource": "core",
+        },
+        request=httpx.Request(
+            "GET", "https://api.github.com/repos/myorg/myrepo/pulls/7",
+        ),
+    )
+
+    def exhausted(iid, fn):
+        raise httpx.HTTPStatusError("Forbidden", request=response.request, response=response)
+
+    sent = []
+    posted = []
+    monkeypatch.setattr(rerun, "with_install_token_retry", exhausted)
+    monkeypatch.setattr(rerun._sqs, "send_message", lambda **kw: sent.append(kw))
+    monkeypatch.setattr(
+        rerun, "post_check_run",
+        lambda token, owner, repo, result, external_id=None: posted.append(result) or {"id": 1},
+    )
+
+    status = rerun._run_one(
+        _job(kind="review", requested_head_sha="queued-head", requested_snapshot_id="snap-1"),
+        receive_count=1,
+        message_id="msg-42",
+    )
+
+    assert status == "review_deferred_requeued"
+    assert posted == []
+    assert len(sent) == 1
+    body = json.loads(sent[0]["MessageBody"])
+    assert body["kind"] == "review"
+    assert body["not_before"] == float(reset + rerun._BUDGET_RESET_SLACK_S)
+    expected_dedup = rerun_queue.review_dedup_id(
+        11, "myorg/myrepo", 7, "snap-1",
+        not_before=float(reset + rerun._BUDGET_RESET_SLACK_S),
+        requeue_of="msg-42",
+    )
+    assert sent[0]["MessageDeduplicationId"] == expected_dedup
+
+
+def test_deferred_hot_review_holds_on_first_receive_and_requeues_on_repeat_receive(monkeypatch):
+    """Rate-limit deferral contract: a deferred hot review holds via JobNotDue
+    on receive_count=1 without fetching the PR, and replaces itself with a
+    fresh deferred copy on receive_count=2 without fetching the PR."""
+    now = 1_800_000_000.0
+    not_before = now + 600.0
+    monkeypatch.setattr(rerun, "_now", lambda: now)
+    monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/jobs.fifo")
+    fetched = []
+    monkeypatch.setattr(
+        rerun, "_fetch_pr_if_changed",
+        lambda *a, **kw: fetched.append(a) or (_pr_data(), ""),
+    )
+    sent = []
+    monkeypatch.setattr(rerun._sqs, "send_message", lambda **kw: sent.append(kw))
+
+    body = _job(
+        kind="review",
+        requested_head_sha="queued-head",
+        requested_snapshot_id="snap-1",
+        not_before=not_before,
+    )
+
+    with pytest.raises(rerun_queue.JobNotDue) as held:
+        rerun._run_one(body, receive_count=1, message_id="msg-1")
+    assert held.value.delay_seconds == 600.0
+    assert fetched == []
+    assert sent == []
+
+    status = rerun._run_one(body, receive_count=2, message_id="msg-1")
+    assert status == "review_deferred_requeued"
+    assert fetched == []
+    assert len(sent) == 1
+    requeued_body = json.loads(sent[0]["MessageBody"])
+    assert requeued_body["not_before"] == not_before
+    assert sent[0]["MessageDeduplicationId"] == rerun_queue.review_dedup_id(
+        11, "myorg/myrepo", 7, "snap-1",
+        not_before=not_before, requeue_of="msg-1",
+    )
+
+
+def test_persona_rerun_primary_rate_limit_requeues_deferred_copy(monkeypatch):
+    """Rate-limit deferral contract: a KIND_RERUN primary rate-limit refusal
+    requeues via enqueue_rerun with not_before and requeue_of when message_id
+    and _RERUN_QUEUE_URL are set."""
+    now = 1_800_000_000.0
+    reset = int(now) + 900
+    monkeypatch.setattr(rerun, "_now", lambda: now)
+    monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/jobs.fifo")
+    response = httpx.Response(
+        403,
+        headers={
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": str(reset),
+            "X-RateLimit-Resource": "core",
+        },
+        request=httpx.Request(
+            "GET", "https://api.github.com/repos/myorg/myrepo/pulls/7",
+        ),
+    )
+
+    def exhausted(iid, fn):
+        raise httpx.HTTPStatusError("Forbidden", request=response.request, response=response)
+
+    monkeypatch.setattr(rerun, "with_install_token_retry", exhausted)
+    with patch.object(rerun, "enqueue_rerun") as enq:
+        status = rerun._run_one(
+            _job(persona="elder"), receive_count=1, message_id="msg-99",
+        )
+
+    assert status == "rerun_deferred_requeued"
+    enq.assert_called_once_with(
+        install_id=11,
+        repo="myorg/myrepo",
+        pr_number=7,
+        persona="elder",
+        not_before=float(reset + rerun._BUDGET_RESET_SLACK_S),
+        requeue_of="msg-99",
+    )
 
 
 def test_persona_rerun_permission_403_still_raises_for_guard(monkeypatch):
@@ -4315,3 +4451,143 @@ def test_handle_rerun_jobs_counts_non_allowlisted_as_skipped_without_raising(mon
     )
     out = rerun.handle_rerun_jobs(_event(_job(install_id=101, persona="guard")))
     assert out == {"records": 1, "dispatched": 0, "skipped": 1}
+
+
+def test_dispatch_elder_rerun_acquires_and_releases_scoped_claim_lease(monkeypatch):
+    """Elder reruns acquire a code_reviewer_rerun claim lease, release (never
+    complete) it on success, link staleness watch to cancellation, and pass
+    cancel_event and rerun_pending(receive_count) to dispatch_code_review."""
+    events = []
+    monkeypatch.setattr(
+        "adapters.install_store.acquire_review_claim",
+        lambda **kw: events.append(("acquire", kw["persona"])) or "acquired",
+    )
+    monkeypatch.setattr(
+        "adapters.install_store.release_review_claim",
+        lambda **kw: events.append(("release", kw["persona"])) or True,
+    )
+    monkeypatch.setattr(
+        "adapters.install_store.complete_review_claim",
+        MagicMock(side_effect=AssertionError("rerun must never complete claim")),
+    )
+    monkeypatch.setattr(
+        "adapters.install_store.renew_review_claim",
+        lambda **kw: True,
+    )
+    monkeypatch.setattr(rerun, "_mark_reviewing_label", lambda **kw: True)
+    cleared = []
+    monkeypatch.setattr(rerun, "_clear_reviewing_label", lambda **kw: cleared.append(kw) or True)
+    watch_calls = []
+    watch_stopped = []
+    fake_watch = types.SimpleNamespace(cancel=threading.Event())
+    monkeypatch.setattr(
+        rerun,
+        "start_staleness_watch",
+        lambda *a, **kw: watch_calls.append((a, kw)) or fake_watch,
+    )
+    monkeypatch.setattr(rerun, "stop_staleness_watch", lambda w: watch_stopped.append(w))
+    seen = {}
+    monkeypatch.setattr(
+        rerun,
+        "dispatch_code_review",
+        lambda payload, **kw: seen.update(kw) or {"result": "pass"},
+    )
+
+    cancellation = elder_review.ReviewJobCancellation()
+    token = elder_review.review_job_cancellation.set(cancellation)
+    try:
+        pr = {"head": {"sha": "deadbeef"}, "base": {"sha": "base123"}, "title": "t", "body": "b"}
+        res = rerun._dispatch_elder_rerun(
+            {"pr_number": 7},
+            install_id=11, owner="o", repo_name="r", pr_number=7,
+            pr=pr, cfg={"code_reviewer_blocking": True}, receive_count=1,
+        )
+    finally:
+        elder_review.review_job_cancellation.reset(token)
+
+    assert res["result"] == "pass"
+    assert events == [("acquire", "code_reviewer_rerun"), ("release", "code_reviewer_rerun")]
+    assert watch_calls[0][1]["cancel"] is cancellation.inference
+    assert watch_stopped == [fake_watch]
+    assert seen["cancel_event"] is fake_watch.cancel
+    assert seen["rerun_pending"] is True
+    assert len(cleared) == 1
+
+
+def test_dispatch_elder_rerun_redrives_when_claim_is_busy(monkeypatch):
+    """Concurrent Elder rerun delivery redrives when the scoped claim is busy."""
+    monkeypatch.setattr(
+        "adapters.install_store.acquire_review_claim",
+        lambda **kw: "busy",
+    )
+    called = []
+    monkeypatch.setattr(rerun, "dispatch_code_review", lambda *a, **kw: called.append(1))
+    pr = {"head": {"sha": "deadbeef"}, "base": {"sha": "base123"}, "title": "t", "body": "b"}
+    with pytest.raises(RuntimeError, match="busy"):
+        rerun._dispatch_elder_rerun(
+            {"pr_number": 7},
+            install_id=11, owner="o", repo_name="r", pr_number=7,
+            pr=pr, cfg={}, receive_count=2,
+        )
+    assert called == []
+
+
+def test_dispatch_elder_rerun_aborts_claim_and_clears_label_on_redrive_or_cancel(
+    monkeypatch,
+):
+    """When dispatch_code_review requests redrive or consumer cancellation fires,
+    _dispatch_elder_rerun aborts the claim lease, stops the staleness watch,
+    and clears grug:reviewing in finally."""
+    events = []
+    monkeypatch.setattr(
+        "adapters.install_store.acquire_review_claim",
+        lambda **kw: events.append(("acquire", kw["persona"])) or "acquired",
+    )
+    monkeypatch.setattr(
+        "adapters.install_store.release_review_claim",
+        lambda **kw: events.append(("release", kw["persona"])) or True,
+    )
+    monkeypatch.setattr("adapters.install_store.renew_review_claim", lambda **kw: True)
+    monkeypatch.setattr(rerun, "_mark_reviewing_label", lambda **kw: True)
+    cleared = []
+    monkeypatch.setattr(rerun, "_clear_reviewing_label", lambda **kw: cleared.append(kw) or True)
+    stopped = []
+    fake_watch = types.SimpleNamespace(cancel=threading.Event())
+    monkeypatch.setattr(rerun, "start_staleness_watch", lambda *a, **kw: fake_watch)
+    monkeypatch.setattr(rerun, "stop_staleness_watch", lambda w: stopped.append(w))
+    monkeypatch.setattr(
+        rerun,
+        "dispatch_code_review",
+        lambda payload, **kw: {"result": "skipped", "rerun_scheduled": True, "degraded_reason": "timeout"},
+    )
+
+    pr = {"head": {"sha": "deadbeef"}, "base": {"sha": "base123"}, "title": "t", "body": "b"}
+    with pytest.raises(RuntimeError, match="needs redrive"):
+        rerun._dispatch_elder_rerun(
+            {"pr_number": 7},
+            install_id=11, owner="o", repo_name="r", pr_number=7,
+            pr=pr, cfg={}, receive_count=1,
+        )
+
+    assert events == [("acquire", "code_reviewer_rerun"), ("release", "code_reviewer_rerun")]
+    assert stopped == [fake_watch]
+    assert len(cleared) == 1
+
+    # Also verify consumer deadline cancellation aborts the lease and clears label.
+    events.clear()
+    cleared.clear()
+    cancellation = elder_review.ReviewJobCancellation()
+    cancellation.request()
+    token = elder_review.review_job_cancellation.set(cancellation)
+    try:
+        with pytest.raises(elder_review.ReviewJobCancelled):
+            rerun._dispatch_elder_rerun(
+                {"pr_number": 7},
+                install_id=11, owner="o", repo_name="r", pr_number=7,
+                pr=pr, cfg={}, receive_count=1,
+            )
+    finally:
+        elder_review.review_job_cancellation.reset(token)
+
+    assert events == [("acquire", "code_reviewer_rerun"), ("release", "code_reviewer_rerun")]
+    assert len(cleared) == 1

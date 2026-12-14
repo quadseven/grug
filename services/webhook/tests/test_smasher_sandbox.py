@@ -295,3 +295,30 @@ def test_survived_mutant_rejects_oversized_field():
     import pytest
     with pytest.raises(ValueError):
         SurvivedMutant("f.py", 1, "boolean", "x" * 5000, "y")
+
+
+def test_build_test_job_bounds_targets_json_below_64kib(caplog):
+    """GRUG_TRIAL_TARGETS must stay at or below 64 KiB (65,536 UTF-8 bytes)
+    so large Python PRs cannot hit Linux's 128 KiB single-env-var E2BIG limit,
+    and must remain valid sorted JSON while logging smasher_targets_truncated."""
+    import logging
+
+    large_targets = {
+        f"pkg/sub_{idx:03d}/module_{idx:03d}.py": list(range(1, 201))
+        for idx in range(500, 0, -1)
+    }
+    with caplog.at_level(logging.WARNING):
+        job = _test(targets=large_targets)
+
+    tc = next(
+        c for c in job["spec"]["template"]["spec"]["containers"]
+        if c["name"] == "test"
+    )
+    env = {e["name"]: e["value"] for e in tc["env"] if "value" in e}
+    raw = env["GRUG_TRIAL_TARGETS"]
+    assert len(raw.encode("utf-8")) <= 65536
+    parsed = json.loads(raw)
+    assert isinstance(parsed, dict)
+    assert len(parsed) > 0
+    assert list(parsed.keys()) == sorted(parsed.keys())
+    assert any(r.msg == "smasher_targets_truncated" for r in caplog.records)

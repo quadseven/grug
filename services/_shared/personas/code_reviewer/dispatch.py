@@ -84,9 +84,10 @@ from voice_pack import VoiceSelection, entitled_voice
 from review_evidence import ElderEvidence, assemble_evidence
 from personas.review_publish import (
     DIFF_FETCH_TIMEOUT, PARTIAL_COVERAGE, PUBLISHABLE_DEGRADATIONS, PublishOutcome, ReviewMode,
-    append_neutral_reason, fetch_file_contents, fetch_pr_diff, fetch_pr_diff_with_scope,
-    fetch_review_comment_body, is_blackout, is_real_degradation,
-    neutral_check_title, neutral_reason, plan_publish, prior_finding_keys, verdict_event,
+    append_neutral_reason, fetch_file_contents, fetch_pr_diff, fetch_pr_diff_from_files,
+    fetch_pr_diff_with_scope, fetch_review_comment_body, is_blackout, is_diff_too_large,
+    is_real_degradation, neutral_check_title, neutral_reason, plan_publish, prior_finding_keys,
+    verdict_event,
 )
 from personas.code_reviewer.dedup import (
     finding_key, parse_rule,
@@ -173,6 +174,9 @@ from personas.code_reviewer.judge import (
 )
 from personas.code_reviewer.comment_budget import (
     budget_enabled, drip_fed, held_lines, is_model_blocking, split_for_budget,
+)
+from personas.code_reviewer.review_lane import (
+    LaneDecision, decide_lane, fast_lane_enabled, lane_line,
 )
 from personas.code_reviewer.quarantine import (
     SECOND_LINEAGE_MARK,
@@ -1651,29 +1655,7 @@ def _http_error_detail(error: Exception) -> dict[str, object]:
     return detail
 
 
-def _is_diff_too_large(error: Exception) -> bool:
-    """Is this GitHub's "the diff is past the API size limit" answer?
-
-    #1047: GitHub answers the diff media type with a 406 whose JSON body
-    carries `errors[].code == "too_large"` (field `diff`). Both are required.
-    A 406 alone could be media-type negotiation or a proxy, and treating that
-    as terminal would tell the author to split a PR that is not too big.
-    Unlike `_is_permanent_rejection` this does read the body, but only the
-    machine-readable error code, never GitHub's prose."""
-    response = _safe_attr(error, "response")
-    if getattr(response, "status_code", None) != 406:
-        return False
-    try:
-        body = response.json()  # type: ignore[union-attr]
-    except ValueError:  # unreadable or non-JSON body: not the size limit
-        return False
-    errors = body.get("errors") if isinstance(body, dict) else None
-    if not isinstance(errors, list):
-        return False
-    return any(
-        isinstance(item, dict) and item.get("code") == "too_large"
-        for item in errors
-    )
+_is_diff_too_large = is_diff_too_large
 
 
 def _is_permanent_rejection(error: Exception) -> bool:
@@ -2951,14 +2933,19 @@ def _review_pass(
         return _finish_carried_verdict(run, carried)
 
     try:
-        diff_text, living = _fetch_review_diff(run, living, full_pr_diff)
-        diff = _prepare_review_diff(run, diff_text, living, base_repo_config)
+        diff_text, living, fallback_note = _fetch_review_diff(run, living, full_pr_diff)
+        diff = _prepare_review_diff(
+            run, diff_text, living, base_repo_config, fallback_note=fallback_note,
+        )
     except (httpx.HTTPStatusError, httpx.RequestError, DiffParseError) as e:
         try:
             return _handle_diff_failure(run, e, rerun_pending=rerun_pending)
         finally:
             run.publish_timing()
 
+    _record_review_lane(run, _decide_review_lane(
+        run, diff_text, living, fallback_note, full_pr_diff, base_repo_config,
+    ))
     assessment = _assess_review(run, diff, voice)
     run.timing.advance("post")
 
@@ -3013,6 +3000,49 @@ def _review_pass(
     if evaluation.degraded_reason:
         response["degraded_reason"] = evaluation.degraded_reason
     return response
+
+
+def _decide_review_lane(
+    run: _ReviewRun, diff_text: str, living: _LivingRange, fallback_note: str,
+    full_pr_diff: Callable[[], str], config: RepoConfig,
+) -> LaneDecision:
+    """ADR-0029: the lane, from the whole base-to-head PR diff. A Living
+    Hunt delta is not the whole PR, so the full diff is read for it; a diff
+    that cannot be read whole keeps the PR in the full lane."""
+    unread = LaneDecision(
+        "full", "diff_unread", "the whole PR diff could not be read", 0, 0,
+    )
+    if not fast_lane_enabled():
+        return LaneDecision(
+            "full", "deployment_off", "the fast lane is off on this deployment", 0, 0,
+        )
+    if fallback_note:
+        # The diff was too large to fetch whole, so it was rebuilt per file.
+        return unread
+    if living.prior_sha:
+        try:
+            diff_text = full_pr_diff()
+        except httpx.HTTPError as e:
+            log.info("elder_review_lane_diff_unread", extra={
+                "pr": run.pr_name, "kind": type(e).__name__,
+            })
+            return unread
+    return decide_lane(file_changes(diff_text), config, run.labels)
+
+
+def _on_fast_lane(run: _ReviewRun) -> bool:
+    return run.pr_context.get("review_lane") == "fast"
+
+
+def _record_review_lane(run: _ReviewRun, decision: LaneDecision) -> None:
+    run.pr_context["review_lane"] = decision.lane
+    run.pr_context["review_lane_reason"] = decision.reason
+    run.pr_context["review_lane_line"] = lane_line(decision)
+    log.info("elder_review_lane", extra={
+        "pr": run.pr_name, "head_sha": run.head_sha, "lane": decision.lane,
+        "reason": decision.reason, "changed_lines": decision.changed_lines,
+        "files": decision.files,
+    })
 
 
 def _start_review_run(
@@ -3235,7 +3265,28 @@ def _carry_request(run: _ReviewRun, base_repo_config: RepoConfig) -> carry_verdi
     )
 
 
-def _fetch_review_diff(
+def _files_fallback_note(omitted_paths: tuple[str, ...], truncated: bool) -> str:
+    """Summary note explaining that Elder reconstructed the diff from `/files`
+    after HTTP 406 `too_large`, naming any omitted or truncated coverage."""
+    parts = [
+        "GitHub's unified diff endpoint returned HTTP 406 (`too_large`), "
+        "so Elder reconstructed the diff from `/pulls/{number}/files`.",
+    ]
+    if omitted_paths:
+        shown = ", ".join(f"`{p.replace(chr(96), '')}`" for p in omitted_paths[:10])
+        suffix = f" and {len(omitted_paths) - 10} more" if len(omitted_paths) > 10 else ""
+        parts.append(
+            f"Omitted files without patches ({len(omitted_paths)}): {shown}{suffix}."
+        )
+    if truncated:
+        parts.append(
+            "The file list was truncated at the 5-page (500-file) cap; "
+            "files beyond that cap were not reviewed."
+        )
+    return "\n\n" + " ".join(parts)
+
+
+def _fetch_review_diff_raw(
     run: _ReviewRun, living: _LivingRange, full_pr_diff: Callable[[], str],
 ) -> tuple[str, _LivingRange]:
     if not living.prior_sha:
@@ -3284,8 +3335,45 @@ def _fetch_review_diff(
     return diff_text, living
 
 
+def _fetch_review_diff(
+    run: _ReviewRun, living: _LivingRange, full_pr_diff: Callable[[], str],
+) -> tuple[str, _LivingRange, str]:
+    try:
+        diff_text, resolved_living = _fetch_review_diff_raw(run, living, full_pr_diff)
+        return diff_text, resolved_living, ""
+    except httpx.HTTPStatusError as e:
+        if not is_diff_too_large(e):
+            raise
+        try:
+            fallback_diff, omitted_paths, truncated = with_install_token_retry(
+                run.installation_id,
+                lambda token: fetch_pr_diff_from_files(
+                    token, run.owner, run.repo_name, run.pull_number,
+                ),
+            )
+        except (httpx.HTTPError, RuntimeError, ValueError):
+            raise e from None
+        try:
+            has_reviewable_patches = bool(fallback_diff and parse_diff(fallback_diff))
+        except DiffParseError:
+            has_reviewable_patches = False
+        if not has_reviewable_patches:
+            raise e from None
+        log.info(
+            "code_review_diff_406_files_fallback",
+            extra={
+                "pr": run.pr_name,
+                "omitted_count": len(omitted_paths),
+                "truncated": truncated,
+            },
+        )
+        cleared_living = replace(living, prior_sha="", range="") if living.prior_sha else living
+        return fallback_diff, cleared_living, _files_fallback_note(omitted_paths, truncated)
+
+
 def _prepare_review_diff(
     run: _ReviewRun, diff_text: str, living: _LivingRange, base_repo_config: RepoConfig,
+    *, fallback_note: str = "",
 ) -> _PreparedDiff:
     """Normalize the fetched review diff and retain its provenance metadata."""
     run.pr_context["base_sha"] = living.prior_sha or run.base_sha
@@ -3335,6 +3423,8 @@ def _prepare_review_diff(
         hunks, run.pr, run.installation_id, run.owner, run.repo_name,
         config=base_repo_config,
     )
+    if fallback_note:
+        config_note += fallback_note
     if living.metadata_range:
         config_note += (
             "\n\nLiving Hunt: the delta contained only excluded metadata in `"
@@ -3791,14 +3881,18 @@ def _review_and_adjudicate_tier1(
     # it. A call the deadline refuses leaves its findings unjudged, and those
     # publish (fail-open).
     with _review_deadline(run.timing.started + _staged_review_budget_s()):
+        cancel_kw = {"cancel_event": run.cancel_event} if run.cancel_event is not None else {}
         funnel = publish_funnel(
             evaluation, file_contents, run.pr_context,
-            grade=lambda current: grade_findings(current, evidence, run.installation_id),
+            grade=lambda current: grade_findings(
+                current, evidence, run.installation_id, **cancel_kw,
+            ),
             verify=_verify_tier1,
             falsify=lambda findings, plain, verdicts: _apply_refute_gate(
                 findings, evidence, run.installation_id, owner=run.owner,
                 repo_name=run.repo_name, pull_number=run.pull_number, arm="tier1",
                 plain_findings=plain, plain_verdicts=verdicts,
+                **cancel_kw,
             ),
             installation_id=run.installation_id,
             pr=run.pr_name,
@@ -4100,7 +4194,7 @@ def _render_tier1_summary(
         living_delta_empty=diff.living.empty_range,
         review_phase=tier1_phase,
         defensive_dropped_count=assessment.funnel.defensive_dropped,
-        blocking=run.blocking and not outage_advisory,
+        blocking=run.blocking and not outage_advisory and not _on_fast_lane(run),
         muted=comments.muted,
     )
     if assessment.lock_check.unreviewed and conclusion == "success":
@@ -4126,6 +4220,9 @@ def _render_tier1_summary(
     summary += _analyzer_skip_note(assessment.analyzer_skips)
     summary += f"\n\n{comments.budget.note}" if comments.budget.note else ""
     summary += assessment.config_note
+    # ADR-0029: every review names its lane and why.
+    lane = str(run.pr_context.get("review_lane_line") or "")
+    summary += f"\n\n{lane}" if lane else ""
     summary += assessment.deletion_note
     summary += assessment.lock_check.note
     summary += _linked_issue_summary_note(
@@ -4164,9 +4261,13 @@ def _plan_tier1_publication(
 ) -> _Tier1Publication:
     evaluation = assessment.evaluation
     outage = observe_outage(evaluation, blocking=run.blocking)
+    # ADR-0029: the fast lane is advisory. Its findings post as comments and
+    # never fail the check or request changes; a carried finding from an
+    # earlier head does not either.
+    fast = _on_fast_lane(run)
     outcome = plan_publish(
         evaluation, mode=run.mode, degraded_fails_closed=True,
-        outage_advisory=outage.advisory,
+        outage_advisory=outage.advisory, lane_advisory=fast,
     )
     depth_now = os.getenv("GRUG_REVIEW_DEPTH", "tiered").strip().lower()
     tier1_phase: Literal["tier1", "dual"] = (
@@ -4178,14 +4279,14 @@ def _plan_tier1_publication(
         outage_advisory=outage.advisory,
     )
     conclusion, title, summary, listed_threads, carried = _carry_into_check(
-        action=run.action, evaluation=evaluation, mode=run.mode,
+        action=run.action, evaluation=evaluation, mode="advisory" if fast else run.mode,
         installation_id=run.installation_id, owner=run.owner, repo_name=run.repo_name,
         pull_number=run.pull_number, head_sha=run.head_sha, conclusion=conclusion,
         title=title, summary=summary,
         threads=assessment.review_threads,
         remeasured=run.pr_context.get("lane_work_measured", frozenset()),
     )
-    carried_blocking = any(c.blocking for c in carried)
+    carried_blocking = any(c.blocking for c in carried) and not fast
     # #1758: the review state is the verdict, whatever the mode. A clean
     # pass vouches for the head only when the carry-forward fold ran (or
     # there was nothing earlier to fold), every lock file was read, and the
@@ -4199,7 +4300,7 @@ def _plan_tier1_publication(
     vouched = read_whole_head and threads_listed
     verdict = _own_pr_event(run.author_login, verdict_event(
         evaluation, conclusion=conclusion, carried_blocking=carried_blocking,
-        vouched=vouched,
+        vouched=vouched, lane_advisory=fast,
     ))
     # A clean head left unvouched says why it is not approved, in the
     # closure and in a review, so a passing check never reads as a go.
@@ -4207,6 +4308,7 @@ def _plan_tier1_publication(
         _withheld_reason(diff, assessment, threads_listed=threads_listed)
         if not vouched and verdict_event(
             evaluation, conclusion=conclusion, carried_blocking=carried_blocking,
+            lane_advisory=fast,
         ) == "APPROVE"
         else ""
     )
@@ -5009,6 +5111,7 @@ def _run_quarantined_pass(
                     pr_context=quarantined.pr_context or {}, owner=owner,
                     repo_name=repo_name, pull_number=pull_number,
                     head_sha=head_sha, arm="quarantined",
+                    cancel_event=cancel_event,
                 )
                 submit_evals(
                     judged, verdicts,
@@ -5138,6 +5241,7 @@ def _run_second_lineage_pass(
                     pr_context=fresh.pr_context or {}, owner=owner,
                     repo_name=repo_name, pull_number=pull_number,
                     head_sha=head_sha, arm="second-lineage",
+                    cancel_event=cancel_event,
                 )
                 model_calls += _adjudication_calls(response)
                 submit_evals(
@@ -5314,7 +5418,7 @@ def _verifier_candidates(findings) -> tuple:
 
 def _apply_refute_gate(
     findings, evidence, installation_id, *, owner, repo_name, pull_number, arm,
-    plain_findings=(), plain_verdicts=(),
+    plain_findings=(), plain_verdicts=(), cancel_event=None,
 ):
     """Refute gate (#714): adversarial evidence-check for the HIGH/CRITICAL
     findings that survived deterministic verification - the semantic-
@@ -5333,10 +5437,15 @@ def _apply_refute_gate(
     if not high:
         return findings
     cost = None
+    cancel_kw = {"cancel_event": cancel_event} if cancel_event is not None else {}
     if falsification_verifier_enabled():
-        outcome, cost = falsify_with_outcome(high, evidence, installation_id)
+        outcome, cost = falsify_with_outcome(
+            high, evidence, installation_id, **cancel_kw,
+        )
     else:
-        outcome = refute_with_outcome(high, evidence, installation_id)
+        outcome = refute_with_outcome(
+            high, evidence, installation_id, **cancel_kw,
+        )
     verdicts = outcome.verdicts
     _, refuted = partition_refuted(high, verdicts) if verdicts else ((), ())
     if cost is not None:
@@ -5654,6 +5763,7 @@ def _grade_deep_response(
     pull_number: int,
     head_sha: str = "",
     arm: str = "deep",
+    cancel_event: threading.Event | None = None,
 ) -> tuple[CodeReviewEvaluation, tuple[Finding, ...], tuple[Any, ...], int]:
     deep_eval = evaluate_diff(
         hunks, deep_llm, cross_file_contents=evidence.cross_file_contents,
@@ -5694,14 +5804,18 @@ def _grade_deep_response(
             hunks=hunks,
         )
 
+    cancel_kw = {"cancel_event": cancel_event} if cancel_event is not None else {}
     funnel = publish_funnel(
         deep_eval, file_contents, pr_context,
-        grade=lambda current: grade_findings(current, evidence, installation_id),
+        grade=lambda current: grade_findings(
+            current, evidence, installation_id, **cancel_kw,
+        ),
         verify=_verify_deep,
         falsify=lambda findings, plain, verdicts: _apply_refute_gate(
             findings, evidence, installation_id, owner=owner,
             repo_name=repo_name, pull_number=pull_number, arm=arm,
             plain_findings=plain, plain_verdicts=verdicts,
+            **cancel_kw,
         ),
         installation_id=installation_id,
         pr=f"{owner}/{repo_name}#{pull_number}",
@@ -6756,6 +6870,7 @@ def _run_deep_arm(
                         repo_name=repo_name,
                         pull_number=pull_number,
                         head_sha=head_sha,
+                        cancel_event=cancel_event,
                     )
                 )
                 return (

@@ -325,13 +325,14 @@ def test_webhook_elder_keeps_durable_snapshot_queue(monkeypatch):
 
 
 def test_reconcile_repo_dispatches_only_for_the_missing_persona():
-    """Missing Guard dispatch skips both present Chief and durably queued Elder."""
+    """Missing Chief uses inline dispatch skipping present/durable personas,
+    while missing Elder and Guard ride their durable SQS lanes."""
     pr = {"number": 5, "head": {"sha": "abc"}, "body": ""}
     with patch("check_run_reconciler._list_open_pull_requests", return_value=[pr]), \
          patch("check_run_reconciler.expected_personas", return_value=[_CHIEF, _ELDER, _GUARD]), \
-         patch("check_run_reconciler.list_check_runs_for_ref",
-               return_value=[{"name": "Grug - Chief", "status": "completed"}]), \
-         patch("rerun.enqueue_review") as enqueue, \
+         patch("check_run_reconciler.list_check_runs_for_ref", return_value=[]), \
+         patch("rerun.enqueue_review") as enqueue_review, \
+         patch("rerun.enqueue_rerun") as enqueue_rerun, \
          patch("dispatcher.dispatch") as mock_dispatch:
         dispatched, swept = reconciler.reconcile_repo("tok", 1, "o", "r", 2)
 
@@ -341,9 +342,16 @@ def test_reconcile_repo_dispatches_only_for_the_missing_persona():
     assert args[0] == "pull_request"
     assert args[1]["pull_request"]["head"]["sha"] == "abc"
     assert args[1]["action"] == "synchronize"
-    assert kwargs["skip_personas"] == frozenset({"tpm", "code_reviewer"})
-    enqueue.assert_called_once()
-    assert enqueue.call_args.kwargs["requested_head_sha"] == "abc"
+    assert kwargs["skip_personas"] == frozenset({"code_reviewer", "guard"})
+    enqueue_review.assert_called_once()
+    assert enqueue_review.call_args.kwargs["requested_head_sha"] == "abc"
+    enqueue_rerun.assert_called_once_with(
+        install_id=1,
+        repo="o/r",
+        pr_number=5,
+        persona="guard",
+        dedup_key="missing:guard:abc",
+    )
 
 
 def test_reconcile_repo_sweeps_a_stuck_run_and_requeues_it_with_the_missing():
@@ -823,3 +831,91 @@ def test_reconcile_installs_shares_one_stale_neutral_budget_and_logs_it():
     assert budgets[0].limit == reconciler._STALE_NEUTRAL_REQUEUE_MAX_PER_TICK
     events = [c.args[0] for c in mock_info.call_args_list]
     assert "check_run_stale_neutral_tick" in events
+
+
+def test_reconcile_pr_enqueues_missing_guard_and_smasher_on_rerun_lane(monkeypatch):
+    """Missing Guard and Smasher checks must be enqueued directly onto the
+    durable rerun lane with deterministic dedup_keys (`missing:<persona>:<sha>`)
+    and never routed through dispatcher.dispatch into local threads."""
+    smasher = _spec("smasher", "Grug - Smasher")
+    pr = {"number": 12, "head": {"sha": "head999"}, "body": ""}
+    runs = [
+        {"name": "Grug - Chief", "status": "completed"},
+        {"name": "Grug - Elder", "status": "completed"},
+    ]
+    with patch(
+        "check_run_reconciler.expected_personas",
+        return_value=[_CHIEF, _ELDER, _GUARD, smasher],
+    ), patch("check_run_reconciler.list_check_runs_for_ref", return_value=runs), \
+         patch("rerun.enqueue_rerun") as mock_enqueue, \
+         patch("dispatcher.dispatch") as mock_dispatch:
+        dispatched, swept = reconciler._reconcile_pr(
+            "tok", 1, "o", "r", 2, pr, lambda: False,
+            reconciler.StaleNeutralBudget(10),
+        )
+
+    assert (dispatched, swept) == (1, 0)
+    mock_dispatch.assert_not_called()
+    assert mock_enqueue.call_count == 2
+    assert [call.kwargs for call in mock_enqueue.call_args_list] == [
+        {
+            "install_id": 1,
+            "repo": "o/r",
+            "pr_number": 12,
+            "persona": "guard",
+            "dedup_key": "missing:guard:head999",
+        },
+        {
+            "install_id": 1,
+            "repo": "o/r",
+            "pr_number": 12,
+            "persona": "smasher",
+            "dedup_key": "missing:smasher:head999",
+        },
+    ]
+
+
+def test_reconcile_pr_sweeps_and_requeues_stuck_teller_run(monkeypatch):
+    """A stuck Grug - Teller run (in_progress past 60 min) is swept with
+    requeued=True wording and re-queued onto the durable rerun lane as
+    persona='walkthrough', even though Teller stays out of expected_personas."""
+    pr = {"number": 15, "head": {"sha": "tellerhead"}, "body": ""}
+    stuck_teller = {
+        "id": 77,
+        "name": "Grug - Teller",
+        "head_sha": "tellerhead",
+        "status": "in_progress",
+        "started_at": _iso(minutes_ago=75),
+    }
+    runs = [
+        {"name": "Grug - Chief", "status": "completed"},
+        {"name": "Grug - Elder", "status": "completed"},
+        stuck_teller,
+    ]
+    with patch("check_run_reconciler.expected_personas", return_value=[_CHIEF, _ELDER]), \
+         patch("check_run_reconciler.list_check_runs_for_ref", return_value=runs), \
+         patch(
+             "check_run_reconciler.is_persona_enabled",
+             side_effect=lambda _iid, _rid, key: key == "walkthrough",
+         ), \
+         patch("check_run_reconciler.patch_check_run") as mock_patch, \
+         patch("rerun.enqueue_rerun") as mock_enqueue, \
+         patch("dispatcher.dispatch") as mock_dispatch:
+        dispatched, swept = reconciler._reconcile_pr(
+            "tok", 1, "o", "r", 2, pr, lambda: False,
+            reconciler.StaleNeutralBudget(10),
+        )
+
+    assert (dispatched, swept) == (1, 1)
+    mock_dispatch.assert_not_called()
+    mock_enqueue.assert_called_once_with(
+        install_id=1,
+        repo="o/r",
+        pr_number=15,
+        persona="walkthrough",
+        dedup_key="restart-recovery:77",
+    )
+    mock_patch.assert_called_once()
+    result = mock_patch.call_args.args[4]
+    assert result.conclusion == "failure"
+    assert "re-queued a fresh review" in result.summary

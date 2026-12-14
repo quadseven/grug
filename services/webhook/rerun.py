@@ -1103,7 +1103,7 @@ def _run_one(
     if decoded.kind == KIND_REVIEW:
         return _run_hot_review(
             job, install_id, repo_full, pr_number, receive_count=receive_count,
-            first_received_at=first_received_at,
+            first_received_at=first_received_at, message_id=message_id,
         )
     persona = decoded.persona
 
@@ -1128,9 +1128,14 @@ def _run_one(
     try:
         pr = _fetch_current_pr(install_id, owner, repo_name, pr_number)
     except httpx.HTTPStatusError as error:
-        # An exhausted budget holds every persona until the reset (grug#2020),
+        # An exhausted budget defers every persona until the reset (grug#2020),
         # not only the hot review: a raise here redrove the job to the DLQ.
-        _hold_until_budget_reset(error)
+        deferred = _defer_rerun_for_budget_reset(
+            job, error, install_id=install_id, repo_full=repo_full,
+            pr_number=pr_number, persona=persona, message_id=message_id,
+        )
+        if deferred:
+            return deferred
         if persona not in _CODE_REVIEWER:
             raise
         head_sha = str(job.get("requested_head_sha") or "")
@@ -1223,6 +1228,7 @@ def _run_one(
         result = _dispatch_elder_rerun(
             payload, install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, pr=pr, cfg=cfg,
+            receive_count=receive_count,
         )
         # Recorded only once the run returned: a record written at the start
         # let a run killed by a restart coalesce its own redelivery, dropping
@@ -1746,6 +1752,7 @@ def _hold_or_requeue_deferred(
 def _dispatch_elder_rerun(
     payload: dict[str, Any], *, install_id: int, owner: str, repo_name: str,
     pr_number: int, pr: dict[str, Any], cfg: dict[str, Any],
+    receive_count: int = 0,
 ) -> dict[str, Any]:
     """Run Elder on the re-run, label the PR while it runs, and clear the
     label when the Elder check concludes. Returns Elder's dispatch result.
@@ -1759,15 +1766,64 @@ def _dispatch_elder_rerun(
     that is over, and a `grug:reviewing` label left on it would tell every
     later reader - and the command path - that Elder is still busy."""
     head_sha = str((pr.get("head") or {}).get("sha") or "")
-    _mark_reviewing_label(
-        install_id=install_id, owner=owner, repo_name=repo_name,
-        pr_number=pr_number,
-    )
-    try:
-        return dispatch_code_review(
-            payload, blocking=bool(cfg.get("code_reviewer_blocking", False)),
+    snapshot_id = review_snapshot_id_from_pr(pr)
+    claim_args = {
+        "install_id": install_id,
+        "repo": f"{owner}/{repo_name}",
+        "pr_number": pr_number,
+        "persona": "code_reviewer_rerun",
+        "head_sha": snapshot_id,
+    }
+    claim_status, lease = ReviewClaimLease.acquire(claim_args)
+    if claim_status != "acquired" or lease is None:
+        log.info(
+            "elder_rerun_claim_busy",
+            extra={
+                "repo": f"{owner}/{repo_name}",
+                "pr": pr_number,
+                "head_sha": head_sha[:8],
+                "snapshot_id": snapshot_id[:11],
+                "claim_status": claim_status,
+            },
         )
+        raise RuntimeError("Elder rerun claim is busy")
+
+    cancellation = review_job_cancellation.get()
+    try:
+        _mark_reviewing_label(
+            install_id=install_id, owner=owner, repo_name=repo_name,
+            pr_number=pr_number,
+        )
+        check_review_job_cancelled()
+        watch = start_staleness_watch(
+            install_id, owner, repo_name, pr_number, head_sha,
+            fetch_pr_if_changed=_fetch_pr_if_changed,
+            cancel=cancellation.inference if cancellation is not None else None,
+        )
+        try:
+            result = dispatch_code_review(
+                payload,
+                blocking=bool(cfg.get("code_reviewer_blocking", False)),
+                cancel_event=watch.cancel,
+                rerun_pending=rerun_pending(receive_count),
+            )
+        finally:
+            stop_staleness_watch(watch)
+        check_review_job_cancelled()
+        if isinstance(result, dict) and (
+            result.get("rerun_scheduled")
+            or (result.get("result") == "publish_failed" and rerun_pending(receive_count))
+        ):
+            raise RuntimeError(
+                f"Elder rerun needs redrive ({result.get('degraded_reason') or result.get('result')})"
+            )
+        lease.settle(Transition.RELEASE, "after rerun")
+        return result
+    except Exception:
+        lease.abort()
+        raise
     finally:
+        lease.close()
         # Elder concluded: the sign goes with it. The CHECK RUN is the source
         # of truth - success, failure and a degraded neutral all end the
         # review.
@@ -2280,9 +2336,143 @@ def _hold_until_budget_reset(error: httpx.HTTPStatusError) -> None:
     raise JobNotDue(remaining + _BUDGET_RESET_SLACK_S) from error
 
 
+def _requeue_deferred_review(
+    job: dict[str, Any], *, not_before: float, message_id: str,
+) -> None:
+    """Enqueue a deferred copy of a hot review without re-posting the
+    in-progress check-run (which is already open on the head)."""
+    if not _RERUN_QUEUE_URL:
+        raise RuntimeError("GRUG_RERUN_QUEUE_URL not configured")
+    encoded = encode_review(
+        install_id=int(job["install_id"]),
+        repo=str(job["repo"]),
+        pr_number=int(job["pr_number"]),
+        requested_head_sha=str(job.get("requested_head_sha") or ""),
+        requested_snapshot_id=str(job.get("requested_snapshot_id") or ""),
+        settle_seconds=int(job.get("settle_seconds", 0) or 0),
+        redrive_count=int(job.get("redrive_count", 0) or 0),
+        not_before=not_before,
+        requeue_of=message_id,
+    )
+    _sqs.send_message(QueueUrl=_RERUN_QUEUE_URL, **encoded.message_kwargs())
+
+
+def _hold_or_requeue_review(
+    job: dict[str, Any], remaining: float, receive_count: int, message_id: str,
+) -> str:
+    """Hold a deferred hot review until it is due, or replace the copy.
+
+    The first early arrival (or a call without a message_id) raises JobNotDue
+    so the consumer hides the message until `not_before`. A repeat early
+    arrival means the visibility hide did not take, so the job is replaced by
+    a fresh copy instead of burning SQS receives."""
+    if receive_count < 2 or not message_id:
+        raise JobNotDue(remaining)
+    _requeue_deferred_review(
+        job,
+        not_before=float(job.get("not_before", 0) or 0),
+        message_id=message_id,
+    )
+    log.info(
+        "review_deferred_requeued",
+        extra={
+            "repo": str(job["repo"]),
+            "pr": int(job["pr_number"]),
+            "remaining_s": int(remaining),
+        },
+    )
+    return "review_deferred_requeued"
+
+
+def _deferred_review_status(
+    job: dict[str, Any], receive_count: int, message_id: str,
+) -> str | None:
+    """Return a status (or raise JobNotDue) when a deferred review is not yet
+    due, or None when it is ready to run."""
+    not_before = float(job.get("not_before", 0) or 0)
+    if not_before <= 0:
+        return None
+    remaining = not_before - _now()
+    if remaining <= 0:
+        return None
+    return _hold_or_requeue_review(job, remaining, receive_count, message_id)
+
+
+def _defer_review_for_budget_reset(
+    job: dict[str, Any], error: httpx.HTTPStatusError, *, message_id: str,
+) -> str | None:
+    """Requeue a hot review past the exhausted GitHub budget reset so the hold
+    does not burn SQS receives, falling back to an in-place hold when the queue
+    URL or message_id is absent. Returns None when not a primary rate limit."""
+    reset = primary_rate_limit_reset_epoch(error.response)
+    remaining = reset - _now()
+    if reset <= 0 or remaining <= 0:
+        return None
+    if not message_id or not _RERUN_QUEUE_URL:
+        _hold_until_budget_reset(error)
+        return None
+    not_before = float(reset + _BUDGET_RESET_SLACK_S)
+    _requeue_deferred_review(job, not_before=not_before, message_id=message_id)
+    log.warning(
+        "elder_review_requeued_for_budget_reset",
+        extra={
+            "repo": str(job["repo"]),
+            "pr": int(job["pr_number"]),
+            "reset_epoch": reset,
+            "hold_s": int(remaining) + _BUDGET_RESET_SLACK_S,
+        },
+    )
+    return "review_deferred_requeued"
+
+
+def _defer_rerun_for_budget_reset(
+    job: dict[str, Any],
+    error: httpx.HTTPStatusError,
+    *,
+    install_id: int,
+    repo_full: str,
+    pr_number: int,
+    persona: str,
+    message_id: str,
+) -> str | None:
+    """Requeue a persona rerun past the exhausted GitHub budget reset so the
+    hold does not burn SQS receives, falling back to an in-place hold when the
+    queue URL or message_id is absent. Returns None when not a primary rate
+    limit."""
+    reset = primary_rate_limit_reset_epoch(error.response)
+    remaining = reset - _now()
+    if reset <= 0 or remaining <= 0:
+        return None
+    if not message_id or not _RERUN_QUEUE_URL:
+        _hold_until_budget_reset(error)
+        return None
+    not_before = float(reset + _BUDGET_RESET_SLACK_S)
+    enqueue_rerun(
+        install_id=install_id,
+        repo=repo_full,
+        pr_number=pr_number,
+        persona=persona,
+        not_before=not_before,
+        requeue_of=message_id,
+        **_command_fields(job),
+    )
+    log.warning(
+        "rerun_requeued_for_budget_reset",
+        extra={
+            "repo": repo_full,
+            "pr": pr_number,
+            "persona": persona,
+            "reset_epoch": reset,
+            "hold_s": int(remaining) + _BUDGET_RESET_SLACK_S,
+        },
+    )
+    return "rerun_deferred_requeued"
+
+
 def _run_hot_review(
     job: dict[str, Any], install_id: int, repo_full: str, pr_number: int,
     receive_count: int = 0, first_received_at: float = 0.0,
+    message_id: str = "",
 ) -> str:
     """Settle, cancel stale work, then run Elder on one current snapshot.
 
@@ -2315,6 +2505,9 @@ def _run_hot_review(
     cancellation = review_job_cancellation.get()
 
     check_review_job_cancelled()
+    deferred = _deferred_review_status(job, receive_count, message_id)
+    if deferred:
+        return deferred
     try:
         # One charged entry read, ETag included (#2022): the settle check
         # and the staleness watch below are conditional on it, so an
@@ -2327,7 +2520,11 @@ def _run_hot_review(
         before = fetched
     except httpx.HTTPStatusError as error:
         check_review_job_cancelled()
-        _hold_until_budget_reset(error)
+        deferred = _defer_review_for_budget_reset(
+            job, error, message_id=message_id,
+        )
+        if deferred:
+            return deferred
         if not _complete_forbidden_pr_read(
             error, install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, head_sha=str(job.get("requested_head_sha") or ""),
@@ -2545,6 +2742,7 @@ def _run_hot_review(
                 etag=after_etag,
             )
             try:
+                was_deferred = float(job.get("not_before", 0) or 0) > 0
                 with count_review_calls(repo_full, pr_number):
                     result = dispatch_code_review(
                         {
@@ -2556,8 +2754,11 @@ def _run_hot_review(
                                 pr=after,
                             ),
                             # grug#2119: every delivery after the first follows
-                            # a pass that did not settle.
-                            "prior_degraded_passes": max(receive_count - 1, 0),
+                            # a pass that did not settle; a deferred review
+                            # spent receive 1 on its planned hold.
+                            "prior_degraded_passes": max(
+                                receive_count - (2 if was_deferred else 1), 0,
+                            ),
                         },
                         blocking=elder_blocking,
                         cancel_event=watch.cancel,

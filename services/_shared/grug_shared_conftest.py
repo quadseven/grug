@@ -48,6 +48,17 @@ def _cf_auth_bringup_mode(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _fast_lane_off_by_default(monkeypatch):
+    """Review in the full lane in tests by default (ADR-0029).
+
+    Most dispatch tests drive a few-line diff, which production would put
+    in the advisory fast lane, and they assert the full lane's blocking
+    behavior. The fast-lane suites turn the switch back on themselves
+    (innermost setenv wins)."""
+    monkeypatch.setenv("GRUG_ELDER_FAST_LANE", "off")
+
+
+@pytest.fixture(autouse=True)
 def _file_reads_offline(monkeypatch):
     """Read changed files over REST in tests by default (grug#2020).
 

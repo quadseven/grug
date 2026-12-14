@@ -523,6 +523,38 @@ Recorded measurements (compare a rule change by running `scripts/measure_guard_s
 - 2026-12-12, scan gate only (pre-judge, source mode from a repo checkout — NOT the deployed image): opengrep `1.27.1` (the Dockerfile-pinned engine build) over all 11 planted fixtures through `scan_candidates` — python 2/2 planted files produced candidates, yaml 3/3, swift 6/6; every planted path appeared in `paths.scanned`, all six Swift paths (`Sources/AuthService.swift`, `Sources/Cache.swift`, `Sources/Files.swift`, `Sources/Hasher.swift`, `Sources/Runner.swift`, `Sources/Session.swift`); zero `sast_opengrep_files_not_scanned` / `sast_opengrep_files_unscanned` lines. Reproduce from `services/webhook` with the pinned engine on PATH: `python guard_sast_counts.py --scan-only`. The engine-backed `test_scan_gate_through_the_real_engine_matches_the_recorded_numbers` pins these numbers and fails when a rule, runner or engine change moves them, pointing here.
 - Deployed-image judge-gated counts: none recorded yet. Judge-gated counts recorded from a repo-side fallback (same harness and corpus; the judge carried by the shipped #2064 Cave fallback pointed at an operator-supplied endpoint, a deviation its report names) exist on the ticket — but a run ON the deployed digest itself is still pending: one-off Jobs pinned to consumer digest `sha256:ae70192913015b1ed4eb266533e07580c9564c799001e24eae337f642ed5ca08` (2026-12-08, no exec) completed the scan gate — every planted file reached `paths.scanned` — but the exploitability judge refused every batch (`judge_backend_failed`: the SaaS pick is switched off in production, #2047). A refused judge is not a zero, so no counts are recorded from those runs. Once a judge backend is usable (or the fallback endpoint is supplied to an in-cluster run), run `scripts/measure_guard_sast.py` and record its report's digest, per-language `planted`/`candidates`/`guard_findings`, and `swift_paths_scanned` here.
 
+**Guard planted-corpus measurement — recorded run (2026-12-12, #1704).** The
+deployed consumer image was `grug-webhook@sha256:4825a207714ed45e6e60ddd0a584ee875018c39949202e11e81df33a8cd58c63`
+(build commit `8b2ab25f`). Neither execution venue the procedure requires was
+reachable from the measuring pod — one-off Jobs (`kubectl auth can-i create
+jobs.batch -n grug` → no) and a workflow pinned to the digest (the pushing
+identity holds no `workflows` permission, so the workflow file could not even
+be pushed) — and the registry plus the in-cluster `spark-gateway` are not
+routable from it. `scripts/guard_sast_planted_local.py` stood in: the same
+`guard_sast_counts.measure` (same corpus, `scan_candidates`, judge prompt,
+redaction and parsing) on a tree whose `services/` is byte-identical to build
+commit `8b2ab25f` (`git diff 8b2ab25f HEAD -- services/` empty), the
+Dockerfile-pinned opengrep `1.27.1`, Python `3.13` (the image base is
+`python:3.13-slim`), and the consumer's judge env
+(`GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool`). The merged
+script verifies that reconstruction itself before it runs — the engine's
+reported `--version` and the binary's sha256 against the `services/Dockerfile`
+pins, and the interpreter's major.minor against the image base — and refuses
+to run otherwise; the recorded run predates that in-script check, and its
+report JSON carries the engine's `opengrep_version` for comparison.
+The deployed SaaS refusal fired exactly as in production
+(`judge_backend_failed backend=poolside kind=BackendDisabledError`, before any
+network request) and the shipped #2064 Cave fallback carried the
+11-candidate batch — pointed, for this run only, at an operator-supplied
+OpenAI-compatible endpoint (`glm-5.3-flash`) because the gateway was
+unreachable; the report JSON names that judge-route deviation. Result: python
+2 planted / 2 candidates / 2 guard findings; yaml 3 / 3 / 3; swift 6 / 6 / 6;
+all six planted `Sources/*.swift` paths in `paths.scanned`; zero
+`sast_opengrep_files_not_scanned` lines; two consecutive runs produced
+byte-identical reports. A later rule change re-running this baseline should
+use the in-cluster procedure first and fall back to the script only if the
+venue is still unreachable.
+
 ### Elder async offload + self-recovery
 
 <a id="deploy-rollback"></a>
@@ -590,8 +622,8 @@ publication. Review messages renew both their SQS visibility and ownership-token
 database leases every 120 seconds. A dead worker's expired lease is reclaimable;
 a completed snapshot leaves a 30-day tombstone. Model, freshness-check, or
 publication failures release the owned lease and raise so SQS redrives the
-message. Three bounded workers per pod (`GRUG_RERUN_WORKERS=3` across
-`replicas: 2` in `k8s/consumer-deployment.yaml`, 6 total; parity enforced in CI
+message. Four bounded workers per pod (`GRUG_RERUN_WORKERS=4` across
+`replicas: 2` in `k8s/consumer-deployment.yaml`, 8 total; parity enforced in CI
 by `infra/scripts/attest_ops_docs_sync.py`) consume separate per-PR FIFO groups,
 so one large review cannot globally block unrelated reviews or `/grug ask`.
 Repeated failures reach the rerun DLQ.
@@ -1242,6 +1274,19 @@ backends and since when. It is not an `Elder clear`, and nothing was reviewed.
 - Find advisories: check runs titled `Elder advisory: review backends down`.
   After the outage, re-run any PR that merged on one.
 
+## Elder fast lane (ADR-0029)
+
+- A low-risk PR (docs only, tests only, or at most 50 changed lines across at
+  most 5 files, with no sensitive path) takes the fast lane: one Tier-1 pass,
+  no deep pass, no subscription-lane call, and an advisory check that passes
+  with findings posted as comments. Every Elder summary has a `Review lane:`
+  line naming the lane and the rule.
+- Each review logs `elder_review_lane` (lane, reason, changed lines, files).
+  A skipped subscription call logs `elder_subscription_skipped_fast_lane`.
+- Switch off for one repo with `elder_fast_lane: false` in its `.grug.yaml`.
+  Switch off for the deployment with `GRUG_ELDER_FAST_LANE=0` on webhook and
+  consumer; every review then names `the fast lane is off on this deployment`.
+
 ## Grug could not review (`elder_could_not_review`)
 
 An author reads "Grug could not review this pass ... an operator has been
@@ -1317,8 +1362,11 @@ configured Go models in order, skipping names that end in `-free`.
 Paid OpenCode Go calls follow the account's usage meter
 (`https://opencode.ai/inference/go/v1/usage`), the same meter and pace line
 the fleet's other agents on the key read, so they share one budget. Paid Go
-runs while the weekly and monthly windows are both under their pace line
-(elapsed share plus 25 points, capped at 90% until the final day). Each pod
+runs while the weekly and monthly windows are both under the even line: the
+elapsed share of the window, never below 5 points so a fresh window works,
+with no lead over the fleet's own agents (capped at 90% until the final day).
+Until 2026-12-13 the line carried a 25-point lead, so Grug kept spending after
+the fleet's leads had stopped. Each pod
 reads the meter at most every 5 minutes and logs `opencode_go_pace_read`; an
 unreadable meter logs `opencode_go_pace_unreadable` and counts as at the line.
 At or over the line, paid Go still runs for `GRUG_OPENCODE_GO_DAILY_FLOOR`
@@ -1327,7 +1375,14 @@ atomically before the request, so concurrent reviews never pass the floor. A
 call that cannot have been billed (no connection, no key, a 4xx or 429
 refusal) gives its slot back; a timeout or a 5xx keeps it, since the provider
 may have billed it. Past the floor grug logs `opencode_go_paced`, holds
-paid Go for 5 minutes, and the review moves to the next tier. Free Go models
+paid Go for 5 minutes, and the review moves to the next tier. With the shipped
+switches (`openrouter:paid,poolside,free-pool` off) that next tier is the Cave
+(`test_past_the_even_line_and_the_floor_the_review_goes_to_the_cave_not_another_cloud_tier`).
+The shipped floor of 240 calls a day costs about 1 point of the month a day at
+the measured rate of 1 point per 228 served reviews (the Go plan allowance
+quadrupled on 2026-12-14, so a point buys four times the reviews it did),
+against an even line that
+rises about 3.3 points a day. Free Go models
 are never gated. Unset means no gate; a value that is not a number leaves only
 the meter.
 

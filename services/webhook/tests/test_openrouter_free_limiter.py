@@ -197,3 +197,64 @@ def test_telemetry_never_raises_when_observability_unavailable(monkeypatch) -> N
     ), patch.dict("sys.modules", {"observability": None}):
         outcome = ofl.acquire_free_tier_slot("m:free")  # must not raise
     assert outcome.admitted is True
+
+
+def test_acquire_free_tier_slot_stops_at_deadline(monkeypatch) -> None:
+    """Polling exits with admitted=False without sleeping past deadline, and an
+    already-expired deadline returns immediately without sleeping."""
+    now = [100.0]
+    sleeps: list[float] = []
+
+    def fake_monotonic() -> float:
+        return now[0]
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(ofl.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(ofl, "_QUEUE_SLEEP", fake_sleep)
+    monkeypatch.setenv("GRUG_OPENROUTER_FREE_MAX_QUEUE_WAIT_S", "10")
+
+    # 1. Deadline already in the past: no store poll, no sleep, admitted=False.
+    with patch(
+        "adapters.pg_rate_limit_store.try_reserve_slot",
+        return_value=_result(False, 20, 5),
+    ) as mock_reserve:
+        past_outcome = ofl.acquire_free_tier_slot("m:free", deadline=now[0] - 0.5)
+    assert past_outcome.admitted is False
+    assert past_outcome.queued is False
+    mock_reserve.assert_not_called()
+    assert sleeps == []
+
+    # 2. Deadline elapses during polling: stops at deadline without overrunning it.
+    deadline = now[0] + 1.5
+    with patch(
+        "adapters.pg_rate_limit_store.try_reserve_slot",
+        return_value=_result(False, 20, 5),
+    ) as mock_reserve:
+        outcome = ofl.acquire_free_tier_slot("m:free", deadline=deadline)
+    assert outcome.admitted is False
+    assert mock_reserve.call_count == 2
+    assert sleeps == [1.0]
+    assert now[0] <= deadline
+
+    # 3. Clock passes deadline during a slow store call: breaks before sleeping.
+    sleeps.clear()
+    now[0] = 200.0
+    deadline2 = 201.5
+
+    def slow_reserve(**_kwargs) -> ReservationResult:
+        now[0] = 202.0
+        return _result(False, 20, 5)
+
+    with patch(
+        "adapters.pg_rate_limit_store.try_reserve_slot",
+        side_effect=slow_reserve,
+    ) as mock_reserve:
+        outcome2 = ofl.acquire_free_tier_slot("m:free", deadline=deadline2)
+    assert outcome2.admitted is False
+    assert outcome2.queued is False
+    assert mock_reserve.call_count == 1
+    assert sleeps == []
+
