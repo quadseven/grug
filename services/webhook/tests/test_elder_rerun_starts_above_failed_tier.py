@@ -90,7 +90,7 @@ def _answer() -> str:
     return json.dumps({"findings": [_FINDING]})
 
 
-def test_rerun_after_a_self_hosted_read_timeout_does_not_start_on_it(monkeypatch) -> None:
+def test_rerun_after_a_self_hosted_read_timeout_does_not_start_on_it(monkeypatch, flap_waits) -> None:
     """Pass one: the self-hosted tier times out and the lane is down, so the
     pass degrades and starts on the self-hosted tier. The re-run (one earlier
     pass) starts on the lane."""
@@ -98,6 +98,7 @@ def test_rerun_after_a_self_hosted_read_timeout_does_not_start_on_it(monkeypatch
     assert first.kind != "reviewed"
     assert first_routes[0] == "self-hosted"
     assert "lane" in first_routes
+    assert flap_waits == pytest.approx([5.0, 8.0], rel=0.1)
 
     rerun, routes = _pass(monkeypatch, prior=1)
     assert routes[0] != "self-hosted"
@@ -111,13 +112,14 @@ def test_a_first_pass_still_starts_on_the_self_hosted_tier(monkeypatch) -> None:
     assert routes == ["self-hosted"]
 
 
-def test_a_rerun_with_every_later_tier_down_still_asks_the_self_hosted_tier(monkeypatch) -> None:
+def test_a_rerun_with_every_later_tier_down_still_asks_the_self_hosted_tier(monkeypatch, flap_waits) -> None:
     """The skip is for the first attempt only: with the lane down the retry
     reaches the self-hosted tier, as before the change."""
     out, routes = _pass(monkeypatch, prior=1, lane_up=False, self_hosted_up=True)
     assert out.kind == "reviewed", out.error
     assert routes[0] == "lane"
     assert "self-hosted" in routes
+    assert flap_waits == pytest.approx([5.0, 8.0], rel=0.1)
 
 
 def test_repeated_degraded_passes_ask_the_lane_before_the_free_pool(monkeypatch) -> None:

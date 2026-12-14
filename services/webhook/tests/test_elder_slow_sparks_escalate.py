@@ -111,7 +111,7 @@ def test_fast_sparks_keep_every_chunk(monkeypatch) -> None:
     assert set(routes) == {"sparks"}
 
 
-def test_a_rerouted_chunk_the_next_tier_cannot_serve_asks_the_sparks_again(monkeypatch) -> None:
+def test_a_rerouted_chunk_the_next_tier_cannot_serve_asks_the_sparks_again(monkeypatch, flap_waits) -> None:
     """With the next tier down, the demotion costs nothing it did not already
     lose: the retry still reaches the Sparks, so the pass covers at least
     what it covered before."""
@@ -120,3 +120,7 @@ def test_a_rerouted_chunk_the_next_tier_cannot_serve_asks_the_sparks_again(monke
     assert out.coverage is not None
     assert out.coverage.completed_cohorts >= 4
     assert routes.count("sparks") >= 4
+    assert flap_waits
+    pairs, remainder = divmod(len(flap_waits), 2)
+    assert remainder == 0
+    assert flap_waits == pytest.approx([5.0, 8.0] * pairs, rel=0.1)
