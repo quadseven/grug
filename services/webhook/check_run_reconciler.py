@@ -68,6 +68,7 @@ from adapters.install_store import (
     is_elder_paused,
     is_persona_enabled,
     list_check_run_reconcile_repos,
+    refresh_repo_name,
     release_stale_neutral_requeue,
 )
 from github_app_auth import get_install_token, is_github_permission_denied, with_install_token_retry
@@ -370,6 +371,31 @@ class _InterruptedPass(Exception):
         self.swept = swept
 
 
+def _refresh_verified_repo_name(
+    installation_id: int, repo_id: int, stale_full_name: str, full_name: str
+) -> None:
+    """Persist a verified rename without letting the store abort the pass.
+
+    This pass already holds the proven current name, so a failed write
+    only means a later pass rediscovers the rename; it is logged, never
+    raised into the repository or installation pass. A row that is no
+    longer live, configured, or still carrying the stale name updates
+    nothing and is logged the same way, so a refresh that did not land
+    stays visible.
+    """
+    kind = None
+    try:
+        if not refresh_repo_name(installation_id, repo_id, stale_full_name, full_name):
+            kind = "no_live_configured_row_with_stale_name"
+    except Exception as e:  # noqa: BLE001 - a store failure must not abort the pass
+        kind = type(e).__name__
+    if kind:
+        log.warning(
+            "check_run_reconcile_repo_name_refresh_failed",
+            extra={"installation_id": installation_id, "repo_id": repo_id, "kind": kind},
+        )
+
+
 def reconcile_repo(
     token: str, installation_id: int, owner: str, repo: str, repo_id: int,
     *, stale_budget: StaleNeutralBudget | None = None,
@@ -397,8 +423,16 @@ def reconcile_repo(
         current = next((row for row in installed if row["id"] == repo_id), None)
         if not current:
             raise ValueError("repository absent from installation") from exc
+        stale_full_name = f"{owner}/{repo}"
         owner, repo = current["full_name"].split("/")
         pulls = _list_open_pull_requests(token, owner, repo, repo_id)
+        # grug#2250: membership proved the numeric ID and the listing
+        # above rejected any open PR base that is not this ID, so the
+        # rename is verified, not just discovered. Store it or every
+        # later scheduled pass repeats discovery.
+        _refresh_verified_repo_name(
+            installation_id, repo_id, stale_full_name, current["full_name"]
+        )
     for pr in pulls:
         head_sha = (pr.get("head") or {}).get("sha")
         pr_number = pr.get("number")

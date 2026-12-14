@@ -656,6 +656,41 @@ def set_repo_config(
     return updated_fields
 
 
+def refresh_repo_name(
+    install_id: int, repo_id: int, stale_full_name: str, repo_full_name: str
+) -> bool:
+    """Store a verified rename on an already configured repository row.
+
+    UPDATE-only, unlike `set_repo_config`'s merge-upsert: a deleted or
+    TTL-expired row stays gone, and the jsonb merge touches only
+    `repo_full_name`, so a configuration edit that landed after the stale
+    name was read (flags, enforcement id, updated_by_user_id) survives.
+    The write is conditional on `stale_full_name`, the name the caller
+    read, so a newer rename or edit that already changed the stored name
+    is never overwritten by this pass; that predicate also keeps a sparse
+    row written by another writer (enforcement only, never configured)
+    from gaining a name.
+    Returns whether a live configured row was updated. Callers own the
+    identity proof: this must only be called for a rename verified
+    against the same installation and numeric repository ID (grug#2250).
+    """
+    with get_pool().connection() as conn:
+        cur = conn.execute(
+            f"""
+            UPDATE grug_kv SET data = data || %(data)s
+            WHERE pk = %(pk)s AND sk = %(sk)s AND {TTL_LIVE}
+              AND data->>'repo_full_name' = %(stale)s
+            """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
+            {
+                "pk": _inst_pk(install_id),
+                "sk": _repo_sk(repo_id),
+                "stale": stale_full_name,
+                "data": encode_attrs({"repo_full_name": repo_full_name}),
+            },
+        )
+    return cur.rowcount == 1
+
+
 def get_enforcement_id(install_id: int, repo_id: int) -> int | None:
     item = _get_item(_inst_pk(install_id), _repo_sk(repo_id))
     if not item:

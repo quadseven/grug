@@ -935,6 +935,7 @@ def test_rename_uses_installed_id_and_current_name():
          patch("github_rest.paginate_all", return_value=[
              {"id": 8, "full_name": "o/old"}, {"id": 9, "full_name": "o/new"},
          ]) as lookup, patch.object(reconciler, "list_check_runs_for_ref", return_value=[]), \
+         patch.object(reconciler, "refresh_repo_name", return_value=True), \
          patch.object(reconciler, "_reconcile_pr", return_value=(1, 0)) as dispatch:
         assert reconciler.reconcile_repo("tok", 1, "o", "old", 9) == (1, 0)
     assert [call.args[0] for call in get.call_args_list] == [
@@ -953,6 +954,108 @@ def test_unverified_rename_never_dispatches(ids):
         reconciler.reconcile_repo("tok", 1, "o", "old", 9)
     assert get.call_count == (2 if ids else 1)
     dispatch.assert_not_called()
+
+
+def test_refresh_verified_repo_name():
+    """grug#2250: only a rename proven by installation membership for the
+    numeric ID *and* a pulls listing whose bases match that ID is stored.
+    Missing membership and a reused name (base-ID mismatch) write nothing."""
+    with patch("httpx.get", side_effect=[_listing(301), _listing(200, 9)]), \
+         patch("github_rest.paginate_all", return_value=[
+             {"id": 8, "full_name": "o/old"}, {"id": 9, "full_name": "o/new"},
+         ]), patch.object(reconciler, "list_check_runs_for_ref", return_value=[]), \
+         patch.object(reconciler, "refresh_repo_name", return_value=True) as refresh, \
+         patch.object(reconciler, "_reconcile_pr", return_value=(1, 0)):
+        assert reconciler.reconcile_repo("tok", 1, "o", "old", 9) == (1, 0)
+    refresh.assert_called_once_with(1, 9, "o/old", "o/new")
+
+    # An idle renamed repository has no open PRs; membership is the
+    # positive identity proof, so it still stops rediscovering.
+    with patch("httpx.get", side_effect=[_listing(301), _listing(200)]), \
+         patch("github_rest.paginate_all", return_value=[
+             {"id": 9, "full_name": "o/new"},
+         ]), patch.object(reconciler, "refresh_repo_name", return_value=True) as refresh:
+        assert reconciler.reconcile_repo("tok", 1, "o", "old", 9) == (0, 0)
+    refresh.assert_called_once_with(1, 9, "o/old", "o/new")
+
+    # The former slug reused by another repository answers 200, not 301;
+    # the base-ID check rejects it and nothing is stored.
+    with patch("httpx.get", side_effect=[_listing(200, 8)]), \
+         patch.object(reconciler, "refresh_repo_name") as refresh, \
+         pytest.raises(ValueError):
+        reconciler.reconcile_repo("tok", 1, "o", "old", 9)
+    refresh.assert_not_called()
+
+    for installed, listing in (
+        ([{"id": 8, "full_name": "o/new"}], [_listing(301)]),
+        ([{"id": 9, "full_name": "o/new"}], [_listing(301), _listing(200, 8)]),
+    ):
+        with patch("httpx.get", side_effect=listing), \
+             patch("github_rest.paginate_all", return_value=installed), \
+             patch.object(reconciler, "refresh_repo_name") as refresh, \
+             pytest.raises(ValueError):
+            reconciler.reconcile_repo("tok", 1, "o", "old", 9)
+        refresh.assert_not_called()
+
+
+def test_repeated_recovery_after_rename(caplog):
+    """grug#2250: the pass after a verified rename reads the stored new
+    name, so installation discovery runs once; a failed write is logged
+    and the unrelated repository in the same installation still runs."""
+    rows = [{"id": 9, "full_name": "o/old"}, {"id": 10, "full_name": "o/other"}]
+    urls = []
+
+    def get(url, **_kw):
+        urls.append(url)
+        if url.endswith("/o/old/pulls"):
+            return _listing(301)
+        return _listing(200, 9 if url.endswith("/o/new/pulls") else 10)
+
+    def store_name(_iid, repo_id, _stale, full_name):
+        next(row for row in rows if row["id"] == repo_id)["full_name"] = full_name
+        return True
+
+    with patch("httpx.get", side_effect=get), \
+         patch("github_rest.paginate_all", return_value=[
+             {"id": 9, "full_name": "o/new"},
+         ]) as lookup, \
+         patch.object(reconciler, "list_check_run_reconcile_repos",
+                      side_effect=lambda _iid: [dict(row) for row in rows]), \
+         patch.object(reconciler, "with_install_token_retry",
+                      side_effect=lambda _iid, fn: fn("tok")), \
+         patch.object(reconciler, "list_check_runs_for_ref", return_value=[]), \
+         patch.object(reconciler, "refresh_repo_name", side_effect=store_name), \
+         patch.object(reconciler, "_reconcile_pr", return_value=(0, 0)), \
+         patch.object(reconciler, "_emit_stuck_check_run_metric"):
+        assert reconciler.reconcile_installs([1]) == (0, 0)
+        urls.clear()
+        assert reconciler.reconcile_installs([1]) == (0, 0)
+    lookup.assert_called_once()
+    assert urls == [
+        "https://api.github.com/repos/o/new/pulls",
+        "https://api.github.com/repos/o/other/pulls",
+    ]
+
+    rows[0]["full_name"] = "o/old"
+    urls.clear()
+    with patch("httpx.get", side_effect=get), \
+         patch("github_rest.paginate_all", return_value=[
+             {"id": 9, "full_name": "o/new"},
+         ]), \
+         patch.object(reconciler, "list_check_run_reconcile_repos",
+                      side_effect=lambda _iid: [dict(row) for row in rows]), \
+         patch.object(reconciler, "with_install_token_retry",
+                      side_effect=lambda _iid, fn: fn("tok")), \
+         patch.object(reconciler, "list_check_runs_for_ref", return_value=[]), \
+         patch.object(reconciler, "refresh_repo_name",
+                      side_effect=RuntimeError("store down")), \
+         patch.object(reconciler, "_reconcile_pr", return_value=(0, 0)) as dispatch, \
+         patch.object(reconciler, "_emit_stuck_check_run_metric"):
+        assert reconciler.reconcile_installs([1]) == (0, 0)
+    assert urls[-1] == "https://api.github.com/repos/o/other/pulls"
+    assert dispatch.call_count == 2
+    assert [r.repo_id for r in caplog.records
+            if r.msg == "check_run_reconcile_repo_name_refresh_failed"] == [9]
 
 
 def test_partial_install_retains_sweeps_and_continues(caplog):
