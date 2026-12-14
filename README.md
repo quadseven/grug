@@ -172,6 +172,7 @@ steering files never load and a PR cannot loosen its own review.
 | `security_review_paths` | Path globs that replace the default sensitive-path list for the code-only security pass (an empty list turns the pass off for the repo) |
 | `elder_blocking_cap` | Max blocking model findings per PR that post inline (default `5`; `0` for no cap); requires `GRUG_COMMENT_BUDGET` on the deployment |
 | `elder_drip_feed` | Hold new below-critical model findings on unchanged lines in later review rounds (default `true`); requires `GRUG_COMMENT_BUDGET` on the deployment |
+| `elder_fast_lane` | Let a low-risk PR (docs only, tests only, or a small diff off sensitive paths, judged from the diff alone) take Elder's fast review lane (default `true`); `false` puts every PR in the full lane. Each Elder summary names the lane and why (ADR-0029) |
 | `elder_mute_min_labeled`, `elder_mute_below_precision`, `elder_mute_locked_classes` | A finding class with enough labeled history (default 20) and a fixed-rate below the threshold (default 0.2) stops posting inline and shows on the board and summary as muted; high and critical findings, locked classes, and security or SAST findings never mute, even below high severity |
 
 ```yaml
