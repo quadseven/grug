@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 
 import boto3
@@ -376,40 +376,69 @@ def _timeout_close_target(job: QueueJob) -> tuple[str, str, str] | None:
     return owner, repo_name, head_sha
 
 
+# Serialize competing local deliveries without retaining a key per revision.
+# Separate consumers converge on the same check id even after a lost response.
+_close_locks = tuple(threading.Lock() for _ in range(64))
+
+
+def _settle_pending(
+    install_id: int, owner: str, repo_name: str, pr_number: int, head_sha: str,
+    verdict: Callable[[str], CheckRunResult],
+) -> None:
+    key = f"{owner}/{repo_name}#{pr_number}:{head_sha}"
+
+    def close(token: str) -> None:
+        for run in list_check_runs_for_ref(token, owner, repo_name, head_sha):
+            if (
+                run.get("head_sha") == head_sha
+                and run.get("external_id") in {f"grug-cr-pending:{key}", f"grug-cr:{key}"}
+                and run.get("name") in _ELDER_CHECK_NAMES
+                and run.get("status") == "in_progress"
+                and not run.get("conclusion")
+                and is_grug((run.get("app") or {}).get("slug"))
+                and type(run.get("id")) is int and run["id"] > 0
+            ):
+                patch_check_run(token, owner, repo_name, run["id"], verdict(run["name"]))
+
+    with _close_locks[hash(key) % len(_close_locks)]:
+        with_install_token_retry(install_id, close)
+
+
+def _close_superseded(
+    install_id: int, owner: str, repo_name: str, pr_number: int, head_sha: str,
+) -> None:
+    _settle_pending(
+        install_id, owner, repo_name, pr_number, head_sha,
+        lambda name: CheckRunResult(
+            name=name, head_sha=head_sha, status="completed",
+            conclusion="neutral", title="Elder superseded - new head",
+            summary="A newer revision superseded this check. No approval was issued.",
+        ),
+    )
+
+
 def close_timed_out_elder_check(job: QueueJob) -> None:
     """Close this job's pending check without replacing a completed verdict."""
     target = _timeout_close_target(job)
     if target is None:
         return
     owner, repo_name, head_sha = target
-    check_key = f"{job.repo}#{job.pr_number}:{head_sha}"
-    pending_ids = {f"grug-cr-pending:{check_key}", f"grug-cr:{check_key}"}
 
-    def close(token: str) -> None:
-        for run in list_check_runs_for_ref(token, owner, repo_name, head_sha):
-            if (
-                run.get("name") in _ELDER_CHECK_NAMES
-                and run.get("status") == "in_progress"
-                and not run.get("conclusion")
-                and run.get("external_id") in pending_ids
-                and is_grug((run.get("app") or {}).get("slug"))
-                and isinstance(run.get("id"), int)
-            ):
-                result = CheckRunResult(
-                    name=run["name"], head_sha=head_sha, status="completed",
-                    conclusion=degraded_conclusion(
-                        elder_blocking_for(job.install_id, owner, repo_name, job.pr_number),
-                    ),
-                    title="Elder review timed out",
-                    summary=lead_with_degraded_line(
-                        "The review worker exceeded its deadline and is restarting.",
-                        _REVIEW_TIMEOUT_REASON,
-                    ),
-                )
-                patch_check_run(token, owner, repo_name, run["id"], result)
+    def timeout(name: str) -> CheckRunResult:
+        return CheckRunResult(
+            name=name, head_sha=head_sha, status="completed",
+            conclusion=degraded_conclusion(
+                elder_blocking_for(job.install_id, owner, repo_name, job.pr_number),
+            ),
+            title="Elder review timed out",
+            summary=lead_with_degraded_line(
+                "The review worker exceeded its deadline and is restarting.",
+                _REVIEW_TIMEOUT_REASON,
+            ),
+        )
 
     try:
-        with_install_token_retry(job.install_id, close)
+        _settle_pending(job.install_id, owner, repo_name, job.pr_number, head_sha, timeout)
     except Exception as error:  # noqa: BLE001 - the watchdog must still return the job
         log.warning(
             "elder_review_timeout_publish_failed",
@@ -2548,23 +2577,7 @@ def _run_hot_review(
                 "current_head_sha": head_sha[:8],
             },
         )
-        # Best-effort, never raises (see _complete_elder_check_open) - close
-        # the SUPERSEDED head's own check so it never sticks in_progress.
-        # The current head's check (posted by ITS OWN enqueue) is untouched.
-        _complete_elder_check_open(
-            install_id=install_id,
-            owner=owner,
-            repo_name=repo_name,
-            pr_number=pr_number,
-            head_sha=entry.close_head_sha,
-            title="Elder superseded - new head",
-            summary=(
-                "A newer commit arrived before this review started. This "
-                "head is closed as neutral (fail-open). The review already "
-                "queued for the current head handles the real check."
-            ),
-            conclusion="neutral",
-        )
+        _close_superseded(install_id, owner, repo_name, pr_number, entry.close_head_sha)
         return _review_step(entry.step, entry.status, **where)
     if entry.step is NextStep.HOLD_PENDING:
         if entry.status == "draft_skipped":
@@ -2782,25 +2795,6 @@ def _run_hot_review(
                 claimed_head_sha=head_sha,
             )
             if degraded_reason == "stale_snapshot":
-                if done.close_head_sha:
-                    # Head actually moved: close the abandoned head's check so it
-                    # never sticks in_progress. Best-effort - required-status
-                    # evaluates the NEW head, so a failed post here is cosmetic.
-                    _complete_elder_check_open(
-                        install_id=install_id,
-                        owner=owner,
-                        repo_name=repo_name,
-                        pr_number=pr_number,
-                        head_sha=done.close_head_sha,
-                        title="Elder superseded - new head",
-                        summary=(
-                            "A newer commit arrived while Elder was reviewing. "
-                            "This head is closed as neutral (fail-open). A fresh "
-                            "review is enqueued for the current head, unless "
-                            "Elder is paused for rapid pushes."
-                        ),
-                        conclusion="neutral",
-                    )
                 # Same-SHA staleness (title/body intent change): leave the check
                 # in_progress - the requeued review on this same head completes
                 # it. A terminal neutral here would prematurely green the merge
@@ -2822,6 +2816,9 @@ def _run_hot_review(
                     if done.step is NextStep.SUPERSEDE
                     else False
                 )
+                # Schedule the current head before a retryable cleanup read.
+                if done.close_head_sha:
+                    _close_superseded(install_id, owner, repo_name, pr_number, done.close_head_sha)
                 lease.settle(Transition.RELEASE, "during dispatch")
                 if done.step is NextStep.HOLD_PENDING:
                     return _review_step(done.step, done.status, **where)
