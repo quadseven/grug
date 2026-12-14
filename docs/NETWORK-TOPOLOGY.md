@@ -338,7 +338,7 @@ flowchart LR
 | Postgres `grug_kv` (CNPG) | The store. Unreachable on 5432 = `/readyz` fails (#404), rollouts stall on the last-good pod, every dashboard/webhook read errors |
 | in-cluster registry + `registry-pull` Secret | Every pod pulls its image from here. A bad/expired pull credential = `ImagePullBackOff` cluster-wide for grug |
 | `grug-secrets` seed (deploy workflow) | Carries the AWS credential that authorizes all runtime SSM reads + the DB URL + queue URLs. A broken seed outages every pod — the workflow fails the deploy on any empty/`None` value before the destructive secret re-create |
-| cert-manager / pki-intermediate | Issues + renews the 6h `grug-pki` leaf every workload's AWS access rides on (#389). A stuck renewal crashes pods loud (boot proofs) and fails the 15m `grug-poller` Job |
+| cert-manager / pki-intermediate | Issues + renews the 6h `grug-pki` leaf every workload's AWS access rides on (#389). A stuck renewal crashes pods loud (boot proofs) and fails the `*/15 * * * *` `grug-poller` CronJob (`k8s/poller-cronjob.yaml`, which runs `_prove_roles_anywhere_identity()` in `services/webhook/poller_handler.py`) |
 | `grug-gha-deploy` IAM role | OIDC-trust-scoped to the repo; reads `/grug/*` for the seed and runs `pulumi up`. Both deploy planes depend on it |
 
 ---

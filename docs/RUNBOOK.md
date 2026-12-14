@@ -101,11 +101,11 @@ certificate - see the Roles Anywhere section below.
 | Symptom | Cause | Fix |
 |---|---|---|
 | Pod in `CrashLoopBackOff` | bad image / missing dep / failing startup self-check (#405) | `kubectl -n grug describe pod <p>` + `kubectl -n grug logs <p> --previous` |
-| Deployment stuck `0/2` ready, rollout not completing | new pod fails the dependency-aware `/readyz` (#404) — SSM/KMS or Postgres unreachable | last-good pods keep serving (RollingUpdate maxUnavailable:0); fix the dependency, the rollout self-limits |
+| Deployment stuck `0/2` ready (e.g. `grug-api`, `grug-webhook`, or `grug-consumer` — `replicas: 2` in `k8s/api-deployment.yaml`, `k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`), rollout stalled | new pod fails the dependency-aware `/readyz` (#404) — SSM/KMS or Postgres unreachable | last-good pods keep serving (`RollingUpdate` `maxUnavailable: 0`); fix the dependency and the rollout self-recovers |
 | `ImagePullBackOff` | `registry-pull` secret stale / wrong digest | re-run `deploy.k8s.yml` (re-seeds the pull secret + deploys a fresh digest) |
 | `/readyz` 503 but `/livez` 200 | a dependency (SSM/KMS/Postgres) is down — by design (#404) | check the dependency; `/readyz` recovers on the next TTL once it's back |
 | 5xx through Cloudflare | tunnel down or pods not ready | check the tunnel + `kubectl -n grug get pods -o wide` and `kubectl -n grug get deploy` |
-| `cf_shared_secret_mismatch` burst | CF shared-secret drifted vs SSM, or a direct-to-origin probe | check `kubectl -n grug logs deploy/grug-webhook deploy/grug-api \| grep cf_shared_secret_mismatch`; reconcile `/grug/cf-shared-secret` |
+| `cf_shared_secret_mismatch` burst | CF shared-secret drifted vs SSM, or a direct-to-origin probe | check `kubectl -n grug logs deploy/grug-webhook \| grep cf_shared_secret_mismatch` and `kubectl -n grug logs deploy/grug-api \| grep cf_shared_secret_mismatch`; reconcile `/grug/cf-shared-secret` |
 | A required PR check stuck/missing after a brief outage | the inline DoR/TPM delivery errored and GitHub does not auto-redeliver (infra #1254) | self-heals: the `grug-poller` CronJob replays errored deliveries every 15m (#407); force it with the manual replay below |
 | An async deep review never appeared after a GitHub brownout | the deep `post_review` failed after the reasoner call finished | self-heals: the review was stored (`elder_deep_publish_retry_queued`) and the `grug-poller` CronJob retries it every 15m with backoff, never posting it twice (ADR-0025). `elder_deep_publish_retry_abandoned` means it gave up after 8 retries; the row stays in `grug_kv` under pk `PUBLISH_RETRY` until its 7-day TTL |
 | A PR still carries the `grug:reviewing` label hours after the review ended | a removal path was missed (the run crashed, the head moved) | self-heals: the consumer's sweep removes any `grug:reviewing` label whose head has no in-progress Elder check, every ~10 min; the label is only a sign - the Elder check run is the truth |
@@ -175,10 +175,16 @@ mitigation for this exact failure class, not a fix for the block itself.
 
 ### Check-run publish failing
 
-Check for failed check-run publishes across all personas with:
+Check for failed check-run publishes across all personas (`tpm_publish_failed`
+in `services/_shared/personas/tpm/persona.py`,
+`guard_check_run_publish_failed` in `services/_shared/personas/guard/dispatch.py`,
+and `code_review_check_run_publish_failed` in
+`services/_shared/personas/code_reviewer/dispatch.py`):
 
 ```bash
-kubectl -n grug logs deploy/grug-webhook deploy/grug-consumer --since=1h \
+kubectl -n grug logs deploy/grug-webhook --since=1h \
+  | grep -E 'tpm_publish_failed|guard_check_run_publish_failed|code_review_check_run_publish_failed'
+kubectl -n grug logs deploy/grug-consumer --since=1h \
   | grep -E 'tpm_publish_failed|guard_check_run_publish_failed|code_review_check_run_publish_failed'
 ```
 
