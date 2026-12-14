@@ -317,3 +317,13 @@ def _mock_rerun_review_claims(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(install_store, "acquire_review_claim", lambda **_: "acquired")
     monkeypatch.setattr(install_store, "release_review_claim", lambda **_: True)
     monkeypatch.setattr(install_store, "renew_review_claim", lambda **_: True)
+
+
+@pytest.fixture
+def flap_waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record gateway backoff in tests that simulate an outage."""
+    import llm_client
+
+    waits: list[float] = []
+    monkeypatch.setattr(llm_client, "_FLAP_SLEEP", waits.append)
+    return waits
