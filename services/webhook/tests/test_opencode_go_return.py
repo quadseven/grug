@@ -423,6 +423,10 @@ def test_every_workload_ships_the_same_daily_floor() -> None:
     assert int(caps.pop()) > 0
 
 
+def test_the_shipped_daily_floor_is_480() -> None:
+    assert set(_shipped("GRUG_OPENCODE_GO_DAILY_FLOOR").values()) == {"480"}
+
+
 def test_every_shipped_go_model_has_verified_data_terms() -> None:
     shipped = {
         *_shipped("GRUG_OPENCODE_GO_FALLBACK_MODEL").values(),
