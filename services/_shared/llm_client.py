@@ -90,6 +90,7 @@ from reviewability import (
 from review_evidence import ElderEvidence, Hunk, seal
 from model_family import ReviewFamilies, model_family, review_families
 from datadog_switch import datadog_enabled
+from personas.code_reviewer.diff_parser import split_hunk_text
 import call_report
 import review_ladder
 from review_ladder import (
@@ -4629,7 +4630,8 @@ def _file_split_targets(
     return [
         index
         for index, (cohort, response) in enumerate(zip(plan.cohorts, responses, strict=True))
-        if len(cohort.paths) > 1
+        # A one-file cohort can still be rechecked in windows (grug#2164).
+        if (len(cohort.paths) > 1 or _is_low_confidence_review(response))
         and not cohort.oversized
         and (
             _is_retryable_cohort_failure(response)
@@ -4695,6 +4697,68 @@ def _can_recheck_empty_cohort(cohort: ReviewCohort, files: tuple[ReviewCohort, .
     )
 
 
+# grug#2164: both private-safe models answer a clean chunk with the bare empty
+# findings object (7 to 9 output tokens, reasoning off), so on a chunk of
+# `_DEGENERATE_MIN_DIFF_CHARS` or more that answer is always low confidence,
+# and a re-run asks the same prompt and gets the same answer. The rule already
+# trusts a short empty on a smaller chunk, so a low-confidence chunk whose
+# files are too big for the per-file recheck is rechecked in line-anchored
+# windows under that size. Past `_MAX_EMPTY_RECHECK_WINDOWS` windows in one
+# pass the chunk stays low confidence.
+_EMPTY_RECHECK_WINDOW_CHARS = _DEGENERATE_MIN_DIFF_CHARS - 1
+_MAX_EMPTY_RECHECK_WINDOWS = 24
+
+
+def _empty_recheck_windows(
+    cohort: ReviewCohort, hunks: Sequence[Hunk], max_windows: int,
+) -> tuple[tuple[ReviewCohort, ...], tuple[Hunk, ...]] | None:
+    """Windows under `_DEGENERATE_MIN_DIFF_CHARS` that cover every line of
+    `cohort`, as (windows indexing the returned hunks, hunks), or None when
+    a hunk cannot be cut or more than `max_windows` windows are needed."""
+    if max_windows < 1:
+        return None
+    pieces: list[Hunk] = []
+    for index in cohort.hunk_indexes:
+        hunk = hunks[index]
+        if len(hunk.body) <= _EMPTY_RECHECK_WINDOW_CHARS:
+            pieces.append(hunk)
+            continue
+        bodies = split_hunk_text(hunk.path, hunk.body, _EMPTY_RECHECK_WINDOW_CHARS, max_windows)
+        if bodies is None:
+            return None
+        pieces.extend(Hunk(path=hunk.path, body=body) for body in bodies)
+    plan = plan_review(
+        pieces,
+        max_cohort_chars=_EMPTY_RECHECK_WINDOW_CHARS,
+        max_cohort_paths=1,
+        max_cohorts=max_windows,
+    )
+    if plan.total_cohorts_planned > len(plan.cohorts) or any(
+        window.diff_chars >= _DEGENERATE_MIN_DIFF_CHARS for window in plan.cohorts
+    ):
+        return None
+    windows = tuple(
+        replace(window, label=f"{cohort.label} / window {number}")
+        for number, window in enumerate(plan.cohorts, start=1)
+    )
+    return windows, tuple(pieces)
+
+
+def _windows_or_parent(
+    windows: tuple[ReviewCohort, ...],
+    results: Sequence[LlmReviewResponse],
+    parent: ReviewCohort,
+    parent_response: LlmReviewResponse,
+) -> tuple[tuple[ReviewCohort, ...], list[LlmReviewResponse]]:
+    """The window results when every window ended a full review; otherwise
+    the parent chunk and its low-confidence answer, unchanged, so a window
+    that failed or never ran cannot turn a low-confidence chunk into a
+    partial one."""
+    if all(result.kind == "reviewed" and not result.error for result in results):
+        return windows, list(results)
+    return (parent,), [parent_response]
+
+
 def _with_parent_attempts(
     response: LlmReviewResponse, parent: LlmReviewResponse,
 ) -> LlmReviewResponse:
@@ -4737,9 +4801,11 @@ def _splice_file_chunks(
     responses: Sequence[LlmReviewResponse],
     chunks: dict[int, tuple[ReviewCohort, ...]],
     sub_responses: Sequence[LlmReviewResponse],
+    windowed: frozenset[int] = frozenset(),
 ) -> tuple[ReviewPlan, list[LlmReviewResponse]]:
     """Replace each split cohort, in place, with its file chunks and results,
-    so coverage counts and names the chunks that actually ran."""
+    so coverage counts and names the chunks that actually ran. A `windowed`
+    cohort keeps its windows only when every window ended a full review."""
     pending = iter(sub_responses)
     cohorts: list[ReviewCohort] = []
     merged: list[LlmReviewResponse] = []
@@ -4748,12 +4814,17 @@ def _splice_file_chunks(
             cohorts.append(cohort)
             merged.append(response)
             continue
-        cohorts.extend(chunks[index])
         results = [
             _with_parent_attempts(next(pending), response) for _ in chunks[index]
         ]
+        if index in windowed:
+            kept, kept_results = _windows_or_parent(chunks[index], results, cohort, response)
+            cohorts.extend(kept)
+            merged.extend(kept_results)
+            continue
+        cohorts.extend(chunks[index])
         merged.extend(_with_capped_parent(chunks[index], results, response))
-    added = sum(len(files) for files in chunks.values()) - len(chunks)
+    added = len(cohorts) - len(plan.cohorts)
     return ReviewPlan(
         cohorts=tuple(cohorts),
         total_diff_chars=plan.total_diff_chars,
@@ -4935,6 +5006,7 @@ class _Tier1Review:
 
     def _run_cohort(
         self, cohort: ReviewCohort, index: int, count: int, review_map: str, chunk: ChunkAttempt,
+        *, hunks: Sequence[Hunk] | None = None,
     ) -> LlmReviewResponse:
         oversized = _oversized_cohort_failure(
             cohort,
@@ -4947,10 +5019,11 @@ class _Tier1Review:
         if oversized is not None:
             return oversized
         evidence = self.evidence
+        source = evidence.hunks if hunks is None else hunks
         return self._dispatch(
             replace(
                 evidence.scoped_to(
-                    cohort.paths, [evidence.hunks[i] for i in cohort.hunk_indexes],
+                    cohort.paths, [source[i] for i in cohort.hunk_indexes],
                 ),
                 pr_context=_cohort_pr_context(
                     evidence.pr_context, phase="tier1", index=index + 1, count=count,
@@ -5109,13 +5182,40 @@ class _Tier1Review:
             )
             return plan, responses
         chunks = {}
+        # Windows are new hunks, appended after the evidence's own so every
+        # existing index still names the same hunk (grug#2164).
+        pool = list(self.evidence.hunks)
+        windowed: set[int] = set()
         for index in targets:
             cohort = plan.cohorts[index]
             files = _file_chunks(cohort, self.evidence.hunks)
             if not _is_low_confidence_review(responses[index]) or _can_recheck_empty_cohort(cohort, files):
                 chunks[index] = files
+                continue
+            spare = _MAX_EMPTY_RECHECK_WINDOWS - sum(len(chunks[i]) for i in windowed)
+            found = _empty_recheck_windows(cohort, self.evidence.hunks, spare)
+            if found is None:
+                continue
+            windows, pieces = found
+            offset = len(pool)
+            pool.extend(pieces)
+            chunks[index] = tuple(
+                replace(window, hunk_indexes=tuple(offset + i for i in window.hunk_indexes))
+                for window in windows
+            )
+            windowed.add(index)
         if not chunks:
             return plan, responses
+        if windowed:
+            log.info(
+                "llm_review_empty_recheck_windows",
+                extra={
+                    "cohorts": sorted(index + 1 for index in windowed),
+                    "windows": sum(len(chunks[index]) for index in windowed),
+                    "repo": ctx.get("repo"),
+                    "pr_number": ctx.get("pr_number"),
+                },
+            )
         flat = [chunk for files in chunks.values() for chunk in files]
         review_map = render_review_map(
             ReviewPlan(cohorts=tuple(flat), total_diff_chars=sum(c.diff_chars for c in flat)),
@@ -5133,12 +5233,16 @@ class _Tier1Review:
         )
         sub_responses = self._schedule(
             flat,
-            lambda index, chunk: self._run_cohort(flat[index], index, len(flat), review_map, chunk),
+            lambda index, chunk: self._run_cohort(
+                flat[index], index, len(flat), review_map, chunk, hunks=pool,
+            ),
             budget,
         )
         if len(sub_responses) != len(flat):
             return plan, responses
-        return _splice_file_chunks(plan, responses, chunks, sub_responses)
+        return _splice_file_chunks(
+            plan, responses, chunks, sub_responses, frozenset(windowed),
+        )
 
 
 def review_diff(

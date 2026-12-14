@@ -281,6 +281,7 @@ Read the live list with `gh api repos/quadseven/grug/rules/branches/main`. Rules
 - `make pulumi-preview` and `make pulumi-up` target stack `dev`; CI deploys `prod`. `make tear-down` and `make rebuild` destroy infrastructure and are for people only.
 - A new issue needs an epic link and the shape in `docs/agents/issue-tracker.md`.
 - Edit `AGENTS.md` and `CLAUDE.md` only below the repo-specific marker. `sync.public-repo-docs.yml` replaces the text above it from `quadseven/infra-public`, and the fleet-rules block below the marker is rewritten by provisioning.
+- A test that pins how one short empty answer on a large diff is classified fails with a clean review instead of `low confidence:`, because the window recheck (#2164) asks again in pieces under 8,000 diff chars. Set `llm_client._MAX_EMPTY_RECHECK_WINDOWS` to 0 in that test.
 - Elder runs as action `review` from the durable queue and as `rerun` from `/grug improve`. A gate keyed on `run.action == "review"` misses every command run: that is how command runs reviewed merged pull requests (#2160).
 
 ## Deploy
