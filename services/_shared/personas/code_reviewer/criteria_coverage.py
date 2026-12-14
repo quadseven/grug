@@ -1015,6 +1015,36 @@ def _exempt_by_sibling(
     return exempt
 
 
+# A fixture can specify its own output, and running a suite can be the
+# deliverable (#2240). Require a whole verification instruction with short
+# noun phrases. A bare mention of a fixture or suite is insufficient.
+_VERIFICATION_STEPS = (
+    re.compile(
+        r"(?:a|the) fixture using ([\w -]+) returns ([\w -]+) "
+        r"and ignores (\w+(?:, \w+)*,? and \w+)\.?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"run ([\w -]+) suite against ([\w -]+) and record the passing results?\.?",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _verification_step(text: str) -> bool:
+    """Reject embedded runtime clauses even when the outer shape matches."""
+    normalized = " ".join(text.split())
+    for pattern in _VERIFICATION_STEPS:
+        match = pattern.fullmatch(normalized)
+        if match:
+            return all(
+                _is_plain_noun_phrase(part) and not _RUNTIME_TRIGGER_RE.search(part)
+                and not re.search(r"\b(?:or|then|must|shall)\b", part, re.IGNORECASE)
+                for part in match.groups()
+            ) and all(" and " not in part.lower() for part in match.groups()[:2])
+    return False
+
+
 def _state_criteria(
     criteria: tuple[LinkedCriterion, ...], renamed: tuple[tuple[str, str], ...],
     hunks: tuple[DiffHunk, ...] = (),
@@ -1024,9 +1054,15 @@ def _state_criteria(
     happens only after the merge (#1509), less a citation a doc hunk adds
     (#2156), and less the untaken branch of an if/else pair whose other
     branch needs no runtime change (#1752)."""
+    added_test = any(
+        re.match(r"\s*(?:(?:async )?def test_\w+\s*\(|assert\s+|self\.assert\w*\s*\()", line)
+        for hunk in hunks if is_test_file(hunk.file_path)
+        for _, line in added_lines(hunk)
+    )
     state = [
         c for c in criteria
         if (_is_runtime_criterion(c.text) or _is_live_criterion(c.text))
+        and not (added_test and _verification_step(c.text))
         and not _met_by_rename(c.text, renamed)
         and not is_future_post_merge_observation(c.text)
         and not _cited_by_doc_hunk(c.text, hunks)

@@ -1004,3 +1004,33 @@ def test_single_clause_stated_text_naming_a_runtime_verb_is_doc_only():
     assert not _mismatches(_docs_and_test_diff(), (text,))
     bare = "The handler rejects requests over the limit."
     assert len(_mismatches(_docs_and_test_diff(), (bare,))) == 1
+
+
+_FIXTURE_OUTPUT = (
+    "A fixture using the example input returns two selected fields "
+    "and ignores whitespace, punctuation and comments."
+)
+_SUITE_REPORT = "Run the entire parser suite against the unchanged sample and record the passing result."
+
+
+def test_fixture_output_and_suite_report_can_be_met_by_test_code():
+    assert not _mismatches(_test_only_diff(), (_FIXTURE_OUTPUT, _SUITE_REPORT))
+
+
+def test_verification_steps_leave_other_runtime_criteria_in_scope():
+    runtime = "The handler rejects missing fields."
+    finding, = _mismatches(_test_only_diff(), (_FIXTURE_OUTPUT, _SUITE_REPORT, runtime))
+    assert finding.severity == "high"
+    assert "criterion 3" in finding.message
+    assert "criterion 1" not in finding.message and "criterion 2" not in finding.message
+
+
+def test_verification_needs_test_code_and_cannot_exempt_a_runtime_clause():
+    for text in (_FIXTURE_OUTPUT, _SUITE_REPORT):
+        for path in ("GUIDE.md", "tests/test_parser.py"):
+            prose = ((_hunk(path, 1, ["# Example"]),), {path: "# Example\n"})
+            finding, = _mismatches(prose, (text,))
+            assert finding.severity == "high"
+        for suffix in (" and the handler rejects missing fields.", "; enable the handler."):
+            finding, = _mismatches(_test_only_diff(), (text.rstrip(".") + suffix,))
+            assert finding.severity == "high"
