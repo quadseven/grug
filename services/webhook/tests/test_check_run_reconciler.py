@@ -968,11 +968,17 @@ def test_partial_install_retains_sweeps_and_continues(caplog):
     assert [r.repo_id for r in caplog.records if r.msg == "check_run_reconcile_repo_failed"] == [1, 2]
 
 
-def _status_error(status):
+def _status_error(status, message=None):
     import httpx
 
+    messages = {401: "Bad credentials", 403: "API rate limit exceeded",
+                404: "Not Found", 429: "You have exceeded a secondary rate limit"}
+    response = httpx.Response(
+        status, request=httpx.Request("GET", "https://api.github.com/repos/o/r/pulls"),
+        json={"message": message or messages[status], "status": str(status)},
+    )
     with pytest.raises(httpx.HTTPStatusError) as failure:
-        _listing(status).raise_for_status()
+        response.raise_for_status()
     return failure.value
 
 
@@ -1002,7 +1008,7 @@ def test_exhausted_install_stops_only_its_own_pass(status):
 
 
 def test_secondary_limit_on_listing_stops_before_next_repo():
-    failure = _status_error(403)
+    failure = _status_error(403, "You have exceeded a secondary rate limit")
     failure.response.headers.update({"X-RateLimit-Remaining": "200", "Retry-After": "30"})
     repos = [{"id": 9, "full_name": "o/a"}, {"id": 10, "full_name": "o/b"}]
     with patch.object(reconciler, "list_check_run_reconcile_repos", return_value=repos), \
@@ -1037,3 +1043,13 @@ def test_expired_check_read_refreshes_before_dispatch():
     assert [c.args[3] for c in read.call_args_list] == ["1", "2", "2"]
     assert read.call_args.args[0] == "fresh"
     assert dispatch.call_count == 2
+
+
+@pytest.mark.parametrize(("message", "blocked"), [
+    ("You have exceeded a secondary rate limit", True),
+    ("Resource not accessible by integration", False),
+])
+def test_403_without_retry_header_distinguishes_permission_from_throttling(message, blocked):
+    error = _status_error(403, message)
+    assert error.response.json()["message"] == message
+    assert reconciler._installation_blocked(error) is blocked
