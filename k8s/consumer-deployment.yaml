@@ -20,14 +20,17 @@ spec:
   # busy, expired leases are reclaimable), SQS FIFO message groups serialize
   # per-PR work across any number of consumers, and the cave-results handler
   # is stateless w.r.t. the dispatching process (full invariant inventory on
-  # #701). Per-pod GRUG_RERUN_WORKERS halved 6->3 so TOTAL in-flight Elder
-  # concurrency is unchanged - this buys availability, not throughput.
+  # #701). Per-pod GRUG_RERUN_WORKERS was halved 6->3 so total in-flight
+  # Elder concurrency stayed at 6, which bought availability, not throughput.
+  # Raised to 4 per pod, 8 in all (#2232): reviews waited p50 1452s for a
+  # slot while Elder filled 2.5 of the 6 on average and the workers sat
+  # idle on CPU, so the slot count, not the model backends, held reviews.
   # RollingUpdate (was Recreate): with 2 replicas Recreate would kill both
   # on every deploy. Surge-first (maxSurge 1, maxUnavailable 0, grug#1275):
   # a rollout never runs with fewer than the normal 2 ready consumers, so
   # review capacity holds through a deploy. A surge pod briefly runs 3
-  # pods = 9 workers, above the 6-worker budget the halved
-  # GRUG_RERUN_WORKERS exists to hold (CodeRabbit, PR #704) - accepted for
+  # pods = 12 workers, above the 8-worker budget GRUG_RERUN_WORKERS
+  # holds (PR #704 review, #2232) - accepted for
   # the rollout window because duplicate work is prevented by the
   # Postgres owner-token claim leases (a contended acquire returns busy)
   # and per-PR SQS FIFO serialization, while a capacity dip is exactly
@@ -243,9 +246,12 @@ spec:
             - {name: GRUG_OPENROUTER_REVIEW_MODEL, value: "nvidia/nemotron-3-ultra-550b-a55b:free"}
             # Apex: more concurrent durable reviews so a busy multi-repo
             # night does not serialize Elder behind unrelated large PRs.
-            # 3 per pod x 2 replicas (#701) = the same total 6 the single
-            # pod ran - active-active must not double spark-gateway load.
-            - {name: GRUG_RERUN_WORKERS, value: "3"}
+            # 4 per pod x 2 replicas = 8 slots (#2232; 3 x 2 = 6 after the
+            # #701 split). Elder used 2.5 of the 6 slots on average while
+            # reviews queued p50 1452s, so 8 slots keep spark-gateway load
+            # well under the concurrency the 6-slot budget protected. Back
+            # to 3 if consumer memory passes 85% of its 1Gi limit.
+            - {name: GRUG_RERUN_WORKERS, value: "4"}
             # Absolute per-review wall clock. The watchdog returns the SQS
             # receipt, releases the snapshot claim, and replaces the process
             # if a live worker exceeds this budget. Keep below SQS's 900s
@@ -267,7 +273,7 @@ spec:
             # every big-diff review degrade to all_failed - a large-diff
             # reasoner pass was measured at ~318s live (2026-07-13).
             - {name: GRUG_REVIEW_LLM_TIMEOUT_S, value: "330"}
-            # Three handlers per pod (six across the pair, #701) plus their
+            # Four handlers per pod (eight across the pair, #2232) plus their
             # short claim-renewal heartbeats may touch Postgres concurrently;
             # keep per-process pool headroom above the per-pod worker count.
             - {name: GRUG_PG_POOL_MAX, value: "10"}
