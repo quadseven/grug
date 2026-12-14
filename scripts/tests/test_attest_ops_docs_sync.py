@@ -22,6 +22,8 @@ ATTESTER = REPO / "infra/scripts/attest_ops_docs_sync.py"
 _MOD = runpy.run_path(str(ATTESTER))
 CHECK_REPO = _MOD["check_repo"]
 EXTRACT_CITED_MAKE_TARGETS = _MOD["extract_cited_make_targets"]
+FIND_REPO_ROOT = _MOD["_find_repo_root"]
+MAIN = _MOD["main"]
 PARSE_MANIFEST = _MOD["parse_k8s_manifest"]
 STRIP_YAML_SCALAR = _MOD["_strip_yaml_scalar"]
 
@@ -317,3 +319,39 @@ def test_strip_yaml_scalar_strips_matching_quotes_and_whitespace(raw: str, expec
 def test_strip_yaml_scalar_preserves_unquoted_and_mismatched_values(raw: str):
     """Ordinary text, values with pipes/colons/commas, and mismatched quotes pass through unchanged."""
     assert STRIP_YAML_SCALAR(raw) == raw
+
+
+def test_find_repo_root_discovers_markers_and_rejects_invalid_root(tmp_path: Path):
+    """Root discovery locates repo markers upward and raises on directories lacking them."""
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "Makefile").parent.mkdir(parents=True, exist_ok=True)
+    (fake_repo / "Makefile").write_text("all:\n\t@true\n", encoding="utf-8")
+    (fake_repo / "k8s").mkdir()
+    (fake_repo / "docs").mkdir()
+    nested_script = fake_repo / "infra/scripts/attest_ops_docs_sync.py"
+    nested_script.parent.mkdir(parents=True)
+    nested_script.write_text("# placeholder\n", encoding="utf-8")
+
+    assert FIND_REPO_ROOT(nested_script) == fake_repo.resolve()
+
+    unrelated_git = fake_repo / "nested-other-repo"
+    (unrelated_git / ".git").mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="Could not locate repository root"):
+        FIND_REPO_ROOT(unrelated_git)
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    with pytest.raises(RuntimeError, match="Could not locate repository root"):
+        FIND_REPO_ROOT(empty_dir)
+
+
+def test_cli_repo_root_argument_validates_markers(tmp_path: Path, capsys):
+    """CLI --repo-root accepts a valid repo tree and rejects directories missing markers."""
+    valid_root = _copy_minimal_repo(tmp_path / "valid")
+    assert MAIN(["--repo-root", str(valid_root)]) == 0
+    assert capsys.readouterr().out.startswith("OK:")
+
+    invalid_root = tmp_path / "invalid"
+    invalid_root.mkdir()
+    assert MAIN(["--repo-root", str(invalid_root)]) == 1
+    assert "Invalid --repo-root" in capsys.readouterr().out

@@ -17,12 +17,11 @@ Pure Python 3.13 stdlib (no third-party dependencies).
 """
 from __future__ import annotations
 
+import argparse
 import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
 
 RUNBOOK_REL = "docs/RUNBOOK.md"
 TOPOLOGY_REL = "docs/NETWORK-TOPOLOGY.md"
@@ -33,6 +32,31 @@ CONSUMER_MANIFEST_REL = "k8s/consumer-deployment.yaml"
 POLLER_MANIFEST_REL = "k8s/poller-cronjob.yaml"
 
 OPS_DOCS = (RUNBOOK_REL, TOPOLOGY_REL)
+
+
+def _has_repo_markers(candidate: Path) -> bool:
+    return (
+        (candidate / MAKEFILE_REL).is_file()
+        and (candidate / "k8s").is_dir()
+        and (candidate / "docs").is_dir()
+    )
+
+
+def _find_repo_root(start: Path | None = None) -> Path:
+    origin = (start or Path(__file__)).resolve()
+    search_dir = origin if origin.is_dir() else origin.parent
+    for candidate in (search_dir, *search_dir.parents):
+        if _has_repo_markers(candidate):
+            return candidate
+        if (candidate / ".git").exists():
+            break
+    raise RuntimeError(
+        f"Could not locate repository root containing {MAKEFILE_REL}, k8s/, and docs/ "
+        f"above {origin}"
+    )
+
+
+REPO_ROOT = _find_repo_root()
 
 _MAKE_TARGET_DEF_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)\s*:(?!=)", re.M)
 _MAKE_CMD_RE = re.compile(r"\bmake[ \t]+")
@@ -462,9 +486,36 @@ def check_repo(root: Path = REPO_ROOT) -> list[str]:
     return failures
 
 
-def main() -> int:
+def _resolve_repo_root(raw_root: str | None) -> Path:
+    if raw_root is None:
+        return _find_repo_root()
+    candidate = Path(raw_root).resolve()
+    if not candidate.is_dir() or not _has_repo_markers(candidate):
+        raise ValueError(
+            f"Invalid --repo-root {candidate}: expected a directory containing "
+            f"{MAKEFILE_REL}, k8s/, and docs/"
+        )
+    return candidate
+
+
+def main(argv: list[str] | None = None) -> int:
     """CLI entry point: verify ops docs stay synced with manifests and Makefile."""
-    failures = check_repo(REPO_ROOT)
+    parser = argparse.ArgumentParser(
+        description="Verify ops docs stay synced with Makefile and live k8s manifests."
+    )
+    parser.add_argument(
+        "--repo-root",
+        default=None,
+        help="Optional path to the repository root (defaults to marker-based discovery).",
+    )
+    args = parser.parse_args(argv)
+    try:
+        root = _resolve_repo_root(args.repo_root)
+    except (RuntimeError, ValueError) as exc:
+        print(f"FAIL: {exc}")
+        return 1
+
+    failures = check_repo(root)
     if failures:
         print("\n".join(failures))
         return 1
