@@ -1228,6 +1228,7 @@ def _run_one(
         queued = _command_queue_status(
             job, install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, head_sha=head_sha, message_id=message_id,
+            receive_count=receive_count, first_received_at=first_received_at,
         )
         if queued:
             # grug#1620: a coalesced command was served and one past the
@@ -1626,6 +1627,7 @@ def _verdict_since_command(
 def _command_queue_status(
     job: dict[str, Any], *, install_id: int, owner: str, repo_name: str,
     pr_number: int, head_sha: str, message_id: str,
+    receive_count: int = 0, first_received_at: float = 0.0,
 ) -> str | None:
     """Coalesce or hold a COMMAND job (grug#1430), or None to run it now.
 
@@ -1642,7 +1644,10 @@ def _command_queue_status(
       stuck-run cutoff, so its worker is gone; it is closed as abandoned
       and the command runs now (grug#1447).
     - hold_cap_reached: held for the full cap; the command is not run and
-      Grug says so on the PR with the next step (grug#1447)."""
+      Grug says so on the PR with the next step (grug#1447).
+    - owed re-run (returns None): an earlier delivery of this same message
+      degraded and posted the pending re-run check, so this redelivery is
+      the re-run that check waits for, and it runs now (grug#2254)."""
     if not job.get("comment_id"):
         return None
     repo_full = f"{owner}/{repo_name}"
@@ -1656,6 +1661,17 @@ def _command_queue_status(
         return "rerun_coalesced"
     run = _elder_run_in_flight(install_id, owner, repo_name, head_sha) if head_sha else None
     if run is None:
+        return None
+    if receive_count >= 2 and first_received_at > 0 and _rerun_scheduled_elder_check(
+        [run], owner=owner, repo_name=repo_name, pr_number=pr_number,
+        head_sha=head_sha, since=first_received_at,
+    ):
+        # grug#2254: only this job concludes that check, so holding behind
+        # it waited until the hold cap dropped the command.
+        log.info(
+            "rerun_command_runs_its_scheduled_rerun",
+            extra={**coords, "receive_count": receive_count},
+        )
         return None
     now = _now()
     age = _run_age_seconds(run, now)
