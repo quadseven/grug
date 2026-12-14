@@ -251,3 +251,170 @@ def test_api_domain_and_spa_api_base_follow_the_configured_domain():
     assert builds, "web build step not found; update this test"
     for step in builds:
         assert step["env"]["VITE_API_BASE"] == "https://api.${{ steps.cfg.outputs.domain }}"
+
+
+_HOSTED_FLEET_ENV_VARS = frozenset(
+    {
+        "GRUG_OPERATOR_ALERT_REPO",
+        "GRUG_REVIEW_BACKEND_PRIORITY",
+        "GRUG_DISABLED_BACKENDS",
+        "GRUG_CAVE_GATEWAY_URL",
+        "GRUG_SUBSCRIPTION_URL",
+        "GRUG_APP_AUTHOR_FAMILIES",
+        "GRUG_APP_FOOTER_AUTHORS",
+        "GRUG_OPENCODE_GO_API_KEY_SSM",
+    }
+)
+_HOSTED_VALUE_RE = re.compile(r"quadseven/|\.svc:|\[bot\]|/infra/llm/")
+_WORKLOAD_MANIFESTS = (
+    "webhook-deployment.yaml",
+    "consumer-deployment.yaml",
+    "api-deployment.yaml",
+    "poller-cronjob.yaml",
+)
+
+
+def _iter_manifest_containers(doc: dict) -> list[dict]:
+    kind = doc.get("kind")
+    if kind == "Deployment":
+        return doc["spec"]["template"]["spec"]["containers"]
+    if kind == "CronJob":
+        return doc["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"]
+    return []
+
+
+def _collect_pulumi_hosted_identifiers() -> list[tuple[str, str]]:
+    text = (_ROOT / "infra" / "pulumi" / "__main__.py").read_text(encoding="utf-8")
+    items: list[tuple[str, str]] = []
+    for key in ("repo", "immutable_repo"):
+        for val in re.findall(rf'\b{key}="([^"]+)"', text):
+            items.append((f"infra/pulumi/__main__.py {key}", val))
+    for path in sorted(set(re.findall(r'name="(/infra/llm/[^"]+)"', text))):
+        items.append(("infra/pulumi/__main__.py SSM", path))
+    return items
+
+
+def _collect_k8s_workload_identifiers() -> list[tuple[str, str]]:
+    items: list[tuple[str, str]] = [("k8s/ omitted bot slug", "GRUG_BOT_SLUG")]
+    for name in _WORKLOAD_MANIFESTS:
+        rel = f"k8s/{name}"
+        docs = yaml.safe_load_all((_ROOT / rel).read_text(encoding="utf-8"))
+        for doc in docs:
+            if not doc:
+                continue
+            for container in _iter_manifest_containers(doc):
+                for entry in container.get("env") or []:
+                    env_name = entry["name"]
+                    val = str(entry.get("value", ""))
+                    if env_name in _HOSTED_FLEET_ENV_VARS or _HOSTED_VALUE_RE.search(val):
+                        items.append((f"{rel} env name", env_name))
+                        if val:
+                            items.append((f"{rel} {env_name}", val))
+    return items
+
+
+def _collect_k8s_prereq_identifiers() -> list[tuple[str, str]]:
+    items: list[tuple[str, str]] = []
+    pki = yaml.safe_load((_ROOT / "k8s" / "pki-certificate.yaml").read_text(encoding="utf-8"))
+    items.append(("k8s/pki-certificate.yaml apiVersion", pki["apiVersion"]))
+    items.append(("k8s/pki-certificate.yaml issuerRef.kind", pki["spec"]["issuerRef"]["kind"]))
+    items.append(("k8s/pki-certificate.yaml issuerRef.name", pki["spec"]["issuerRef"]["name"]))
+
+    netpols = yaml.safe_load_all((_ROOT / "k8s" / "networkpolicy.yaml").read_text(encoding="utf-8"))
+    for doc in netpols:
+        if not doc or doc.get("kind") != "NetworkPolicy":
+            continue
+        spec = doc.get("spec") or {}
+        for direction, peer_key in (("ingress", "from"), ("egress", "to")):
+            for rule in spec.get(direction) or []:
+                for peer in rule.get(peer_key) or []:
+                    ns = ((peer.get("namespaceSelector") or {}).get("matchLabels") or {}).get(
+                        "kubernetes.io/metadata.name"
+                    )
+                    if ns and ns != "kube-system":
+                        items.append(("k8s/networkpolicy.yaml namespace", ns))
+    return items
+
+
+def _collect_workflow_hosted_identifiers() -> list[tuple[str, str]]:
+    items: list[tuple[str, str]] = []
+    iac = (_WORKFLOWS / "iac.deploy.yml").read_text(encoding="utf-8")
+    for stack in re.findall(r'\bstack=([a-z0-9_-]+)\b', iac):
+        items.append((".github/workflows/iac.deploy.yml stack", f"stack={stack}"))
+    for wf in sorted(set(re.findall(r"(quadseven/infra-public/\.github/workflows/[^\s@]+)", iac))):
+        items.append((".github/workflows/iac.deploy.yml reusable", wf))
+
+    web = (_WORKFLOWS / "web.deploy.yml").read_text(encoding="utf-8")
+    for proj in re.findall(r"--project-name\s+([a-z0-9_-]+)", web):
+        items.append((".github/workflows/web.deploy.yml Pages project", proj))
+    for repo_ref in sorted(set(re.findall(r'contains:\s*"(quadseven/[^"]+)"', web))):
+        items.append((".github/workflows/web.deploy.yml smoke assertion", repo_ref))
+    for wf in sorted(set(re.findall(r"(quadseven/infra-public/\.github/workflows/[^\s@]+)", web))):
+        items.append((".github/workflows/web.deploy.yml reusable", wf))
+    return items
+
+
+# Independently maintained baseline of hosted-fleet identifiers audited under
+# #1143 from infra/pulumi/__main__.py, k8s/*.yaml, .github/workflows/iac.deploy.yml,
+# and .github/workflows/web.deploy.yml. Checking the collectors against this
+# baseline prevents a broken collector regex from silently passing the drift test.
+_EXPECTED_HOSTED_FLEET_IDENTIFIERS = frozenset(
+    {
+        "quadseven/grug",
+        "quadseven@59060157/grug@1227364190",
+        "/infra/llm/openrouter_api_key",
+        "/infra/llm/poolside_api_key",
+        "/infra/llm/opencode_go_api_key",
+        "GRUG_BOT_SLUG",
+        "GRUG_OPERATOR_ALERT_REPO",
+        "GRUG_REVIEW_BACKEND_PRIORITY",
+        "subscription",
+        "GRUG_DISABLED_BACKENDS",
+        "openrouter:paid,poolside,free-pool",
+        "openrouter:paid",
+        "GRUG_CAVE_GATEWAY_URL",
+        "http://spark-gateway.spark-gateway.svc:8080",
+        "GRUG_SUBSCRIPTION_URL",
+        "http://forward.subscription-lane.svc:8080/v1/chat/completions",
+        "GRUG_APP_AUTHOR_FAMILIES",
+        "agent-anthropic-claude-code[bot]:claude;agent-openai-codex[bot]:gpt;agent-zai-glm[bot]:glm;agent-nvidia-spark[bot]:nemotron",
+        "GRUG_APP_FOOTER_AUTHORS",
+        "loom-lanes[bot],loom-brain[bot]",
+        "GRUG_OPENROUTER_API_KEY_SSM",
+        "GRUG_POOLSIDE_API_KEY_SSM",
+        "GRUG_OPENCODE_GO_API_KEY_SSM",
+        "cert-manager.io/v1",
+        "ClusterIssuer",
+        "pki-intermediate",
+        "cloudflared",
+        "databases",
+        "spark-gateway",
+        "subscription-lane",
+        "stack=prod",
+        "grug-web",
+        "quadseven/infra-public/.github/workflows/_reusable.smoke-test.yml",
+    }
+)
+
+
+def test_self_host_doc_covers_all_hosted_fleet_identifiers():
+    """Every hosted-fleet identifier in infra/pulumi/__main__.py, k8s/*.yaml,
+    .github/workflows/iac.deploy.yml, and .github/workflows/web.deploy.yml
+    must be extracted by the collectors (verified against the #1143 baseline)
+    and documented in docs/SELF_HOST.md."""
+    self_host = (_ROOT / "docs" / "SELF_HOST.md").read_text(encoding="utf-8")
+    all_items = (
+        _collect_pulumi_hosted_identifiers()
+        + _collect_k8s_workload_identifiers()
+        + _collect_k8s_prereq_identifiers()
+        + _collect_workflow_hosted_identifiers()
+    )
+    collected_tokens = {token for _, token in all_items}
+    missing_from_collectors = sorted(_EXPECTED_HOSTED_FLEET_IDENTIFIERS - collected_tokens)
+    assert not missing_from_collectors, (
+        "hosted-fleet baseline identifier(s) no longer extracted by collectors: "
+        + "; ".join(missing_from_collectors)
+    )
+    missing = sorted({f"{src}: {token}" for src, token in all_items if token not in self_host})
+    assert not missing, "undocumented hosted-fleet identifier(s) in docs/SELF_HOST.md: " + "; ".join(missing)
+
