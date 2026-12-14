@@ -87,7 +87,7 @@ from reviewability import (
     assess_reviewability,
     dimension_score,
 )
-from review_evidence import Hunk, ElderEvidence, seal
+from review_evidence import ElderEvidence, Hunk, seal
 from model_family import ReviewFamilies, model_family, review_families
 from datadog_switch import datadog_enabled
 import call_report
@@ -2115,6 +2115,47 @@ def _review_system_prompt(
     return system
 
 
+# A rough chars-per-token ratio for code and English prose, used only to
+# make the composition log readable; the provider's own count is the truth.
+_CHARS_PER_TOKEN = 4
+
+
+def prompt_composition(
+    system: str, *, base: str, system_blocks: dict[str, str], user: dict[str, int],
+) -> dict[str, int]:
+    """Chars per section of one review prompt (grug#2223), keyed
+    `system_<name>` and `user_<name>`. `system` is the rendered system
+    prompt, `base` its static rules and contract, and `system_blocks` the
+    repo-specific blocks appended to it; whatever else the system prompt
+    carries (the trust framing and output notes) is `system_framing`.
+    `user` is the evidence's `reviewer_composition`, so the values sum to
+    the length of both messages before redaction. Pure, so an offline
+    harness can print the same breakdown."""
+    out = {"system_base": len(base)}
+    for name, block in system_blocks.items():
+        if block:
+            # Its blank-line separator counts as framing.
+            out[f"system_{name}"] = len(block)
+    framing = len(system) - sum(out.values())
+    if framing:
+        out["system_framing"] = framing
+    for name, chars in user.items():
+        out[f"user_{name}"] = chars
+    return out
+
+
+def _log_prompt_composition(
+    sections: dict[str, int], pr_context: Optional[PrContext],
+) -> None:
+    total = sum(sections.values())
+    log.info("elder_prompt_composition", extra={
+        **_llmobs_tags(pr_context),
+        **{f"chars_{name}": chars for name, chars in sections.items()},
+        "chars_total": total,
+        "approx_tokens_total": total // _CHARS_PER_TOKEN,
+    })
+
+
 def _build_messages(
     evidence: ElderEvidence,
     variant: PromptVariant,
@@ -2148,6 +2189,15 @@ def _build_messages(
             "For caller-not-updated, put the caller or test location in this field. "
             "Describe the breakage in the message without repeating the citation."
         )
+    _log_prompt_composition(prompt_composition(
+        system,
+        base=(_SYSTEM_PROMPTS_SAGE if voice == "sage" else _SYSTEM_PROMPTS)[variant],
+        system_blocks={
+            "practices": team_practices, "few_shot": few_shot_examples,
+            "learnings": learnings, "guidelines": guidelines,
+        },
+        user=evidence.reviewer_composition(review_map),
+    ), evidence.pr_context)
     # The review prompt is redacted on EVERY backend, Cave included (#438):
     # a PR diff can carry a committed credential, and the Elder reviews code
     # structure, not the literal secret value, so masking does not cost
