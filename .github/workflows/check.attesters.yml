@@ -44,6 +44,11 @@ on:
       # attest_mirror_policy_consistency.py asserts these stay deleted.
       - 'scripts/check-mirrored-files.sh'
       - '.github/workflows/check.drift-lint.yml'
+      # attest_ops_docs_sync.py checks ops docs against Makefile and k8s manifests.
+      - 'docs/RUNBOOK.md'
+      - 'docs/NETWORK-TOPOLOGY.md'
+      - 'Makefile'
+      - 'k8s/**'
       # scripts/tests/test_workflow_deploy_hygiene.py pins this list against
       # the paths the attesters read.
   workflow_dispatch:
@@ -113,6 +118,9 @@ jobs:
 
       - name: attest no vendor names
         run: python3 infra/scripts/attest_no_vendor_names.py
+
+      - name: attest ops docs sync
+        run: python3 infra/scripts/attest_ops_docs_sync.py
 
       - name: attest persona purity
         run: python3 infra/scripts/attest_persona_purity.py

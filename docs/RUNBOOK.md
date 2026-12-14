@@ -23,8 +23,8 @@ Two independent GitHub Actions pipelines, both on push to `main`:
   image is deployed by **immutable digest**, not a mutable tag.
 - **Infra** — `.github/workflows/iac.deploy.yml` (paths `infra/pulumi/**`).
   Runs `pulumi up` for the AWS supporting resources (KMS, SQS, S3, IAM/OIDC,
-  SSM references, Datadog monitors/RUM/dashboards). It does **not** deploy the
-  app and does not build images.
+  SSM references; Datadog monitors/RUM were retired in #1223). It does **not**
+  deploy the app and does not build images.
 
 Public-repo discipline: no infra identifiers are committed. The registry host,
 cluster credential, and tailnet join key arrive via the `k8s-prod` GitHub
@@ -53,7 +53,7 @@ boundary (`cf_auth.py`) rejects requests that bypass Cloudflare.
 ## Secret rotation
 
 All secrets in SSM under `/grug/*` (per-project) and `/infra/*` (cross-cutting,
-e.g. `/infra/llm/*`, `/infra/datadog/*`, `/infra/discord/*`). `grug-secrets` is
+e.g. `/infra/llm/*`). `grug-secrets` is
 re-seeded from SSM on every `deploy.k8s.yml` run, so the rotation pattern is:
 **put the new value in SSM, then re-seed + roll the pods.**
 
@@ -100,12 +100,12 @@ certificate - see the Roles Anywhere section below.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Pod in `CrashLoopBackOff` | bad image / missing dep / failing startup self-check (#405) | `kubectl -n grug describe pod <p>` + DD logs; the `[grug] Pod in CrashLoopBackOff` monitor pages (#406) |
-| Deployment stuck `0/1` ready, rollout not completing | new pod fails the dependency-aware `/readyz` (#404) — SSM/KMS or Postgres unreachable | last-good pods keep serving (RollingUpdate maxUnavailable:0); fix the dependency, the rollout self-limits |
+| Pod in `CrashLoopBackOff` | bad image / missing dep / failing startup self-check (#405) | `kubectl -n grug describe pod <p>` + `kubectl -n grug logs <p> --previous` |
+| Deployment stuck `0/2` ready (e.g. `grug-api`, `grug-webhook`, or `grug-consumer` — `replicas: 2` in `k8s/api-deployment.yaml`, `k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`), rollout stalled | new pod fails the dependency-aware `/readyz` (#404) — SSM/KMS or Postgres unreachable | last-good pods keep serving (`RollingUpdate` `maxUnavailable: 0`); fix the dependency and the rollout self-recovers |
 | `ImagePullBackOff` | `registry-pull` secret stale / wrong digest | re-run `deploy.k8s.yml` (re-seeds the pull secret + deploys a fresh digest) |
 | `/readyz` 503 but `/livez` 200 | a dependency (SSM/KMS/Postgres) is down — by design (#404) | check the dependency; `/readyz` recovers on the next TTL once it's back |
-| 5xx through Cloudflare | tunnel down or pods not ready | check the tunnel + `kubectl -n grug get pods`; the workload-not-ready monitor pages (#406) |
-| `cf_shared_secret_mismatch` burst | CF shared-secret drifted vs SSM, or a direct-to-origin probe | the CF auth-boundary monitor pages; reconcile the secret |
+| 5xx through Cloudflare | tunnel down or pods not ready | check the tunnel + `kubectl -n grug get pods -o wide` and `kubectl -n grug get deploy` |
+| `cf_shared_secret_mismatch` burst | CF shared-secret drifted vs SSM, or a direct-to-origin probe | check `kubectl -n grug logs deploy/grug-webhook \| grep cf_shared_secret_mismatch` and `kubectl -n grug logs deploy/grug-api \| grep cf_shared_secret_mismatch`; reconcile `/grug/cf-shared-secret` |
 | A required PR check stuck/missing after a brief outage | the inline DoR/TPM delivery errored and GitHub does not auto-redeliver (infra #1254) | self-heals: the `grug-poller` CronJob replays errored deliveries every 15m (#407); force it with the manual replay below |
 | An async deep review never appeared after a GitHub brownout | the deep `post_review` failed after the reasoner call finished | self-heals: the review was stored (`elder_deep_publish_retry_queued`) and the `grug-poller` CronJob retries it every 15m with backoff, never posting it twice (ADR-0025). `elder_deep_publish_retry_abandoned` means it gave up after 8 retries; the row stays in `grug_kv` under pk `PUBLISH_RETRY` until its 7-day TTL |
 | A PR still carries the `grug:reviewing` label hours after the review ended | a removal path was missed (the run crashed, the head moved) | self-heals: the consumer's sweep removes any `grug:reviewing` label whose head has no in-progress Elder check, every ~10 min; the label is only a sign - the Elder check run is the truth |
@@ -115,26 +115,24 @@ certificate - see the Roles Anywhere section below.
 
 ### GitHub API error rate
 
-`[grug] GitHub API error rate elevated (15min)` (#948) fires when more than
-1 in 5 calls through `with_install_token_retry` exhausted their retry budget
-over the last 15 minutes. `grug.github_api.error` is dense (emits 0.0 on
-every success too), so this is a real elevated rate, not a monitor gone
-quiet. Check `github_api_retry` log lines for the status codes involved: a
-run of 401s means the App's credentials need attention (rotation, revoked
-install); a run of 5xx/secondary-rate-limit means GitHub itself is
-degraded and this should self-clear once it recovers.
+Inspect GitHub API retries and failures via `kubectl -n grug logs` on
+`deploy/grug-webhook`, `deploy/grug-consumer`, and `-l app=grug-poller` for
+`github_api_retry` lines (`with_install_token_retry` also emits the kept
+`grug.github_api.error` signal when a metrics backend is wired). Check the
+status codes in `github_api_retry`: a run of 401s means the App's credentials
+need attention (rotation, revoked install); a run of 5xx/secondary-rate-limit
+means GitHub itself is degraded and should self-clear once it recovers.
 
 ### Check run stuck
 
-`[grug] A check run sat in_progress too long and was swept (1h)` (#948)
-fires when the check-run reconciler (#947, `check_run_reconciler.py`)
-closes one of grug's own check runs that sat `in_progress` past
-`GRUG_CHECK_RUN_STUCK_MAX_AGE_MINUTES` (default 60). The run is already
-closed out honestly (`conclusion: failure`, a summary saying it errored) -
-this alert exists only so an operator knows it happened, almost always
-during a GitHub or grug outage mid-review. No action needed beyond
-confirming the underlying degradation (see the error-rate signal above)
-has cleared; the author gets a real review on their next push.
+The check-run reconciler (#947, `check_run_reconciler.py`) in `grug-poller`
+closes any of grug's own check runs that sat `in_progress` past
+`GRUG_CHECK_RUN_STUCK_MAX_AGE_MINUTES` (default 60). Check
+`kubectl -n grug logs -l app=grug-poller --tail=200` to see swept runs. The
+run is already closed out honestly (`conclusion: failure`, a summary saying it
+errored), almost always during a GitHub or grug outage mid-review. Confirm the
+underlying degradation (see the error-rate triage above) has cleared; the
+author gets a real review on their next push.
 
 ### Stale NEUTRAL Elder after a switch to blocking
 
@@ -152,18 +150,16 @@ on for every repo whose Elder is blocking (the repo config `PUT` in the API,
 
 ### Inbound webhook silence
 
-`[grug] No inbound GitHub webhook deliveries (4h)` fires when
-`webhook_received` (services/webhook/main.py, logged once per HMAC-verified
-delivery) has logged zero events across every installed repo for 4 hours.
+Check `kubectl -n grug logs deploy/grug-webhook --since=4h | grep webhook_received`
+(`services/webhook/main.py` logs `webhook_received` once per HMAC-verified
+delivery) if PRs stop receiving checks while pods stay healthy.
 
-**This does not mean grug is unhealthy.** The confirmed cause on
-2026-09-17: Cloudflare's edge started returning 403 to every
-`GitHub-Hookshot/*` request to `webhook.grug.lol/webhook/github` (a
-bot-protection rule), while `/livez`/`/readyz` kept answering 200 and the
-pods stayed `2/2 Ready` throughout — every other monitor here watches
-grug's own health, none of them watch whether GitHub's traffic is reaching
-it at all. Zero deliveries went unpaged for 9+ hours before this monitor
-existed.
+**This does not mean grug is unhealthy.** Historical incident (2026-09-17):
+Cloudflare's edge started returning 403 to every `GitHub-Hookshot/*` request
+to `webhook.grug.lol/webhook/github` (a bot-protection rule), while
+`/livez`/`/readyz` kept answering 200 and the pods stayed `2/2 Ready`
+throughout — health probes watch grug itself, not whether GitHub's traffic is
+reaching it.
 
 To confirm this same cause: check the Cloudflare zone's Security → Bots /
 WAF settings for a rule affecting the `GitHub-Hookshot` user agent or
@@ -179,24 +175,29 @@ mitigation for this exact failure class, not a fix for the block itself.
 
 ### Check-run publish failing
 
-`[grug] Check-run publish failing - PRs are MERGE-BLOCKED (15min)` pages when
-more than 2 check-run publishes fail in 15 minutes, from any persona. The
-log events counted were listed in `CHECK_RUN_PUBLISH_FAILED_EVENTS` in the
-Pulumi monitors component, removed in #1223 with the other Datadog
-monitors: `tpm_publish_failed` (Chief),
-`guard_check_run_publish_failed`, `code_review_check_run_publish_failed`
-(Elder) and their degraded and sibling variants.
+Check for failed check-run publishes across all personas (`tpm_publish_failed`
+in `services/_shared/personas/tpm/persona.py`,
+`guard_check_run_publish_failed` in `services/_shared/personas/guard/dispatch.py`,
+and `code_review_check_run_publish_failed` in
+`services/_shared/personas/code_reviewer/dispatch.py`):
 
-**Why a separate monitor:** on 2026-10-05, from 15:30 to 16:05 UTC, Chief and
-Guard got 403s publishing check runs and every PR was merge-blocked. The
-GitHub API error-rate monitor averages all calls, and Elder's successful calls
-diluted it below the threshold. This one counts failures, so a healthy persona
-cannot hide a broken one.
+```bash
+kubectl -n grug logs deploy/grug-webhook --since=1h \
+  | grep -E 'tpm_publish_failed|guard_check_run_publish_failed|code_review_check_run_publish_failed'
+kubectl -n grug logs deploy/grug-consumer --since=1h \
+  | grep -E 'tpm_publish_failed|guard_check_run_publish_failed|code_review_check_run_publish_failed'
+```
+
+**Historical note (2026-10-05):** from 15:30 to 16:05 UTC, Chief and Guard got
+403s publishing check runs and every PR was merge-blocked while Elder's
+successful calls kept overall GitHub API error averages low. Searching
+specifically for per-persona publish-failure events avoids a healthy persona
+hiding a broken one.
 
 Triage:
 
-1. Search logs for the event names above. The `status_code` and `error` fields
-   say why; the event name says which persona.
+1. Inspect the `status_code` and `error` fields on the event lines above; the
+   event name says which persona failed.
 2. `403`: the GitHub App lost a permission, a permission change is waiting for
    approval on the installation, or the installation was suspended or removed.
    Check the App's permissions and recent installation events in GitHub.
@@ -207,17 +208,14 @@ Triage:
 
 ### Elder review failure rate
 
-`[grug-elder] Reviews failing to parse or partial (>25% over 2h)` (digest tier)
-fires when more than 25% of `code_reviewer_dispatched` logs in 2 hours carry
-`degraded_reason` of `parse_failed` or `partial_review`. The denominator is
-floored at 10 reviews, so it takes at least 3 failures and a quiet stretch
-cannot trip it.
+Check `kubectl -n grug logs deploy/grug-consumer --since=2h | grep code_reviewer_dispatched`
+for elevated `degraded_reason` values of `parse_failed` or `partial_review`.
 
 Group the failing `code_reviewer_dispatched` logs by `backend` and `model`.
 One model concentrating the failures points at that model (or a benched
-model leaving a weaker one in the chain: search `llm_model_benched`); failures
-across every model right after a deploy point at a prompt or parser
-regression.
+model leaving a weaker one in the chain: grep `llm_model_benched` in
+`kubectl -n grug logs deploy/grug-consumer`); failures across every model
+right after a deploy point at a prompt or parser regression.
 
 ### Subscription lanes and their standby (grug#1811)
 
@@ -310,9 +308,9 @@ bootstrap dance: rebuild = re-run the deploy pipelines.
 **What grug's `pulumi up`/`destroy` owns (recreated from code):** The dashboard
 session signing key, KMS CMK
 (`alias/grug-tokens`, 7-day deletion delay), SQS queues + DLQs, the cave-diffs
-S3 bucket, IAM/OIDC roles, Cloudflare DNS records, Datadog monitors/RUM/
-dashboards. (A legacy DynamoDB table is still declared but is NOT the app store
-— removal tracked separately.)
+S3 bucket, IAM/OIDC roles, and Cloudflare DNS records (Datadog monitors and RUM
+were removed in #1223). (A legacy DynamoDB table is still declared but is NOT
+the app store — removal tracked separately.)
 
 **Rebuild:** `iac.deploy.yml` (infra) then `deploy.k8s.yml` (app). Re-seed the
 admin row if the database was lost: `infra/scripts/seed-admin.py` writes to
@@ -327,10 +325,18 @@ users re-sign-in to re-encrypt. Zero impact for the admin-only user base.
 
 ## Observability
 
-- **DD APM:** <https://app.datadoghq.com/apm/services?service=grug-webhook> (also `grug-api`, `grug-consumer`, `grug-poller`)
-- **DD Logs:** <https://app.datadoghq.com/logs?query=service%3Agrug-webhook>
-- **Pod logs:** `kubectl -n grug logs deploy/grug-webhook --tail=200` (note: kubectl logs can be unreliable on the BYON nodes — prefer DD)
-- **Monitors:** k8s-native (CrashLoopBackOff / workload-not-ready / restart-spike / poller-cronjob, #406) + owned queue-depth family (cave-jobs backlog / re-run DLQ / cave DLQs / consumer backlog / telemetry health, on `grug.sqs.*` gauges the consumer emits - #379), all routing to `@webhook-grug-discord-monitoring`
+Datadog has been off on the hosted instance since 2026-10-05 (`GRUG_DATADOG_ENABLED`
+is off by default in `services/_shared/datadog_switch.py`), and Pulumi-managed
+Datadog monitors and RUM were retired in #1223. Active operational inspection
+uses Kubernetes, Postgres, AWS SQS, and GitHub issues directly:
+
+- **Pod status & logs:** `kubectl -n grug get pods -o wide`,
+  `kubectl -n grug describe pod <pod>`, and
+  `kubectl -n grug logs deploy/grug-webhook --tail=200` (also `deploy/grug-api`,
+  `deploy/grug-consumer`, and `-l app=grug-poller`).
+- **Queue depth & DLQs:** `aws sqs get-queue-attributes --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible --queue-url <url>` and `aws sqs receive-message --queue-url <dlq-url>`.
+- **Database state:** query Postgres `grug_kv` via `GRUG_DATABASE_URL` (e.g., `INST#`, `PUBLISH_RETRY`, `ELDER_BENCH`, `LEDGER#` rows).
+- **Operator alerts:** dead LLM backends open one GitHub issue per backend per UTC day on `GRUG_OPERATOR_ALERT_REPO` (`quadseven/grug`, label `loom:factory`).
 - **Pulumi state + CF dashboard:** via the operator's Pulumi org + Cloudflare account.
 
 ## Kept signals (#1699)
@@ -360,10 +366,10 @@ Still open: webhook uptime check and the backend that receives these
 
 ## Service tags
 
-All grug DD entities tagged: `service:` one of `grug-api` / `grug-webhook` /
-`grug-consumer` / `grug-poller` (cross-workload monitors
-use namespace-level `service:grug`); `env:prod`; `version:<image-sha>`;
-`team:grug`.
+Manifests retain `service:` tags (`grug-api` / `grug-webhook` / `grug-consumer`
+/ `grug-poller`), `env:prod`, and `version:<image-sha>` for optional opt-in
+when `GRUG_DATADOG_ENABLED` is set truthy (`services/_shared/datadog_switch.py`);
+Datadog shipping is off by default.
 
 ## Architecture decisions
 
@@ -412,8 +418,8 @@ cert-manager Certificate `grug-pki` (CN=grug, 6h/renew-4h, Secret
 from SSM `/infra/roles-anywhere/...` at deploy). Each service proves the
 identity at BOOT (`aws_identity.prove_roles_anywhere_identity` - asserts
 the ra-grug session, fails the pod loud) and the poller re-proves every
-15m tick. Failures page via the
-"[grug] Roles Anywhere credential acquisition failing (15min)" monitor.
+15m tick. Check `kubectl -n grug get jobs -l app=grug-poller` and
+`kubectl -n grug logs -l app=grug-poller` to verify credential health.
 The #389 retirement REMOVED the static key, the reserve Secret, and the
 #386 rotator - this is the ONLY credential path.
 
@@ -421,19 +427,19 @@ The #389 retirement REMOVED the static key, the reserve Secret, and the
   reserve Secret, and the #386 rotator NO LONGER EXIST - Roles Anywhere
   is the only credential path. If the cert path breaks fleet-wide:
   1. Fastest: fix the cert path (Certificate Ready? ClusterIssuer? the
-     intermediate in the tls.crt bundle? RA outage?). Old pods keep
-     serving (maxUnavailable:0) except the consumer (Recreate - pauses,
-     SQS buffers).
+     intermediate in the tls.crt bundle? RA outage?). All three Deployments
+     (`grug-api`, `grug-webhook`, `grug-consumer`, each at 2 replicas) roll
+     with `RollingUpdate` (`maxUnavailable: 0`, `maxSurge: 1`), so existing
+     ready pods keep serving while a broken rollout stalls.
   2. Full fallback: revert the retirement PR (restores the Pulumi
      user/AccessKey/SSM params + deploy seed), run the pulumi-up, then
      redeploy and flip the affected workload (envFrom the reseeded
      Secret + drop AWS_CONFIG_FILE). The PR #504 drill proved the flip
      mechanics both ways while the reserve existed.
-- **Cutover blast radius**: api/webhook roll maxUnavailable:0 - a
-  fleet-broken cert path BLOCKS the deploy while old pods keep serving.
-  The consumer is strategy Recreate: its old pod stops BEFORE the new
-  one proves creds, so a bad rollout PAUSES consumption (SQS buffers,
-  no loss) until fixed or rolled back.
+- **Cutover blast radius**: `grug-api`, `grug-webhook`, and `grug-consumer`
+  all run 2 replicas with `RollingUpdate` (`maxUnavailable: 0`, `maxSurge: 1`)
+  — a fleet-broken cert path blocks the new surge pod while old pods keep
+  serving or consuming until fixed or rolled back.
 - **"Untrusted certificate. Insufficient certificate"** from Roles
   Anywhere = the leaf lost the `digital signature` usage (the
   private-tracker gotcha). Check `kubectl -n grug get certificate
@@ -444,11 +450,11 @@ The #389 retirement REMOVED the static key, the reserve Secret, and the
   restart api/webhook/consumer pods, just fix and re-run deploy.k8s
   (the seed is delete-then-create idempotent).
 - **The 15m canary**: every poller tick starts with an UNGUARDED
-  `sts get-caller-identity` (`roles_anywhere_identity_proven` in DD, with
-  the assumed-role ARN). A broken/expired cert or a bypassed chain
-  CRASHES the Job - the KSM `duration_since_last_successful` monitor
-  pages within the hour. No news from this log line = the cert path is
-  dead, not idle.
+  `sts get-caller-identity` (`roles_anywhere_identity_proven` in
+  `kubectl -n grug logs -l app=grug-poller`, with the assumed-role ARN). A
+  broken/expired cert or a bypassed chain crashes the Job, which shows as
+  `Failed` in `kubectl -n grug get jobs -l app=grug-poller`. No news from this
+  log line = the cert path is dead, not idle.
 - **Cert not issuing**: `kubectl get clusterissuer pki-intermediate` must
   be READY (shared PKI, infrastructure repo); then describe the
   Certificate for cert-manager events.
@@ -462,50 +468,57 @@ Elder ships in advisory mode by default. After a deploy that changes
 readable by the Elder workloads; `code_reviewer_enabled=True` and
 `code_reviewer_blocking=False` on the test repo's RepoConfig (defaults).
 Production manifests must show `GRUG_ELDER_DURABLE_QUEUE=1` and
-`GRUG_ELDER_SETTLE_SECONDS=90` on `grug-webhook`, plus
-`GRUG_REVIEW_DEPTH=tiered` (or `deep` only during a deliberate dual-arm
-rollback) and `GRUG_OPENROUTER_REVIEW_MODEL=anthropic/claude-opus-4.7` on
-both webhook and consumer.
+`GRUG_ELDER_SETTLE_SECONDS=5` on `grug-webhook` (`k8s/webhook-deployment.yaml`),
+plus `GRUG_REVIEW_DEPTH=tiered` (or `deep` only during a deliberate dual-arm
+rollback), `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`,
+and `GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool` on
+`grug-webhook`, `grug-consumer`, and `grug-poller`
+(`k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`,
+`k8s/poller-cronjob.yaml`), while `grug-api` (`k8s/api-deployment.yaml`) sets
+`GRUG_DISABLED_BACKENDS=openrouter:paid` (parity with live manifests is
+enforced in CI by `infra/scripts/attest_ops_docs_sync.py`).
 
 **Steps:** open a small PR on a Grug-installed repo and leave its head unchanged
-for at least the settle window. Verify (1) webhook log `elder_review_enqueued`,
-(2) consumer log `elder_review_settling`, (3) consumer log
-`llm_tiered_escalation` with `escalate=false` for ordinary small PRs and a
-single Cave coder `elder_code_review` span (reasoner only when escalate is
-true), and (4) the Elder check-run (`neutral` in advisory mode) plus any
-inline `(file, line)` findings. The consumer's `code_reviewer_dispatched` /
-`elder_review_durable_done` logs must carry the stable head and final result.
-Inference starts only after the quiet window (Swift Hunt shortens it for
-tiny PRs).
+for at least the settle window. Verify via `kubectl -n grug logs` (1) webhook
+log `elder_review_enqueued`, (2) consumer log `elder_review_settling`, (3)
+consumer log `llm_tiered_escalation` with `escalate=false` for ordinary small
+PRs (reasoner only when escalate is true), and (4) the Elder check-run
+(`neutral` in advisory mode) plus any inline `(file, line)` findings. The
+consumer's `code_reviewer_dispatched` / `elder_review_durable_done` logs must
+carry the stable head and final result. Inference starts only after the quiet
+window (Swift Hunt shortens it for tiny PRs).
 
-**Failure-mode checks:** no check-run -> DD
-`@event:(code_review_fetch_or_parse_failed OR code_review_check_run_publish_failed OR code_review_degraded_publish_failed)`;
-neutral+"skipped" -> `@event:code_review_llm_degraded` (which backend kind);
-findings but no inline review -> `@event:code_review_review_publish_failed`
+**Failure-mode checks (via `kubectl -n grug logs deploy/grug-webhook` / `deploy/grug-consumer`):**
+no check-run -> grep `code_review_fetch_or_parse_failed|code_review_check_run_publish_failed|code_review_degraded_publish_failed`;
+neutral+"skipped" -> grep `code_review_llm_degraded` (which backend kind);
+findings but no inline review -> grep `code_review_review_publish_failed`
 (independent surface; the line carries `status`, `body` (GitHub's error text)
 and `permanent`. `permanent:true` is a deterministic 4xx - typically a 422
 for a comment outside the diff - and the job completes with
 `result:review_rejected` instead of redriving (#770); `permanent:false` is a
-5xx/transport/429 and redrives as `publish_failed`); webhook 500 -> DD `@event:(tpm_dispatch_unhandled OR code_review_dispatch_unhandled)` (last-resort guards, empty in steady state).
+5xx/transport/429 and redrives as `publish_failed`); webhook 500 -> grep
+`tpm_dispatch_unhandled|code_review_dispatch_unhandled` (last-resort guards,
+empty in steady state).
 
 **Auto-pause checks (grug#1188):** a push that got no Elder check while
-others did -> DD `@event:elder_autopause_held_push` (the PR is paused; the
-note on the PR names `/grug resume` and `/grug review`). A pause that should
-have engaged but did not -> `@event:elder_autopause_gate_failed` (store
-error, failed open to review) or `@event:elder_autopause_note_failed` (note
-did not post, pause lifted again). Set `GRUG_ELDER_AUTOPAUSE_PUSHES=0` on
-`grug-webhook` to turn auto-pause off; `GRUG_ELDER_AUTOPAUSE_WINDOW_MINUTES`
-sets the window (defaults 5 pushes / 10 minutes).
+others did -> grep `elder_autopause_held_push` in `deploy/grug-webhook` logs
+(the PR is paused; the note on the PR names `/grug resume` and `/grug review`).
+A pause that should have engaged but did not -> grep
+`elder_autopause_gate_failed` (store error, failed open to review) or
+`elder_autopause_note_failed` (note did not post, pause lifted again). Set
+`GRUG_ELDER_AUTOPAUSE_PUSHES=0` on `grug-webhook` to turn auto-pause off;
+`GRUG_ELDER_AUTOPAUSE_WINDOW_MINUTES` sets the window (defaults 5 pushes / 10
+minutes).
 
 **Security-suite checks (SAST/SCA/secret/IaC):** the four candidate sources
 are best-effort - a detector failure returns `()` and never breaks the core
 review, which also means a silently-broken detector looks like "no findings."
 Verify after deploys that touch them: open a test PR adding a known-bad line
 (e.g. a fake `AKIA...` key, or `privileged: true` in a YAML) and confirm the
-finding posts. Semgrep engine issues surface as
-`@event:(sast_semgrep_binary_missing OR sast_semgrep_failed)`; the judge
-failing CLOSED (all candidates suppressed) shows findings_count drop to zero
-with `@event:judge_verdicts_unparseable`. Recall/precision baseline lives at
+finding posts. Engine issues surface in consumer logs as
+`sast_semgrep_binary_missing` or `sast_semgrep_failed`; the judge failing
+CLOSED (all candidates suppressed) shows `findings_count` drop to zero with
+`judge_verdicts_unparseable`. Recall/precision baseline lives at
 `services/webhook/sast_benchmark/baseline.json` (re-record via the
 `benchmark.sast` workflow, record mode).
 
@@ -560,8 +573,7 @@ digest pair that was running before the last deploy) - no rebuild:
   (health probes, a signed ping through the full auth stack, 60s
   zero-restart soak). If the APPLY or the SYNTHETIC fails, the deploy
   rolls itself back, annotates
-  `grug.dev/image-source=rollback-last-good`, emits `grug.deploy.rollback`
-  (pages Discord via the '[grug] Deploy auto-rollback fired' monitor),
+  `grug.dev/image-source=rollback-last-good`, emits `grug.deploy.rollback`,
   and fails the run. The bad merge is STILL ON MAIN - revert or fix
   forward, then let the next deploy re-prove itself.
 - **Contract**: auto-rollback restores the previous digests AND the
@@ -582,86 +594,94 @@ and check the anchor with `kubectl -n grug get configmap grug-last-good -o yaml`
 
 <a id="elder-async-offload"></a>
 
-**Queue-depth telemetry + monitors (#379):** the consumer emits
-`grug.sqs.messages_visible` / `grug.sqs.messages_not_visible`, a derived
-`grug.sqs.stalled` gauge, and a 1/0
-`grug.sqs.telemetry_queue_ok` boolean (all tagged `queue:<name>`) every
-~60s for all six grug queues; aws.sqs.* is NOT collected in this org, so
-these owned gauges are the only queue signal. Alert meanings: backlog
-monitors = visible work had no message in flight across 15min; DLQ monitors = a poison
-message landed (inspect it via the AWS console or `aws sqs
-receive-message` on the DLQ); `Queue telemetry degraded` firing on VALUES
-= that queue's probe success rate fell below half (check
-`queue_depth_probe_failed` warnings for the botocore error `code` -
-AccessDenied means the ra-grug IAM grant regressed); `Queue telemetry
-degraded` in NO DATA = the queue vanished from emission (rename) or the
-consumer/telemetry thread is down entirely - treat as consumer-down and
-check the workload monitors + pod state.
+**Queue-depth inspection (#379):** the consumer polls SQS attributes for all
+six grug queues (defined in `infra/pulumi/__main__.py` and probed in
+`services/webhook/consumer.py`) every ~60s and feeds the kept
+`grug.sqs.messages_visible` and `grug.sqs.stalled` signals (Datadog monitors
+were retired in #1223). Inspect queue depth and DLQs directly with AWS CLI:
+
+```bash
+aws sqs get-queue-attributes --queue-url <queue-url> \
+  --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible
+aws sqs receive-message --queue-url <dlq-url>
+```
+
+Check `kubectl -n grug logs deploy/grug-consumer | grep queue_depth_probe_failed`
+for botocore error `code` values (`AccessDenied` means the `ra-grug` IAM grant
+regressed) and `kubectl -n grug get pods -l app=grug-consumer` (or with
+`--field-selector status.phase!=Running` to surface evicted/unhealthy replicas)
+if queues are not draining.
 
 Off the webhook ACK path (#272, k8s mechanics #368): the sync handler ACKs
 GitHub in under 10 seconds after writing a snapshot-scoped `kind=review`
 message to `grug-rerun-jobs.fifo`. Snapshot identity covers base SHA, head SHA,
-title, and body; FIFO ordering is per PR. The webhook stamps a 90-second settle
-duration. The consumer fetches the current PR and leases that snapshot, waits,
-then fetches it again. If code, base, or intent changed, the consumer enqueues
-the freshly fetched eligible snapshot, releases the stale lease, and publishes
-nothing from stale input. A stable snapshot continues through deep inference
+title, and body; FIFO ordering is per PR. The webhook stamps a 5-second settle
+duration (`GRUG_ELDER_SETTLE_SECONDS=5` in `k8s/webhook-deployment.yaml`). The
+consumer fetches the current PR
+and leases that snapshot, waits, then fetches it again. If code, base, or
+intent changed, the consumer enqueues the freshly fetched eligible snapshot,
+releases the stale lease, and publishes nothing from stale input. A stable
+snapshot continues through tiered inference (`GRUG_REVIEW_DEPTH=tiered`)
 against the immutable base/head compare. The dispatcher checks the full
 snapshot and open/non-draft eligibility before inference and again before
 publication. Review messages renew both their SQS visibility and ownership-token
 database leases every 120 seconds. A dead worker's expired lease is reclaimable;
 a completed snapshot leaves a 30-day tombstone. Model, freshness-check, or
 publication failures release the owned lease and raise so SQS redrives the
-message. Four bounded workers consume separate per-PR FIFO groups, so one deep
-review cannot globally block unrelated reviews or `/grug ask`. Repeated failures
-reach the rerun DLQ.
+message. Three bounded workers per pod (`GRUG_RERUN_WORKERS=3` across
+`replicas: 2` in `k8s/consumer-deployment.yaml`, 6 total; parity enforced in CI
+by `infra/scripts/attest_ops_docs_sync.py`) consume separate per-PR FIFO groups,
+so one large review cannot globally block unrelated reviews or `/grug ask`.
+Repeated failures reach the rerun DLQ.
 
-- **`[grug-webhook] Elder async-offload failures`** fires on
-  `elder_enqueue_failed`: the durable message was not accepted, so inspect the
-  webhook's `GRUG_RERUN_QUEUE_URL`, Roles Anywhere session, and SQS grant. There
-  is no synchronous fallback because preserving the GitHub ACK budget is the
-  stronger contract. The request returns 5xx so GitHub records a failed
-  delivery; GitHub does not retry it automatically. Confirm the 15-minute
-  delivery replay poller is healthy. `elder_job_unhandled` now indicates only
-  the local-thread compatibility path (`GRUG_ELDER_DURABLE_QUEUE` absent/false).
+- **Elder async-offload failures (`elder_enqueue_failed`):** inspect
+  `kubectl -n grug logs deploy/grug-webhook | grep elder_enqueue_failed`. If
+  the durable message was not accepted, check the webhook's
+  `GRUG_RERUN_QUEUE_URL`, Roles Anywhere session, and SQS grant. There is no
+  synchronous fallback because preserving the GitHub ACK budget is the stronger
+  contract. The request returns 5xx so GitHub records a failed delivery; GitHub
+  does not retry it automatically. Confirm the 15-minute delivery replay poller
+  is healthy (`kubectl -n grug get jobs -l app=grug-poller`).
+  `elder_job_unhandled` now indicates only the local-thread compatibility path
+  (`GRUG_ELDER_DURABLE_QUEUE` absent/false).
 - Review never appears, no enqueue failure -> follow the snapshot through
   `elder_review_enqueued`, `elder_review_settling`, then one of
   `elder_review_durable_done`, `elder_review_stale_snapshot_cancelled`, or
-  `elder_review_duplicate_snapshot_skipped`. A consumer exception leaves the
-  message for visibility redrive; persistent failures land in the rerun DLQ and
-  page through the owned queue monitors. A diff fetch GitHub answers
-  with 406 and error code `too_large` (the PR is past its diff size limit)
-  is not retried: it completes with a `diff_too_large` check telling the author
-  to split the PR (#1047) — concluding `failure` in `BLOCK` mode (failing
-  closed so a required check cannot pass unreviewed) and `neutral` only in
-  `WARN` mode. Other 4xx on the diff fetch still redrive.
+  `elder_review_duplicate_snapshot_skipped` in `kubectl -n grug logs`. A
+  consumer exception leaves the message for visibility redrive; persistent
+  failures land in the rerun DLQ (inspect with `aws sqs get-queue-attributes` /
+  `receive-message`). A diff fetch GitHub answers with 406 and error code
+  `too_large` (the PR is past its diff size limit) is not retried: it completes
+  with a `diff_too_large` check telling the author to split the PR (#1047) —
+  concluding `failure` in `BLOCK` mode (failing closed so a required check
+  cannot pass unreviewed) and `neutral` only in `WARN` mode. Other 4xx on the
+  diff fetch still redrive.
 - `consumer_review_deadline_exceeded` means an Elder worker exceeded
   `GRUG_REVIEW_JOB_TIMEOUT_S`. Before restarting, the watchdog spends up to
   20 seconds closing pending Elder checks for the expired jobs with a
   `review_timeout` summary. The SQS messages remain eligible for redelivery.
   Look for `elder_review_timeout_publish_failed` or
   `consumer_review_timeout_publish_budget_exceeded` if a check stays pending.
-- **`[grug-webhook] Elder fallback failed`** (P2): the cave fallback is LIVE
+- **Elder fallback failed:** the cave fallback is LIVE
   (ADR-0005, #310/#316/#313). A one-cloud failure is visible as a provisional
   partial review and is retried rather than marked complete.
-  `code_review_llm_degraded` with `kind=all_failed` means no cloud pass produced
-  a usable response and the Cave path is needed. Check API credit/key/timeout
-  health before treating repeated cloud failure as normal.
-  This monitor fires when the backstop also fails (Cave
-  answered degraded, fallback enqueue failed, queue URL missing, or a big diff
-  couldn't spill to S3). Investigate the `grug-cave-connector` pod, the egress
-  relay, the Cave host, the cave DLQs. Re-run the errored Activity row from the
-  dashboard once the Cave recovers.
+  `code_review_llm_degraded` with `kind=all_failed` in
+  `kubectl -n grug logs deploy/grug-consumer` means no cloud pass produced a
+  usable response and the Cave path is needed. Check API credit/key/timeout
+  health and open `GRUG_OPERATOR_ALERT_REPO` issues before treating repeated
+  cloud failure as normal. If the backstop also fails (Cave answered degraded,
+  fallback enqueue failed, queue URL missing, or a big diff couldn't spill to
+  S3), investigate the `grug-cave-connector` pod, the egress relay, the Cave
+  host, and the cave DLQs via `aws sqs`. Re-run the errored Activity row from
+  the dashboard once the Cave recovers.
 
 ### Elder prompt A/B experiment (#191)
 
 <a id="elder-prompt-experiment"></a>
-Two arms remain: **v1** (precision) and **v2** (recall). Production
-`GRUG_REVIEW_DEPTH=deep` deliberately pins v2 for both backends, so the SSM
-experiment does not split normal production reviews. In `fast` mode,
-`select_prompt_variant` reads `/grug/elder-prompt-experiment`
-(`off` | `split` | `all_v2`) and the selected arm rides the review's DD LLM-Obs
-span as `variant_id`.
+Two arms remain: **v1** (precision) and **v2** (recall). Production runs
+`GRUG_REVIEW_DEPTH=tiered`, while in `fast` mode `select_prompt_variant` reads
+`/grug/elder-prompt-experiment` (`off` | `split` | `all_v2`) and records
+`variant_id` (on the LLMObs span only if `GRUG_DATADOG_ENABLED` is truthy).
 
 **Check cell balance before a fast-mode experiment** - bucket the allowlisted
 installs by `(primary backend, variant)`. The install IDs live in Postgres
@@ -919,9 +939,9 @@ PYTHONPATH=../_shared uv run --with httpx --with ddtrace python -m review_latenc
   --levels 1,2,4,8 --json /tmp/latency-trials.json
 ```
 
-Inspect bakeoff results in Datadog LLM Evaluations:
-`https://app.datadoghq.com/llm/evaluations?query=%40ml_app%3Agrug-elder-bakeoff`
-and production Elder traffic under `ml_app:grug-elder`.
+Inspect bakeoff results in the local JSON report (`/tmp/latency-trials.json`).
+Datadog LLMObs export is off by default and only used if you explicitly set
+`GRUG_BENCH_LLMOBS=1` with a live `DD_API_KEY`.
 
 Compare a candidate runtime (e.g. vLLM) by pointing `GRUG_BENCH_CAVE_URL`
 at that server with the same model id and re-running; keep the fixture
@@ -1089,29 +1109,26 @@ dashboard. A global SSM kill switch is not implemented.
 ## Node-outage drill (#702, resiliency epic #699)
 
 Executed live 2026-07-18: full `kubectl drain` of the mac-air worker (the
-node that historically hosted every grug pod) with a scoped DD downtime.
-Repeat this drill after any change to the scheduling posture (replicas,
-spread constraints, PDBs) - merged manifests are a claim, the drill is the
-proof.
+node that historically hosted every grug pod). Repeat this drill after any
+change to the scheduling posture (replicas, spread constraints, PDBs) - merged
+manifests are a claim, the drill is the proof.
 
-Procedure (abort = uncordon immediately, cancel the downtime with
-`make dd-downtime-cancel ID=<DOWNTIME_ID>`, and file what was found - the
-downtime must be cancelled on EVERY exit path, success or abort, or the
-node stays silenced in DD until the MIN expiry):
+Datadog downtime is no longer required because Datadog monitors were retired in
+#1223 (`infra/pulumi/__main__.py` manages no Datadog resources).
 
-1. DD downtime first, scoped to the node (infra repo):
-   `make dd-downtime-start SCOPE="node:<node>" MIN=90 MSG="chaos drill"` -
-   record the printed DOWNTIME_ID; you need it to cancel in step 5.
-2. Snapshot placement: `kubectl get pods -A -o wide --field-selector
+Procedure (abort = `kubectl uncordon <node>` immediately and file what was
+found):
+
+1. Snapshot placement: `kubectl get pods -A -o wide --field-selector
    spec.nodeName=<node>` - note every NON-grug workload that will evict,
    and preflight ALL scheduling constraints for landing spots BEFORE
    draining, not just nodeSelectors: pod (anti-)affinity, tolerations,
    and PVC node-affinity (`kubectl get pvc -A` + describe the PVs of any
    local-path claims - both 2026-07-18 Pending findings were PVC pins a
    nodeSelector-only check missed).
-3. `kubectl cordon <node>` then `kubectl drain <node> --ignore-daemonsets
+2. `kubectl cordon <node>` then `kubectl drain <node> --ignore-daemonsets
    --delete-emptydir-data --timeout=300s`.
-4. During the drain, verify live:
+3. During the drain, verify live:
    `curl -fsS -m 10 https://webhook.grug.lol/readyz` and
    `curl -fsS -m 10 https://grug.lol/api/me` both exit 0 (-f makes curl
    fail on non-2xx, so the check cannot silently pass on an error page);
@@ -1123,13 +1140,12 @@ node stays silenced in DD until the MIN expiry):
    NEW reconcile decisions - a live follow proves the controller is
    deciding now, where a --since snapshot could show only pre-eviction
    lines; Ctrl-C after a couple of fresh entries).
-5. `kubectl uncordon <node>`, then WAIT until recovery is real before
-   cancelling the downtime - a one-shot listing can pass while pods are
+4. `kubectl uncordon <node>`, then WAIT until recovery is real before
+   closing the drill - a one-shot listing can pass while pods are
    still Pending:
    `until [ "$(kubectl get pods -A --no-headers | grep -vE 'Running|Completed' | wc -l)" = "0" ]; do sleep 10; done`
    (pre-existing Error pods from old cronjobs count here; subtract them
-   or clean them up first). Only then
-   `make dd-downtime-cancel ID=<DOWNTIME_ID>`, and file findings.
+   or clean them up first), and file findings.
 
 Observed 2026-07-18 (the numbers to beat next time):
 
@@ -1153,14 +1169,14 @@ Observed 2026-07-18 (the numbers to beat next time):
 
 ## Enforcement gap
 
-The `[grug] Enforcement gap` monitor fires when a repo has not been provably
-gated by the DoR check for over an hour. Its message links here; the section
-did not exist until #716, so the anchor was dangling.
+The `grug-poller` CronJob checks whether each installed repo is provably gated
+by the DoR check (`observability.emit_enforcement_metric`). Datadog monitors
+for this signal were retired in #1223; inspect poller logs and Postgres
+`grug_kv` repo configs directly.
 
-### What the alert means
+### What the states mean
 
-`grug.enforcement.state < 0.5`. The value encodes the state
-(`observability.emit_enforcement_metric`):
+`grug.enforcement.state` encodes the enforcement state:
 
 | Value | `enforcement_type` | Meaning |
 |---|---|---|
@@ -1171,17 +1187,15 @@ did not exist until #716, so the anchor was dangling.
 | -1.0 | `error` | Detection FAILED. Enforcement is UNKNOWN, not absent |
 | -2.0 | `permission_denied` | GitHub 403'd the check (not a rate limit). The App grant lacks administration access on this installation. Enforcement is UNKNOWN, not absent |
 
-So the alert covers three different situations, and they need different
-responses.
-
 ### Triage
 
-**1. Find which repo, and which of the two cases it is.**
+**1. Find which repo, and which case it is.**
+
+Inspect the latest `grug-poller` Job logs and the repo's config row in Postgres
+`grug_kv`:
 
 ```bash
-pup metrics query \
-  --query "min:grug.enforcement.state{env:prod} by {repo,enforcement_type}" \
-  --from "$(date -u -v-1H +%Y-%m-%dT%H:%M:%SZ)" --to "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+kubectl -n grug logs -l app=grug-poller --tail=200 | grep -E 'enforcement|permission_denied'
 ```
 
 **2a. If `none` (0.0)** - the repo really is ungated. Decide which it should be:
@@ -1190,14 +1204,15 @@ pup metrics query \
   repository config and `pulumi up`. Repo config is Pulumi-owned; do NOT use the dashboard Fix
   button or the `ensure_enforcement` API on a Pulumi-managed repo, because a
   Grug-created ruleset then lives outside Pulumi and drifts.
-- **Should NOT be gated:** set an opt-out on the repo config -
-  `tpm_enabled=false` (skips the persona entirely) or
-  `force_disable_enforcement` (stops self-healing re-creating a deleted
+- **Should NOT be gated:** set an opt-out on the repo config in Postgres
+  `grug_kv` (or via the API) - `tpm_enabled=false` (skips the persona entirely)
+  or `force_disable_enforcement` (stops self-healing re-creating a deleted
   ruleset). Either makes it report `opted_out` (1.0) on the next poll cycle.
 
 **2b. If `error` (-1.0)** - detection itself is broken, usually auth or a
-GitHub rate limit. Check `enforcement_emit_repo_failed` in the poller logs.
-This is not an enforcement gap; it means you cannot currently tell.
+GitHub rate limit. Check `enforcement_emit_repo_failed` in
+`kubectl -n grug logs -l app=grug-poller`. This is not an enforcement gap; it
+means you cannot currently tell.
 
 **2c. If `permission_denied` (-2.0)** - GitHub refused the read with a 403 that
 is not a rate limit. The installation has not granted the App the
@@ -1206,30 +1221,6 @@ is not a rate limit. The installation has not granted the App the
 installation owner can approve the pending permission in GitHub's App settings.
 Ask them to approve it; the repo reports its real state on the next poll cycle.
 This is not evidence the repo is ungated.
-
-### Reading the monitor state
-
-**`pup monitors get <id>` does NOT return live state for this monitor.** It
-reports `state: null` and an `overall_state_modified` frozen at the monitor's
-creation timestamp. Use the search endpoint:
-
-```bash
-pup monitors search --query "tag:enforcement:gap" --output json
-# -> .data.monitors[].status  and .last_triggered_ts
-```
-
-### If the monitor is red but no repo is breaching
-
-Confirm against the metric first - the query above is the authority, not the
-monitor's rolled-up state.
-
-Datadog holds a silent multi-alert group in its last state for **24 hours**,
-and `group_retention_duration` cannot shorten it for a `metric alert` (that
-option is APM/Audit/CI/Error-Tracking/Event/Logs/RUM only). ADR-0022 removed
-the two ways a reporting repo could go silent, so this should now only happen
-when a repo leaves the estate entirely - deleted, or its installation removed.
-That case is inherent and bounded: it needs a repo to disappear while red, and
-it clears itself within 24h.
 
 ## Elder review canary
 
@@ -1331,8 +1322,9 @@ To act: read `reason`, fix the backend or GitHub side, then comment
 
 ## LLM backend unusable
 
-The `[grug] LLM backend unusable` monitor fires when a review backend answers
-401, 402, 403 or 404. That is not overload - it is broken.
+Grug logs `llm_backend_unusable` and opens a GitHub alert issue on
+`GRUG_OPERATOR_ALERT_REPO` when a review backend answers 401, 402, 403 or 404.
+That is not overload - it is broken.
 
 One exception does NOT fire it. grug's OpenRouter key runs only on the free
 tier, which refuses sometimes and not others (operator decision 2026-09-23:
@@ -1358,9 +1350,13 @@ comma-separated names (`opencode-go`, `openrouter`, `poolside`), each
 optionally narrowed to one pool (`openrouter:free`, `openrouter:paid`). The
 review chain, the overload fallback, the judge and Teller / ask / learn all
 skip a listed backend. To re-enable one, delete its entry from that line and
-let the deploy roll it out. Since 2026-11-01 the deployed value is
-`openrouter:paid`; OpenCode Go is back on (grug#1575, after grug#1225). An
-entry that names no known backend or pool logs
+let the deploy roll it out. The deployed value is
+`GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool` on the Elder
+workloads (`k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`,
+`k8s/poller-cronjob.yaml`) and `GRUG_DISABLED_BACKENDS=openrouter:paid` on
+`grug-api` (`k8s/api-deployment.yaml`; parity with live manifests is enforced in
+CI by `infra/scripts/attest_ops_docs_sync.py`, and OpenCode Go is back on after
+grug#1575 / grug#1225). An entry that names no known backend or pool logs
 `grug_disabled_backends_unknown_entry` and disables nothing.
 
 With `GRUG_OPENCODE_GO_FREE_DISCOVERY` enabled, Elder tries live-listed free
@@ -1436,9 +1432,12 @@ the variable to turn the alert off.
 
 ### Triage
 
+Check the open GitHub alert issues in `GRUG_OPERATOR_ALERT_REPO`
+(`quadseven/grug`, label `loom:factory`) and search pod logs directly:
+
 ```bash
-pup logs search --query "llm_backend_unusable" \
-  --from "$(date -u -v-24H +%Y-%m-%dT%H:%M:%SZ)" --to "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+kubectl -n grug logs deploy/grug-consumer --since=24h | grep llm_backend_unusable
+kubectl -n grug logs deploy/grug-webhook --since=24h | grep llm_backend_unusable
 ```
 
 The log carries `backend`, `status` and `failure_class:config_or_billing`.

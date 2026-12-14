@@ -9,7 +9,7 @@ External SaaS the stack depends on (flat dependencies, not topology):
 - **Cloudflare Pages** — `grug-web` project at apex `grug.lol` (static landing + React SPA). Unchanged by the cutover.
 - **Cloudflare DNS + Worker + tunnel** — proxied records for `api.grug.lol` + `webhook.grug.lol` hit the per-service `*-host-rewrite` Worker (injects `X-Grug-CF-Secret`, rewrites `Host` to the in-cluster upstream read from SSM `/grug/{api,webhook}-upstream-host`), then a `cloudflared` tunnel transports to the in-cluster Services. The Lambda Function URLs the Workers used to target are retired; the Workers themselves remain the auth-injection point (rollback = delete the SSM override → Workers revert to the Function URL).
 - **AWS us-east-1** — SSM Parameter Store (secrets), SQS FIFO (async jobs), KMS CMK (OAuth-token envelope encryption), S3 (cave diff bucket). Lambda, Lambda Function URLs, and ECR are **gone**; the `grug-main` DynamoDB table still exists in Pulumi state but is **no longer the store** (the store is Postgres) — removing it is a separate destructive decision.
-- **Datadog US1** — APM + Logs + LLM Observability + RUM + Monitors.
+- **Datadog US1 (retired / off by default)** — Pulumi monitors and RUM were retired in #1223; runtime APM traces, LLM Observability, and Logs are off by default unless `GRUG_DATADOG_ENABLED` is truthy (`services/_shared/datadog_switch.py`).
 - **GitHub** — App registration (webhook source + OAuth identity provider) + Actions OIDC (deploys).
 - **Pulumi Cloud** — `grug/{dev,prod}` stacks (AWS-side infra only; the k8s manifests are applied by the deploy workflow, not Pulumi).
 - **OKE cluster + in-cluster registry** — private infra (the operator's own hardware and cloud). Not addressable from this public repo; reached at deploy time over an ephemeral tailnet join.
@@ -36,10 +36,10 @@ Two planes now: a **Kubernetes namespace** (`grug`) holding every runtime worklo
 
 | Workload | Kind | Shape | Purpose |
 |---|---|---|---|
-| `grug-api` | Deployment (1 replica) | arm64, 50m/192Mi req, 512Mi limit, RollingUpdate `maxUnavailable:0` | FastAPI HTTP service for the dashboard/OAuth/admin. Serves `:8080`, `/livez` + dependency-aware `/readyz` (#404) |
-| `grug-webhook` | Deployment (1 replica) | same shape; `GRUG_K8S_RUNTIME=1`, `GRUG_ELDER_DURABLE_QUEUE=1` | GitHub webhook receiver. ACKs in under 10s after persisting a snapshot-scoped Elder job with a 90-second settle duration to SQS |
-| `grug-consumer` | Deployment (2 replicas, RollingUpdate surge-first) | no HTTP surface; `command: consumer.py`; deep Elder config; three rerun workers per pod, six in all | Long-polls the SQS FIFO queues, runs quiet-window Elder reviews and explicit reruns, and answers `/grug ask`. Per-PR workload groups preserve local ordering while unrelated work runs concurrently |
-| `grug-poller` | CronJob (`*/15`) | `poller_handler.handler` | Reaction poller (was an EventBridge-scheduled Lambda) |
+| `grug-api` | Deployment (2 replicas) | arm64, 50m/192Mi req, 512Mi limit, RollingUpdate `maxUnavailable:0`, `GRUG_DISABLED_BACKENDS=openrouter:paid` | FastAPI HTTP service for the dashboard/OAuth/admin. Serves `:8080`, `/livez` + dependency-aware `/readyz` (#404) |
+| `grug-webhook` | Deployment (2 replicas) | arm64, 50m/448Mi req, 768Mi limit, RollingUpdate `maxUnavailable:0`; `GRUG_K8S_RUNTIME=1`, `GRUG_ELDER_DURABLE_QUEUE=1`, `GRUG_ELDER_SETTLE_SECONDS=5`, `GRUG_REVIEW_DEPTH=tiered`, `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`, `GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool` | GitHub webhook receiver. ACKs in under 10s after persisting a snapshot-scoped Elder job with a 5-second settle duration to SQS |
+| `grug-consumer` | Deployment (2 replicas, RollingUpdate `maxUnavailable: 0`, `maxSurge: 1`) | no HTTP surface; `command: consumer.py`; `GRUG_RERUN_WORKERS=3` per pod (6 total across 2 replicas); `GRUG_REVIEW_DEPTH=tiered`, `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`, `GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool` | Long-polls the SQS FIFO queues, runs quiet-window Elder reviews and explicit reruns, and answers `/grug ask`. Per-PR workload groups preserve local ordering while unrelated work runs concurrently |
+| `grug-poller` | CronJob (`*/15`) | `poller_handler.handler`; `GRUG_REVIEW_DEPTH=tiered`, `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`, `GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool` | Reaction poller, delivery replay, check-run reconciler, and hourly Elder canary (was an EventBridge-scheduled Lambda) |
 
 One Dockerfile (`services/Dockerfile`, ARG SERVICE) builds two images: api runs its own, the rest share the webhook image (full dependency graph); only `command`/env differ. Shared hardening: `runAsNonRoot` (uid 10001), `readOnlyRootFilesystem`, `drop: [ALL]`, `automountServiceAccountToken:false` (the Smasher launcher SA is the exception, #469), arm64 `nodeSelector`, `imagePullSecrets: registry-pull`. Since #389 every workload derives AWS creds from its Roles Anywhere certificate (cert-manager leaf + aws_signing_helper credential_process).
 
@@ -145,8 +145,7 @@ sequenceDiagram
     participant PG as Postgres grug_kv
     participant SQS as SQS grug-rerun-jobs
     participant C as grug-consumer pod
-    participant Pool as Poolside Laguna
-    participant OR as OpenRouter Opus 4.7
+    participant LLM as Elder LLM chain<br/>(tiered; OR nvidia/nemotron-3-ultra-550b-a55b:free)
 
     GH->>CFDNS: POST /webhook/github<br/>X-Hub-Signature-256: sha256=...
     CFDNS->>Worker: route webhook.grug.lol/*
@@ -157,17 +156,16 @@ sequenceDiagram
     alt signature valid
         WH->>PG: read INST#<id> (allowlist check)
         PG-->>WH: allowlisted=true
-        WH->>SQS: enqueue snapshot-scoped review<br/>settle_seconds=90
+        WH->>SQS: enqueue snapshot-scoped review<br/>settle_seconds=5
         WH-->>SVC: 200 (ACK < 10s)
         SQS-->>C: long-poll returns review job
         C->>GH: fetch current PR snapshot
         C->>PG: lease current base/head/title/body snapshot
-        C->>C: wait 90s quiet window
+        C->>C: wait 5s quiet window
         C->>GH: refetch current PR snapshot
         alt snapshot eligible and unchanged
             C->>GH: fetch immutable base...head diff
-            C->>Pool: deep review pass
-            C->>OR: deep review pass<br/>high-effort reasoning
+            C->>LLM: tiered review pass (coder arm;<br/>reasoner on escalation/sample)
             C->>C: merge + deduplicate findings
             C->>C: judge findings in bounded batches
             C->>GH: recheck full snapshot + eligibility
@@ -183,14 +181,14 @@ sequenceDiagram
         C->>SQS: delete completed/stale message
     else signature invalid
         WH-->>SVC: 401
-        Note over WH,SVC: DD monitor on sig-verify failures fires here
+        Note over WH,SVC: Logged on grug-webhook pods (kubectl logs)
     end
     SVC-->>Tunnel: response
     Tunnel-->>CFDNS: response
     CFDNS-->>GH: response
 ```
 
-The webhook never decrypts user tokens - it authenticates as the GitHub App (JWT signed with `/grug/github-app-private-key`). Elder's normal hot path is durable before the ACK, so either pod may restart without losing queued work. SQS visibility and ownership-token database leases renew during long reviews. The consumer supplies bounded, redacted intent and code/runtime context to review discovery. Candidate findings are reduced to file-scoped evidence packets for the permanently hot owned judge; only a redacted packet may fall back to the cloud judge. `GRUG_REVIEW_DEPTH=deep` requires both discovery passes before completion; a one-backend result is provisional and retried. Write-authorized reactions train only real producer spans: confirmed findings become positive examples and false positives become AVOID guidance. The legacy in-process Elder worker is compatibility-only when `GRUG_ELDER_DURABLE_QUEUE` is absent or false.
+The webhook never decrypts user tokens - it authenticates as the GitHub App (JWT signed with `/grug/github-app-private-key`). Elder's normal hot path is durable before the ACK, so either pod may restart without losing queued work. SQS visibility and ownership-token database leases renew during long reviews. The consumer supplies bounded, redacted intent and code/runtime context to review discovery. Candidate findings are reduced to file-scoped evidence packets for the permanently hot owned judge; only a redacted packet may fall back to the cloud judge. Production runs `GRUG_REVIEW_DEPTH=tiered` (coder arm on every PR; reasoner only on escalation or sample) with `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free` and `GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool`. Write-authorized reactions train only real producer spans: confirmed findings become positive examples and false positives become AVOID guidance. The legacy in-process Elder worker is compatibility-only when `GRUG_ELDER_DURABLE_QUEUE` is absent or false.
 
 ---
 
@@ -201,7 +199,7 @@ sequenceDiagram
     autonumber
     participant Q1 as SQS grug-rerun-jobs.fifo
     participant Q2 as SQS grug-cave-results.fifo
-    participant C as grug-consumer pod<br/>(four rerun workers)
+    participant C as grug-consumer pod<br/>(3 rerun workers per pod, 2 replicas)
     participant PG as Postgres grug_kv
     participant GH as GitHub Checks API
     participant DLQ as SQS DLQ
@@ -211,8 +209,8 @@ sequenceDiagram
     alt normal snapshot-scoped review
         C->>GH: fetch current PR
         C->>PG: acquire + renew snapshot lease
-        C->>C: wait 90s; refetch
-        C->>C: stable -> deep review; moved -> enqueue fresh + cancel
+        C->>C: wait 5s; refetch
+        C->>C: stable -> tiered review; moved -> enqueue fresh + cancel
     else explicit operator/recovery rerun
         C->>C: dispatch persona on current head immediately
     end
@@ -258,7 +256,7 @@ sequenceDiagram
 
     par AWS infra (Pulumi)
         IAC->>OIDC: assume grug-gha-deploy
-        IAC->>Pulumi: pulumi up (DD monitors+dashboard+RUM, KMS, SSM refs, OIDC, k8s IAM users, SQS, cf-shared-secret)
+        IAC->>Pulumi: pulumi up (KMS, SSM refs, OIDC, SQS, S3, cf-shared-secret)
     and k8s app (images + manifests)
         K8S->>OIDC: assume grug-gha-deploy (read /grug/* for seed)
         K8S->>Reg: docker build --arch arm64 + push grug-{api,webhook}, capture @sha256 digest
@@ -280,7 +278,7 @@ sequenceDiagram
 | Boundary | Outside | Inside | Mechanism |
 |---|---|---|---|
 | **Public → CF** | Internet | Cloudflare edge | TLS termination + WAF / bot mgmt at CF tier |
-| **CF → cluster** | CF Worker + tunnel | k8s Service `:8080` | The `*-host-rewrite` Worker injects `X-Grug-CF-Secret` (from its `GRUG_CF_SECRET` binding) and rewrites `Host` to the in-cluster upstream; a `cloudflared` tunnel transports it to the Service (the only inbound path — NetworkPolicy denies the rest). `services/{api,webhook}/cf_auth.py` validates the header via `hmac.compare_digest` on every non-`/livez` request — a request that bypasses the Worker has no valid header and gets 401. Secret in SSM `/grug/cf-shared-secret`; DD monitor on mismatch spikes |
+| **CF → cluster** | CF Worker + tunnel | k8s Service `:8080` | The `*-host-rewrite` Worker injects `X-Grug-CF-Secret` (from its `GRUG_CF_SECRET` binding) and rewrites `Host` to the in-cluster upstream; a `cloudflared` tunnel transports it to the Service (the only inbound path — NetworkPolicy denies the rest). `services/{api,webhook}/cf_auth.py` validates the header via `hmac.compare_digest` on every non-`/livez` request — a request that bypasses the Worker has no valid header and gets 401. Secret in SSM `/grug/cf-shared-secret`; mismatches log `cf_shared_secret_mismatch` on the pods |
 | **Pod → AWS** | X.509 leaf (cert-manager Secret `grug-pki-tls`) | SSM / SQS / KMS / S3 | Roles Anywhere: 6h cert -> aws_signing_helper -> ~1h STS session as `ra-grug` (#389; no long-lived credential exists). Pod reads app secrets from SSM at runtime (not baked into the image) |
 | **api pod → user OAuth tokens** | Postgres encrypted blob | plaintext access/refresh token | KMS envelope decrypt (`grug-tokens` CMK). Only the api path holds `kms:Decrypt`; the webhook uses the GitHub App JWT |
 | **Webhook payload** | GitHub | grug-webhook handler | HMAC-SHA256 verify against `/grug/github-app-webhook-secret`; 401 on mismatch |
@@ -323,11 +321,11 @@ flowchart LR
 
 | Pillar | Status | Notes |
 |---|---|---|
-| **APM traces** | live | `ddtrace` on every workload (FastAPI auto-instrument for the HTTP pods; `ddtrace-run` for consumer/poller). Spans reach the **node-local** agent at `DD_AGENT_HOST=status.hostIP` (set per pod — a missing value silently drops APM). `DD_VERSION` = the build SHA. Verify via trace metrics, not raw span search (`feedback_verify_apm_via_trace_metrics`) |
-| **LLM Observability** | live | `DD_LLMOBS_ENABLED=true`, `DD_LLMOBS_ML_APP=grug-elder` on the LLM-calling workloads |
-| **Logs** | live | `DD_LOGS_INJECTION=true` correlates `trace_id`/`span_id`; service/env/version tags from the deploy |
-| **Monitors** | retired (#1223) | Were Pulumi-managed (the monitors component, removed in #1223), scoped `kube_namespace:grug`: KSM workload-not-ready / crashloop / restart-spike / poller-cronjob-unhealthy (#406) + SQS backlog + cave-fallback. Routed to the operator's Discord alert channel |
-| **RUM** | retired (#1223) | Frontend `service:grug-web`. App id + client token stay in SSM; the RUM app is no longer Pulumi-registered (`dd_rum` removed) |
+| **APM traces** | off by default | Gated by `GRUG_DATADOG_ENABLED` (`services/_shared/datadog_switch.py` forces `DD_TRACE_ENABLED=false` unless truthy). Off on the hosted instance since 2026-10-05. When opted in, spans reach the node-local agent at `DD_AGENT_HOST=status.hostIP` with `DD_VERSION` = build SHA |
+| **LLM Observability** | off by default | Gated by `GRUG_DATADOG_ENABLED` (`services/_shared/datadog_switch.py` forces `DD_LLMOBS_ENABLED=false` unless truthy, overriding the manifest's `DD_LLMOBS_ENABLED=true`) |
+| **Logs** | off by default (Datadog); active via `kubectl logs` | Datadog log shipping is off unless `GRUG_DATADOG_ENABLED` is truthy. Active operational triage reads pod stdout via `kubectl -n grug logs` |
+| **Monitors** | retired (#1223) | Were Pulumi-managed (the monitors component, removed in #1223). Active dead-backend alerts open GitHub issues on `GRUG_OPERATOR_ALERT_REPO` (`quadseven/grug`), and queue/DB state is checked directly via AWS SQS and Postgres `grug_kv` |
+| **RUM** | retired (#1223) | Frontend `service:grug-web`. Off unless `GRUG_DATADOG_ENABLED` is truthy; the RUM app is no longer Pulumi-registered (`dd_rum` removed) |
 
 ---
 
@@ -340,7 +338,7 @@ flowchart LR
 | Postgres `grug_kv` (CNPG) | The store. Unreachable on 5432 = `/readyz` fails (#404), rollouts stall on the last-good pod, every dashboard/webhook read errors |
 | in-cluster registry + `registry-pull` Secret | Every pod pulls its image from here. A bad/expired pull credential = `ImagePullBackOff` cluster-wide for grug |
 | `grug-secrets` seed (deploy workflow) | Carries the AWS credential that authorizes all runtime SSM reads + the DB URL + queue URLs. A broken seed outages every pod — the workflow fails the deploy on any empty/`None` value before the destructive secret re-create |
-| cert-manager / pki-intermediate | Issues + renews the 6h `grug-pki` leaf every workload's AWS access rides on (#389). A stuck renewal crashes pods loud (boot proofs) and pages via the credential monitor |
+| cert-manager / pki-intermediate | Issues + renews the 6h `grug-pki` leaf every workload's AWS access rides on (#389). A stuck renewal crashes pods loud (boot proofs) and fails the `*/15 * * * *` `grug-poller` CronJob (`k8s/poller-cronjob.yaml`, which runs `_prove_roles_anywhere_identity()` in `services/webhook/poller_handler.py`) |
 | `grug-gha-deploy` IAM role | OIDC-trust-scoped to the repo; reads `/grug/*` for the seed and runs `pulumi up`. Both deploy planes depend on it |
 
 ---
