@@ -87,7 +87,7 @@ from reviewability import (
     assess_reviewability,
     dimension_score,
 )
-from review_evidence import Hunk, ElderEvidence, seal
+from review_evidence import ElderEvidence, Hunk, seal
 from personas.code_reviewer.diff_parser import split_hunk_text
 from model_family import ReviewFamilies, model_family, review_families
 from datadog_switch import datadog_enabled
@@ -294,6 +294,10 @@ class PrContext(TypedDict, total=False):
     incremental_diff: bool
     review_scope: str
     sensitive_review: bool
+    # Elder's review lane, "fast" or "full", and its reason (ADR-0029).
+    review_lane: str
+    review_lane_reason: str
+    review_lane_line: str
     # A quarantined pass reads no text the PR's author could write (grug#1569).
     code_only: bool
     # The falsification verifier's fresh context (grug#1567).
@@ -2112,6 +2116,47 @@ def _review_system_prompt(
     return system
 
 
+# A rough chars-per-token ratio for code and English prose, used only to
+# make the composition log readable; the provider's own count is the truth.
+_CHARS_PER_TOKEN = 4
+
+
+def prompt_composition(
+    system: str, *, base: str, system_blocks: dict[str, str], user: dict[str, int],
+) -> dict[str, int]:
+    """Chars per section of one review prompt (grug#2223), keyed
+    `system_<name>` and `user_<name>`. `system` is the rendered system
+    prompt, `base` its static rules and contract, and `system_blocks` the
+    repo-specific blocks appended to it; whatever else the system prompt
+    carries (the trust framing and output notes) is `system_framing`.
+    `user` is the evidence's `reviewer_composition`, so the values sum to
+    the length of both messages before redaction. Pure, so an offline
+    harness can print the same breakdown."""
+    out = {"system_base": len(base)}
+    for name, block in system_blocks.items():
+        if block:
+            # Its blank-line separator counts as framing.
+            out[f"system_{name}"] = len(block)
+    framing = len(system) - sum(out.values())
+    if framing:
+        out["system_framing"] = framing
+    for name, chars in user.items():
+        out[f"user_{name}"] = chars
+    return out
+
+
+def _log_prompt_composition(
+    sections: dict[str, int], pr_context: Optional[PrContext],
+) -> None:
+    total = sum(sections.values())
+    log.info("elder_prompt_composition", extra={
+        **_llmobs_tags(pr_context),
+        **{f"chars_{name}": chars for name, chars in sections.items()},
+        "chars_total": total,
+        "approx_tokens_total": total // _CHARS_PER_TOKEN,
+    })
+
+
 def _build_messages(
     evidence: ElderEvidence,
     variant: PromptVariant,
@@ -2145,6 +2190,15 @@ def _build_messages(
             "For caller-not-updated, put the caller or test location in this field. "
             "Describe the breakage in the message without repeating the citation."
         )
+    _log_prompt_composition(prompt_composition(
+        system,
+        base=(_SYSTEM_PROMPTS_SAGE if voice == "sage" else _SYSTEM_PROMPTS)[variant],
+        system_blocks={
+            "practices": team_practices, "few_shot": few_shot_examples,
+            "learnings": learnings, "guidelines": guidelines,
+        },
+        user=evidence.reviewer_composition(review_map),
+    ), evidence.pr_context)
     # The review prompt is redacted on EVERY backend, Cave included (#438):
     # a PR diff can carry a committed credential, and the Elder reviews code
     # structure, not the literal secret value, so masking does not cost
@@ -6348,7 +6402,7 @@ def _cloud_chain_exhausted(
         },
     )
     # No answer: the caller falls through to the unmodified Cave path.
-    return _CloudPrimaryResult(low_confidence=low_confidence)
+    return _CloudPrimaryResult(low_confidence=low_confidence, error=last_error)
 
 
 def _try_cloud_primary(
@@ -6521,6 +6575,7 @@ def _review_cloud_primary(
             walk=walk, **({"cancel_event": cancel_event} if cancel_event is not None else {}),
         )
         walk.lane_asked = True
+        walk.lane_spent = lane is not None and lane.kind == "subscription_limit_reached"
         if lane is not None and lane.kind == "reviewed":
             if not (lane.error or "").startswith(_LOW_CONFIDENCE_PREFIX):
                 return _CloudPrimaryResult(answer=lane)
@@ -7303,6 +7358,12 @@ def _review_cave_primary(
             if low_confidence is not None:
                 return low_confidence
             if sub_resp is not None:
+                if sub_resp.kind == "subscription_limit_reached" and last_error:
+                    # A spent lane is one skipped tier: the reason also names
+                    # the tiers that were asked before it.
+                    return replace(
+                        sub_resp, error=f"{sub_resp.error}; other tiers: {last_error}",
+                    )
                 return sub_resp
 
     if successes:
