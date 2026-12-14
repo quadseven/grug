@@ -1181,6 +1181,7 @@ def test_close_timed_out_elder_check_closes_only_a_pending_grug_check(
 ):
     job = rerun_queue.decode_job(_job(kind="review", requested_head_sha="head-1"))
     run = {
+        "head_sha": "head-1",
         "id": 17,
         "name": "Grug - Elder",
         "status": status,
@@ -1189,7 +1190,7 @@ def test_close_timed_out_elder_check_closes_only_a_pending_grug_check(
         "external_id": "grug-cr-pending:myorg/myrepo#7:head-1",  # leak-guard-allow: test fixture
     }
     monkeypatch.setattr(rerun, "with_install_token_retry", lambda iid, fn: fn("test"))
-    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [run])
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [run, dict(run, id=18, head_sha="newer"), dict(run, id=True)])
     monkeypatch.setattr(rerun, "elder_blocking_for", lambda *args: True)
     writes: list[tuple] = []
     monkeypatch.setattr(rerun, "patch_check_run", lambda *args: writes.append(args))
@@ -1209,6 +1210,11 @@ def test_close_timed_out_elder_check_closes_only_a_pending_grug_check(
     assert "review_timeout" in result.summary
 
 
+def _pending_id(head):
+    job = json.loads(_job())
+    return f"grug-cr-pending:{job['repo']}#{job['pr_number']}:{head}"
+
+
 def test_hot_review_retires_at_entry_when_already_superseded(monkeypatch):
     """grug#892: a job whose requested_head_sha no longer matches the live
     current head retires BEFORE any claim/settle/dispatch work - the exact
@@ -1226,10 +1232,12 @@ def test_hot_review_retires_at_entry_when_already_superseded(monkeypatch):
             return fn("tok")
 
     monkeypatch.setattr(rerun, "with_install_token_retry", _fake_token_retry)
-    monkeypatch.setattr(
-        rerun, "post_check_run",
-        lambda token, owner, repo, result, external_id=None: posted.append(result) or {"id": 1},
-    )
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [{
+        "id": 17, "name": "Grug - Elder", "app": {"slug": "grug-tribe"},
+        "head_sha": "stale-head", "status": "in_progress",
+        "external_id": _pending_id("stale-head"),
+    }])
+    monkeypatch.setattr(rerun, "patch_check_run", lambda *args: posted.append(args[-1]))
     acquire, complete, release = _patch_hot_claims(monkeypatch)
     dispatch = MagicMock()
     monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
@@ -1261,6 +1269,7 @@ def test_hot_review_logs_the_lifecycle_step_it_ends_on(monkeypatch, caplog):
             return fn("tok")
 
     monkeypatch.setattr(rerun, "with_install_token_retry", _fake_token_retry)
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [])
     monkeypatch.setattr(rerun, "post_check_run", lambda *a, **k: {"id": 1})
     _patch_hot_claims(monkeypatch)
     with caplog.at_level(logging.INFO):
@@ -1309,6 +1318,7 @@ def test_hot_review_newer_job_dispatches_when_stale_job_precedes_it_in_group(mon
     ))
     monkeypatch.setattr(rerun, "with_install_token_retry", lambda iid, fn: fn("tok"))
     monkeypatch.setattr(rerun, "_fetch_pr_if_changed", lambda *a, **k: (next(pr_fetches), ""))
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [])
     monkeypatch.setattr(rerun, "post_check_run", lambda *a, **k: {"id": 1})
     monkeypatch.setattr(rerun, "get_repo_config", lambda iid, rid: {})
     acquire, complete, release = _patch_hot_claims(monkeypatch)
@@ -1341,10 +1351,12 @@ def test_hot_review_stale_with_moved_head_closes_abandoned_check(monkeypatch):
             return fn("tok")
 
     monkeypatch.setattr(rerun, "with_install_token_retry", _fake_token_retry)
-    monkeypatch.setattr(
-        rerun, "post_check_run",
-        lambda token, owner, repo, result, external_id=None: posted.append(result) or {"id": 1},
-    )
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [{
+        "id": 17, "name": "Grug - Elder", "app": {"slug": "grug-tribe"},
+        "head_sha": "old-head", "status": "in_progress",
+        "external_id": _pending_id("old-head"),
+    }])
+    monkeypatch.setattr(rerun, "patch_check_run", lambda *args: posted.append(args[-1]))
     monkeypatch.setattr(rerun, "get_repo_config", lambda iid, rid: {})
     # #819: board note not under test here
     monkeypatch.setattr(rerun, "_set_board_in_progress_note", lambda *a: None)
@@ -4591,3 +4603,69 @@ def test_dispatch_elder_rerun_aborts_claim_and_clears_label_on_redrive_or_cancel
 
     assert events == [("acquire", "code_reviewer_rerun"), ("release", "code_reviewer_rerun")]
     assert len(cleared) == 1
+
+
+@pytest.fixture
+def obsolete(monkeypatch):
+    pr = dict(_pr_data(head_sha="current"), state="closed", merged=True)
+    monkeypatch.setattr(rerun, "_fetch_pr_if_changed", lambda *args: (pr, ""))
+    monkeypatch.setattr(rerun, "with_install_token_retry", lambda iid, fn: fn("test"))
+    monkeypatch.setattr(rerun, "post_check_run", lambda *a, **kw: pytest.fail("created"))
+    monkeypatch.setattr(rerun, "dispatch_code_review", lambda *a, **kw: pytest.fail("reviewed"))
+    runs = []
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *a, **kw: runs)
+    writes = []
+
+    def update(token, owner, repo, run_id, result):
+        writes.append((run_id, result.conclusion))
+        next(r for r in runs if r["id"] == run_id).update(
+            status=result.status, conclusion=result.conclusion,
+        )
+
+    monkeypatch.setattr(rerun, "patch_check_run", update)
+    return runs, writes, lambda: rerun._run_one(_job(kind="review", requested_head_sha="old"))
+
+
+def _pending(head="old"):
+    return dict(id=13, name="Grug - Elder", app={"slug": "grug-tribe"}, status="in_progress",
+                head_sha=head, external_id=_pending_id(head))
+
+
+def test_duplicate_supersession(obsolete):
+    runs, writes, deliver = obsolete
+    for _ in range(100):
+        assert deliver() == "superseded_at_entry"
+    assert runs == writes == []
+
+
+def test_concurrent_supersession(obsolete):
+    from concurrent.futures import ThreadPoolExecutor
+
+    runs, writes, deliver = obsolete
+    runs.append(_pending())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(deliver) for _ in range(2)]
+        assert [job.result() for job in futures] == ["superseded_at_entry"] * 2
+    assert len(runs) == 1
+    assert writes == [(13, "neutral")]
+
+
+def test_supersession_scope(obsolete):
+    runs, writes, deliver = obsolete
+    runs.extend([_pending("current"), dict(_pending(), app={"slug": "foreign"}),
+                 dict(_pending(), status="completed", conclusion="failure"),
+                 dict(_pending(), head_sha="current"), dict(_pending(), external_id="other")])
+    deliver()
+    assert writes == []
+
+
+@pytest.mark.parametrize("method", ["list_check_runs_for_ref", "patch_check_run"])
+def test_supersession_retry(obsolete, monkeypatch, method):
+    runs, writes, deliver = obsolete
+    runs.append(_pending())
+    with monkeypatch.context() as local:
+        local.setattr(rerun, method, MagicMock(side_effect=TimeoutError))
+        with pytest.raises(TimeoutError):
+            deliver()
+    deliver()
+    assert writes == [(13, "neutral")]
