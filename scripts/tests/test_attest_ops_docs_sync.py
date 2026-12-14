@@ -355,3 +355,85 @@ def test_cli_repo_root_argument_validates_markers(tmp_path: Path, capsys):
     invalid_root.mkdir()
     assert MAIN(["--repo-root", str(invalid_root)]) == 1
     assert "Invalid --repo-root" in capsys.readouterr().out
+
+
+def test_cli_reports_missing_makefile_without_traceback(tmp_path: Path, capsys):
+    """Deleting Makefile yields a clean FAIL message without an import-time traceback."""
+    root = _copy_minimal_repo(tmp_path / "no_makefile")
+    (root / ".git").mkdir()
+    (root / "Makefile").unlink()
+    copied_script = root / "infra/scripts/attest_ops_docs_sync.py"
+    copied_script.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ATTESTER, copied_script)
+
+    proc = subprocess.run(
+        [sys.executable, str(copied_script)],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert proc.stdout.startswith("FAIL:")
+    assert "Traceback" not in proc.stderr
+
+    assert MAIN(["--repo-root", str(root)]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("FAIL:")
+
+
+def test_parse_k8s_manifest_selects_deployment_after_service():
+    """Multi-document manifests with a Service before the Deployment parse the Deployment."""
+    manifest = (
+        "apiVersion: v1\n"
+        "kind: Service\n"
+        "metadata:\n"
+        "  name: grug-webhook\n"
+        "spec:\n"
+        "  ports:\n"
+        "    - port: 80\n"
+        "---\n"
+        "apiVersion: apps/v1\n"
+        "kind: Deployment\n"
+        "metadata:\n"
+        "  name: grug-webhook\n"
+        "spec:\n"
+        "  replicas: 2\n"
+        "  strategy:\n"
+        "    type: RollingUpdate\n"
+        "  template:\n"
+        "    spec:\n"
+        "      containers:\n"
+        "        - name: webhook\n"
+        "          env:\n"
+        '            - {name: GRUG_ELDER_SETTLE_SECONDS, value: "5"}\n'
+    )
+    cfg = PARSE_MANIFEST(manifest, "k8s/webhook-deployment.yaml")
+    assert cfg.replicas == 2
+    assert cfg.strategy_type == "RollingUpdate"
+    assert cfg.env["GRUG_ELDER_SETTLE_SECONDS"] == "5"
+
+
+@pytest.mark.parametrize(
+    ("manifest_rel", "env_key"),
+    [
+        ("k8s/consumer-deployment.yaml", "GRUG_RERUN_WORKERS"),
+        ("k8s/webhook-deployment.yaml", "GRUG_ELDER_SETTLE_SECONDS"),
+    ],
+)
+def test_reports_missing_single_manifest_env_key(
+    tmp_path: Path, manifest_rel: str, env_key: str
+):
+    """Removing a required single-manifest env key reports a clear manifest-gap failure."""
+    root = _copy_minimal_repo(tmp_path)
+    manifest_path = root / manifest_rel
+    lines = [
+        line
+        for line in manifest_path.read_text(encoding="utf-8").splitlines(keepends=True)
+        if env_key not in line
+    ]
+    manifest_path.write_text("".join(lines), encoding="utf-8")
+    failures = CHECK_REPO(root)
+    assert any(
+        f"{manifest_rel} is missing {env_key}" in f for f in failures
+    ), failures

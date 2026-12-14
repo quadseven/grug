@@ -56,7 +56,8 @@ def _find_repo_root(start: Path | None = None) -> Path:
     )
 
 
-REPO_ROOT = _find_repo_root()
+_DOC_SEPARATOR_RE = re.compile(r"^---\s*$", re.M)
+_WORKLOAD_KIND_RE = re.compile(r"^kind:\s*(?:Deployment|CronJob)\s*$", re.M)
 
 _MAKE_TARGET_DEF_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)\s*:(?!=)", re.M)
 _MAKE_CMD_RE = re.compile(r"\bmake[ \t]+")
@@ -124,6 +125,7 @@ def _parse_strategy(lines: list[str]) -> str | None:
 
 
 def _parse_env_vars(lines: list[str]) -> dict[str, str]:
+    # Assumes single-container workload docs whose env entries are flat name/value pairs.
     env: dict[str, str] = {}
     pending_name: str | None = None
     for line in lines:
@@ -144,9 +146,17 @@ def _parse_env_vars(lines: list[str]) -> dict[str, str]:
     return env
 
 
+def _select_workload_doc(text: str) -> str:
+    docs = _DOC_SEPARATOR_RE.split(text)
+    for doc in docs:
+        if _WORKLOAD_KIND_RE.search(doc):
+            return doc
+    return docs[0]
+
+
 def parse_k8s_manifest(text: str, rel_path: str) -> ManifestConfig:
-    """Parse replicas, strategy.type, and env vars from the first YAML doc."""
-    primary_doc = text.split("\n---\n", 1)[0]
+    """Parse replicas, strategy.type, and env vars from the Deployment/CronJob doc."""
+    primary_doc = _select_workload_doc(text)
     lines = primary_doc.splitlines()
     replicas: int | None = None
     for line in lines:
@@ -341,6 +351,8 @@ def _check_settle_seconds(
     docs: dict[str, str], webhook: ManifestConfig
 ) -> list[str]:
     expected = webhook.env.get("GRUG_ELDER_SETTLE_SECONDS", "")
+    if not expected:
+        return [f"FAIL: {webhook.path} is missing GRUG_ELDER_SETTLE_SECONDS"]
     failures = _check_exact_env_var(
         docs, "GRUG_ELDER_SETTLE_SECONDS", expected, webhook.path
     )
@@ -456,10 +468,11 @@ def _read_required_files(
     return contents, missing
 
 
-def check_repo(root: Path = REPO_ROOT) -> list[str]:
+def check_repo(root: Path | None = None) -> list[str]:
     """Run all ops-docs sync checks against `root` and return failure messages."""
+    resolved_root = _find_repo_root() if root is None else root
     required = (*OPS_DOCS, MAKEFILE_REL, *_REQUIRED_MANIFESTS)
-    files, missing = _read_required_files(root, required)
+    files, missing = _read_required_files(resolved_root, required)
     if missing:
         return missing
 
@@ -473,14 +486,20 @@ def check_repo(root: Path = REPO_ROOT) -> list[str]:
     failures.extend(_check_make_targets(docs, makefile_targets))
     failures.extend(_check_retired_monitoring(docs))
     failures.extend(_check_replicas_and_strategy(docs, manifests))
-    failures.extend(
-        _check_exact_env_var(
-            docs,
-            "GRUG_RERUN_WORKERS",
-            manifests[CONSUMER_MANIFEST_REL].env.get("GRUG_RERUN_WORKERS", ""),
-            CONSUMER_MANIFEST_REL,
+    rerun_workers = manifests[CONSUMER_MANIFEST_REL].env.get("GRUG_RERUN_WORKERS", "")
+    if not rerun_workers:
+        failures.append(
+            f"FAIL: {CONSUMER_MANIFEST_REL} is missing GRUG_RERUN_WORKERS"
         )
-    )
+    else:
+        failures.extend(
+            _check_exact_env_var(
+                docs,
+                "GRUG_RERUN_WORKERS",
+                rerun_workers,
+                CONSUMER_MANIFEST_REL,
+            )
+        )
     failures.extend(_check_settle_seconds(docs, manifests[WEBHOOK_MANIFEST_REL]))
     failures.extend(_check_elder_shared_env(docs, manifests))
     return failures
