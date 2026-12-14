@@ -367,3 +367,86 @@ def test_webhook_ack_latency_benchmark_before_vs_after(
     assert claimed == ["grugcmd:777"]
     # Queued webhook ACK must be dramatically faster than the inline LLM/commit duration.
     assert after_elapsed < before_elapsed * 0.5
+
+
+def test_run_tests_defaults_to_commit_token_apply_while_keeping_reads_on_review_token(
+    monkeypatch,
+):
+    """When `apply_commit` is omitted, `test_action.run_tests` must default to
+    `autofix.commit_apply(install_id)` (`TokenPurpose.COMMIT`) for the branch
+    write while keeping PR head, diff, file reads, and reply posts on the
+    caller's review `token_fn` (docs/app-permissions.md commit purpose)."""
+    import github_app_auth as gh
+
+    diff = (
+        "diff --git a/pkg/mod.py b/pkg/mod.py\n"
+        "--- a/pkg/mod.py\n"
+        "+++ b/pkg/mod.py\n"
+        "@@ -1,2 +1,5 @@\n"
+        " def old():\n"
+        "     return 1\n"
+        "+\n"
+        "+def fresh(value):\n"
+        "+    return value\n"
+    )
+    source = "def old():\n    return 1\n\ndef fresh(value):\n    return value\n"
+
+    review_tokens: list[str] = []
+    commit_token_requests: list[tuple[int, str]] = []
+    commit_tokens_used: list[str] = []
+    replies: list[str] = []
+
+    def review_token_fn(fn):
+        return fn("review-tok")
+
+    def fake_with_install_token_retry(install_id, fn, purpose=gh.TokenPurpose.REVIEW):
+        commit_token_requests.append((install_id, gh.TokenPurpose(purpose).value))
+        return fn("commit-tok")
+
+    def fake_do_commit(token, owner, repo, head_sha, changes, message, pr_number, _req):
+        commit_tokens_used.append(token)
+        assert (owner, repo, head_sha, pr_number) == ("o", "r", _HEAD, 7)
+        assert "pkg/tests/test_mod.py" in changes
+        return "new-head-sha"
+
+    monkeypatch.setattr(gh, "with_install_token_retry", fake_with_install_token_retry)
+    monkeypatch.setattr(autofix, "_do_commit", fake_do_commit)
+
+    def fetch_pr_head(tok_fn, *_args):
+        review_tokens.append(tok_fn(lambda t: t))
+        return {"repo": {"full_name": "o/r"}}
+
+    def fetch_diff(tok_fn, *_args):
+        review_tokens.append(tok_fn(lambda t: t))
+        return diff
+
+    def fetch_file(tok_fn, _owner, _repo, path, _sha):
+        review_tokens.append(tok_fn(lambda t: t))
+        return source if path == "pkg/mod.py" else None
+
+    def post_reply(body):
+        review_tokens.append(review_token_fn(lambda t: t))
+        replies.append(body)
+
+    result = test_action.run_tests(
+        install_id=42,
+        owner="o",
+        repo="r",
+        pr_number=7,
+        head_sha=_HEAD,
+        token_fn=review_token_fn,
+        fetch_pr_head=fetch_pr_head,
+        fetch_diff=fetch_diff,
+        fetch_file=fetch_file,
+        generate=lambda *_: "def test_fresh():\n    assert fresh(2) == 2\n",
+        post_reply=post_reply,
+    )
+
+    assert result["status"] == "dispatched"
+    assert result["changed"] == ["pkg/tests/test_mod.py"]
+    assert commit_token_requests == [(42, "commit")]
+    assert commit_tokens_used == ["commit-tok"]
+    assert review_tokens == ["review-tok"] * 5
+    assert len(replies) == 1
+    assert "`pkg/tests/test_mod.py`" in replies[0]
+

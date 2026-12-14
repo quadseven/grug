@@ -360,3 +360,27 @@ def test_fix_and_docstrings_commit_through_the_commit_token(monkeypatch):
     apply = autofix.commit_apply(7)
     assert apply(review_token_fn, "o", "r", "sha", {"a.py": "x"}, "msg", 1) == "new-head"
     assert purposes == ["commit"]
+
+
+def test_every_mutating_command_defaults_to_commit_apply():
+    """All three mutating commands (`/grug fix`, `/grug docstrings`, `/grug tests`)
+    must default `apply_commit` to `commit_apply(install_id)` rather than
+    `_default_apply_commit` (which reuses the read-only review token)."""
+    mutating_actions = [
+        ("webhook/autofix.py", "run_fix"),
+        ("webhook/docstring_action.py", "run_docstrings"),
+        ("webhook/test_action.py", "run_tests"),
+    ]
+    for rel_path, fn_name in mutating_actions:
+        tree = ast.parse((_SERVICES / rel_path).read_text(encoding="utf-8"))
+        fn = next(
+            (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == fn_name),
+            None,
+        )
+        assert fn is not None, f"missing {fn_name} in {rel_path}"
+        called = _called_names(fn)
+        assert "commit_apply" in called, f"{rel_path}:{fn_name} must default to commit_apply"
+        assert "_default_apply_commit" not in called, (
+            f"{rel_path}:{fn_name} must not call _default_apply_commit directly"
+        )
+

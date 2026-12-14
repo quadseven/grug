@@ -210,7 +210,6 @@ def run_tests(
     """Generate tests for uncovered changed paths, report skips, and
     create at most one commit (the shared autofix commit path, which
     refuses fork PRs)."""
-    del install_id
     reply = post_reply or (
         lambda body: autofix._default_post_reply(
             token_fn, owner, repo, pr_number, body,
@@ -219,7 +218,7 @@ def run_tests(
     fetch_diff = fetch_diff or _fetch_diff
     fetch_file = fetch_file or autofix._default_fetch_file
     generate = generate or _generate_tests
-    apply_commit = apply_commit or autofix._default_apply_commit
+    apply_commit = apply_commit or autofix.commit_apply(install_id)
     fetch_pr_head = fetch_pr_head or _fetch_pr_head
     fork = _fork_skip(
         fetch_pr_head(token_fn, owner, repo, pr_number),
