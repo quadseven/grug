@@ -185,9 +185,10 @@ def test_rerun_all_enqueues_distinct_errored_rows_only():
         _row("myorg/b", 3, "elder", errored=False),  # pass → skipped
     ]
     with patch("installations.get_installation", return_value=_install(owner_id="100")), \
-         patch("installations.list_check_verdicts", return_value=rows), \
+         patch("installations.list_check_verdicts", return_value=rows) as list_verdicts, \
          patch("rerun.enqueue_rerun") as enq:
         out = inst.rerun_all_errored(install_id=11, user=_user(user_id="100"))
+    list_verdicts.assert_called_once_with(11, limit=None, verdict="errored")
     assert out == {"queued": 2}  # 2 distinct errored, dup deduped, pass skipped
     keys = {(c.kwargs["repo"], c.kwargs["pr_number"]) for c in enq.call_args_list}
     assert keys == {("myorg/b", 1), ("myorg/b", 2)}

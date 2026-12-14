@@ -108,11 +108,22 @@ def test_activity_filter_does_not_underreturn_when_matches_are_sparse():
     rows = [_row(head_sha=str(i), conclusion="success") for i in range(57)]  # pass
     rows += [_row(head_sha=f"b{i}", conclusion="failure", blocking=True) for i in range(3)]  # block
     with patch("installations.get_installation", return_value=install):
-        # The endpoint requests limit=None (all); the store returns everything.
         with patch("installations.list_check_verdicts", return_value=rows):
             out = inst.list_activity(install_id=1, verdict="block", limit=50, user=_user(user_id="100"))
     assert len(out["activity"]) == 3
     assert all(a["verdict"] == "block" for a in out["activity"])
+
+
+def test_activity_pushes_verdict_and_clamped_limit_into_store():
+    """list_activity pushes verdict and clamped limit into list_check_verdicts so
+    Postgres returns at most `limit` matching rows instead of the 90-day partition."""
+    install = {"installed_by_user_id": "100"}
+    rows = [_row(head_sha="b1", conclusion="failure", blocking=True)]
+    with patch("installations.get_installation", return_value=install):
+        with patch("installations.list_check_verdicts", return_value=rows) as list_verdicts:
+            out = inst.list_activity(install_id=1, verdict="block", limit=999, user=_user(user_id="100"))
+    list_verdicts.assert_called_once_with(1, limit=200, verdict="block")
+    assert [a["verdict"] for a in out["activity"]] == ["block"]
 
 
 # Ledger rows below mirror what pg_install_store.put_ledger_row writes (the

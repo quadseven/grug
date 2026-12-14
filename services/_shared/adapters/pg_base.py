@@ -54,6 +54,34 @@ _PURGE_INTERVAL_SECONDS = 3600
 # One arbitrary-but-fixed key for the schema-bootstrap advisory lock.
 _BOOTSTRAP_LOCK_KEY = 0x6772_7567  # "grug"
 
+# Targeted indexes on grug_kv:
+# - grug_kv_inst_meta_pk: text_pattern_ops for list_all_install_ids (pk LIKE 'INST#%')
+#   on non-C locales.
+# - grug_kv_pk_sk_pattern: text_pattern_ops prefix index for list_learning_repos,
+#   list_all_learnings, and other LIKE prefix scans on non-C locales.
+# - grug_kv_act_created_at: newest-first partial index for list_check_verdicts.
+# - grug_kv_learning_source_comment: point lookup for get_learning_by_source_comment.
+# - grug_kv_learning_order: ordered partial index for list_learnings.
+#
+# Production rollout note: _SCHEMA uses CREATE INDEX IF NOT EXISTS for fresh
+# environments and tests. On an existing production database, pre-create these
+# indexes without blocking writes using CONCURRENTLY before deploying:
+#   CREATE INDEX CONCURRENTLY IF NOT EXISTS grug_kv_inst_meta_pk
+#       ON grug_kv (pk text_pattern_ops) WHERE sk = 'META';
+#   CREATE INDEX CONCURRENTLY IF NOT EXISTS grug_kv_pk_sk_pattern
+#       ON grug_kv (pk text_pattern_ops, sk text_pattern_ops);
+#   CREATE INDEX CONCURRENTLY IF NOT EXISTS grug_kv_act_created_at
+#       ON grug_kv (pk, ((data->>'created_at') COLLATE "C") DESC)
+#       WHERE sk LIKE 'ACT#%';
+#   CREATE INDEX CONCURRENTLY IF NOT EXISTS grug_kv_learning_source_comment
+#       ON grug_kv (pk, (data->>'source_comment_id'))
+#       WHERE sk LIKE 'LEARNING#%';
+#   CREATE INDEX CONCURRENTLY IF NOT EXISTS grug_kv_learning_order
+#       ON grug_kv (
+#           (pk COLLATE "C"),
+#           (COALESCE(data->>'reinforced_at', data->>'created_at') COLLATE "C"),
+#           (sk COLLATE "C")
+#       ) WHERE sk LIKE 'LEARNING#%';
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS grug_kv (
     pk      text NOT NULL,
@@ -68,6 +96,22 @@ CREATE INDEX IF NOT EXISTS grug_kv_gsi1
     ON grug_kv (gsi1pk, gsi1sk) WHERE gsi1pk IS NOT NULL;
 CREATE INDEX IF NOT EXISTS grug_kv_ttl
     ON grug_kv (ttl) WHERE ttl IS NOT NULL;
+CREATE INDEX IF NOT EXISTS grug_kv_inst_meta_pk
+    ON grug_kv (pk text_pattern_ops) WHERE sk = 'META';
+CREATE INDEX IF NOT EXISTS grug_kv_pk_sk_pattern
+    ON grug_kv (pk text_pattern_ops, sk text_pattern_ops);
+CREATE INDEX IF NOT EXISTS grug_kv_act_created_at
+    ON grug_kv (pk, ((data->>'created_at') COLLATE "C") DESC)
+    WHERE sk LIKE 'ACT#%';
+CREATE INDEX IF NOT EXISTS grug_kv_learning_source_comment
+    ON grug_kv (pk, (data->>'source_comment_id'))
+    WHERE sk LIKE 'LEARNING#%';
+CREATE INDEX IF NOT EXISTS grug_kv_learning_order
+    ON grug_kv (
+        (pk COLLATE "C"),
+        (COALESCE(data->>'reinforced_at', data->>'created_at') COLLATE "C"),
+        (sk COLLATE "C")
+    ) WHERE sk LIKE 'LEARNING#%';
 """
 
 # SQL fragment: row is live (not TTL-expired). Interpolated as a
