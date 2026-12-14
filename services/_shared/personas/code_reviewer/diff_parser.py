@@ -137,14 +137,22 @@ _HUNK_BOUNDARY_PREFIXES: tuple[str, ...] = (
 # `_pb2_grpc.py`, not any `*_grpc.py`, so a hand-written `my_grpc.py` stays
 # reviewed. A hand edit inside generated output is still a path named in
 # the check summary, never silently dropped.
+# Lock files a package manager or build tool writes. Excluded at any size;
+# the lock check reads the ones it can parse. Any other `.lock` is treated as
+# hand-written and reviewed when small (#2233).
+_PACKAGE_LOCK_PATTERN = (
+    r"(?:^|/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|"
+    r"poetry\.lock|Cargo\.lock|go\.sum|Gemfile\.lock|composer\.lock|"
+    r"flake\.lock|Pipfile\.lock|Podfile\.lock|mix\.lock|pubspec\.lock|"
+    r"bun\.lock|deno\.lock|conan\.lock|renv\.lock)$"
+)
 _REVIEW_EXCLUDED_PATH_RE = re.compile(
     r"(?:^|/)("
     r"node_modules|vendor|__snapshots__|dist|__generated__|"
     r"openapi_client|openapi_server"
     r")/"
     r"|\.(?:jsonl|csv|tsv|parquet|min\.js|min\.css|svg|map|lock)$"
-    r"|(?:^|/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|"
-    r"poetry\.lock|Cargo\.lock|go\.sum|Gemfile\.lock|composer\.lock)$"
+    r"|" + _PACKAGE_LOCK_PATTERN +
     r"|\.pb\.(?:go|cc|h|swift|rb|php)$"
     r"|_pb2(?:_grpc)?\.pyi?$"
     r"|\.(?:graphql|generated)\.(?:ts|js)$"
@@ -156,14 +164,25 @@ _REVIEW_EXCLUDED_PATH_RE = re.compile(
 # A `.tsv` this small is usually a hand-written table that code or a workflow
 # reads (a deploy target list), not a data dump. Excluding it leaves the head
 # unapprovable (#1781) and makes the model claim the change is not in the diff.
+# A `.lock` this small that is not a package manager's lock file is the same
+# shape: a hand-written pin list (#2233). The named package-manager lock files
+# stay excluded at any size; the lock check covers those.
 _SMALL_TABLE_MAX_BYTES = 4 * 1024
+_PACKAGE_LOCK_RE = re.compile(_PACKAGE_LOCK_PATTERN)
+
+
+def _small_reviewable_path(path: str) -> bool:
+    """A `.tsv`, or a `.lock` no package manager writes: kept for review when small."""
+    if path.endswith(".tsv"):
+        return True
+    return path.endswith(".lock") and _PACKAGE_LOCK_RE.search(path) is None
 
 
 def _small_table_paths(hunks: tuple[DiffHunk, ...]) -> frozenset[str]:
-    """The `.tsv` paths whose hunks together are small enough to review."""
+    """The small `.tsv` and hand-written `.lock` paths, whose hunks together fit."""
     sizes: dict[str, int] = {}
     for h in hunks:
-        if h.file_path.endswith(".tsv"):
+        if _small_reviewable_path(h.file_path):
             sizes[h.file_path] = sizes.get(h.file_path, 0) + len(h.body.encode("utf-8"))
     return frozenset(p for p, size in sizes.items() if size <= _SMALL_TABLE_MAX_BYTES)
 
@@ -238,7 +257,8 @@ def split_reviewable_hunks(
     """Partition hunks into (reviewable, excluded_paths).
 
     Excluded paths are deduped, order-preserving, so the check summary can
-    name exactly what the LLM did not see. A small `.tsv` stays reviewable.
+    name exactly what the LLM did not see. A small `.tsv`, and a small `.lock`
+    that no package manager writes, stay reviewable.
     Review preparation can admit a
     bounded append from the canonical ledger's matching file change. The
     metadata-only delta check omits that exception. Pure."""
