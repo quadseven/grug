@@ -381,11 +381,6 @@ def test_composition_counts_an_oversized_files_signature_not_a_whole_file():
     assert sections["signature"] > 0
 
 
-def test_judge_view_sections_sum_to_its_prompt():
-    view = _evidence().judge_view()
-    assert sum(_evidence().judge_composition().values()) == len(view.text)
-
-
 def test_build_messages_logs_one_composition_that_sums_to_the_prompt(caplog):
     evidence = _evidence(pr_context={
         "title": "t", "body": "b", "base_sha": "a", "head_sha": "h", "repo": "o/r",

@@ -531,10 +531,6 @@ class ElderEvidence:
         refuted (seen live 2026-10-05, #904)."""
         return _view(*self._judge_blocks())
 
-    def judge_composition(self) -> dict[str, int]:
-        """Chars per section of `judge_view().text`."""
-        return _composition(self._judge_blocks()[0])
-
     def _reviewer_blocks(self, review_map: str) -> tuple[list[list[_Piece]], bool]:
         intent = _render_pr_intent(self.pr_context)
         blocks = [_whole("intent", intent)] if intent else []
