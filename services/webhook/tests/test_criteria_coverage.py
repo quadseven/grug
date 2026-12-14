@@ -1004,3 +1004,38 @@ def test_single_clause_stated_text_naming_a_runtime_verb_is_doc_only():
     assert not _mismatches(_docs_and_test_diff(), (text,))
     bare = "The handler rejects requests over the limit."
     assert len(_mismatches(_docs_and_test_diff(), (bare,))) == 1
+
+
+# --- a fixture criterion on a test-only diff (#2241) -----------------------
+
+_FIXTURE_PATH = "pulumi/aws-cicd-bootstrap/tests/test_synth.py"
+_FIXTURE_ADDED = ["import re", *[f"X{i} = {i}" for i in range(139)]] + [
+    "def test_batch_parameter_names():",
+    "    assert names(MULTILINE) == FIVE",
+]
+
+
+def _big_test_only_diff():
+    contents = {_FIXTURE_PATH: "\n".join(_FIXTURE_ADDED) + "\n"}
+    return (_hunk(_FIXTURE_PATH, 17, _FIXTURE_ADDED),), contents
+
+
+def test_fixture_criterion_on_a_test_only_diff_is_not_an_intent_mismatch():
+    text = (
+        "A fixture using the current multiline batch returns all five "
+        "requested names and ignores flags, redirection and comments."
+    )
+    assert not _mismatches(_big_test_only_diff(), (text,))
+
+
+def test_runtime_criterion_on_the_same_test_only_diff_still_mismatches():
+    text = "The deploy action reads all five requested names."
+    assert len(_mismatches(_big_test_only_diff(), (text,))) == 1
+
+
+def test_fixture_subject_with_a_second_runtime_subject_still_mismatches():
+    text = (
+        "A fixture returns all five requested names and the deploy action "
+        "reads them."
+    )
+    assert len(_mismatches(_big_test_only_diff(), (text,))) == 1

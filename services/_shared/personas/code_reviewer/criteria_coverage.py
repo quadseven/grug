@@ -131,6 +131,20 @@ _TEST_ONLY_FIXTURE_RE = re.compile(
     r"(?:code\s+)?change\s*\.?\s*$",
     re.IGNORECASE | re.DOTALL,
 )
+# A criterion whose subject IS a fixture ("A fixture using the current
+# multiline batch returns all five requested names and ignores flags"): the
+# fixture is the deliverable and a test hunk meets it, though no test word
+# appears (#2241). One subject only: a second clause that opens with its own
+# subject ("and the handler rejects ..."), a semicolon or a relative "which"
+# is a runtime requirement and stays checked.
+_FIXTURE_SUBJECT_RE = re.compile(
+    r"^\s*(?:the|a|an|this|that)?\s*fixtures?\b", re.IGNORECASE,
+)
+_SECOND_SUBJECT_RE = re.compile(
+    r";|\b(?:and|but|while|then|so|or)\s+(?:the|a|an|this|that|it|each|every|all)\b"
+    r"|\b(?:which|whereas|because|so\s+that)\b",
+    re.IGNORECASE,
+)
 # A criterion that says something is left alone ("the prompt module is not
 # edited", "README.md is left untouched"): a diff meets it by the ABSENCE of a
 # hunk, so no hunk can satisfy it and a docs-only diff meets it trivially. Read
@@ -683,6 +697,11 @@ def _is_test_only_fixture(text: str) -> bool:
     )
 
 
+def _is_fixture_subject_only(text: str) -> bool:
+    """True for a one-subject criterion that says what a fixture does (#2241)."""
+    return bool(_FIXTURE_SUBJECT_RE.match(text)) and not _SECOND_SUBJECT_RE.search(text)
+
+
 def _is_preservation_only(text: str) -> bool:
     """True when the criterion only says something is left alone (#1726).
 
@@ -725,6 +744,7 @@ def _is_runtime_criterion(text: str) -> bool:
         or _TEST_CRITERION_RE.search(text)
         or _is_doc_only(text)
         or _is_test_only_fixture(text)
+        or _is_fixture_subject_only(text)
         or _names_doc_path(text)
         or _is_preservation_only(text)
         or _PROCESS_CRITERION_RE.search(text)
