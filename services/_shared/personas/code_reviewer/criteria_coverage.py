@@ -916,13 +916,13 @@ def _anchor(hunks: tuple[DiffHunk, ...], dead: list[_NewDef]) -> tuple[str, int]
     return None
 
 
-def _parse_production(
-    production: list[DiffHunk], file_contents: dict[str, str],
+def _parse_files(
+    hunks: list[DiffHunk], file_contents: dict[str, str],
 ) -> tuple[dict[str, _ParsedFile], str]:
-    """Parsed Python production files, and the joined text of the rest."""
+    """Parsed Python files, and the joined text of the rest."""
     added_by_path: dict[str, set[int]] = {}
     edited_by_path: dict[str, set[str]] = {}
-    for hunk in production:
+    for hunk in hunks:
         added_by_path.setdefault(hunk.file_path, set()).update(
             n for n, _ in added_lines(hunk)
         )
@@ -1015,6 +1015,60 @@ def _exempt_by_sibling(
     return exempt
 
 
+# A fixture can specify its own output, and running a suite can be the
+# deliverable (#2240). Require a whole verification instruction with short
+# noun phrases. A bare mention of a fixture or suite is insufficient.
+_VERIFICATION_STEPS = (
+    re.compile(
+        r"(?:a|the) fixture using ([\w -]+) returns ([\w -]+) "
+        r"and ignores (\w+(?:, \w+)*,? and \w+)\.?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"run ([\w -]+) suite against ([\w -]+) and record the passing results?\.?",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _verification_step(text: str) -> bool:
+    """Reject embedded runtime clauses even when the outer shape matches."""
+    normalized = " ".join(text.split())
+    if len(normalized) > 256 or _LIVE_STATE_RE.search(normalized):
+        return False
+    for pattern in _VERIFICATION_STEPS:
+        match = pattern.fullmatch(normalized)
+        if match:
+            return all(
+                _is_plain_noun_phrase(part) and not _RUNTIME_TRIGGER_RE.search(part)
+                and not re.search(r"\b(?:or|then|must|shall)\b", part, re.IGNORECASE)
+                for part in match.groups()
+            ) and all(" and " not in part.lower() for part in match.groups()[:2])
+    return False
+
+
+def _is_assertion(node: ast.AST) -> bool:
+    return isinstance(node, ast.Assert) or (
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name) and node.func.value.id == "self"
+        and node.func.attr.startswith("assert")
+    )
+
+
+def _adds_test_assertion(
+    hunks: tuple[DiffHunk, ...], file_contents: dict[str, str],
+) -> bool:
+    """Require an added assertion in a test body, never a quoted example."""
+    tests = [h for h in hunks if h.file_path.endswith(".py") and is_test_file(h.file_path)]
+    parsed, _ = _parse_files(tests, file_contents)
+    return any(
+        _is_assertion(node) and node.lineno in file.added
+        for file in parsed.values()
+        for func, _ in _defs(file.tree) if func.name.startswith("test_")
+        for statement in func.body for node in ast.walk(statement)
+    )
+
+
 def _state_criteria(
     criteria: tuple[LinkedCriterion, ...], renamed: tuple[tuple[str, str], ...],
     hunks: tuple[DiffHunk, ...] = (),
@@ -1089,7 +1143,7 @@ def scan_criteria_coverage(
     module's behavior kept is met (#1379). Empty keeps the #1179
     behavior."""
     production = [h for h in hunks if is_production_path(h.file_path)]
-    parsed, other_text = _parse_production(production, file_contents)
+    parsed, other_text = _parse_files(production, file_contents)
     py_refs = {path: list(_references(p.tree)) for path, p in parsed.items()}
     dead = sorted(
         _dead_defs(parsed, py_refs, other_text, pr_body or ""),
@@ -1101,6 +1155,9 @@ def scan_criteria_coverage(
     ]
     # None (past the scan bounds) means not evaluated: nothing is inert.
     inert = unreferenced_new_files(new_files, hunks, pr_body or "") or frozenset()
+    verification = {c for c in criteria if _verification_step(c.text)}
+    if verification and _adds_test_assertion(hunks, file_contents):
+        criteria = tuple(c for c in criteria if c not in verification)
     unmet = _unmet_criteria_finding(
         criteria, hunks, production, parsed, dead, inert, new_files, pr_title,
         removed_files, renamed,

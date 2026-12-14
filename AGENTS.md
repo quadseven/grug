@@ -309,6 +309,7 @@ The section `How work moves here` above is synced. These lines are where this re
 
 ## Pitfalls
 
+- A test path can contain prose or quoted assertions. Check the added syntax in the head file before exempting verification work (#2240).
 One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
 
 - A test whose expected value is copied from the code's own output: Elder raises `unsourced-test-oracle`; write the expected value from the ticket or the rule, and name that source in the test's docstring.

@@ -1004,3 +1004,60 @@ def test_single_clause_stated_text_naming_a_runtime_verb_is_doc_only():
     assert not _mismatches(_docs_and_test_diff(), (text,))
     bare = "The handler rejects requests over the limit."
     assert len(_mismatches(_docs_and_test_diff(), (bare,))) == 1
+
+
+_FIXTURE_OUTPUT = (
+    "A fixture using the example input returns two selected fields "
+    "and ignores whitespace, punctuation and comments."
+)
+_SUITE_REPORT = "Run the entire parser suite against the unchanged sample and record the passing result."
+
+
+def test_fixture_output_and_suite_report_can_be_met_by_test_code():
+    assert not _mismatches(_test_only_diff(), (_FIXTURE_OUTPUT, _SUITE_REPORT))
+
+
+def test_verification_steps_leave_other_runtime_criteria_in_scope():
+    runtime = "The handler rejects missing fields."
+    finding, = _mismatches(_test_only_diff(), (_FIXTURE_OUTPUT, _SUITE_REPORT, runtime))
+    assert finding.severity == "high"
+    assert "criterion 3" in finding.message
+    assert "criterion 1" not in finding.message and "criterion 2" not in finding.message
+
+
+def test_verification_needs_test_code_and_cannot_exempt_a_runtime_clause():
+    for text in (_FIXTURE_OUTPUT, _SUITE_REPORT):
+        for path in ("GUIDE.md", "tests/test_parser.py"):
+            prose = ((_hunk(path, 1, ["# Example"]),), {path: "# Example\n"})
+            finding, = _mismatches(prose, (text,))
+            assert finding.severity == "high"
+        for suffix in (" and the handler rejects missing fields.", "; enable the handler."):
+            finding, = _mismatches(_test_only_diff(), (text.rstrip(".") + suffix,))
+            assert finding.severity == "high"
+
+
+def test_suite_verification_cannot_exempt_live_state():
+    text = "Run the parser suite against servers in production and record the passing result."
+    finding, = _mismatches(_test_only_diff(), (text,))
+    assert finding.severity == "high"
+
+
+def test_verification_requires_an_added_assertion_inside_a_test():
+    for path, lines in (
+        ("tests/README.md", ["assert result"]),
+        ("tests/test_parser.py", ['"""Example', 'assert result', '"""']),
+        ("tests/test_parser.py", ["def helper():", "    assert result"]),
+        ("tests/test_parser.py", ["def test_parser():", "    pass"]),
+    ):
+        diff = ((_hunk(path, 1, lines),), {path: "\n".join(lines) + "\n"})
+        finding, = _mismatches(diff, (_FIXTURE_OUTPUT,))
+        assert finding.severity == "high"
+
+
+def test_assertion_added_to_existing_method_counts_only_on_the_changed_line():
+    path = "tests/test_parser.py"
+    assertion = "        self.assertEqual(result, expected)"
+    lines = ["class TestParser:", "    def test_example(self):", assertion, "        # Example"]
+    head = {path: "\n".join(lines) + "\n"}
+    assert not _mismatches(((_hunk(path, 3, [assertion]),), head), (_FIXTURE_OUTPUT,))
+    assert _mismatches(((_hunk(path, 4, [lines[-1]]),), head), (_FIXTURE_OUTPUT,))
