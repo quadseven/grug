@@ -42,6 +42,11 @@ COULD_NOT_REVIEW_VERDICT = (
 
 DegradedConclusion = Literal["failure", "neutral"]
 
+# Invisible marker on a pending check whose queue re-run is still owed
+# (#2120). The redelivery reads it so a review Tier-1 posted before the
+# deep arm failed is never mistaken for the finished review.
+RERUN_SCHEDULED_MARKER = "<!-- grug:elder-rerun-scheduled -->"
+
 
 def degraded_conclusion(blocking: bool | None) -> DegradedConclusion:
     """`failure` when the repo's Elder is blocking, `neutral` in WARN mode.

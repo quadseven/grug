@@ -84,7 +84,7 @@ spec:
         # sat at 17%. Two OCI zones still give the zone spread above; soft,
         # so a lan node still takes the pod when both OCI nodes are down.
         nodeAffinity:
-          # Never a memory-constrained node (infra#5502). One required term
+          # Never a memory-constrained node (the private tracker). One required term
           # carries arch + the DoesNotExist; if more terms are ever added, EACH
           # needs it (terms are ORed). nodeSelector above stays as-is.
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -168,11 +168,10 @@ spec:
             - {name: GRUG_OPENCODE_GO_API_KEY_SSM, value: /infra/llm/opencode_go_api_key}
             # OpenRouter :free as the chain's tier 2 - rationale and eval
             # evidence in webhook-deployment.yaml.
-            # Chain after the deepseek-v4.1-flash primary (default in llm_client.py): the
-            # free Beam model, which still answers when paid Go is capped or spent.
-            # Published terms read 2026-11-01: prompts are not used for training, data is
-            # retained 30 days for safety. _OPENCODE_GO_PRIVATE_SAFE_MODELS gates private code.
-            - {name: GRUG_OPENCODE_GO_FALLBACK_MODEL, value: "beam-free"}
+            # grug#2031: the fallback names the private-safe primary, so the chain collapses
+            # to one Go tier. Beam Free is retired and its successor, Beam Contributor, trains
+            # on request data; discovery may still use it for known-public repos only.
+            - {name: GRUG_OPENCODE_GO_FALLBACK_MODEL, value: "deepseek-v4.1-flash"}
             # grug#1225: a listed backend is never called. Re-enable one by deleting
             # its entry; `openrouter:free` or `openrouter:paid` narrows to one pool.
             # grug#1269: OpenRouter's paid pool stays off. grug#1575: OpenCode Go is back
@@ -180,7 +179,7 @@ spec:
             # The cap counts paid Go calls per UTC day across every pod. 200 calls at
             # 40k tokens is about 78% of the plan over 27 days (doc prices, 2026-11-01);
             # the shared key keeps the rest. Identical on all three Elder workloads.
-            - {name: GRUG_OPENCODE_GO_DAILY_CAP, value: "200"}
+            - {name: GRUG_OPENCODE_GO_DAILY_FLOOR, value: "480"}
             # Free-model discovery: Elder reads OpenCode Go's public price list (cached 45 min)
             # and also tries the models priced exactly zero, at most 2 per walk, paced by an
             # hourly ceiling, a concurrency bound and a Retry-After cool-down. No new spend.
@@ -247,6 +246,14 @@ spec:
             # 3 per pod x 2 replicas (#701) = the same total 6 the single
             # pod ran - active-active must not double spark-gateway load.
             - {name: GRUG_RERUN_WORKERS, value: "3"}
+            # #2259: the queue-depth sweep probes six queues per pod, and
+            # every probe is a billed SQS request when the Datadog switch
+            # (#1208) is on. 300s is the consumer clamp's cap, sized to
+            # stay inside a 15-minute monitor window, instead of the 60s
+            # code default. The switch is unset here, so this changes no
+            # current probe volume; it pins the cadence if telemetry is
+            # turned back on.
+            - {name: GRUG_QUEUE_TELEMETRY_INTERVAL_S, value: "300"}
             # Absolute per-review wall clock. The watchdog returns the SQS
             # receipt, releases the snapshot claim, and replaces the process
             # if a live worker exceeds this budget. Keep below SQS's 900s
@@ -289,8 +296,8 @@ spec:
             # paths. It reviews without author text and runs on the same subscription
             # lane and cap as the normal review, so it costs quota, not money.
             - {name: GRUG_QUARANTINED_SECURITY_PASS, value: "1"}
-            # infra#2451/#2454 precedent: the second GPU host's vLLM resident is not a
-            # fixed identity (infra#2452 swapped poolside/Laguna-S-2.1-NVFP4 ->
+            # Private precedent (#2454): the second GPU host's vLLM resident is not a
+            # fixed identity (a private change swapped poolside/Laguna-S-2.1-NVFP4 ->
             # Qwen/Qwen3.8-27B-FP8 same-day). spark_gateway.py's `spark:warm-any`
             # sentinel routes to whichever vLLM target is reachable and rewrites
             # the outgoing model name to what it actually serves, so this stops

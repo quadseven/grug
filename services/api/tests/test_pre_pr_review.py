@@ -288,3 +288,70 @@ def test_route_is_wired_and_requires_a_session(monkeypatch):
         json={"repo": "myorg/myrepo", "base": "main", "head": "feature/x"},
     )
     assert resp.status_code == 401
+
+
+def test_non_allowlisted_user_is_403_before_rate_limit(env):
+    mod = env["mod"]
+    unallowlisted = UserIdentity(
+        github_user_id="100", login="alice", role="user", tier="free",
+        allowlisted=False, created_at="",
+        allowlisted_at=None, allowlisted_by=None,
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        mod.pre_pr_review(_request(mod), unallowlisted)
+
+    assert exc.value.status_code == 403
+    assert env["reserved"] == []
+    assert env["reviewed"] == []
+    assert env["scoped"] == []
+
+
+def test_non_allowlisted_installation_is_403_before_rate_limit(env):
+    import installations
+
+    mod = env["mod"]
+    env["monkeypatch"].setattr(installations, "is_install_allowlisted", lambda _iid: False)
+
+    with pytest.raises(HTTPException) as exc:
+        mod.pre_pr_review(_request(mod), _user())
+
+    assert exc.value.status_code == 403
+    assert env["reserved"] == []
+    assert env["reviewed"] == []
+
+
+def test_allowlist_lookup_error_fails_closed_with_503_before_rate_limit(env):
+    import psycopg
+    import installations
+
+    mod = env["mod"]
+    env["monkeypatch"].setattr(
+        installations,
+        "is_install_allowlisted",
+        lambda _iid: (_ for _ in ()).throw(psycopg.OperationalError("db down")),
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        mod.pre_pr_review(_request(mod), _user())
+
+    assert exc.value.status_code == 503
+    assert env["reserved"] == []
+    assert env["reviewed"] == []
+
+
+def test_admin_bypasses_allowlist_on_pre_pr_review(env):
+    import installations
+
+    mod = env["mod"]
+    env["monkeypatch"].setattr(installations, "is_install_allowlisted", lambda _iid: False)
+    admin = UserIdentity(
+        github_user_id="100", login="alice", role="admin", tier="free",
+        allowlisted=False, created_at="",
+        allowlisted_at=None, allowlisted_by=None,
+    )
+
+    out = mod.pre_pr_review(_request(mod), admin)
+
+    assert out["repo"] == "myorg/myrepo"
+    assert len(env["reviewed"]) == 1

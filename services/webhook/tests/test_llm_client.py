@@ -258,11 +258,13 @@ def test_large_review_keeps_success_when_one_cohort_is_unparseable(monkeypatch) 
 
     assert out.kind == "reviewed"
     assert [finding.rule for finding in out.findings] == ["test-bug"]
-    assert out.error == "partial review: cohorts [1] failed"
+    # cohort_risk_key orders larger diffs first: tests/test_x.py (4125 chars)
+    # runs as cohort 1 and src/x.py (4124 chars, unparseable) as cohort 2.
+    assert out.error == "partial review: cohorts [2] failed"
     assert out.coverage is not None
     assert out.coverage.total_cohorts == 2
     assert out.coverage.completed_cohorts == 1
-    assert out.coverage.failed_cohorts == (1,)
+    assert out.coverage.failed_cohorts == (2,)
     assert out.coverage.complete is False
 
 
@@ -1724,7 +1726,7 @@ def test_call_backend_raises_ratelimit_timeout_before_any_http_call(monkeypatch)
     clean answer, and `RateLimitTimeoutError` is an `httpx.RequestError`
     subclass so it lands in every caller's existing transport-failure
     `except` clause with no call-site change."""
-    def fake_acquire(model, *, cancel_event=None):
+    def fake_acquire(model, *, cancel_event=None, deadline=None):
         from openrouter_free_limiter import RateLimitOutcome
         return RateLimitOutcome(
             admitted=False, waited_seconds=30.0, queued=True,
@@ -1760,7 +1762,7 @@ def test_openrouter_free_tier_limiter_exhaustion_never_reads_as_clean_review(mon
     free_model = "mistralai/mistral-small:free"
     _with_openrouter_model(monkeypatch, free_model)
 
-    def fake_acquire(model, *, cancel_event=None):
+    def fake_acquire(model, *, cancel_event=None, deadline=None):
         from openrouter_free_limiter import RateLimitOutcome
         assert model == free_model
         return RateLimitOutcome(
@@ -4595,7 +4597,7 @@ def _admit_free_tier(monkeypatch) -> None:
     actually happens, matching the pattern the limiter's own tests use."""
     from openrouter_free_limiter import RateLimitOutcome
 
-    def fake_acquire(model, *, cancel_event=None):
+    def fake_acquire(model, *, cancel_event=None, deadline=None):
         return RateLimitOutcome(
             admitted=True, waited_seconds=0.0, queued=False,
             minute_count=1, day_count=1, minute_limit=20, day_limit=1000,
@@ -6401,7 +6403,7 @@ def test_low_confidence_cohort_does_not_starve_the_next_cohort(monkeypatch) -> N
     monkeypatch.setenv("GRUG_REVIEW_COHORT_CHARS", "16000")
     paid = _pin_deepseek_primary(monkeypatch)
     hunks = [
-        _hunk("src/x.py", "@@ -1 +1 @@\n+SRC_CHANGE\n" + "s" * 9000),
+        _hunk("src/x.py", "@@ -1 +1 @@\n+SRC_CHANGE\n" + "s" * 9002),
         _hunk("tests/test_x.py", "@@ -1 +1 @@\n+TEST_CHANGE\n" + "t" * 9000),
     ]
     src_primary_calls = 0
@@ -6432,6 +6434,198 @@ def test_low_confidence_cohort_does_not_starve_the_next_cohort(monkeypatch) -> N
     assert src_primary_calls == 1
     evaluation = evaluate_diff((), out)
     assert evaluation.degraded_reason == "low_confidence_review"
+
+
+def _cohort_reply(model, *, findings=(), finish_reason="stop"):
+    reply = _openai_json_response(json.dumps({"findings": findings}))
+    reply["choices"][0]["finish_reason"] = finish_reason
+    reply["usage"] = {"prompt_tokens": 22_000, "completion_tokens": 64 if findings else 9}
+    reply["model"] = model
+    return httpx.Response(200, json=reply)
+
+
+def _script_cohort_replies(model, child_result, calls):
+    empty = _cohort_reply(model)
+    replies = {
+        ("FIRST_CHANGE", "SECOND_CHANGE"): empty,
+        ("FIRST_CHANGE",): empty,
+        ("SECOND_CHANGE",): _cohort_reply(
+            "unlisted-coder" if child_result == "untrusted" else model,
+            finish_reason="length" if child_result == "truncated" else "stop",
+        ),
+        ("OTHER_CHANGE",): _cohort_reply(model, findings=[{
+            "path": "tests/test_other.py", "line": 1, "rule": "logic-error", "severity": "medium",
+            "message": "Other finding",
+        }]),
+    }
+
+    def review_reply(url, **kwargs):
+        assert url == "http://cave.test/v1/chat/completions"
+        request = kwargs["json"]
+        assert request["model"] == model
+        prompt = request["messages"][1]["content"]
+        scope = tuple(
+            marker for marker in ("FIRST_CHANGE", "SECOND_CHANGE", "OTHER_CHANGE") if marker in prompt
+        )
+        calls.append(scope)
+        return replies[scope]
+
+    return review_reply
+
+
+def _run_low_confidence_multifile_review(monkeypatch, staged, child_result):
+    model = "fixture-coder"
+    monkeypatch.setenv("GRUG_CAVE_REVIEW_MODEL", model)
+    monkeypatch.setenv("GRUG_CAVE_TRUSTED_EMPTY_MODELS", model)
+    monkeypatch.setenv("GRUG_REVIEW_BACKEND_PRIORITY", "cave")
+    monkeypatch.setenv("GRUG_REVIEW_DEPTH", "tiered")
+    monkeypatch.setenv("GRUG_REVIEW_COHORT_CHARS", "16000")
+    monkeypatch.setenv(
+        "GRUG_DISABLED_BACKENDS", "cave-reasoner,free-pool,opencode-go,openrouter,poolside,subscription",
+    )
+    second_size = 8400 if child_result == "large" else 4200
+    hunks = [
+        _hunk("src/first.py", "@@ -1 +1 @@\n+FIRST_CHANGE\n" + "a" * 4200),
+        _hunk("src/second.py", "@@ -1 +1 @@\n+SECOND_CHANGE\n" + "b" * second_size),
+    ]
+    if staged:
+        hunks.append(_hunk("tests/test_other.py", "@@ -1 +1 @@\n+OTHER_CHANGE\n" + "c" * 9000))
+    calls = []
+
+    review_reply = _script_cohort_replies(model, child_result, calls)
+    with patch.object(httpx, "post", side_effect=review_reply):
+        out = review_diff(assemble_evidence(hunks), installation_id=1)
+
+    # cohort_risk_key runs the larger 9026-char OTHER_CHANGE cohort before
+    # the 8456-char FIRST_CHANGE+SECOND_CHANGE cohort; both run before file splits.
+    expected_calls = [("OTHER_CHANGE",), ("FIRST_CHANGE", "SECOND_CHANGE")] if staged else [
+        ("FIRST_CHANGE", "SECOND_CHANGE"),
+    ]
+    if child_result != "large":
+        expected_calls.extend((("FIRST_CHANGE",), ("SECOND_CHANGE",)))
+    assert calls == expected_calls
+    assert out.kind == "reviewed"
+    assert [finding.path for finding in out.findings] == (["tests/test_other.py"] if staged else [])
+    return out, {hunk.path for hunk in hunks}
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_low_confidence_multifile_review_checks_each_file_after_original_cohorts(
+    monkeypatch, staged,
+) -> None:
+    out, paths = _run_low_confidence_multifile_review(monkeypatch, staged, "complete")
+
+    assert out.error == ""
+    assert out.coverage is not None and out.coverage.complete
+    assert set(out.coverage.reviewed_paths) == paths
+
+
+@pytest.mark.parametrize(
+    ("staged", "child_result", "reason"),
+    [
+        (True, "untrusted", "low_confidence_review"),
+        (True, "truncated", "partial_review"),
+        (False, "large", "low_confidence_review"),
+    ],
+)
+def test_low_confidence_multifile_review_stays_degraded_when_recheck_cannot_cover_files(
+    monkeypatch, staged, child_result, reason,
+) -> None:
+    out, _ = _run_low_confidence_multifile_review(monkeypatch, staged, child_result)
+
+    if reason == "low_confidence_review":
+        assert out.error.startswith("low confidence:")
+    assert evaluate_diff((), out).degraded_reason == reason
+
+
+# --- grug#2164: a large one-file chunk's short empty is rechecked in windows ---
+
+
+_BIG_FILE_ROWS = 400
+
+
+def _big_new_file_hunk() -> Hunk:
+    """One new file of about 20k diff chars in a single hunk, like the
+    markdown and script files that left a private PR low confidence on
+    every pass."""
+    rows = [f"+row {n:04d} " + "x" * 40 for n in range(1, _BIG_FILE_ROWS + 1)]
+    return _hunk("src/big.py", f"@@ -0,0 +1,{_BIG_FILE_ROWS} @@\n" + "\n".join(rows))
+
+
+def _run_windowed_recheck(monkeypatch, window_model):
+    model = "fixture-coder"
+    monkeypatch.setenv("GRUG_CAVE_REVIEW_MODEL", model)
+    monkeypatch.setenv("GRUG_CAVE_TRUSTED_EMPTY_MODELS", model)
+    monkeypatch.setenv("GRUG_REVIEW_BACKEND_PRIORITY", "cave")
+    monkeypatch.setenv("GRUG_REVIEW_DEPTH", "tiered")
+    monkeypatch.setenv("GRUG_REVIEW_COHORT_CHARS", "32000")
+    monkeypatch.setenv(
+        "GRUG_DISABLED_BACKENDS", "cave-reasoner,free-pool,opencode-go,openrouter,poolside,subscription",
+    )
+    hunk = _big_new_file_hunk()
+    assert len(hunk.body) > 2 * lc._DEGENERATE_MIN_DIFF_CHARS
+    window_sizes: list[int] = []
+
+    def review_reply(url, **kwargs):
+        prompt = kwargs["json"]["messages"][1]["content"]
+        whole = "row 0001" in prompt and f"row {_BIG_FILE_ROWS:04d}" in prompt
+        if whole:
+            return _cohort_reply(model)
+        window_sizes.append(len(prompt))
+        findings = []
+        if "+row 0300 " in prompt:
+            findings = [{
+                "path": "src/big.py", "line": 300, "rule": "logic-error",
+                "severity": "medium", "message": "Row 300 is wrong",
+            }]
+        return _cohort_reply(window_model or model, findings=findings)
+
+    with patch.object(httpx, "post", side_effect=review_reply):
+        out = review_diff(assemble_evidence([hunk]), installation_id=1)
+    return out, window_sizes
+
+
+def test_low_confidence_one_file_chunk_is_rechecked_in_windows_under_the_short_empty_floor(
+    monkeypatch,
+) -> None:
+    out, window_sizes = _run_windowed_recheck(monkeypatch, window_model=None)
+
+    assert len(window_sizes) >= 3
+    assert out.kind == "reviewed"
+    assert out.error == ""
+    assert [(f.path, f.line) for f in out.findings] == [("src/big.py", 300)]
+    assert out.coverage is not None and out.coverage.complete
+    assert evaluate_diff((), out).degraded_reason is None
+
+
+def test_windowed_recheck_keeps_the_low_confidence_chunk_when_a_window_is_untrusted(
+    monkeypatch,
+) -> None:
+    out, window_sizes = _run_windowed_recheck(monkeypatch, window_model="unlisted-coder")
+
+    assert window_sizes
+    assert out.kind == "reviewed"
+    assert out.error.startswith("low confidence:")
+    assert out.findings == ()
+    assert evaluate_diff((), out).degraded_reason == "low_confidence_review"
+
+
+def test_recheck_windows_stay_under_the_short_empty_floor_and_cover_every_line() -> None:
+    hunk = _big_new_file_hunk()
+    cohort = ReviewCohort(
+        label="all changes", hunk_indexes=(0,), paths=("src/big.py",),
+        diff_chars=len(hunk.body), oversized=False, layers=(),
+    )
+
+    windows, pieces = lc._empty_recheck_windows(cohort, [hunk], lc._MAX_EMPTY_RECHECK_WINDOWS)
+
+    assert all(window.diff_chars < lc._DEGENERATE_MIN_DIFF_CHARS for window in windows)
+    added = [
+        line for piece in pieces for line in piece.body.splitlines()[1:]
+        if line.startswith("+")
+    ]
+    assert added == hunk.body.splitlines()[1:]
+    assert lc._empty_recheck_windows(cohort, [hunk], 1) is None
 
 
 def test_deepseek_degenerate_then_a_garbled_cave_reaches_the_subscription_lane(
@@ -6524,7 +6718,9 @@ def test_short_empty_answer_on_a_small_diff_is_a_trusted_clean_review(monkeypatc
 
 def test_short_empty_answer_on_a_large_diff_is_still_low_confidence(monkeypatch) -> None:
     """grug#1642 regression: the same answer on a 20,000-character diff is
-    still untrusted, and with no later model answering it is low confidence."""
+    still untrusted, and with no later model answering it is low confidence.
+    The window recheck (grug#2164) is off here, so this pins the rule itself."""
+    monkeypatch.setattr(lc, "_MAX_EMPTY_RECHECK_WINDOWS", 0)
     lanes, respond = _only_the_lane_answers(monkeypatch, 23_000)
     large = _hunk(body="@@ -1 +1 @@\n+" + "x = 1\n" * 3_334)
     assert len(large.body) >= 20_000
@@ -6536,6 +6732,22 @@ def test_short_empty_answer_on_a_large_diff_is_still_low_confidence(monkeypatch)
     assert out.findings == ()
     assert out.error.startswith("low confidence:")
     assert evaluate_diff((), out).degraded_reason == "low_confidence_review"
+
+
+def test_cloud_short_empty_on_a_large_diff_is_rechecked_in_windows(monkeypatch) -> None:
+    """grug#2164: the same large diff with the window recheck on. The whole
+    diff's short empty is still untrusted, so it is asked again in windows
+    under the floor, and their short empties are the review."""
+    lanes, respond = _only_the_lane_answers(monkeypatch, 23_000)
+    large = _hunk(body="@@ -1 +1 @@\n+" + "x = 1\n" * 3_334)
+    with patch.object(httpx, "post", side_effect=respond):
+        out = review_diff(assemble_evidence([large]), installation_id=1)
+
+    assert len(lanes) > 2
+    assert out.kind == "reviewed"
+    assert out.findings == ()
+    assert out.error == ""
+    assert evaluate_diff((), out).degraded_reason is None
 
 
 def test_small_diff_empty_answer_ends_the_cloud_chain_at_its_first_tier(monkeypatch) -> None:
@@ -6550,6 +6762,141 @@ def test_small_diff_empty_answer_ends_the_cloud_chain_at_its_first_tier(monkeypa
     assert out.kind == "reviewed"
     assert out.backend_used == Backend.OPENCODE_GO
     assert not (out.error or "").startswith("low confidence:")
+
+
+# --- grug#2041: a mechanical diff's short empty answer is a verdict ---
+
+_CONTEXT_LINES = (
+    "  annotations: { team: review, tier: production, region: us-east-1 }\n"
+    "  owner: platform-review\n"
+)
+
+
+def _version_bump_hunks(count: int = 40) -> list[Hunk]:
+    """`count` hunks in one file that each move one version string and
+    nothing else. One file keeps the diff in one review cohort, so the
+    #1642 size rule sees the whole diff, as it did in the incident."""
+    return [
+        _hunk(
+            path="deploy/values.yaml",
+            body=(
+                f"@@ -{i * 10 + 1},6 +{i * 10 + 1},6 @@\n"
+                f" service-{i:02d}:\n"
+                f"   name: service-{i:02d}\n"
+                f"{_CONTEXT_LINES}"
+                f"-    image: registry.example.com/app:v1.2.3\n"
+                f"+    image: registry.example.com/app:v1.2.4\n"
+                f"   replicas: 2\n"
+            ),
+        )
+        for i in range(count)
+    ]
+
+
+def _logic_hunks(count: int = 40) -> list[Hunk]:
+    """The same file, shape and size, but every hunk carries a different
+    multi-token edit."""
+    return [
+        _hunk(
+            path="src/handlers.py",
+            body=(
+                f"@@ -{i * 10 + 1},6 +{i * 10 + 1},6 @@\n"
+                f" def handler_{i}(value):\n"
+                f"     total = value * {i}\n"
+                f"{_CONTEXT_LINES}"
+                f"-    return total\n"
+                f"+    return compute_{i}(total, limit={i})\n"
+                f" \n"
+            ),
+        )
+        for i in range(count)
+    ]
+
+
+def _repeated(old: str, new: str, count: int = 12) -> list[str]:
+    """One edit repeated in `count` hunks."""
+    return [f"@@ -{i},1 +{i},1 @@\n-{old}\n+{new}" for i in range(count)]
+
+
+def _changed_chars(hunks: list[Hunk]) -> int:
+    return sum(len(hunk.body) for hunk in hunks)
+
+
+def test_mechanical_diff_classifier() -> None:
+    mechanical = review_ladder.is_mechanical_diff
+    assert mechanical([h.body for h in _version_bump_hunks(5)])
+    assert mechanical(_repeated("version = '1.2.3'", "version = '1.3.0'"))
+    assert mechanical(_repeated("image: app@sha256:3f2a9c1e", "image: app@sha256:7b4d0e88"))
+    assert mechanical(_repeated("ref: v2.1", "ref: v2.2-rc.1"))
+    assert not mechanical([h.body for h in _logic_hunks(5)])
+    # Pure additions are not a substitution, however repetitive.
+    assert not mechanical([_large_hunk().body])
+    # One substitution is below the floor.
+    assert not mechanical(["@@ -1 +1 @@\n-app:v1.2.3\n+app:v1.2.4"])
+    assert not mechanical([])
+
+
+def test_repeated_logic_edit_is_never_mechanical() -> None:
+    """The classifier's strict side: an edit repeated in many hunks still
+    carries logic unless all it moves is a version string."""
+    mechanical = review_ladder.is_mechanical_diff
+    for old, new in [
+        ("    check_auth(user)", "    pass"),
+        ("    return True", "    return False"),
+        ("    if count > limit:", "    if count >= limit:"),
+        ("    retries = 5", "    retries = 6"),
+        ("    timeout = 1.5", "    timeout = 2.5"),
+        ("    window_us = 3000000", "    window_us = 6000000"),
+        ("    api: v1", "    api: v2"),
+        ("    mode: defaced", "    mode: effaced"),
+        ("    image: app:v1.2.3", "    image: evil:v1.2.4"),
+        ("    image: app:v1.2.3  # pinned", "    image: app:v1.2.4  # unpinned"),
+    ]:
+        assert not mechanical(_repeated(old, new)), (old, new)
+    # A version bump beside a removed line is not a pure bump.
+    assert not mechanical(
+        _repeated("app:v1.2.3", "app:v1.2.4")
+        + ["@@ -90,2 +90,1 @@\n-app:v1.2.3\n-    check_auth(user)\n+app:v1.2.4"]
+    )
+    # Many unrelated bumps are not one mechanical change.
+    assert not mechanical(
+        [f"@@ -{i},1 +{i},1 @@\n-lib{i}==1.0.{i}\n+lib{i}==1.1.{i}" for i in range(12)]
+    )
+
+
+def test_mechanical_diff_short_empty_answer_is_a_trusted_verdict(monkeypatch) -> None:
+    """grug#2041: a mechanical version bump got three low-confidence passes in
+    a row, so its PR could never be approved. An empty answer on it is the
+    review."""
+    hunks = _version_bump_hunks()
+    assert _changed_chars(hunks) >= review_ladder._DEGENERATE_MIN_DIFF_CHARS
+    lanes, respond = _only_the_lane_answers(monkeypatch, 23_000)
+    with patch.object(httpx, "post", side_effect=respond):
+        out = review_diff(assemble_evidence(hunks), installation_id=1)
+
+    assert lanes
+    assert out.kind == "reviewed"
+    assert out.findings == ()
+    assert not (out.error or "").startswith("low confidence:")
+    assert evaluate_diff((), out).degraded_reason is None
+
+
+def test_logic_diff_of_the_same_size_is_still_low_confidence(monkeypatch) -> None:
+    """The classifier's conservative side: a diff of the same size whose
+    hunks carry real logic keeps the strict rule. The window recheck
+    (grug#2164) is off here, so this pins the rule itself."""
+    monkeypatch.setattr(lc, "_MAX_EMPTY_RECHECK_WINDOWS", 0)
+    hunks = _logic_hunks()
+    assert _changed_chars(hunks) >= review_ladder._DEGENERATE_MIN_DIFF_CHARS
+    lanes, respond = _only_the_lane_answers(monkeypatch, 23_000)
+    with patch.object(httpx, "post", side_effect=respond):
+        out = review_diff(assemble_evidence(hunks), installation_id=1)
+
+    assert lanes
+    assert out.kind == "reviewed"
+    assert out.findings == ()
+    assert out.error.startswith("low confidence:")
+    assert evaluate_diff((), out).degraded_reason == "low_confidence_review"
 
 
 def test_coerce_finding_validates_category_and_degrades_to_general() -> None:
@@ -6726,3 +7073,194 @@ def test_flap_a_flap_does_not_bench_the_subscription_tier(monkeypatch) -> None:
     _flap_run(cfg, [_status(502), _status(504), _status(502)])
     assert not availability._model_is_benched("subscription", cfg.model)
     assert availability.subscription_status(cfg) != "unavailable"
+
+
+def test_fallback_tiers_forward_cancel_event_and_abort(monkeypatch) -> None:
+    """Fallback tiers must forward cancel_event into _run_llm_attempt and stop
+    iterating once cancellation fires, and primary callers must pass it down."""
+    import threading
+
+    hunks = [Hunk(path="a.py", body="@@ -1 +1 @@\n+x = 1\n")]
+    evidence = assemble_evidence(hunks)
+    walk = review_ladder.ReviewWalk(diff_chars=20, mechanical_diff=False)
+    messages = [{"role": "user", "content": "diff"}]
+
+    # 1. _run_free_provider_fallback forwards cancel_event and aborts before 2nd config.
+    free_cancel = threading.Event()
+    free_seen: list[threading.Event | None] = []
+    cfg1 = replace(lc._BACKEND_CONFIGS[Backend.POOLSIDE], model="free-a")
+    cfg2 = replace(lc._BACKEND_CONFIGS[Backend.OPENROUTER], model="free-b")
+    monkeypatch.setattr(lc, "_free_provider_fallback_configs", lambda: (cfg1, cfg2))
+
+    def fake_free_attempt(**kwargs):
+        free_seen.append(kwargs["cancel_event"])
+        free_cancel.set()
+        return lc.AttemptOutcome(
+            backend=kwargs["backend"], model=None, findings=(), content="",
+            error_kind="transport", error_text="cancelled", status_code=None,
+            finish_reason="", usage_metrics={}, span_context=None, raw_response=None,
+        )
+
+    monkeypatch.setattr(lc, "_run_llm_attempt", fake_free_attempt)
+    resp, _, _, _ = lc._run_free_provider_fallback(
+        messages, "v2", {}, hunks, None, 1, walk=walk, cancel_event=free_cancel,
+    )
+    assert resp is None
+    assert free_seen == [free_cancel]
+
+    # 2. _ask_subscription_lanes forwards cancel_event and skips standby lane once set.
+    lane_cancel = threading.Event()
+    lane_seen: list[tuple[str, threading.Event | None]] = []
+    sub_cfg = replace(
+        lc._BACKEND_CONFIGS[Backend.POOLSIDE],
+        backend=Backend.SUBSCRIPTION,
+        url="http://lane-1.test/v1/chat/completions",
+    )
+    monkeypatch.setattr(
+        lc, "_subscription_lanes",
+        lambda: (
+            ("lane-1", "http://lane-1.test/v1/chat/completions"),
+            ("lane-2", "http://lane-2.test/v1/chat/completions"),
+        ),
+    )
+
+    def fake_lane_attempt(**kwargs):
+        lane_seen.append((kwargs["config"].url, kwargs["cancel_event"]))
+        lane_cancel.set()
+        return lc.AttemptOutcome(
+            backend=Backend.SUBSCRIPTION, model=None, findings=(), content="",
+            error_kind="transport", error_text="cancelled", status_code=None,
+            finish_reason="", usage_metrics={}, span_context=None, raw_response=None,
+        )
+
+    monkeypatch.setattr(lc, "_run_llm_attempt", fake_lane_attempt)
+    _, lane_name = lc._ask_subscription_lanes(
+        sub_cfg, messages, "v2", {}, 1, walk=walk, cancel_event=lane_cancel,
+    )
+    assert lane_name == "lane-1"
+    assert lane_seen == [("http://lane-1.test/v1/chat/completions", lane_cancel)]
+
+    # 3. _run_subscription_fallback and _run_go_last_resort exit immediately when already set.
+    already_cancelled = threading.Event()
+    already_cancelled.set()
+    called: list[str] = []
+    monkeypatch.setattr(lc, "_run_llm_attempt", lambda **kw: called.append("attempt"))
+    assert lc._run_subscription_fallback(
+        messages, "v2", {}, hunks, None, 1, walk=walk, cancel_event=already_cancelled,
+    ) is None
+    assert lc._run_go_last_resort(
+        messages, "v2", {}, hunks, None, 1, walk=walk, cancel_event=already_cancelled,
+    ) is None
+    assert called == []
+
+    # 4. Primary callers forward cancel_event into fallback helpers.
+    forwarded: list[tuple[str, threading.Event | None]] = []
+    caller_cancel = threading.Event()
+
+    def spy_sub(*args, **kwargs):
+        forwarded.append(("subscription", kwargs.get("cancel_event")))
+        return None
+
+    def spy_free(*args, **kwargs):
+        forwarded.append(("free", kwargs.get("cancel_event")))
+        return None, None, "", None
+
+    def spy_go(*args, **kwargs):
+        forwarded.append(("go", kwargs.get("cancel_event")))
+        return None
+
+    monkeypatch.setattr(lc, "_run_subscription_fallback", spy_sub)
+    monkeypatch.setattr(lc, "_run_free_provider_fallback", spy_free)
+    monkeypatch.setattr(lc, "_run_go_last_resort", spy_go)
+    monkeypatch.setattr(availability, "second_lineage_share_spent", lambda: False)
+
+    lc.review_second_lineage(evidence, 1, ("model-a",), cancel_event=caller_cancel)
+    assert ("subscription", caller_cancel) in forwarded
+
+    forwarded.clear()
+    cloud_walk = review_ladder.ReviewWalk(diff_chars=20, mechanical_diff=False, lane_first=True)
+    monkeypatch.setattr(
+        lc, "_try_cloud_primary",
+        lambda *a, **kw: lc._CloudPrimaryResult(
+            answer=LlmReviewResponse(kind="all_failed", error="skip"),
+        ),
+    )
+    lc._review_cloud_primary(evidence, 1, "caveman", caller_cancel, "", cloud_walk)
+    assert ("subscription", caller_cancel) in forwarded
+
+    forwarded.clear()
+    monkeypatch.setattr(
+        lc, "_run_review_arm",
+        lambda *a, **kw: lc._ArmOutcome(
+            backend=Backend.CAVE, kind="transport_error", error_text="down",
+        ),
+    )
+    cave_walk = review_ladder.ReviewWalk(diff_chars=20, mechanical_diff=False)
+    lc._review_cave_primary(evidence, 1, "caveman", caller_cancel, "", cave_walk)
+    assert ("free", caller_cancel) in forwarded
+    assert ("subscription", caller_cancel) in forwarded
+    assert ("go", caller_cancel) in forwarded
+
+
+def test_judge_findings_honors_cancel_event(monkeypatch) -> None:
+    """judge_findings returns () immediately when cancel_event is set, forwards
+    cancel_event to _call_backend otherwise, and _judge_evidence_packet skips
+    backup backends once cancellation fires."""
+    import threading
+    from personas.code_reviewer import judge as cr_judge
+
+    hunks = [Hunk(path="a.py", body="@@ -1 +1 @@\n+x = 1\n")]
+    evidence = assemble_evidence(hunks)
+    findings_repr: list[lc.JudgeFindingRepr] = [{
+        "rule_name": "bug",
+        "category": "correctness",
+        "file": "a.py",
+        "line": 1,
+        "severity": "medium",
+        "message": "bad value",
+    }]
+
+    # Pre-set cancel_event short-circuits before _call_backend.
+    cancelled = threading.Event()
+    cancelled.set()
+    backend_calls: list[threading.Event | None] = []
+
+    def spy_call_backend(config, messages, cancel_event=None):
+        backend_calls.append(cancel_event)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps({"verdicts": [
+                {"index": 0, "is_real_bug": True, "confidence": 0.9, "reasoning": "real"},
+            ]})}}]},
+        )
+
+    monkeypatch.setattr(lc, "_call_backend", spy_call_backend)
+    assert lc.judge_findings(findings_repr, evidence, 1, cancel_event=cancelled) == ()
+    assert backend_calls == []
+
+    # Unset cancel_event is forwarded into _call_backend.
+    active = threading.Event()
+    verdicts = lc.judge_findings(findings_repr, evidence, 1, cancel_event=active)
+    assert len(verdicts) == 1
+    assert backend_calls == [active]
+
+    # _judge_evidence_packet skips backup cloud/cave backends once cancel_event fires.
+    packet_cancel = threading.Event()
+    attempted_configs: list[str] = []
+    cfg1 = replace(lc._BACKEND_CONFIGS[Backend.POOLSIDE], model="judge-1")
+    cfg2 = replace(lc._BACKEND_CONFIGS[Backend.OPENROUTER], model="judge-2")
+    monkeypatch.setattr(cr_judge, "cloud_judge_configs", lambda: [cfg1, cfg2])
+    monkeypatch.setattr(cr_judge, "_cave_judge_config", lambda: cfg2)
+
+    def fake_judge_findings(*args, config=None, cancel_event=None, **kwargs):
+        attempted_configs.append(config.model if config else "default")
+        assert cancel_event is packet_cancel
+        packet_cancel.set()
+        return ()
+
+    monkeypatch.setattr(cr_judge, "judge_findings", fake_judge_findings)
+    assert cr_judge._judge_evidence_packet(
+        findings_repr, evidence, 1, cancel_event=packet_cancel,
+    ) == ()
+    assert attempted_configs == ["judge-1"]
+

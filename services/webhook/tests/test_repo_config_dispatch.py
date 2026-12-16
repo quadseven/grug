@@ -100,7 +100,9 @@ class _Run:
         )
         monkeypatch.setattr(
             cr_dispatch, "post_review",
-            lambda tok, o, r, *, pull_number, result: self.reviews.append(result) or {"id": 2},
+            lambda tok, o, r, *, pull_number, result, timeout=10.0: (
+                self.reviews.append(result) or {"id": 2}
+            ),
         )
         with patch("httpx.get", side_effect=self.get):
             cr_dispatch.dispatch_code_review(_payload(), blocking=False)
@@ -229,3 +231,46 @@ def test_skip_prs_label_and_title_rules(monkeypatch):
         assert run.checks[0].conclusion == "success"
         assert run.checks[0].summary.endswith(f"({rule})")
         assert run.seen_paths == []
+
+
+# ADR-0029 (grug#2222): every review names its lane.
+
+
+@pytest.fixture
+def _fast_lane_on(monkeypatch):
+    monkeypatch.setenv("GRUG_ELDER_FAST_LANE", "on")
+
+
+@pytest.mark.usefixtures("_fast_lane_on")
+def test_summary_names_the_fast_lane_for_a_small_diff(monkeypatch, caplog):
+    with caplog.at_level("INFO"):
+        run = _Run({}).go(monkeypatch)
+    summary = run.checks[0].summary
+    assert "Review lane: fast (small diff, 6 changed line(s) across 2 file(s), within 50" in summary
+    [record] = [r for r in caplog.records if r.message == "elder_review_lane"]
+    assert (record.lane, record.reason, record.changed_lines, record.files) == (
+        "fast", "small_diff", 6, 2,
+    )
+
+
+@pytest.mark.usefixtures("_fast_lane_on")
+def test_summary_names_the_full_lane_when_the_repo_turns_it_off(monkeypatch):
+    run = _Run({_BASE: "elder_fast_lane: false\n"}).go(monkeypatch)
+    assert (
+        "Review lane: full (the repo turned the fast lane off in `.grug.yaml`)"
+        in run.checks[0].summary
+    )
+
+
+@pytest.mark.usefixtures("_fast_lane_on")
+def test_a_head_side_config_cannot_turn_the_lane_off(monkeypatch):
+    run = _Run({_HEAD: "elder_fast_lane: false\n"}).go(monkeypatch)
+    assert "Review lane: fast" in run.checks[0].summary
+
+
+def test_the_deployment_switch_puts_every_review_in_the_full_lane(monkeypatch):
+    # The shared conftest turns GRUG_ELDER_FAST_LANE off for every test.
+    run = _Run({}).go(monkeypatch)
+    assert (
+        "Review lane: full (the fast lane is off on this deployment)" in run.checks[0].summary
+    )

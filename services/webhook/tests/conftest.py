@@ -26,6 +26,18 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 
+@pytest.fixture(autouse=True)
+def _mock_command_label_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep ordinary pull-request dispatch tests from making label API calls.
+
+    The label-creation helper has focused tests of its own; unrelated persona
+    dispatch tests should stay offline and independent of App credentials.
+    """
+    import dispatcher
+
+    monkeypatch.setattr(dispatcher, "_ensure_command_labels_for_pr", lambda *_: None)
+
+
 def _build_handler(
     *,
     status_codes: list[int] | None = None,
@@ -138,6 +150,7 @@ def _reset_llm_provider_switches(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(availability, "_provider_blocked_until", {}, raising=False)
         monkeypatch.setattr(availability, "_limit_hold_level", {}, raising=False)
         monkeypatch.setattr(availability, "_subscription_daily_calls", {})
+        monkeypatch.setattr(availability, "_left_out_logged", {}, raising=False)
         # Free Go model pacing and the price list are module state too.
         monkeypatch.setattr(availability, "_opencode_go_free_catalog", None, raising=False)
         monkeypatch.setattr(availability, "_opencode_go_free_gate", None, raising=False)
@@ -274,3 +287,43 @@ def _mock_review_label_http(monkeypatch):
     fake = _LabelHttp()
     monkeypatch.setattr(review_label, "httpx", fake)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def _mock_rerun_install_allowlisted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Assume installations are allowlisted by default in rerun consumer tests.
+
+    `_run_one` checks `is_install_allowlisted(install_id)` before fetching the
+    PR or dispatching any persona. Existing rerun unit tests run offline
+    without Postgres; tests that specifically verify the allowlist gate patch
+    `rerun.is_install_allowlisted` themselves (innermost patch wins).
+    """
+    import rerun
+
+    monkeypatch.setattr(rerun, "is_install_allowlisted", lambda _install_id: True)
+
+
+@pytest.fixture(autouse=True)
+def _mock_rerun_review_claims(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep Elder rerun claim leases offline by default in webhook unit tests.
+
+    `_dispatch_elder_rerun` acquires and releases a `code_reviewer_rerun`
+    Postgres claim lease. Existing rerun unit tests run offline without
+    Postgres; tests that verify claim transitions patch `adapters.install_store`
+    themselves (innermost patch wins).
+    """
+    from adapters import install_store
+
+    monkeypatch.setattr(install_store, "acquire_review_claim", lambda **_: "acquired")
+    monkeypatch.setattr(install_store, "release_review_claim", lambda **_: True)
+    monkeypatch.setattr(install_store, "renew_review_claim", lambda **_: True)
+
+
+@pytest.fixture
+def flap_waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record gateway backoff in tests that simulate an outage."""
+    import llm_client
+
+    waits: list[float] = []
+    monkeypatch.setattr(llm_client, "_FLAP_SLEEP", waits.append)
+    return waits

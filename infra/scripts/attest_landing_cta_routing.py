@@ -131,7 +131,7 @@ def main() -> int:
                     )
 
             # Rule 2: Sign in button MUST be /signin.
-            if text.strip().lower() == "sign in" and _has_class(cls, "btn"):
+            if "sign in" in text.strip().lower() and _has_class(cls, "btn"):
                 signin_seen = True
                 if href != "/signin":
                     failures.append(

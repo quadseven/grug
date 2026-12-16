@@ -360,14 +360,19 @@ def test_preview_maps_other_github_failures_to_502(bare_api, monkeypatch):
 
 
 def test_list_all_repos_uses_single_batch_query(bare_api, monkeypatch):
-    calls: list[bool] = []
+    calls: list[dict[str, object]] = []
     rows = [
         {"id": "111111111111", "text": "rule a", "repo": "o/a"},
         {"id": "222222222222", "text": "rule b", "repo": "o/b"},
     ]
 
-    def fake_list_all(*, include_inactive: bool = False):
-        calls.append(include_inactive)
+    def fake_list_all(
+        limit=None, *, include_inactive: bool = False, status=None, query=None,
+    ):
+        calls.append({
+            "limit": limit, "include_inactive": include_inactive,
+            "status": status, "query": query,
+        })
         return rows
 
     monkeypatch.setattr(bare_api.install_store, "list_all_learnings", fake_list_all)
@@ -383,9 +388,40 @@ def test_list_all_repos_uses_single_batch_query(bare_api, monkeypatch):
     )
 
     out = bare_api.list_learnings(repo="", q="", status="", user=_admin())
-    assert calls == [True]
+    assert calls == [{"limit": 501, "include_inactive": True, "status": None, "query": None}]
     assert [v["id"] for v in out["learnings"]] == ["111111111111", "222222222222"]
     assert out["truncated"] is False
+
+
+def test_list_learnings_pushes_limit_plus_one_status_and_query_into_store(bare_api, monkeypatch):
+    """list_learnings pushes limit + 1, status, and trimmed query into the store
+    so Postgres returns a bounded slice and truncated is derived from the +1 probe."""
+    repo_calls: list[tuple[str, dict[str, object]]] = []
+    rows = [
+        {"id": "111111111111", "text": "keep early returns", "repo": "o/a", "status": "disabled"},
+        {"id": "222222222222", "text": "keep guards simple", "repo": "o/a", "status": "disabled"},
+        {"id": "333333333333", "text": "keep helpers small", "repo": "o/a", "status": "disabled"},
+    ]
+
+    def fake_list_repo(
+        repo: str, limit=None, *, include_inactive: bool = False, status=None, query=None,
+    ):
+        repo_calls.append((repo, {
+            "limit": limit, "include_inactive": include_inactive,
+            "status": status, "query": query,
+        }))
+        return rows[:limit]
+
+    monkeypatch.setattr(bare_api.install_store, "list_learnings", fake_list_repo)
+    out = bare_api.list_learnings(
+        repo="o/a", q="  keep  ", status="disabled", limit=2, user=_admin(),
+    )
+    assert repo_calls == [(
+        "o/a",
+        {"limit": 3, "include_inactive": True, "status": "disabled", "query": "keep"},
+    )]
+    assert [v["id"] for v in out["learnings"]] == ["111111111111", "222222222222"]
+    assert out["truncated"] is True
 
 
 def test_fired_learnings_uses_single_batch_lookup(bare_api, monkeypatch):

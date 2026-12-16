@@ -207,6 +207,7 @@ def _emit_telemetry(*, model: str, outcome: RateLimitOutcome) -> None:
 
 def acquire_free_tier_slot(
     model: str, *, cancel_event: threading.Event | None = None,
+    deadline: float | None = None,
 ) -> RateLimitOutcome:
     """Block (bounded) until a slot opens under BOTH the OpenRouter
     free-tier per-minute and per-day ceilings, or the queue-wait bound
@@ -227,9 +228,24 @@ def acquire_free_tier_slot(
 
     rpm = _requests_per_minute()
     rpd = _requests_per_day()
-    max_wait = _max_queue_wait_seconds()
-    max_attempts = max(1, math.ceil(max_wait / _POLL_INTERVAL_SECONDS)) if max_wait > 0 else 1
     start = time.monotonic()
+    max_wait = _max_queue_wait_seconds()
+    if deadline is not None:
+        remaining = max(0.0, deadline - start)
+        if remaining <= 0.0:
+            outcome = RateLimitOutcome(
+                admitted=False,
+                waited_seconds=0.0,
+                queued=False,
+                minute_count=0,
+                day_count=0,
+                minute_limit=rpm,
+                day_limit=rpd,
+            )
+            _emit_telemetry(model=model, outcome=outcome)
+            return outcome
+        max_wait = min(max_wait, remaining)
+    max_attempts = max(1, math.ceil(max_wait / _POLL_INTERVAL_SECONDS)) if max_wait > 0 else 1
     minute_count = 0
     day_count = 0
 
@@ -255,9 +271,18 @@ def acquire_free_tier_slot(
             )
             _emit_telemetry(model=model, outcome=outcome)
             return outcome
-        if attempt == max_attempts or (cancel_event is not None and cancel_event.is_set()):
+        if (
+            attempt == max_attempts
+            or (cancel_event is not None and cancel_event.is_set())
+            or (deadline is not None and time.monotonic() >= deadline)
+        ):
             break
-        _QUEUE_SLEEP(_POLL_INTERVAL_SECONDS)
+        sleep_seconds = (
+            min(_POLL_INTERVAL_SECONDS, max(0.0, deadline - time.monotonic()))
+            if deadline is not None
+            else _POLL_INTERVAL_SECONDS
+        )
+        _QUEUE_SLEEP(sleep_seconds)
 
     # `queued` here means "waited through at least one poll interval before
     # giving up" - true whenever more than the first attempt ran, false for

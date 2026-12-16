@@ -247,3 +247,30 @@ def try_reserve_slot(
     return ReservationResult(
         admitted=True, minute_count=minute_count, day_count=day_count,
     )
+
+
+def try_reserve_day_slot(*, name: str, day_limit: int, now: datetime | None = None) -> bool:
+    """Atomically admit one call into `name`'s UTC-day window iff it holds
+    fewer than `day_limit`. The same locked check-and-increment as
+    `try_reserve_slot`, with no minute window: concurrent callers can never
+    admit more than `day_limit` between them."""
+    ts = now or datetime.now(timezone.utc)
+    day_ttl = int(datetime.now(timezone.utc).timestamp()) + 2 * 86400
+    pg_base.maybe_purge_expired()
+    return _try_increment(f"RATELIMIT#{name}", f"DAY#{_day_bucket(ts)}", day_limit, day_ttl) is not None
+
+
+def release_day_slot(*, name: str, now: datetime) -> None:
+    """Give back one slot `try_reserve_day_slot` admitted at `now`, for a
+    call that was never billed. One atomic decrement that never goes below
+    zero; `now` is the reservation's time, so the slot returns to its day."""
+    with _connect() as conn:
+        conn.execute(
+            """
+            UPDATE grug_kv
+            SET data = data || jsonb_build_object(
+                'count', GREATEST(COALESCE((data->>'count')::int, 0) - 1, 0))
+            WHERE pk = %(pk)s AND sk = %(sk)s
+            """,
+            {"pk": f"RATELIMIT#{name}", "sk": f"DAY#{_day_bucket(now)}"},
+        )

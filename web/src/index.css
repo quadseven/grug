@@ -19,10 +19,10 @@
   --color-cave-paper: #fffbf2;
   --color-cave-ink: #181613;
   --color-cave-ink2: #3a342c;
-  --color-cave-muted: #7a7064;
+  --color-cave-muted: #595148;
   --color-cave-amber: #fbbf24;
-  --color-cave-amber-deep: #d97706;
-  --color-cave-tomato: #e0502a;
+  --color-cave-amber-deep: #9a5204;
+  --color-cave-tomato: #b83818;
   --color-cave-moss: #3f6b3a;
   --color-cave-sky: #2e5d8a;
 
@@ -31,7 +31,7 @@
   --shadow-brutal-lg: 10px 10px 0 0 #181613;
 
   --animate-tape-scroll: tape-scroll 40s linear infinite;
-  --animate-blink: blink 1.6s ease-in-out infinite;
+  --animate-blink: blink 1.6s ease-in-out 3;
 
   @keyframes tape-scroll {
     from {
@@ -84,5 +84,21 @@
   ::selection {
     background: #fbbf24;
     color: #0a0a0a;
+  }
+}
+
+/* WCAG 2.2 SC 2.2.2 / SC 2.3.3 / Technique C39: stop ticker and indicator
+   animations when the user requests reduced motion. */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --animate-tape-scroll: none;
+    --animate-blink: none;
+  }
+  .tape-track,
+  .eyebrow .blob {
+    animation: none !important;
+  }
+  .tape-track {
+    padding-left: 0 !important;
   }
 }

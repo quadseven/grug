@@ -41,6 +41,12 @@ from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.test_paths import is_test_file
 
 RULE = "unbacked-claim"
+# How this check's finding begins, and the phrase that follows the count.
+# Carry-forward reads both to tell this check's thread from any other with
+# the same rule name (grug#2156): only this one is measured again on every
+# review.
+MESSAGE_PREFIX = "The PR body ticks"
+MESSAGE_MARK = "for a check of a live system, host or measurement"
 MAX_BODY_CHARS = 200_000
 # Ticked boxes and linked criteria compared; past either, not evaluated.
 MAX_BOXES = 200
@@ -80,8 +86,14 @@ _TEST_RE = re.compile(
 # Where a lane appends its evidence to the criterion it ticks.
 _EVIDENCE_SPLIT_RE = re.compile(r"\s(?:--|\u2014|-)\s")
 _CODE_SPAN_RE = re.compile(r"`[^`]*`")
+# The indented evidence line Chief's ticket-evidence format puts under a box.
+_EVIDENCE_LINE_RE = re.compile(r"^\s+evidence\s*:\s*(\S.*)$", re.IGNORECASE)
+_ITEM_RE = re.compile(r"^\s*[-*+]\s")
 # A number standing on its own, not a version, path, address or name part.
 _NUMBER_RE = re.compile(r"(?<![\w./:<>-])\d[\d,]*(?:\.\d+)?(?![\w>/.-]|\.\d)")
+# A measured quantity with its unit attached (160.2s, 40ms, 3x, 95%, 2GiB),
+# which the bare-number pattern rejects as a name part (#2151).
+_MEASURE_RE = re.compile(r"(?<![\w./:<>-])\d[\d,]*(?:\.\d+)?(?:ms|s|m|h|x|%|[KMGT]i?B)(?![\w/-])")
 _LINK_RE = re.compile(r"https?://")
 _RUN_LINK_RE = re.compile(r"https?://\S+/(?:actions/)?runs?/\d+")
 _FENCE_RE = re.compile(r"^\s*(?:```|~~~)", re.MULTILINE)
@@ -122,7 +134,8 @@ def _split(text: str, match: _Known | None) -> tuple[str, str]:
 def _backed(evidence: str) -> bool:
     if _LINK_RE.search(evidence):
         return True
-    return bool(_NUMBER_RE.search(_CODE_SPAN_RE.sub(" ", evidence)))
+    prose = _CODE_SPAN_RE.sub(" ", evidence)
+    return bool(_NUMBER_RE.search(prose) or _MEASURE_RE.search(prose))
 
 
 def _anchor(hunks: tuple[DiffHunk, ...]) -> tuple[str, int] | None:
@@ -140,28 +153,50 @@ def _anchor(hunks: tuple[DiffHunk, ...]) -> tuple[str, int] | None:
     return fallback
 
 
-def _ticked_boxes(body: str, criteria: tuple[LinkedCriterion, ...]) -> list[str] | None:
-    """The ticked boxes in `body`; None when the check is not evaluated
-    (past a bound). When the body cites a run or pastes output, only the
-    boxes for a CI run after the merge, which no pre-merge run can be."""
+def _boxes_with_evidence(body: str) -> list[tuple[str, str]]:
+    """Each ticked box with the `Evidence:` lines indented under it.
+
+    Chief's ticket-evidence format puts a box's evidence on the indented
+    line below it, not after " -- " on the same line (#2151). Another list
+    item, or a non-blank line that is not indented, ends the box."""
+    boxes: list[tuple[str, list[str]]] = []
+    open_box = False
+    for line in body.splitlines():
+        m = _TICKED_RE.match(line)
+        if m:
+            boxes.append((m.group(1).strip(), []))
+            open_box = True
+        elif _ITEM_RE.match(line) or (line.strip() and not line[:1].isspace()):
+            open_box = False
+        elif open_box and (e := _EVIDENCE_LINE_RE.match(line)):
+            boxes[-1][1].append(e.group(1))
+    return [(text, " ".join(evidence)) for text, evidence in boxes]
+
+
+def _ticked_boxes(body: str, criteria: tuple[LinkedCriterion, ...]) -> list[tuple[str, str]] | None:
+    """The ticked boxes in `body`, each with its evidence lines; None when
+    the check is not evaluated (past a bound). When the body cites a run or
+    pastes output, only the boxes for a CI run after the merge, which no
+    pre-merge run can be."""
     if len(body) > MAX_BODY_CHARS or len(criteria) > MAX_CRITERIA:
         return None
-    ticked = [m.group(1).strip() for m in map(_TICKED_RE.match, body.splitlines()) if m]
+    ticked = _boxes_with_evidence(body)
     if len(ticked) > MAX_BOXES:
         return None
     if _RUN_LINK_RE.search(body) or _FENCE_RE.search(body):
-        return [t for t in ticked if is_future_post_merge_observation(t)]
+        return [t for t in ticked if is_future_post_merge_observation(t[0])]
     return ticked
 
 
 def _unbacked_name(
-    text: str, known: list[_Known], test_words: list[set[str]],
+    text: str, known: list[_Known], test_words: list[set[str]], below: str = "",
 ) -> str | None:
     """How the finding names this box when it claims an unbacked live
-    check, else None."""
+    check, else None. `below` is the box's `Evidence:` lines."""
     match = _criterion_for(text, known)
     criterion = match[0] if match else None
     claim, evidence = _split(text, match)
+    evidence = f"{evidence} {below}".strip()
     # A CI run after the merge cannot have happened yet: no evidence backs
     # a tick on it before the merge (#1509).
     if not is_future_post_merge_observation(claim):
@@ -186,8 +221,8 @@ def _unbacked_finding(anchor: tuple[str, int], unbacked: list[str]) -> Finding:
         severity="medium",
         rule_name=RULE,
         message=(
-            f"The PR body ticks {len(unbacked)} {noun} for a check of a live "
-            f"system, host or measurement: {'; '.join(unbacked)}. A diff cannot "
+            f"{MESSAGE_PREFIX} {len(unbacked)} {noun} {MESSAGE_MARK}: "
+            f"{'; '.join(unbacked)}. A diff cannot "
             "show that such a check passed, and the body cites no output, run "
             "link or number for it, or the check is a CI run after the merge, "
             "which cannot have happened yet. Paste the command and its output, "
@@ -214,7 +249,7 @@ def scan_unbacked_claims(
         for hunk in hunks
         if is_test_file(hunk.file_path)
     ]
-    names = (_unbacked_name(text, known, test_words) for text in ticked)
+    names = (_unbacked_name(text, known, test_words, below) for text, below in ticked)
     # dict.fromkeys keeps the first occurrence of each name, in order.
     unbacked = list(dict.fromkeys(n for n in names if n is not None))
     if not unbacked:

@@ -21,10 +21,12 @@ public but webhook never acts on PRs from non-allowlisted users.
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib
 import json
 import logging
 import os
+import re
 import time
 from typing import Any
 
@@ -39,6 +41,15 @@ from adapters.install_store import (
 from personas import registry as persona_registry
 
 log = logging.getLogger("grug.webhook.dispatcher")
+_GITHUB_PATH_COMPONENT_RE = re.compile(r"[A-Za-z0-9_.-]+\Z")
+
+
+def _safe_github_path_component(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value not in {".", ".."}
+        and _GITHUB_PATH_COMPONENT_RE.fullmatch(value) is not None
+    )
 
 
 def dispatch(
@@ -66,6 +77,8 @@ def dispatch(
     if event_name == "installation_repositories":
         return _handle_installation_repositories(payload)
     if event_name == "pull_request":
+        if payload.get("action") == "labeled":
+            return _handle_grug_command_label(payload, delivery_id=delivery_id)
         return _handle_pull_request(
             payload, delivery_id=delivery_id, skip_personas=skip_personas,
         )
@@ -376,6 +389,21 @@ def _enforce_on_repos(install_id: int, repositories: list[dict]) -> None:
                 extra={"install_id": install_id, "repo": full_name},
                 exc_info=True,
             )
+        try:
+            from grug_command_labels import ensure_command_labels  # type: ignore
+            import httpx  # type: ignore
+            from botocore.exceptions import BotoCoreError, ClientError  # type: ignore
+
+            with_install_token_retry(
+                install_id,
+                lambda token, o=owner, r=repo_name: ensure_command_labels(token, o, r),
+            )
+        except (httpx.HTTPError, BotoCoreError, ClientError, RuntimeError) as e:
+            log.warning(
+                "grug_command_labels_ensure_failed",
+                extra={"install_id": install_id, "repo": full_name,
+                       "kind": type(e).__name__},
+            )
 
 
 def _handle_pull_request(
@@ -433,6 +461,10 @@ def _handle_pull_request(
             },
         )
         return {"status": "no_op", "reason": "installer not allowlisted"}
+
+    _ensure_command_labels_for_pr(
+        int(installation_id), owner, repo_name,
+    )
 
     # `get_repo_config` is already imported at module scope (top of file);
     # a function-local re-import would shadow it and silently defeat
@@ -580,6 +612,120 @@ def _handle_pull_request(
     if not results:
         return {"status": "no_op", "reason": "all personas disabled"}
     return {"status": "dispatched", "personas": results}
+
+
+def _ensure_command_labels_for_pr(installation_id: int, owner: str, repo_name: str) -> None:
+    """Make the command labels available in existing installs as PRs arrive."""
+    import httpx  # type: ignore
+    from botocore.exceptions import BotoCoreError, ClientError  # type: ignore
+    from github_app_auth import with_install_token_retry  # type: ignore
+    from grug_command_labels import ensure_command_labels  # type: ignore
+
+    if not _safe_github_path_component(owner) or not _safe_github_path_component(repo_name):
+        log.warning("grug_command_labels_invalid_repo_coordinate")
+        return
+    try:
+        with_install_token_retry(
+            installation_id,
+            lambda token: ensure_command_labels(token, owner, repo_name),
+        )
+    except (httpx.HTTPError, BotoCoreError, ClientError, RuntimeError) as e:
+        log.warning(
+            "grug_command_labels_ensure_failed",
+            extra={"installation_id": installation_id, "repo": f"{owner}/{repo_name}",
+                   "kind": type(e).__name__},
+        )
+
+
+def _label_command_id(delivery_id: str) -> int:
+    """Stable positive id for deduping one label webhook delivery."""
+    digest = hashlib.sha256(delivery_id.encode("utf-8")).digest()
+    return (int.from_bytes(digest[:8], "big") & ((1 << 63) - 1)) or 1
+
+
+def _remove_command_label(
+    installation_id: int, owner: str, repo_name: str, pr_number: int, label_name: str,
+) -> bool:
+    """Remove one trigger label so a later add can enqueue another command."""
+    if not _safe_github_path_component(owner) or not _safe_github_path_component(repo_name):
+        return False
+    import httpx  # type: ignore
+    from urllib.parse import quote as _q
+    from botocore.exceptions import BotoCoreError, ClientError  # type: ignore
+
+    from github_app_auth import with_install_token_retry  # type: ignore
+
+    def _delete(token: str) -> bool:
+        response = httpx.delete(
+            f"https://api.github.com/repos/{_q(owner, safe='')}/"
+            f"{_q(repo_name, safe='')}/issues/{int(pr_number)}/labels/{_q(label_name, safe='')}",
+            headers={
+                "Authorization": f"token {token}",
+                "Accept": "application/vnd.github+json",
+            },
+            timeout=10,
+        )
+        return response.status_code in (200, 204, 404)
+
+    try:
+        return bool(with_install_token_retry(installation_id, _delete))
+    except (httpx.HTTPError, BotoCoreError, ClientError, RuntimeError) as e:
+        log.warning(
+            "grug_command_label_remove_failed",
+            extra={"installation_id": installation_id, "repo": f"{owner}/{repo_name}",
+                   "pr_number": pr_number, "label": label_name, "kind": type(e).__name__},
+        )
+        return False
+
+
+def _handle_grug_command_label(
+    payload: dict[str, Any], *, delivery_id: str,
+) -> dict[str, str]:
+    """Route two PR label triggers through the comment command gates."""
+    label = payload.get("label") or {}
+    label_name = str(label.get("name") or "")
+    verb = {"grug:improve": "improve", "grug:recheck": "recheck"}.get(label_name)
+    if verb is None:
+        return {"status": "no_op", "reason": "pull_request labeled event is not a Grug command"}
+    if not delivery_id:
+        return {"status": "skip", "reason": "missing webhook delivery id"}
+
+    pr = payload.get("pull_request") or {}
+    repo = payload.get("repository") or {}
+    installation = payload.get("installation") or {}
+    installation_id = installation.get("id")
+    owner = (repo.get("owner") or {}).get("login") or repo.get("full_name", "").split("/")[0]
+    repo_name = repo.get("name")
+    pr_number = pr.get("number")
+    if not all([installation_id, owner, repo_name, pr_number]):
+        return {"status": "skip", "reason": "incomplete pull_request label payload"}
+    if not _safe_github_path_component(owner) or not _safe_github_path_component(repo_name):
+        return {"status": "skip", "reason": "invalid repository coordinates"}
+    if not is_install_allowlisted(int(installation_id)):
+        return {"status": "no_op", "reason": "installer not allowlisted"}
+
+    synthetic = {
+        "action": "created",
+        "issue": {
+            "number": int(pr_number),
+            "user": pr.get("user") or {},
+            "pull_request": {"url": (pr.get("_links") or {}).get("self", {}).get("href", "")},
+        },
+        "comment": {"id": _label_command_id(delivery_id), "body": f"/grug {verb}"},
+        "repository": repo,
+        "installation": installation,
+        "sender": payload.get("sender") or {},
+        "_grug_label_trigger": True,
+    }
+    try:
+        result = _handle_issue_comment(synthetic)
+    finally:
+        removed = _remove_command_label(
+            int(installation_id), owner, repo_name, int(pr_number), label_name,
+        )
+    if not removed:
+        return {"status": "skip", "reason": "command label could not be removed"}
+    return {**result, "trigger": "label"}
 
 
 # NOTE (#465, ADR-0010): the former `_dispatch_tpm` body lives in
@@ -1276,6 +1422,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
     comment = payload.get("comment") or {}
     body = comment.get("body") or ""
     comment_id = comment.get("id")
+    label_trigger = bool(payload.get("_grug_label_trigger"))
     from grug_commands import (  # type: ignore
         BOT_RERUN_VERBS, ELDER_RERUN_VERBS, VERB_PERSONA, parse_command,
     )
@@ -1316,7 +1463,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
     if repo_id is not None and not is_persona_enabled(
         int(installation_id), int(repo_id), persona,
     ):
-        if sender_type != "Bot":  # bots never answer bots
+        if sender_type != "Bot" and not label_trigger:  # bots never answer bots
             _refuse_persona_disabled(
                 persona, installation_id=int(installation_id), owner=owner,
                 repo_name=repo_name, pr_number=int(pr_number), verb=cmd.verb,
@@ -1415,7 +1562,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
             )
         # AI-REVIEW 2026-11-12 [gpt-6.1-sol/native correctness] R1 (PR #1728):
         # Transport failures must answer reruns just like failed HTTP lookups.
-        elif cmd.verb in BOT_RERUN_VERBS:
+        elif cmd.verb in BOT_RERUN_VERBS and not label_trigger:
             _refuse_rerun_command(
                 "the permission lookup failed", installation_id=int(installation_id),
                 owner=owner, repo_name=repo_name, pr_number=int(pr_number),
@@ -1433,7 +1580,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
                 owner=owner, repo_name=repo_name, pr_number=int(pr_number),
                 comment_id=comment_id,
             )
-        elif cmd.verb in BOT_RERUN_VERBS:
+        elif cmd.verb in BOT_RERUN_VERBS and not label_trigger:
             _refuse_rerun_command(
                 "the permission lookup failed", installation_id=int(installation_id),
                 owner=owner, repo_name=repo_name, pr_number=int(pr_number),
@@ -1457,7 +1604,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
                 comment_id=comment_id, permission=perm,
                 association=str(comment.get("author_association") or ""),
             )
-        elif cmd.verb in BOT_RERUN_VERBS:
+        elif cmd.verb in BOT_RERUN_VERBS and not label_trigger:
             _refuse_rerun_command(
                 "the sender has no write role on this repo",
                 installation_id=int(installation_id), owner=owner,
@@ -1567,6 +1714,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
             token_fn=lambda fn: with_install_token_retry(int(installation_id), fn),
             head_sha=head_sha, actor=sender_login if accepting else "",
             reveal_learning_authors=bool(has_write),
+            acknowledge=not label_trigger,
         )
 
     # Final guard (FLINT on #575): main.py forwards dispatch()
@@ -1826,6 +1974,8 @@ def _handle_check_run(payload: dict[str, Any]) -> dict[str, Any]:
     second mechanism.
     """
     action = payload.get("action", "")
+    if action == "completed":
+        return _handle_check_run_completed(payload)
     if action != "rerequested":
         return {"status": "no_op", "reason": f"check_run action={action} not gated"}
 
@@ -1855,6 +2005,74 @@ def _handle_check_run(payload: dict[str, Any]) -> dict[str, Any]:
     ]
     return {"status": "dispatched", "trigger": "check_run_rerequested",
             "persona": target.key, "results": results}
+
+
+def _handle_check_run_completed(payload: dict[str, Any]) -> dict[str, Any]:
+    """`check_run.completed` (grug#2075): a required check that goes red
+    after Elder approved the head withdraws that approval, because a merge
+    gate trusts it. Elder usually finishes before CI does, so the check it
+    read before approving was still running.
+
+    GitHub sends `completed` for every app's check runs to an app
+    subscribed to `check_run`, so this filters on the payload alone (a red
+    conclusion, a check that is not Grug's) before any API call: a green
+    or Grug-owned completion costs nothing."""
+    check_run = payload.get("check_run") or {}
+    red = _red_completion(check_run)
+    if isinstance(red, dict):
+        return red
+    name, head_sha = red
+    pull_requests = check_run.get("pull_requests") or []
+    resolved = _resolve_rerequest_target(payload, pull_requests)
+    if isinstance(resolved, dict):
+        return resolved
+    installation_id, owner, repo_name, _repo_id = resolved
+    results = [
+        _withdraw_for_red_check(installation_id, owner, repo_name, pr_ref, name, head_sha)
+        for pr_ref in pull_requests
+    ]
+    return {"status": "handled", "trigger": "check_run_red", "check": name,
+            "results": results}
+
+
+def _red_completion(check_run: dict[str, Any]) -> tuple[str, str] | dict[str, Any]:
+    """(name, head_sha) for a red, non-Grug check run; otherwise the
+    handler's no-op response. Reads the payload only."""
+    from personas.code_reviewer.red_ci import RED_CONCLUSIONS, is_grug_check
+
+    name = str(check_run.get("name") or "")
+    conclusion = str(check_run.get("conclusion") or "").lower()
+    head_sha = str(check_run.get("head_sha") or "")
+    if conclusion in RED_CONCLUSIONS and name and head_sha and not is_grug_check(name):
+        return name, head_sha
+    return {
+        "status": "no_op",
+        "reason": f"check_run action=completed not gated ({conclusion or 'no conclusion'})",
+    }
+
+
+def _withdraw_for_red_check(
+    installation_id: int, owner: str, repo_name: str, pr_ref: dict[str, Any],
+    name: str, head_sha: str,
+) -> dict[str, Any]:
+    """Withdraw Elder's approvals of `head_sha` on one linked pull request
+    when `name` is required on its base branch (grug#2075)."""
+    from personas.code_reviewer import dispatch as cr_dispatch
+
+    number = pr_ref.get("number")
+    pr_head = str((pr_ref.get("head") or {}).get("sha") or "")
+    if not number or (pr_head and pr_head != head_sha):
+        return {"pr": number, "status": "skip", "reason": "not this head"}
+    base_ref = str((pr_ref.get("base") or {}).get("ref") or "")
+    required = cr_dispatch._required_checks_for_pr(
+        installation_id, owner, repo_name, int(number), base_ref=base_ref,
+    )
+    if required is not None and name not in required:
+        return {"pr": number, "status": "skip", "reason": "check not required"}
+    dismissed = cr_dispatch.withdraw_approvals_over_red_check(
+        installation_id, owner, repo_name, int(number), head_sha, name,
+    )
+    return {"pr": number, "status": "ok", "dismissed": dismissed}
 
 
 def _handle_check_suite(payload: dict[str, Any]) -> dict[str, Any]:

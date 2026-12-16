@@ -185,9 +185,10 @@ def test_rerun_all_enqueues_distinct_errored_rows_only():
         _row("myorg/b", 3, "elder", errored=False),  # pass → skipped
     ]
     with patch("installations.get_installation", return_value=_install(owner_id="100")), \
-         patch("installations.list_check_verdicts", return_value=rows), \
+         patch("installations.list_check_verdicts", return_value=rows) as list_verdicts, \
          patch("rerun.enqueue_rerun") as enq:
         out = inst.rerun_all_errored(install_id=11, user=_user(user_id="100"))
+    list_verdicts.assert_called_once_with(11, limit=None, verdict="errored")
     assert out == {"queued": 2}  # 2 distinct errored, dup deduped, pass skipped
     keys = {(c.kwargs["repo"], c.kwargs["pr_number"]) for c in enq.call_args_list}
     assert keys == {("myorg/b", 1), ("myorg/b", 2)}
@@ -241,3 +242,54 @@ def test_rerun_all_no_errored_returns_zero():
         out = inst.rerun_all_errored(install_id=11, user=_user(user_id="100"))
     assert out == {"queued": 0}
     enq.assert_not_called()
+
+
+def test_rerun_endpoint_non_allowlisted_install_403_and_never_enqueues():
+    with patch("installations.get_installation", return_value=_install(owner_id="100")), \
+         patch("installations.is_install_allowlisted", return_value=False), \
+         patch("rerun.enqueue_rerun") as enq:
+        with pytest.raises(HTTPException) as exc:
+            inst.rerun_check(install_id=11, body=_BODY, user=_user(user_id="100"))
+    assert exc.value.status_code == 403
+    enq.assert_not_called()
+
+
+def test_rerun_endpoint_allowlist_lookup_error_503():
+    import psycopg
+
+    with patch("installations.get_installation", return_value=_install(owner_id="100")), \
+         patch("installations.is_install_allowlisted", side_effect=psycopg.OperationalError("db down")), \
+         patch("rerun.enqueue_rerun") as enq:
+        with pytest.raises(HTTPException) as exc:
+            inst.rerun_check(install_id=11, body=_BODY, user=_user(user_id="100"))
+    assert exc.value.status_code == 503
+    enq.assert_not_called()
+
+
+def test_rerun_endpoint_admin_bypasses_install_allowlist():
+    with patch("installations.get_installation", return_value=_install(owner_id="999")), \
+         patch("installations.is_install_allowlisted", return_value=False), \
+         patch("rerun.enqueue_rerun") as enq:
+        out = inst.rerun_check(install_id=11, body=_BODY, user=_user(user_id="100", role="admin"))
+    assert out == {"status": "queued"}
+    enq.assert_called_once()
+
+
+def test_rerun_all_non_allowlisted_install_403_and_never_enqueues():
+    with patch("installations.get_installation", return_value=_install(owner_id="100")), \
+         patch("installations.is_install_allowlisted", return_value=False), \
+         patch("rerun.enqueue_rerun") as enq:
+        with pytest.raises(HTTPException) as exc:
+            inst.rerun_all_errored(install_id=11, user=_user(user_id="100"))
+    assert exc.value.status_code == 403
+    enq.assert_not_called()
+
+
+def test_rerun_all_admin_bypasses_install_allowlist():
+    with patch("installations.get_installation", return_value=_install(owner_id="999")), \
+         patch("installations.is_install_allowlisted", return_value=False), \
+         patch("installations.list_check_verdicts", return_value=[_row("myorg/b", 1, "elder")]), \
+         patch("rerun.enqueue_rerun") as enq:
+        out = inst.rerun_all_errored(install_id=11, user=_user(user_id="100", role="admin"))
+    assert out == {"queued": 1}
+    enq.assert_called_once()

@@ -22,6 +22,7 @@ from github_app_auth import with_install_token_retry
 from github_checks_client import CheckRunResult, patch_check_run, post_check_run
 
 from personas import hunt_recorder
+from personas.review_publish import is_diff_too_large
 from personas.tribe import CHECK_TELLER
 from personas.walkthrough.effort import estimate_effort
 from personas.walkthrough.render import FileStat, walkthrough_body
@@ -357,22 +358,33 @@ def dispatch_walkthrough_review(
             "skipped_by": skip_rule,
         }
 
+    diff_text: str | None
     try:
         diff_text = with_install_token_retry(
             installation_id,
             lambda token: _fetch_pr_diff(token, owner, repo_name, pull_number),
         )
     except (httpx.HTTPStatusError, httpx.RequestError, RuntimeError) as e:
-        _log_fetch_failed(
-            e,
-            phase="diff",
-            installation_id=installation_id,
-            owner=owner,
-            repo_name=repo_name,
-            pull_number=pull_number,
-        )
-        _self_recover(installation_id, owner, repo_name, pull_number)
-        return {"persona": "walkthrough", "result": "fetch_failed"}
+        if isinstance(e, httpx.HTTPStatusError) and is_diff_too_large(e):
+            log.info(
+                "walkthrough_diff_too_large_degrading",
+                extra={
+                    "installation_id": installation_id,
+                    "pr": f"{owner}/{repo_name}#{pull_number}",
+                },
+            )
+            diff_text = None
+        else:
+            _log_fetch_failed(
+                e,
+                phase="diff",
+                installation_id=installation_id,
+                owner=owner,
+                repo_name=repo_name,
+                pull_number=pull_number,
+            )
+            _self_recover(installation_id, owner, repo_name, pull_number)
+            return {"persona": "walkthrough", "result": "fetch_failed"}
 
     try:
         files, files_truncated = with_install_token_retry(
@@ -413,30 +425,31 @@ def dispatch_walkthrough_review(
     run_id = _start_check_run(installation_id, owner, repo_name, pull_number, head_sha)
     degraded = False
     llm_summary = None
-    try:
-        from llm_client import (
-            summarize_pr,  # lazy: heavy import, webhook+api both use this module
-        )
+    if diff_text is not None:
+        try:
+            from llm_client import (
+                summarize_pr,  # lazy: heavy import, webhook+api both use this module
+            )
 
-        llm_summary = summarize_pr(
-            diff_text,
-            [f.path for f in files],
-            installation_id,
-            pr_context={
-                "installation_id": installation_id,
-                "repo": f"{owner}/{repo_name}",
-                "pr_number": pull_number,
-                "head_sha": head_sha,
-            },
-        )
-    except Exception as e:  # noqa: BLE001 - a summary hiccup must not drop the walkthrough
-        log.warning(
-            "walkthrough_summarize_failed",
-            extra={
-                "pr": f"{owner}/{repo_name}#{pull_number}",
-                "kind": type(e).__name__,
-            },
-        )
+            llm_summary = summarize_pr(
+                diff_text,
+                [f.path for f in files],
+                installation_id,
+                pr_context={
+                    "installation_id": installation_id,
+                    "repo": f"{owner}/{repo_name}",
+                    "pr_number": pull_number,
+                    "head_sha": head_sha,
+                },
+            )
+        except Exception as e:  # noqa: BLE001 - a summary hiccup must not drop the walkthrough
+            log.warning(
+                "walkthrough_summarize_failed",
+                extra={
+                    "pr": f"{owner}/{repo_name}#{pull_number}",
+                    "kind": type(e).__name__,
+                },
+            )
 
     if llm_summary is not None:
         summary = llm_summary.summary
