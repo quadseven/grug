@@ -256,6 +256,13 @@ make chief-check REPO=owner/name BODY=pr.md   # a body you are about to post
 make chief-check REPO=owner/name PR=123       # an open PR
 ```
 
+`scripts/chief_check.py --skeleton-ticket N` quotes a ticket's unticked
+boxes verbatim with empty Evidence and Proof slots. `--token-env NAME`
+uses an App installation token from that environment variable instead of
+an interactive login, and `--create-pr --title T --head B` posts the pull
+request only after the real evaluator fully passes; a failed or skipped
+ticket read creates nothing.
+
 ## Tools
 
 - `make pulumi-preview`: read-only diff of the AWS infra.

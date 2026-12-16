@@ -409,6 +409,14 @@ def _scan_checklist(
     return open_items, total
 
 
+def unticked_boxes(issue_body: str) -> list[str]:
+    """The unticked non-exempt boxes box proof requires, verbatim (#2265).
+
+    The one public seam a pre-PR skeleton uses, so it can never quote a
+    different set from the gate.
+    """
+    return _scan_checklist(issue_body or "", max_chars=None)[0]
+
 
 def _met_by_siblings(
     number: int, open_items: list[str], issue_body: str,

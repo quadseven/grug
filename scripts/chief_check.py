@@ -9,7 +9,7 @@ after the PR is up. This runs the same evaluator Chief runs
 (`personas.tpm.persona.evaluate_pull_request`), so the verdict, the advisory
 set and the agent-marker skip rule cannot drift from the gate. Only the
 fetchers differ: Chief reads GitHub with its install token, this reads it
-with the caller's `gh` login. The facts built here mirror
+with the caller's `gh` login, or an App installation token named by `--token-env`. `--skeleton-ticket N` quotes unticked boxes with empty slots; `--create-pr` posts only after a fully evaluated pass. The facts built here mirror
 `personas.tpm.issue_fetcher.issue_facts` field for field.
 
 The author is treated as a trusted operator: this is the check an operator
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from collections.abc import Callable
@@ -31,7 +32,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "services" / "_shared"))
 
 from personas.tpm import persona  # noqa: E402
-from personas.tpm.dor_checks import IssueFacts  # noqa: E402
+from personas.tpm.dor_checks import IssueFacts, unticked_boxes  # noqa: E402
 
 # argv -> stdout. Raises on a non-zero exit. Injected so the tests drive the
 # whole CLI without gh, git or the network.
@@ -42,8 +43,9 @@ class GhError(RuntimeError):
     """A gh or git command exited non-zero; the message is its stderr."""
 
 
-def _subprocess_runner(argv: list[str]) -> str:
-    proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+def _subprocess_runner(argv: list[str], token: str = "") -> str:
+    env = {**os.environ, "GH_TOKEN": token} if token else None
+    proc = subprocess.run(argv, capture_output=True, text=True, check=False, env=env)
     if proc.returncode != 0:
         raise GhError(proc.stderr.strip() or f"{argv[0]} exited {proc.returncode}")
     return proc.stdout
@@ -139,6 +141,29 @@ def _read_body(args: argparse.Namespace, run: Runner) -> str:
     return Path(args.body_file).read_text()
 
 
+# Reads Chief fails open on. A skipped row is fine for a gate during a
+# GitHub blip, but it is not proof enough to create a pull request.
+_CREATE_MUST_EVALUATE = frozenset(
+    {"ticket-evidence", "linked-issue-epic", "linked-issue-completeness"})
+
+
+def ticket_skeleton(run: Runner, repo: str, number: int) -> str:
+    """Verbatim unticked boxes with empty slots; evidence is never invented."""
+    data = json.loads(run(["gh", "api", f"repos/{repo}/issues/{int(number)}"]) or "{}")
+    lines = ["## Ticket evidence", "", f"#{int(number)}"]
+    for box in unticked_boxes(str(data.get("body") or "")):
+        lines += [f"- [ ] {box}", "  Evidence:", "  Proof:"]
+    return "\n".join(lines) + "\n"
+
+
+def _create_pr(run: Runner, args: argparse.Namespace, body: str) -> str:
+    raw = run(["gh", "api", "-X", "POST", f"repos/{args.repo}/pulls",
+               "-f", f"title={args.title}", "-f", f"head={args.head}",
+               "-f", f"base={args.base_branch}", "-f", f"body={body}"])
+    data = json.loads(raw or "{}")
+    return str(data.get("html_url") or data.get("number") or "")
+
+
 def main(argv: list[str] | None = None, *, run: Runner = _subprocess_runner) -> int:
     parser = argparse.ArgumentParser(
         prog="chief_check",
@@ -148,14 +173,40 @@ def main(argv: list[str] | None = None, *, run: Runner = _subprocess_runner) -> 
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--body-file", help="PR body file, or - for stdin")
     src.add_argument("--pr", type=int, help="check an open PR's current body and diff")
+    src.add_argument("--skeleton-ticket", type=int,
+                     help="print verbatim unticked boxes with empty Evidence/Proof slots")
+    parser.add_argument("--token-env", help="environment variable holding an App "
+                        "installation token; its value is never printed")
+    parser.add_argument("--create-pr", action="store_true",
+                        help="create the PR only after the real Chief evaluator passes")
+    parser.add_argument("--title")
+    parser.add_argument("--head")
+    parser.add_argument("--base-branch", default="main")
     parser.add_argument(
         "--base", default="origin/main",
         help="diff base for the in-scope check with --body-file (default origin/main)",
     )
     args = parser.parse_args(argv)
+    if args.token_env:
+        token = os.environ.get(args.token_env, "")
+        if not token:
+            print(f"chief_check: {args.token_env} is empty", file=sys.stderr)
+            return 2
+        if run is _subprocess_runner:
+            run = lambda argv: _subprocess_runner(argv, token)  # noqa: E731 - binds the token
+    if args.create_pr and not (args.body_file and args.title and args.head):
+        print("chief_check: --create-pr needs --body-file, --title and --head", file=sys.stderr)
+        return 2
     if args.repo.count("/") != 1 or not all(args.repo.split("/")):
         print(f"chief_check: --repo must be OWNER/NAME, got {args.repo!r}", file=sys.stderr)
         return 2
+    if args.skeleton_ticket is not None:
+        try:
+            print(ticket_skeleton(run, args.repo, args.skeleton_ticket), end="")
+        except (GhError, ValueError) as exc:
+            print(f"chief_check: cannot read the ticket: {exc}", file=sys.stderr)
+            return 2
+        return 0
     try:
         body = _read_body(args, run)
     except (OSError, GhError) as exc:
@@ -181,7 +232,21 @@ def main(argv: list[str] | None = None, *, run: Runner = _subprocess_runner) -> 
         for r in evaluation.results
     ):
         print("\n".join(epic_hint(run, args.repo)))
-    return 0 if evaluation.passed else 1
+    if not args.create_pr:
+        return 0 if evaluation.passed else 1
+    skipped = [r.name for r in evaluation.results
+               if r.skipped and r.name in _CREATE_MUST_EVALUATE]
+    if not evaluation.passed or skipped:
+        if skipped:
+            print(f"chief_check: not created; unevaluated: {', '.join(skipped)}",
+                  file=sys.stderr)
+        return 1
+    try:
+        print(_create_pr(run, args, body))
+    except (GhError, ValueError) as exc:
+        print(f"chief_check: pull request creation failed: {exc}", file=sys.stderr)
+        return 2
+    return 0
 
 
 if __name__ == "__main__":
