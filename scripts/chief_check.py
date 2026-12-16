@@ -161,7 +161,12 @@ def _create_pr(run: Runner, args: argparse.Namespace, body: str) -> str:
                "-f", f"title={args.title}", "-f", f"head={args.head}",
                "-f", f"base={args.base_branch}", "-f", f"body={body}"])
     data = json.loads(raw or "{}")
-    return str(data.get("html_url") or data.get("number") or "")
+    created = (data.get("html_url") or data.get("number")) if isinstance(data, dict) else None
+    if not created:
+        # A 2xx with no body would otherwise print a blank line and exit 0,
+        # and the caller would think a pull request exists.
+        raise ValueError("GitHub answered without a pull request URL or number")
+    return str(created)
 
 
 def main(argv: list[str] | None = None, *, run: Runner = _subprocess_runner) -> int:

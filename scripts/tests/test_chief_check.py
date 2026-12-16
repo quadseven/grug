@@ -264,6 +264,32 @@ def test_create_posts_once_when_real_chief_passes(tmp_path, capsys):
     assert code == 0 and len(_posts(gh)) == 1 and "https://example.com/pr/99" in out
 
 
+@pytest.mark.parametrize("reply", ["", "{}", "[]"])
+def test_create_with_an_empty_success_reply_fails(tmp_path, capsys, reply):
+    class EmptyCreateGh(TicketGh):
+        def __call__(self, argv):
+            if argv[:2] == ["gh", "api"] and "-X" in argv:
+                self.calls.append(argv)
+                return reply
+            return super().__call__(argv)
+
+    gh = EmptyCreateGh(parent=7)
+    body = FULL_BODY + """\n## Ticket evidence
+
+#12
+- [x] The parser keeps  two spaces and `code` verbatim.
+  Evidence: test_parser passed, 1 passed
+- [ ] After deploy, the live check passes.
+  Proof: run the read-only live check
+"""
+    f = tmp_path / "body.md"; f.write_text(body)
+    code = chief_check.main(["--repo", REPO, "--body-file", str(f), "--create-pr",
+                             "--title", "Change", "--head", "muse/12-x"], run=gh)
+    out, err = capsys.readouterr()
+    assert code == 2 and len(_posts(gh)) == 1 and out.endswith("|\n")
+    assert "without a pull request URL or number" in err
+
+
 def test_empty_token_env_is_usage_error(monkeypatch):
     monkeypatch.delenv("MISSING_APP_TOKEN", raising=False)
     assert chief_check.main(["--repo", REPO, "--skeleton-ticket", "12",
