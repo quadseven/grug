@@ -176,3 +176,121 @@ def test_usage_errors_exit_2(tmp_path, capsys):
     assert chief_check.main(
         ["--repo", REPO, "--body-file", str(tmp_path / "missing.md")], run=FakeGh(),
     ) == 2
+
+
+TICKET = """## Acceptance criteria
+
+- [ ] The parser keeps  two spaces and `code` verbatim.
+- [ ] After deploy, the live check passes.
+- [x] Already done.
+
+## Out of scope
+
+- [ ] Exempt box.
+"""
+
+
+class TicketGh(FakeGh):
+    def __call__(self, argv):
+        if argv[:2] == ["gh", "api"] and "-X" in argv:
+            self.calls.append(argv)
+            return json.dumps({"number": 99, "html_url": "https://example.com/pr/99"})
+        if argv[:2] == ["gh", "api"] and argv[2] == f"repos/{REPO}/issues/12":
+            self.calls.append(argv)
+            return json.dumps({"number": 12, "title": "Ticket", "body": TICKET,
+                               "labels": [], "sub_issues_summary": {"total": 0}})
+        return super().__call__(argv)
+
+
+def _create(tmp_path, body, gh, capsys):
+    f = tmp_path / "body.md"; f.write_text(body)
+    code = chief_check.main(["--repo", REPO, "--body-file", str(f), "--create-pr",
+                             "--title", "Change", "--head", "muse/12-x",
+                             "--base-branch", "main"], run=gh)
+    return code, capsys.readouterr().out
+
+
+def _posts(gh):
+    return [c for c in gh.calls if "-X" in c]
+
+
+def test_skeleton_quotes_unticked_boxes_verbatim_with_empty_slots(capsys):
+    assert chief_check.main(["--repo", REPO, "--skeleton-ticket", "12"], run=TicketGh(parent=7)) == 0
+    out = capsys.readouterr().out
+    assert "- [ ] The parser keeps  two spaces and `code` verbatim." in out
+    assert "- [ ] After deploy, the live check passes." in out
+    assert "Already done" not in out and "Exempt box" not in out
+    assert out.count("  Evidence:\n") == 2 and out.count("  Proof:\n") == 2
+
+
+@pytest.mark.parametrize("evidence", [
+    "",
+    "## Ticket evidence\n\n#12\n- [x] The parser keeps  two spaces and `code` verbatim.\n"
+    "- [ ] After deploy, the live check passes.\n  Proof: run the read-only check\n",
+    "## Ticket evidence\n\n#12\n- [ ] The parser keeps  two spaces and `code` verbatim.\n"
+    "  Evidence:\n  Proof:\n- [ ] After deploy, the live check passes.\n  Proof: check\n",
+])
+def test_create_refuses_unquoted_or_unproven_boxes_without_post(tmp_path, capsys, evidence):
+    gh = TicketGh(parent=7)
+    code, _ = _create(tmp_path, FULL_BODY + "\n" + evidence, gh, capsys)
+    assert code == 1 and _posts(gh) == []
+
+
+def test_create_refuses_missing_epic_and_skipped_read_without_post(tmp_path, capsys):
+    body = FULL_BODY + """\n## Ticket evidence
+
+#12
+- [x] The parser keeps  two spaces and `code` verbatim.
+  Evidence: test_parser passed, 1 passed
+- [ ] After deploy, the live check passes.
+  Proof: run the read-only live check
+"""
+    for gh in (TicketGh(parent=None), TicketGh(parent_error=True)):
+        code, _ = _create(tmp_path, body, gh, capsys)
+        assert code == 1 and _posts(gh) == []
+
+
+def test_create_posts_once_when_real_chief_passes(tmp_path, capsys):
+    gh = TicketGh(parent=7)
+    body = FULL_BODY + """\n## Ticket evidence
+
+#12
+- [x] The parser keeps  two spaces and `code` verbatim.
+  Evidence: test_parser passed, 1 passed
+- [ ] After deploy, the live check passes.
+  Proof: run the read-only live check
+"""
+    code, out = _create(tmp_path, body, gh, capsys)
+    assert code == 0 and len(_posts(gh)) == 1 and "https://example.com/pr/99" in out
+
+
+@pytest.mark.parametrize("reply", ["", "{}", "[]"])
+def test_create_with_an_empty_success_reply_fails(tmp_path, capsys, reply):
+    class EmptyCreateGh(TicketGh):
+        def __call__(self, argv):
+            if argv[:2] == ["gh", "api"] and "-X" in argv:
+                self.calls.append(argv)
+                return reply
+            return super().__call__(argv)
+
+    gh = EmptyCreateGh(parent=7)
+    body = FULL_BODY + """\n## Ticket evidence
+
+#12
+- [x] The parser keeps  two spaces and `code` verbatim.
+  Evidence: test_parser passed, 1 passed
+- [ ] After deploy, the live check passes.
+  Proof: run the read-only live check
+"""
+    f = tmp_path / "body.md"; f.write_text(body)
+    code = chief_check.main(["--repo", REPO, "--body-file", str(f), "--create-pr",
+                             "--title", "Change", "--head", "muse/12-x"], run=gh)
+    out, err = capsys.readouterr()
+    assert code == 2 and len(_posts(gh)) == 1 and out.endswith("|\n")
+    assert "without a pull request URL or number" in err
+
+
+def test_empty_token_env_is_usage_error(monkeypatch):
+    monkeypatch.delenv("MISSING_APP_TOKEN", raising=False)
+    assert chief_check.main(["--repo", REPO, "--skeleton-ticket", "12",
+                             "--token-env", "MISSING_APP_TOKEN"], run=TicketGh()) == 2
