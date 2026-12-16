@@ -36,7 +36,7 @@ the bot is `grug-tribe[bot]`, and the at-sign handle belongs to someone else.
 
 | Command | What it does |
 |---|---|
-| `/grug improve` | Elder reviews the PR again and re-posts its findings. The eyes reaction on the command flips to +1 once Elder posts a verdict, or -1 when the review degraded or was not run. |
+| `/grug improve` | Elder reviews the PR again and re-posts its findings; an exact unchanged approved head with no open carried thread is already reviewed and posts no new formal review. The eyes reaction on the command flips to +1 once Elder posts a verdict, or -1 when the review degraded or was not run. |
 | `/grug recheck` | Chief re-runs the Hunt Plan checks. |
 | `/grug ask <question>` | Answers a question about the diff as a reply. A placeholder reply goes up first and turns into the answer in place; the eyes reaction on the question flips to +1 (answered) or -1 (no answer). |
 | `/grug fix` | Applies every unresolved suggested fix as one commit. |

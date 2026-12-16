@@ -4465,7 +4465,8 @@ def _with_body_note(review: ReviewResult | None, note: str) -> ReviewResult | No
 def _finish_carried_verdict(run: _ReviewRun, carried: dict[str, Any]) -> dict[str, str]:
     """Complete a carried-verdict pass, approving the head when a carried pass requires it."""
     check_id = carried.pop("check_id", None)
-    if carried.get("result") == "pass" and not is_grug(run.author_login):
+    if (carried.get("result") == "pass" and not carried.get("already_reviewed")
+            and not is_grug(run.author_login)):
         # The re-review withdrew Elder's older approvals before the
         # carry, so a carried pass approves the head itself; otherwise
         # the merge gate never sees a grug APPROVE on it. Only a vouched

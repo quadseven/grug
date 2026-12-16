@@ -596,3 +596,34 @@ def test_the_carried_approval_names_the_head_and_supersedes_a_same_head_block(mo
     assert _PRIOR in review.body
     ((args, kwargs),) = dismissed
     assert args[4] == _HEAD and kwargs["state"] == "CHANGES_REQUESTED"
+
+
+def test_same_head_unchanged_rerun_is_already_reviewed(world, monkeypatch):
+    world["record"] = _record(head=_HEAD)
+    _capture_approvals(world, monkeypatch)
+    out = cr_dispatch.dispatch_code_review(_payload(action="rerun"), blocking=True)
+    assert out["result"] == "pass" and out["already_reviewed"] is True
+    assert world["posted"] == [] and world["approvals"] == [] and world["model_calls"] == 0
+
+
+@pytest.mark.parametrize("change", [
+    {"runs": [_elder_run("failure")]},
+    {"runs": [_elder_run("neutral")]},
+    {"runs": [_elder_run(status="in_progress", conclusion=None)]},
+    {"pr_diff": _DIFF_ONE_LINE_MORE},
+    {"record": _record(head=_HEAD, body="changed")},
+    {"record": _record(head=_HEAD, labels=("x",))},
+    {"threads": None},
+])
+def test_same_head_unproven_rerun_reviews(world, change):
+    world["record"] = _record(head=_HEAD)
+    world.update(change)
+    with pytest.raises(_ReviewRan):
+        cr_dispatch.dispatch_code_review(_payload(action="rerun"), blocking=True)
+
+
+def test_same_head_open_thread_rerun_reviews(world, monkeypatch):
+    world["record"] = _record(head=_HEAD)
+    monkeypatch.setattr(cv.carry_forward, "select_carried", lambda *a, **k: (object(),))
+    with pytest.raises(_ReviewRan):
+        cr_dispatch.dispatch_code_review(_payload(action="rerun"), blocking=True)

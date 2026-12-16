@@ -57,7 +57,9 @@ log = logging.getLogger(
 )
 
 # Production reviews arrive from the durable queue as "review"; a raw
-# webhook push is "synchronize". `/grug improve` ("rerun") always reviews.
+# webhook push is "synchronize". A "rerun" is idempotent only on the exact
+# approved head with unchanged patch and context and no open carried
+# thread (#2266); anything unproven reviews normally.
 CARRY_ACTIONS = frozenset({"synchronize", "review"})
 
 _HUNK_HEADER_RE = re.compile(r"^@@ [^@]* @@")
@@ -278,17 +280,19 @@ class _Carried:
     prior: str
     ids: DiffIds
     line: str
+    same_head: bool = False
 
 
 def _carried_from(req: CarryRequest, fetch_pr_diff: Callable[[], str]) -> _Carried | None:
     """The prior head and the new diff's ids when the prior verdict carries."""
-    if req.action not in CARRY_ACTIONS:
+    if req.action not in CARRY_ACTIONS | {"rerun"}:
         return None
     record = _read_record(req)
     if not record:
         return None
     prior, stored = record.get("head_sha", ""), record.get("patch_id", "")
-    if not prior or prior == req.head_sha or not stored:
+    same_head = req.action == "rerun"
+    if not prior or not stored or (prior == req.head_sha) != same_head:
         return None
     if record.get("context_id", "") != req.context:
         log.info("elder_carry_context_changed", extra={"pr": req.pr})
@@ -301,7 +305,10 @@ def _carried_from(req: CarryRequest, fetch_pr_diff: Callable[[], str]) -> _Carri
         log.warning("elder_carry_diff_failed", extra={"pr": req.pr, "kind": type(e).__name__})
         return None
     if current.patch == stored:
-        return _Carried(prior, current, f"carried from {prior[:12]}: diff unchanged")
+        return _Carried(prior, current, f"carried from {prior[:12]}: diff unchanged",
+                        same_head=same_head)
+    if same_head:
+        return None
     stored_change = record.get("change_id", "")
     if stored_change and current.change == stored_change and _merged_from(req, prior):
         log.info("elder_carry_base_merge", extra={"pr": req.pr, "prior": prior[:8]})
@@ -366,9 +373,16 @@ def carry_if_unchanged(
     )
     if threads is None:
         return None
+    selected = carry_forward.select_carried(threads, ())
+    if carried.same_head:
+        if selected:
+            return None
+        log.info("elder_already_reviewed", extra={"pr": req.pr, "head": req.head_sha[:8]})
+        return {"persona": "code_reviewer", "result": "pass",
+                "carried_from": prior, "already_reviewed": True}
     timing.advance("post")
     conclusion, title, summary = carry_forward.apply_to_check(
-        carry_forward.select_carried(threads, ()),
+        selected,
         conclusion="success",
         title=f"Elder clear - {line}",
         summary=(
