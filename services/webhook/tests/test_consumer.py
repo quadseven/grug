@@ -1362,6 +1362,8 @@ def test_telemetry_interval_clamped_and_never_raises(monkeypatch):
     assert consumer._telemetry_interval_s() == 10.0   # floor: no hot loop
     monkeypatch.setenv("GRUG_QUEUE_TELEMETRY_INTERVAL_S", "1800")
     assert consumer._telemetry_interval_s() == 300.0  # cap: < the 15m window
+    monkeypatch.setenv("GRUG_QUEUE_TELEMETRY_INTERVAL_S", "300")
+    assert consumer._telemetry_interval_s() == 300.0  # #2259 manifest value
     monkeypatch.setenv("GRUG_QUEUE_TELEMETRY_INTERVAL_S", "45")
     assert consumer._telemetry_interval_s() == 45.0
 

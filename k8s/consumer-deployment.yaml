@@ -246,6 +246,14 @@ spec:
             # 3 per pod x 2 replicas (#701) = the same total 6 the single
             # pod ran - active-active must not double spark-gateway load.
             - {name: GRUG_RERUN_WORKERS, value: "3"}
+            # #2259: the queue-depth sweep probes six queues per pod, and
+            # every probe is a billed SQS request when the Datadog switch
+            # (#1208) is on. 300s is the consumer clamp's cap, sized to
+            # stay inside a 15-minute monitor window, instead of the 60s
+            # code default. The switch is unset here, so this changes no
+            # current probe volume; it pins the cadence if telemetry is
+            # turned back on.
+            - {name: GRUG_QUEUE_TELEMETRY_INTERVAL_S, value: "300"}
             # Absolute per-review wall clock. The watchdog returns the SQS
             # receipt, releases the snapshot claim, and replaces the process
             # if a live worker exceeds this budget. Keep below SQS's 900s

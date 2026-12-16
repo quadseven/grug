@@ -594,11 +594,15 @@ and check the anchor with `kubectl -n grug get configmap grug-last-good -o yaml`
 
 <a id="elder-async-offload"></a>
 
-**Queue-depth inspection (#379):** the consumer polls SQS attributes for all
-six grug queues (defined in `infra/pulumi/__main__.py` and probed in
-`services/webhook/consumer.py`) every ~60s and feeds the kept
+**Queue-depth inspection (#379):** when `GRUG_DATADOG_ENABLED` is truthy, the
+consumer polls SQS attributes for all six grug queues (defined in
+`infra/pulumi/__main__.py` and probed in `services/webhook/consumer.py`) every
+300s as configured in `k8s/consumer-deployment.yaml` (#2259) and feeds the kept
 `grug.sqs.messages_visible` and `grug.sqs.stalled` signals (Datadog monitors
-were retired in #1223). Inspect queue depth and DLQs directly with AWS CLI:
+were retired in #1223). The switch is unset in the consumer manifest and in
+the deploy workflow's secret seed, so the hosted deployment currently emits
+no queue gauges and makes no telemetry probes. Inspect queue depth and DLQs
+directly with AWS CLI:
 
 ```bash
 aws sqs get-queue-attributes --queue-url <queue-url> \
