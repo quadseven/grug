@@ -131,9 +131,11 @@ from personas.code_reviewer.repo_config import (
     CONFIG_PATH as _REPO_CONFIG_PATH,
     RepoConfig,
     config_note as _repo_config_note,
+    is_corpus_path,
     parse_repo_config,
     skip_pr_rule,
     skip_summary,
+    split_corpus_hunks,
     split_ignored_hunks,
     with_instructions,
 )
@@ -928,11 +930,15 @@ def _apply_repo_config(
     """Load `.grug.yaml` from the PR base and drop `ignore`d hunks.
 
     Returns (kept hunks, config, summary note, ignored paths). `config`, when given, is
-    the one already loaded for this pass, so the file is fetched once."""
+    the one already loaded for this pass, so the file is fetched once.
+    Declared `corpus` hunks (#2263) leave the model's plate here too, but
+    their paths count as reviewed, so they are named as corpus data in the
+    note instead of landing in the ignored (unreviewed) list."""
     if config is None:
         config = _load_pr_repo_config(pr, installation_id, owner, repo_name)
     kept, ignored = split_ignored_hunks(hunks, config)
-    return kept, config, _repo_config_note(config, ignored), ignored
+    kept, corpus = split_corpus_hunks(kept, config)
+    return kept, config, _repo_config_note(config, ignored, corpus), ignored
 
 
 def _list_dir_contents(
@@ -2084,14 +2090,19 @@ _UNREVIEWED_NAMED = 20
 
 def _unreviewed_paths(
     *, excluded: tuple[str, ...], oversized: tuple[str, ...], ignored: tuple[str, ...],
+    corpus: tuple[str, ...] = (),
 ) -> tuple[str, ...]:
     """Changed paths no model read on this head (#1781): data, generated or
     vendored files, hunks too big for any cohort, and `.grug.yaml` ignores.
     Lock files are left to the lock check (`lock_check.unreviewed`). Proven
     copies and moves are not here: their content is byte-identical to code
-    already at head. Deduped, in order."""
+    already at head. Declared defect-corpus paths (#2263) are not here
+    either: the repo declared them as data, so they count as reviewed.
+    Deduped, in order."""
+    declared = frozenset(corpus)
     return tuple(dict.fromkeys(
-        p for p in (*excluded, *oversized, *ignored) if not is_lock_file_path(p)
+        p for p in (*excluded, *oversized, *ignored)
+        if not is_lock_file_path(p) and p not in declared
     ))
 
 
@@ -2722,13 +2733,14 @@ class _PreparedDiff:
     move_paths: tuple[tuple[str, str], ...]
     lock_only: bool
     living: _LivingRange
+    corpus_paths: tuple[str, ...] = ()
 
     @property
     def unreviewed_paths(self) -> tuple[str, ...]:
         """Changed paths no model read on this head (#1781)."""
         return _unreviewed_paths(
             excluded=self.excluded_paths, oversized=self.oversized_paths,
-            ignored=self.ignored_paths,
+            ignored=self.ignored_paths, corpus=self.corpus_paths,
         )
 
 
@@ -3424,6 +3436,19 @@ def _prepare_review_diff(
         hunks, run.pr, run.installation_id, run.owner, run.repo_name,
         config=base_repo_config,
     )
+    # #2263: every changed path the base config declares as defect corpus
+    # counts as reviewed, including one the data filter excluded before
+    # the config applied (a `.jsonl` corpus file). The funnel drops any
+    # finding anchored on these paths, and the summary names the ones the
+    # hunk split did not already name.
+    corpus_paths = tuple(dict.fromkeys(
+        p for p in (*(h.file_path for h in parsed_hunks), *excluded_paths)
+        if is_corpus_path(p, repo_config)
+    ))
+    run.pr_context["corpus_globs"] = repo_config.corpus
+    excluded_corpus = tuple(p for p in corpus_paths if p in excluded_paths)
+    if excluded_corpus:
+        config_note += _repo_config_note(repo_config, (), excluded_corpus)
     if fallback_note:
         config_note += fallback_note
     if living.metadata_range:
@@ -3489,7 +3514,7 @@ def _prepare_review_diff(
         config_note=config_note, excluded_paths=excluded_paths, oversized_paths=oversized_paths,
         ignored_paths=ignored_paths,
         duplicate_paths=duplicate_paths, move_paths=move_paths, lock_only=lock_only_review,
-        living=living,
+        living=living, corpus_paths=corpus_paths,
     )
 
 

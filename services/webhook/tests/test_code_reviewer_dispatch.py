@@ -1325,6 +1325,9 @@ def test_dispatch_passes_identity_and_intent_to_review_diff(monkeypatch):
     # ADR-0029: the review lane rides along; its values have their own suites
     # (test_review_lane, test_repo_config_dispatch).
     lane = {k: ctx.pop(k) for k in ("review_lane", "review_lane_reason", "review_lane_line")}
+    # grug#2263: the declared defect-corpus globs ride along for the
+    # finding funnel; this PR declares none.
+    assert ctx.pop("corpus_globs") == ()
     assert lane["review_lane"] in ("fast", "full")
     assert lane["review_lane_line"].startswith("Review lane: ")
     assert ctx == {

@@ -41,7 +41,7 @@ from personas.code_reviewer.persona import (
     Finding,
     with_findings,
 )
-from personas.code_reviewer.repo_config import _SEVERITY_RANK
+from personas.code_reviewer.repo_config import _SEVERITY_RANK, path_matches
 from personas.code_reviewer.secret_flow_filter import filter_leak_route_findings
 from personas.code_reviewer.shell_flow_filter import filter_checked_shell_findings
 from personas.code_reviewer.verify_only import should_demote_inline
@@ -240,6 +240,18 @@ def filter_findings(
             )
         ),
     )
+    # Drop every finding anchored on a declared defect-corpus path (#2263):
+    # the defects there are planted data, including correctness and
+    # security ones, unlike the fixture rule above which keeps those.
+    corpus_globs = pr_context.get("corpus_globs") or ()
+    if corpus_globs:
+        evaluation = with_findings(
+            evaluation,
+            tuple(
+                f for f in evaluation.findings
+                if not any(path_matches(f.file, g) for g in corpus_globs)
+            ),
+        )
     evaluation = filter_intent_mismatches(
         evaluation, pr_context, installation_id=installation_id, pr=pr,
     )

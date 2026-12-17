@@ -21,6 +21,7 @@ All keys are optional.
 | Key | Type | Effect |
 | --- | --- | --- |
 | `ignore` | list of path globs | Matching files are never reviewed and never reach the model. The summary names them. |
+| `corpus` | list of path globs | Matching files are a labeled defect corpus: they never reach the model as code, findings anchored on them are dropped, they count as reviewed, and the summary names them as corpus data. See below. |
 | `path_instructions` | list of `{path, instructions}` | `instructions` is added to the review prompt only when the diff touches a file matching `path`. |
 | `min_inline_severity` | `low`, `medium`, `high`, or `critical` | Findings below this level appear in the check summary but get no inline comment. |
 | `skip_prs` | `{authors, labels, title_patterns}`, each a list of strings | A matching pull request is not reviewed. See below. |
@@ -31,6 +32,20 @@ All keys are optional.
 | `elder_mute_min_labeled` | integer, default `20` | Labeled ledger rows a finding class needs before it can be muted. |
 | `elder_mute_below_precision` | number 0 to 1, default `0.2` | A class with at least `elder_mute_min_labeled` labeled rows and a lower fixed-rate is muted: no inline comment, only the board and check summary, marked "muted: fixed in N of M past findings". A high or critical finding still posts inline and blocks. `muted_classes` and `finding_is_muted` also exempt any class with security history in the ledger and all protected security or SAST findings at any severity, even below high. |
 | `elder_mute_locked_classes` | list of class names | These classes keep their inline comments whatever their precision. |
+
+### A labeled defect corpus
+
+A repo that keeps examples of deliberately broken code (a benchmark corpus of planted defects) declares them with `corpus`:
+
+```yaml
+corpus:
+  - "plants/**"
+```
+
+- Matching files are read as data, not live code: they never reach the model as review hunks, and every finding anchored on them is dropped, including correctness and security findings. That is the difference from the fixture-data rule, which drops only non-correctness findings.
+- A declared corpus path counts as reviewed, so a pull request that changes only a declared corpus path can be approved. A changed path that is excluded as data and is NOT declared here still withholds approval, as before.
+- The check summary names the corpus paths it treated as corpus data.
+- Like every key, `corpus` is read from the base ref, so a pull request cannot declare its own code a corpus to escape review; the declaration takes effect once it is merged.
 
 ### Skipping a whole pull request
 
