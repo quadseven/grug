@@ -21,6 +21,7 @@ All keys are optional.
 | Key | Type | Effect |
 | --- | --- | --- |
 | `ignore` | list of path globs | Matching files are never reviewed and never reach the model. The summary names them. |
+| `corpus` | list of path globs | Files matching are counted as reviewed but every finding on them is dropped: the repo treats them as labeled defect data, not live code. The summary names them. |
 | `path_instructions` | list of `{path, instructions}` | `instructions` is added to the review prompt only when the diff touches a file matching `path`. |
 | `min_inline_severity` | `low`, `medium`, `high`, or `critical` | Findings below this level appear in the check summary but get no inline comment. |
 | `skip_prs` | `{authors, labels, title_patterns}`, each a list of strings | A matching pull request is not reviewed. See below. |

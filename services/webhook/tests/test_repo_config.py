@@ -58,6 +58,79 @@ def test_unknown_keys_are_noted_once_and_known_keys_still_apply():
 def test_bad_severity_is_ignored_with_a_note():
     cfg = rc.parse_repo_config("min_inline_severity: urgent\n")
     assert cfg.min_inline_severity is None
+
+
+def test_corpus_key_parses():
+    cfg = rc.parse_repo_config("corpus:\n  - 'tests/**/data/*'\n  - 'corpus/defects/**'\n")
+    assert cfg.corpus == ("tests/**/data/*", "corpus/defects/**")
+    assert cfg.problems == ()
+
+
+def test_corpus_non_list_is_a_problem_and_drops():
+    cfg = rc.parse_repo_config("corpus: just-a-string\n")
+    assert cfg.corpus == ()
+    assert len(cfg.problems) == 1
+    assert "corpus" in cfg.problems[0]
+
+
+def test_is_corpus_path_matches_glob():
+    cfg = rc.parse_repo_config("corpus:\n  - 'tests/**/data/*'\n")
+    assert rc.is_corpus_path("tests/fixtures/data/defect.json", cfg)
+    assert rc.is_corpus_path("tests/sub/data/x.yaml", cfg)
+    assert not rc.is_corpus_path("tests/fixtures/data/defect.json", rc.RepoConfig())
+
+
+def test_split_ignored_hunks_returns_corpus_paths():
+    class Hunk:
+        def __init__(self, path): self.file_path = path
+
+    hunks = (Hunk("src/a.py"), Hunk("tests/data/defect.json"), Hunk("src/b.py"))
+    cfg = rc.parse_repo_config(
+        "ignore:\n  - 'src/**'\n"
+        "corpus:\n  - 'tests/data/**'\n"
+    )
+    kept, ignored, corpus = rc.split_ignored_hunks(hunks, cfg)
+    assert tuple(h.file_path for h in kept) == ("tests/data/defect.json",)
+    assert ignored == ("src/a.py", "src/b.py")
+    assert corpus == ("tests/data/defect.json",)
+
+
+def test_split_ignored_hunks_ignore_wins_over_corpus():
+    class Hunk:
+        def __init__(self, path): self.file_path = path
+
+    hunks = (Hunk("src/a.py"),)
+    cfg = rc.parse_repo_config(
+        "ignore:\n  - 'src/**'\n"
+        "corpus:\n  - 'src/**'\n"
+    )
+    kept, ignored, corpus = rc.split_ignored_hunks(hunks, cfg)
+    assert kept == ()
+    assert ignored == ("src/a.py",)
+    assert corpus == ()
+
+
+def test_config_note_names_corpus_paths():
+    cfg = rc.parse_repo_config(
+        "ignore:\n  - 'vendor/**'\n"
+        "corpus:\n  - 'tests/data/**'\n"
+    )
+    note = rc.config_note(cfg, ignored_paths=("vendor/x.py",), corpus_paths=("tests/data/d.json",))
+    assert "skipped by .grug.yaml `ignore`" in note
+    assert "treated by .grug.yaml `corpus` as reviewed defect data" in note
+    assert "tests/data/d.json" in note
+
+
+def test_config_note_corpus_only():
+    cfg = rc.parse_repo_config("corpus:\n  - 'tests/data/**'\n")
+    note = rc.config_note(cfg, corpus_paths=("tests/data/d.json",))
+    assert note.count("\n\n") == 1
+    assert "tests/data/d.json" in note
+
+
+def test_no_corpus_means_empty_tuple():
+    cfg = rc.parse_repo_config("ignore:\n  - 'vendor/**'\n")
+    assert cfg.corpus == ()
     assert len(cfg.problems) == 1
 
 

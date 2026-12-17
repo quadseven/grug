@@ -52,8 +52,8 @@ CONFIG_PATH = ".grug.yaml"
 
 _KNOWN_KEYS = frozenset(
     {
-        "ignore", "path_instructions", "min_inline_severity", "skip_prs",
-        "elder_mute_min_labeled", "elder_mute_below_precision",
+        "ignore", "corpus", "path_instructions", "min_inline_severity",
+        "skip_prs", "elder_mute_min_labeled", "elder_mute_below_precision",
         "elder_mute_locked_classes", "security_review_paths",
         "elder_blocking_cap", "elder_drip_feed", "elder_fast_lane",
     },
@@ -84,6 +84,7 @@ class SkipPrs:
 @dataclass(frozen=True)
 class RepoConfig:
     ignore: tuple[str, ...] = ()
+    corpus: tuple[str, ...] = ()
     path_instructions: tuple[PathInstruction, ...] = ()
     min_inline_severity: str | None = None
     problems: tuple[str, ...] = ()
@@ -244,6 +245,9 @@ def parse_repo_config(text: str | None) -> RepoConfig:
     ignore = (
         _string_list(data["ignore"], "ignore", problems) if "ignore" in data else ()
     )
+    corpus = (
+        _string_list(data["corpus"], "corpus", problems) if "corpus" in data else ()
+    )
     instructions = (
         _path_instructions(data["path_instructions"], problems)
         if "path_instructions" in data else ()
@@ -264,7 +268,7 @@ def parse_repo_config(text: str | None) -> RepoConfig:
     drip_feed = _drip_feed(data, problems)
     fast_lane = _boolean(data, "elder_fast_lane", problems)
     return RepoConfig(
-        ignore, instructions, floor, tuple(problems), skip,
+        ignore, corpus, instructions, floor, tuple(problems), skip,
         min_labeled, below, locked, security_paths,
         blocking_cap, drip_feed, fast_lane,
     )
@@ -345,6 +349,16 @@ def is_ignored(path: str, config: RepoConfig) -> bool:
     return any(path_matches(path, g) for g in config.ignore)
 
 
+def is_corpus_path(path: str, config: RepoConfig) -> bool:
+    """True when `path` matches a declared `corpus:` glob in `.grug.yaml`.
+
+    Corpus paths are reviewed (they count as reviewed, so they never trigger
+    the unreviewed-path rule) but every finding on them is dropped: the repo
+    treats them as labeled defect data, not live code.
+    """
+    return any(path_matches(path, g) for g in config.corpus)
+
+
 def instructions_block(paths: Iterable[str], config: RepoConfig) -> str | None:
     """Prompt text for the changed `paths`, or None when no entry matches."""
     paths = list(paths)
@@ -379,8 +393,13 @@ def meets_inline_floor(severity: str, config: RepoConfig) -> bool:
     return _SEVERITY_RANK.get(severity, 0) >= _SEVERITY_RANK[config.min_inline_severity]
 
 
-def config_note(config: RepoConfig, ignored_paths: tuple[str, ...] = ()) -> str:
-    """ONE advisory summary paragraph (leading blank line), or ''."""
+def config_note(
+    config: RepoConfig,
+    ignored_paths: tuple[str, ...] = (),
+    corpus_paths: tuple[str, ...] = (),
+) -> str:
+    """ONE advisory summary paragraph (leading blank line), or ''. Names
+    ignored paths (unreviewed) and corpus paths (reviewed as defect data)."""
     parts: list[str] = []
     if config.problems:
         parts.append(f"{CONFIG_PATH} problem: " + "; ".join(config.problems) + ".")
@@ -391,24 +410,40 @@ def config_note(config: RepoConfig, ignored_paths: tuple[str, ...] = ()) -> str:
             f"{len(ignored_paths)} file(s) skipped by {CONFIG_PATH} `ignore`: "
             f"{shown}{more}."
         )
+    if corpus_paths:
+        shown = ", ".join(f"`{p.replace(chr(96), '')}`" for p in corpus_paths[:10])
+        more = f" (+{len(corpus_paths) - 10} more)" if len(corpus_paths) > 10 else ""
+        parts.append(
+            f"{len(corpus_paths)} file(s) treated by {CONFIG_PATH} `corpus` as "
+            f"reviewed defect data: {shown}{more}."
+        )
     return ("\n\n" + " ".join(parts)) if parts else ""
 
 
 def split_ignored_hunks(hunks, config: RepoConfig):
-    """Partition diff hunks into (kept, ignored_paths) by `ignore`.
+    """Partition diff hunks into (kept, ignored_paths, corpus_paths).
 
-    Works on anything with a `.file_path`. Ignored paths are deduped and
-    order-preserving so the summary can name exactly what was skipped."""
-    if not config.ignore:
-        return tuple(hunks), ()
+    `ignore` paths are dropped from the kept hunks and named as unreviewed.
+    `corpus` paths are kept in the hunks (they count as reviewed) but are
+    named separately so the summary can call them out as reviewed defect
+    data. When a path matches both `ignore` and `corpus`, `ignore` wins.
+    Works on anything with a `.file_path`. Returned paths are deduped and
+    order-preserving."""
+    if not config.ignore and not config.corpus:
+        return tuple(hunks), (), ()
     kept = []
     ignored: dict[str, None] = {}
+    corpus: dict[str, None] = {}
     for h in hunks:
-        if is_ignored(h.file_path, config):
-            ignored[h.file_path] = None
+        path = h.file_path
+        if is_ignored(path, config):
+            ignored[path] = None
+        elif is_corpus_path(path, config):
+            corpus[path] = None
+            kept.append(h)
         else:
             kept.append(h)
-    return tuple(kept), tuple(ignored)
+    return tuple(kept), tuple(ignored), tuple(corpus)
 
 
 def with_instructions(

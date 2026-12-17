@@ -170,6 +170,7 @@ steering files never load and a PR cannot loosen its own review.
 | Key | Effect |
 |---|---|
 | `ignore` | Path globs Elder never reviews |
+| `corpus` | Path globs treated as reviewed defect data: findings on them are dropped, and the paths count as reviewed |
 | `path_instructions` | Extra review instructions for files matching a path |
 | `min_inline_severity` | Findings below this level stay in the summary, with no inline comment |
 | `skip_prs` | Skip Elder and Teller for PRs matching `authors`, `labels` or `title_patterns` |

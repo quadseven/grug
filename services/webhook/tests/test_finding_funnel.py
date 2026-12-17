@@ -18,11 +18,13 @@ from llm_client import (
     Finding as LlmFinding,
 )
 from personas.code_reviewer import dispatch as cr_dispatch
+from personas.code_reviewer.finding_funnel import filter_corpus_findings
 from personas.code_reviewer.judge import RefuteOutcome
 from personas.code_reviewer.persona import (
     CodeReviewEvaluation,
     Finding,
 )
+from personas.code_reviewer.repo_config import RepoConfig
 from review_evidence import assemble_evidence
 
 _SHELL_PATH = "auth/rotate.sh"
@@ -244,6 +246,86 @@ def test_falsification_verifier_runs_inside_the_funnel():
 
     assert calls == [((high,), (high,), verdicts)]
     assert result.evaluation.findings == ()
+
+
+def test_corpus_findings_are_dropped_while_non_corpus_survive():
+    """grug#2263: a finding on a declared corpus path is dropped entirely
+    (no inline comment, no verdict), while a finding on a live path survives."""
+    from personas.code_reviewer.finding_funnel import publish_funnel
+
+    corpus_cfg = RepoConfig(corpus=("tests/data/**",))
+
+    live_finding = Finding(
+        file="src/client.py", line=3, rule_name="null-deref", severity="high",
+        message="json() may lack key x", suggestion=None,
+    )
+    corpus_finding = Finding(
+        file="tests/data/defect.json", line=7, rule_name="shape-mismatch",
+        severity="high", message="schema drift", suggestion=None,
+    )
+    evaluation = CodeReviewEvaluation(
+        findings=(live_finding, corpus_finding), conclusion="failure",
+    )
+
+    def grade(evaluation):
+        return (
+            FindingJudgement(0, True, "real", 0.9),
+            FindingJudgement(1, True, "real", 0.9),
+        )
+
+    result = publish_funnel(
+        evaluation, _CONTENTS, {},
+        grade=grade, verify=lambda e: e,
+        falsify=lambda found, *_: found, config=corpus_cfg,
+    )
+
+    assert result.evaluation.findings == (live_finding,)
+    assert corpus_finding not in result.evaluation.findings
+
+
+def test_corpus_only_pr_has_no_findings_and_can_approve():
+    """grug#2263: when every changed file is a corpus path, all findings are
+    dropped and the evaluation can conclude success (no unreviewed paths)."""
+    from personas.code_reviewer.finding_funnel import publish_funnel
+
+    corpus_cfg = RepoConfig(corpus=("tests/data/**",))
+
+    corpus_finding = Finding(
+        file="tests/data/defect.json", line=7, rule_name="shape-mismatch",
+        severity="high", message="schema drift", suggestion=None,
+    )
+    evaluation = CodeReviewEvaluation(
+        findings=(corpus_finding,), conclusion="failure",
+    )
+
+    result = publish_funnel(
+        evaluation, _CONTENTS, {},
+        grade=lambda e: (),
+        verify=lambda e: e,
+        falsify=lambda found, *_: found, config=corpus_cfg,
+    )
+
+    assert result.evaluation.findings == ()
+
+
+def test_corpus_config_none_is_a_noop():
+    """With no `corpus:` config, nothing is dropped."""
+    from personas.code_reviewer.finding_funnel import publish_funnel
+
+    finding = Finding(
+        file="src/client.py", line=3, rule_name="null-deref", severity="high",
+        message="json() may lack key x", suggestion=None,
+    )
+    evaluation = CodeReviewEvaluation(findings=(finding,), conclusion="failure")
+
+    result = publish_funnel(
+        evaluation, _CONTENTS, {},
+        grade=lambda e: (),
+        verify=lambda e: e,
+        falsify=lambda found, *_: found,
+    )
+
+    assert result.evaluation.findings == (finding,)
 
 
 def test_funnel_filters_run_before_the_judge():

@@ -41,7 +41,7 @@ from personas.code_reviewer.persona import (
     Finding,
     with_findings,
 )
-from personas.code_reviewer.repo_config import _SEVERITY_RANK
+from personas.code_reviewer.repo_config import RepoConfig, is_corpus_path
 from personas.code_reviewer.secret_flow_filter import filter_leak_route_findings
 from personas.code_reviewer.shell_flow_filter import filter_checked_shell_findings
 from personas.code_reviewer.verify_only import should_demote_inline
@@ -213,9 +213,30 @@ def is_fixture_data_path(path: str) -> bool:
     except ValueError:
         return False
 
+
+def filter_corpus_findings(
+    evaluation: CodeReviewEvaluation, config: RepoConfig,
+) -> CodeReviewEvaluation:
+    """Drop every finding whose file matches a declared `corpus:` glob.
+
+    Corpus paths are reviewed (they count as reviewed) but their findings are
+    treated as labeled defect data, not live code. A finding on a corpus path
+    is dropped entirely: it does not count toward the verdict, and it is not
+    posted as an inline comment."""
+    if not config.corpus:
+        return evaluation
+    kept = tuple(
+        f for f in evaluation.findings if not is_corpus_path(f.file, config)
+    )
+    if kept == evaluation.findings:
+        return evaluation
+    return with_findings(evaluation, kept)
+
+
 def filter_findings(
     evaluation: CodeReviewEvaluation, file_contents: Mapping[str, str],
     pr_context: Mapping[str, Any], *, installation_id: int = 0, pr: str = "",
+    config: RepoConfig | None = None,
 ) -> FilteredFindings:
     """The deterministic filters, in the funnel's fixed order. Only the
     correctness-only scope drops non-correctness rules: the quarantined
@@ -240,6 +261,9 @@ def filter_findings(
             )
         ),
     )
+    # Drop all findings on declared corpus paths (labeled defect data).
+    if config is not None:
+        evaluation = filter_corpus_findings(evaluation, config)
     evaluation = filter_intent_mismatches(
         evaluation, pr_context, installation_id=installation_id, pr=pr,
     )
@@ -262,11 +286,12 @@ def publish_funnel(
     evaluation: CodeReviewEvaluation, file_contents: Mapping[str, str],
     pr_context: Mapping[str, Any], *, grade: Grade, verify: Verify,
     falsify: Falsify, installation_id: int = 0, pr: str = "",
+    config: RepoConfig | None = None,
 ) -> FunnelResult:
     """Run every filter and gate, in order, on one pass's evaluation."""
     filtered = filter_findings(
         evaluation, file_contents, pr_context,
-        installation_id=installation_id, pr=pr,
+        installation_id=installation_id, pr=pr, config=config,
     )
     evaluation = filtered.evaluation
     graded = evaluation.findings

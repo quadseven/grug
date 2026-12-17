@@ -50,6 +50,7 @@ from installations import (
 )
 from llm_client import Hunk, LlmReviewResponse, PrContext, review_diff
 from personas.code_reviewer.diff_parser import DiffHunk, parse_diff
+from personas.code_reviewer.finding_funnel import filter_corpus_findings
 from personas.code_reviewer.persona import CodeReviewEvaluation, evaluate_diff
 from personas.code_reviewer.repo_config import (
     CONFIG_PATH,
@@ -188,7 +189,7 @@ def _review(
     config = parse_repo_config(fetched.get(CONFIG_PATH))
 
     hunks: tuple[DiffHunk, ...]
-    hunks, ignored = split_ignored_hunks(parse_diff(diff), config)
+    hunks, ignored, corpus_paths = split_ignored_hunks(parse_diff(diff), config)
     changed = tuple(dict.fromkeys(h.file_path for h in hunks))
     file_contents = fetch_file_contents(token, owner, name, changed, head_sha)
     pr_context: PrContext = {
@@ -211,7 +212,9 @@ def _review(
             "pre_pr_review_llm_degraded",
             extra={"installation_id": install_id, "repo": repo, "kind": response.kind},
         )
-    return evaluate_diff(hunks, response), ignored
+    evaluation = evaluate_diff(hunks, response)
+    evaluation = filter_corpus_findings(evaluation, config)
+    return evaluation, ignored
 
 
 def _record_activity(

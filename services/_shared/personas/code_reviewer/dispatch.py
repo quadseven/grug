@@ -928,11 +928,17 @@ def _apply_repo_config(
     """Load `.grug.yaml` from the PR base and drop `ignore`d hunks.
 
     Returns (kept hunks, config, summary note, ignored paths). `config`, when given, is
-    the one already loaded for this pass, so the file is fetched once."""
+    the one already loaded for this pass, so the file is fetched once.
+    Corpus paths are kept in the hunks (they count as reviewed) and are named
+    in the summary note; they are not part of `ignored_paths`."""
     if config is None:
         config = _load_pr_repo_config(pr, installation_id, owner, repo_name)
-    kept, ignored = split_ignored_hunks(hunks, config)
-    return kept, config, _repo_config_note(config, ignored), ignored
+    kept, ignored, corpus_paths = split_ignored_hunks(hunks, config)
+    return (
+        kept, config,
+        _repo_config_note(config, ignored, corpus_paths),
+        ignored,
+    )
 
 
 def _list_dir_contents(
@@ -3897,6 +3903,7 @@ def _review_and_adjudicate_tier1(
             ),
             installation_id=run.installation_id,
             pr=run.pr_name,
+            config=diff.repo_config,
         )
     if funnel.suppressed:
         log.info(
