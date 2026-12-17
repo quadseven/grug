@@ -14,7 +14,6 @@ from __future__ import annotations
 import json
 import time
 import unittest
-from unittest.mock import patch
 
 
 class _FakeStore:
@@ -45,7 +44,8 @@ class _FakeStore:
             self.rows[sk] = {
                 "state": "pending", "attempts": 0,
                 "next_attempt_at": max(self._now(), not_before),
-                "lease_owner": "", "lease_expires_at": 0, "last_error": "",
+                "lease_owner": "", "lease_expires_at": 0, "lease_epoch": 0,
+                "last_error": "",
                 "job": json.loads(json.dumps(job)),
                 "ttl": self._now() + 7 * 86400,
                 "priority": int(priority),
@@ -89,41 +89,61 @@ class _FakeStore:
             # Increment attempts when reclaiming a lapsed lease (killed worker):
             # a pending first-claim keeps attempts; a claimed+expired reclaim
             # bumps attempts, matching the real SQL UPDATE.
-            if row["state"] == "claimed" and row["lease_expires_at"] <= now:
+            is_reclaim = (
+                row["state"] == "claimed"
+                and row["lease_expires_at"] <= now
+            )
+            if is_reclaim:
                 row["attempts"] = int(row.get("attempts", 0)) + 1
-            row["state"] = "claimed"
-            row["lease_owner"] = owner_token
-            row["lease_expires_at"] = now + lease_seconds
+            # Dead-letter cap: when attempts reaches _MAX_ATTEMPTS on reclaim,
+            # park the row as dead instead of claimed.
+            if is_reclaim and row["attempts"] >= 5:
+                row["state"] = "dead"
+                row["lease_owner"] = ""
+                row["lease_expires_at"] = 0
+            else:
+                row["state"] = "claimed"
+                row["lease_owner"] = owner_token
+                row["lease_expires_at"] = now + lease_seconds
+            row["lease_epoch"] = int(row.get("lease_epoch", 0)) + 1
             return json.loads(json.dumps(row))
 
-    def heartbeat_fallback_job(self, sk, *, owner_token):
+    def heartbeat_fallback_job(self, sk, *, owner_token, lease_epoch):
         with self._lock:
             row = self.rows.get(sk)
             if (
                 row is None or row["state"] != "claimed"
                 or row["lease_owner"] != owner_token
+                or int(row.get("lease_epoch", 0)) != lease_epoch
             ):
                 return False
             row["lease_expires_at"] = self._now() + 300
             return True
 
-    def complete_fallback_job(self, sk, *, owner_token):
+    def complete_fallback_job(self, sk, *, owner_token, lease_epoch):
         with self._lock:
             row = self.rows.get(sk)
-            if row is None or row.get("lease_owner") != owner_token:
+            if (
+                row is None or row.get("lease_owner") != owner_token
+                or row.get("state") != "claimed"
+                or int(row.get("lease_epoch", 0)) != lease_epoch
+            ):
                 return False
             del self.rows[sk]
             return True
 
     def defer_fallback_job(
-        self, sk, *, owner_token, attempts, next_attempt_at, last_error, abandon,
+        self, sk, *, owner_token, lease_epoch, next_attempt_at, last_error, abandon,
     ):
         with self._lock:
             row = self.rows.get(sk)
-            if row is None or row.get("lease_owner") != owner_token:
+            if (
+                row is None or row.get("lease_owner") != owner_token
+                or row.get("state") != "claimed"
+                or int(row.get("lease_epoch", 0)) != lease_epoch
+            ):
                 return False
             row["state"] = "dead" if abandon else "pending"
-            row["attempts"] = attempts
             row["next_attempt_at"] = next_attempt_at
             row["last_error"] = last_error
             row["lease_owner"] = ""
@@ -236,9 +256,10 @@ class TestFallbackJobStore(unittest.TestCase):
         claimed = self.store.claim_fallback_job(
             f"1#org/repo#5#abc123", owner_token="worker-a")
         self.assertIsNotNone(claimed)
+        epoch = claimed["lease_epoch"]
         # Worker B tries to complete with a different (stale) token
         result = self.store.complete_fallback_job(
-            f"1#org/repo#5#abc123", owner_token="worker-b")
+            f"1#org/repo#5#abc123", owner_token="worker-b", lease_epoch=epoch)
         self.assertFalse(result)
         # Row still exists
         self.assertEqual(self.store.fallback_job_count(), 1)
@@ -250,7 +271,8 @@ class TestFallbackJobStore(unittest.TestCase):
             f"1#org/repo#5#abc123", owner_token="worker-a")
         self.assertIsNotNone(claimed)
         result = self.store.complete_fallback_job(
-            f"1#org/repo#5#abc123", owner_token="worker-a")
+            f"1#org/repo#5#abc123", owner_token="worker-a",
+            lease_epoch=claimed["lease_epoch"])
         self.assertTrue(result)
         self.assertEqual(self.store.fallback_job_count(), 0)
 
@@ -262,44 +284,27 @@ class TestFallbackJobStore(unittest.TestCase):
         sk = f"1#org/repo#5#abc123"
         claimed = self.store.claim_fallback_job(sk, owner_token="worker-a")
         self.assertIsNotNone(claimed)
-        # Worker dies mid-job: lease expires, row resets to pending
+        # Worker dies mid-job: lease lapses, row stays claimed+expired
         row = self.store.rows[sk]
-        row["state"] = "pending"
-        row["lease_expires_at"] = 0
+        row["lease_expires_at"] = 0  # expired, state stays "claimed"
         # Another worker claims and defers with incremented attempts
         claimed2 = self.store.claim_fallback_job(sk, owner_token="worker-b")
         self.assertIsNotNone(claimed2)
+        self.assertEqual(claimed2["attempts"], 1)
         deferred = self.store.defer_fallback_job(
-            sk, owner_token="worker-b", attempts=2,
+            sk, owner_token="worker-b", lease_epoch=claimed2["lease_epoch"],
             next_attempt_at=0, last_error="boom", abandon=False)
         self.assertTrue(deferred)
         row = self.store.rows[sk]
-        self.assertEqual(row["attempts"], 2)
+        self.assertEqual(row["attempts"], 1)
         self.assertEqual(row["state"], "pending")
         self.assertEqual(row["last_error"], "boom")
-
-    def test_dead_after_attempts_cap(self):
-        ok, _ = self._job()
-        self.assertTrue(ok)
-        sk = f"1#org/repo#5#abc123"
-        # Fail 5 times to reach the cap
-        for attempt in range(1, 6):
-            claimed = self.store.claim_fallback_job(sk, owner_token="worker-a")
-            self.assertIsNotNone(claimed)
-            deferred = self.store.defer_fallback_job(
-                sk, owner_token="worker-a", attempts=attempt,
-                next_attempt_at=0,  # immediately due for next claim
-                last_error=f"fail {attempt}", abandon=(attempt >= 5))
-            self.assertTrue(deferred)
-        row = self.store.rows[sk]
-        self.assertEqual(row["state"], "dead")
-        self.assertEqual(row["attempts"], 5)
 
     def test_killed_worker_claim_increments_attempts_to_dead(self):
         """AC3: a worker killed mid-job leaves a claimed row with an expired
         lease. The next claim reclaims it and increments attempts itself
-        (no defer involved). After _MAX_ATTEMPTS reclaims the row reaches
-        the attempts cap and defer parks it dead."""
+        (no defer involved). After _MAX_ATTEMPTS (5) reclaims the row is
+        dead — claim parks it, no manual defer needed."""
         ok, _ = self._job()
         self.assertTrue(ok)
         sk = f"1#org/repo#5#abc123"
@@ -307,13 +312,15 @@ class TestFallbackJobStore(unittest.TestCase):
         claimed = self.store.claim_fallback_job(sk, owner_token="worker-a")
         self.assertIsNotNone(claimed)
         self.assertEqual(self.store.rows[sk]["attempts"], 0)
+        self.assertEqual(self.store.rows[sk]["state"], "claimed")
         # Worker dies mid-job: lease lapses, row stays claimed+expired
         row = self.store.rows[sk]
         row["lease_expires_at"] = 0  # expired
-        # Reclaim #1: claim increments attempts to 1
+        # Reclaim #1: claim increments attempts to 1, state stays claimed
         claimed = self.store.claim_fallback_job(sk, owner_token="worker-b")
         self.assertIsNotNone(claimed)
         self.assertEqual(self.store.rows[sk]["attempts"], 1)
+        self.assertEqual(self.store.rows[sk]["state"], "claimed")
         # Worker dies again: lease lapses again
         row = self.store.rows[sk]
         row["lease_expires_at"] = 0
@@ -333,19 +340,13 @@ class TestFallbackJobStore(unittest.TestCase):
         claimed = self.store.claim_fallback_job(sk, owner_token="worker-e")
         self.assertIsNotNone(claimed)
         self.assertEqual(self.store.rows[sk]["attempts"], 4)
-        # 5th claim (after another lapse): attempts -> 5
+        # 5th claim (after another lapse): attempts -> 5, row goes dead
         row = self.store.rows[sk]
         row["lease_expires_at"] = 0
         claimed = self.store.claim_fallback_job(sk, owner_token="worker-f")
         self.assertIsNotNone(claimed)
         self.assertEqual(self.store.rows[sk]["attempts"], 5)
-        # Now defer with abandon=True parks the row dead (attempts at cap)
-        deferred = self.store.defer_fallback_job(
-            sk, owner_token="worker-f", attempts=5,
-            next_attempt_at=0, last_error="killed worker x5", abandon=True)
-        self.assertTrue(deferred)
         self.assertEqual(self.store.rows[sk]["state"], "dead")
-        self.assertEqual(self.store.rows[sk]["attempts"], 5)
 
     def test_slow_job_with_heartbeat_is_not_duplicated(self):
         ok, _ = self._job()
@@ -354,7 +355,8 @@ class TestFallbackJobStore(unittest.TestCase):
         claimed = self.store.claim_fallback_job(sk, owner_token="worker-a")
         self.assertIsNotNone(claimed)
         # Slow job heartbeats: lease extends
-        result = self.store.heartbeat_fallback_job(sk, owner_token="worker-a")
+        result = self.store.heartbeat_fallback_job(
+            sk, owner_token="worker-a", lease_epoch=claimed["lease_epoch"])
         self.assertTrue(result)
         # Another worker cannot claim while lease is live
         jobs = self.store.list_due_fallback_jobs(10)

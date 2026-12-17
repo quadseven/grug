@@ -11,17 +11,18 @@ cannot both act on it:
 - enqueue is INSERT ... ON CONFLICT DO NOTHING: a second enqueue of the
   same dedup key is a no-op, never a second row. Grouping is per PR, so
   one slow PR never blocks other PRs in the same installation.
-- claim is a conditional UPDATE with FOR UPDATE SKIP LOCKED: it only
-  succeeds when the row is pending, due, not leased by a live owner, and
-  past its not-before. The winner gets the lease; the loser sees None.
+- claim locks the candidate row with a CTE using SELECT ... FOR UPDATE
+  SKIP LOCKED, then updates it. A pending row is claimed; a claimed row
+  with a lapsed lease is reclaimed with attempts incremented. After
+  _MAX_ATTEMPTS reclaims the row is parked as dead.
 - complete requires the caller to still own the lease; an expired lease
   epoch cannot complete the job.
-- defer releases the lease and requeues with attempts incremented; after
-  the attempts cap the row is parked as dead (kept until TTL, alertable).
+- defer releases the lease and requeues with the next attempt time;
+  abandon parks the row as dead (kept until TTL, alertable).
 
 data carries: state (pending | claimed | dead), attempts, next_attempt_at,
-lease_owner, lease_expires_at, last_error, job (the serialized job payload),
-ttl, priority, not_before, created_at.
+lease_owner, lease_expires_at, lease_epoch, last_error, job (the serialized
+job payload), ttl, priority, not_before, created_at.
 
 Wakeup is LISTEN/NOTIFY on channel grug_fallback_jobs plus a 10s fallback
 poll so a missed notify never stalls a job forever.
@@ -151,10 +152,12 @@ def claim_fallback_job(
     None when the row is gone, not due, or leased by someone else.
 
     Claims any row that is pending and due, or claimed with an expired
-    lease (an expired lease is reclaimed). Uses FOR UPDATE SKIP LOCKED so
-    two workers racing claim different rows and never block on each other.
-    Increments attempts when reclaiming a lapsed lease (a worker killed
-    mid-job retries with attempts incremented). The old lease epoch cannot
+    lease (an expired lease is reclaimed). Uses a CTE with
+    SELECT ... FOR UPDATE SKIP LOCKED so two workers racing claim
+    different rows and never block on each other. Increments attempts
+    when reclaiming a lapsed lease (a worker killed mid-job retries with
+    attempts incremented). When attempts reaches _MAX_ATTEMPTS the row
+    is parked as dead instead of claimed. The old lease epoch cannot
     complete the job: complete_fallback_job requires the current lease_epoch.
 
     Called by the fallback consumer (grug#2261 follow-up). Not invoked by
@@ -165,39 +168,64 @@ def claim_fallback_job(
     with get_pool().connection() as conn:
         row = conn.execute(
             f"""
+            WITH locked AS (
+                SELECT sk, data FROM grug_kv
+                WHERE pk = %(pk)s AND sk = %(sk)s AND {TTL_LIVE}
+                  AND (
+                    (data->>'state' = 'pending'
+                     AND (data->>'next_attempt_at')::bigint <= %(now)s
+                     AND (data->>'lease_expires_at')::bigint <= %(now)s)
+                    OR
+                    (data->>'state' = 'claimed'
+                     AND (data->>'lease_expires_at')::bigint <= %(now)s)
+                  )
+                FOR UPDATE SKIP LOCKED
+            )
             UPDATE grug_kv
             SET data = data || jsonb_build_object(
-                'state', 'claimed'::text,
-                'lease_owner', %(owner)s::text,
-                'lease_expires_at', %(expires)s::bigint,
+                'state', CASE
+                    WHEN data->>'state' = 'claimed'
+                      AND (data->>'lease_expires_at')::bigint <= %(now)s
+                      AND (data->>'attempts')::int + 1 >= %(max)s
+                    THEN 'dead'::text
+                    ELSE 'claimed'::text
+                END,
+                'lease_owner', CASE
+                    WHEN data->>'state' = 'claimed'
+                      AND (data->>'lease_expires_at')::bigint <= %(now)s
+                      AND (data->>'attempts')::int + 1 >= %(max)s
+                    THEN ''::text
+                    ELSE %(owner)s::text
+                END,
+                'lease_expires_at', CASE
+                    WHEN data->>'state' = 'claimed'
+                      AND (data->>'lease_expires_at')::bigint <= %(now)s
+                      AND (data->>'attempts')::int + 1 >= %(max)s
+                    THEN 0::bigint
+                    ELSE %(expires)s::bigint
+                END,
                 'lease_epoch', (COALESCE(data->>'lease_epoch', '0')::int + 1)::bigint,
                 'attempts', CASE
                     WHEN data->>'state' = 'claimed'
-                      AND data->>'lease_expires_at'::bigint <= %(now)s
+                      AND (data->>'lease_expires_at')::bigint <= %(now)s
                     THEN (data->>'attempts')::int + 1
                     ELSE (data->>'attempts')::int
                 END)
-            WHERE pk = %(pk)s AND sk = %(sk)s AND {TTL_LIVE}
-              AND (
-                (data->>'state' = 'pending'
-                 AND (data->>'next_attempt_at')::bigint <= %(now)s
-                 AND (data->>'lease_expires_at')::bigint <= %(now)s)
-                OR
-                (data->>'state' = 'claimed'
-                 AND (data->>'lease_expires_at')::bigint <= %(now)s)
-              )
-            FOR UPDATE SKIP LOCKED
+            WHERE pk = %(pk)s AND sk = (SELECT sk FROM locked)
             RETURNING data
             """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
             {
                 "pk": FALLBACK_JOB_PK, "sk": sk, "owner": owner_token,
                 "expires": now + max(1, int(lease_seconds)), "now": now,
+                "max": _MAX_ATTEMPTS,
             },
         ).fetchone()
     return dict(row[0]) if row is not None else None
 
 
-def heartbeat_fallback_job(sk: str, *, owner_token: str) -> bool:
+def heartbeat_fallback_job(
+    sk: str, *, owner_token: str, lease_epoch: int,
+) -> bool:
     """Extend the lease on a claimed row so a slow job past its lease with
     heartbeat is never duplicated. False = the lease was lost first.
 
@@ -215,22 +243,27 @@ def heartbeat_fallback_job(sk: str, *, owner_token: str) -> bool:
             WHERE pk = %(pk)s AND sk = %(sk)s
               AND data->>'lease_owner' = %(owner)s
               AND data->>'state' = 'claimed'
+              AND (data->>'lease_epoch')::int = %(epoch)s::int
             RETURNING sk
             """,
             {
                 "pk": FALLBACK_JOB_PK, "sk": sk, "owner": owner_token,
+                "epoch": lease_epoch,
                 "expires": _now() + _CLAIM_LEASE_SECONDS,
             },
         ).fetchone()
     return row is not None
 
 
-def complete_fallback_job(sk: str, *, owner_token: str) -> bool:
+def complete_fallback_job(
+    sk: str, *, owner_token: str, lease_epoch: int,
+) -> bool:
     """Delete a row whose job is done. False = the lease was lost first
     (an expired lease epoch cannot complete the job).
 
-    Fenced by lease_owner == owner_token and state == 'claimed': a token
-    that matches a dead row cannot delete it.
+    Fenced by lease_owner == owner_token, state == 'claimed', and
+    lease_epoch == current epoch: a stale token cannot delete a row
+    reclaimed by another worker.
 
     Called by the fallback consumer (grug#2261 follow-up). Not invoked by
     the webhook producer in this PR."""
@@ -241,9 +274,11 @@ def complete_fallback_job(sk: str, *, owner_token: str) -> bool:
             WHERE pk = %(pk)s AND sk = %(sk)s
               AND data->>'lease_owner' = %(owner)s
               AND data->>'state' = 'claimed'
+              AND (data->>'lease_epoch')::int = %(epoch)s::int
             RETURNING sk
             """,
-            {"pk": FALLBACK_JOB_PK, "sk": sk, "owner": owner_token},
+            {"pk": FALLBACK_JOB_PK, "sk": sk, "owner": owner_token,
+             "epoch": lease_epoch},
         ).fetchone()
     return row is not None
 
@@ -251,7 +286,7 @@ def complete_fallback_job(sk: str, *, owner_token: str) -> bool:
 def defer_fallback_job(
     sk: str, *,
     owner_token: str,
-    attempts: int,
+    lease_epoch: int,
     next_attempt_at: int,
     last_error: str,
     abandon: bool,
@@ -260,8 +295,9 @@ def defer_fallback_job(
     for `next_attempt_at`, or is parked as `dead` (kept until its TTL for
     the operator to read). False = the lease was lost first.
 
-    Fenced by state == 'claimed' and lease_owner == owner_token: a token
-    that matches a dead row cannot revive or delete it.
+    `attempts` is managed by claim_fallback_job (incremented on reclaim);
+    defer only releases the lease and sets the next attempt time. Fenced
+    by state == 'claimed', lease_owner == owner_token, and lease_epoch.
 
     Called by the fallback consumer (grug#2261 follow-up). Not invoked by
     the webhook producer in this PR."""
@@ -271,7 +307,6 @@ def defer_fallback_job(
             UPDATE grug_kv
             SET data = data || jsonb_build_object(
                 'state', %(state)s::text,
-                'attempts', %(attempts)s::int,
                 'next_attempt_at', %(next)s::bigint,
                 'last_error', %(error)s::text,
                 'lease_owner', ''::text,
@@ -279,12 +314,14 @@ def defer_fallback_job(
             WHERE pk = %(pk)s AND sk = %(sk)s
               AND data->>'lease_owner' = %(owner)s
               AND data->>'state' = 'claimed'
+              AND (data->>'lease_epoch')::int = %(epoch)s::int
             RETURNING sk
             """,
             {
                 "pk": FALLBACK_JOB_PK, "sk": sk, "owner": owner_token,
+                "epoch": lease_epoch,
                 "state": "dead" if abandon else "pending",
-                "attempts": int(attempts), "next": int(next_attempt_at),
+                "next": int(next_attempt_at),
                 "error": last_error,
             },
         ).fetchone()
@@ -294,7 +331,7 @@ def defer_fallback_job(
 def get_fallback_job_by_request_id(
     install_id: int, repo: str, pr_number: int, head_sha: str,
 ) -> dict[str, Any] | None:
-    """    Read one job by request id with no queue scan: point lookup by pk+sk.
+    """Read one job by request id with no queue scan: point lookup by pk+sk.
 
     Called by the fallback consumer (grug#2261 follow-up). Not invoked by
     the webhook producer in this PR."""
@@ -322,7 +359,7 @@ def notify_fallback_job() -> None:
 
 
 def reap_dead_fallback_jobs() -> int:
-    """    Remove dead rows past their TTL. Called by the retention reaper;
+    """Remove dead rows past their TTL. Called by the retention reaper;
     blocks nothing on the enqueue/claim path.
 
     Called by the fallback consumer (grug#2261 follow-up). Not invoked by
