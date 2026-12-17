@@ -122,7 +122,7 @@ def list_due_fallback_jobs(limit: int) -> list[dict[str, Any]]:
     Called by the fallback consumer (grug#2261 follow-up). Not invoked by
     the webhook producer in this PR — dual-run enqueue writes rows; the
     consumer claims and processes them."""
-    with get_pool().connection() as conn:  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
+    with get_pool().connection() as conn:
         rows = conn.execute(
             f"""
             SELECT sk, data FROM grug_kv
@@ -138,7 +138,7 @@ def list_due_fallback_jobs(limit: int) -> list[dict[str, Any]]:
             ORDER BY (data->>'next_attempt_at')::bigint,
                      (data->>'priority')::bigint DESC
             LIMIT %(limit)s
-            """,
+            """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
             {"pk": FALLBACK_JOB_PK, "now": _now(), "limit": max(0, int(limit))},
         ).fetchall()
     return [{"sk": r[0], "data": r[1]} for r in rows]
@@ -162,7 +162,7 @@ def claim_fallback_job(
     if not owner_token:
         raise ValueError("owner_token must be non-empty")
     now = _now()
-    with get_pool().connection() as conn:  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
+    with get_pool().connection() as conn:
         row = conn.execute(
             f"""
             UPDATE grug_kv
@@ -188,7 +188,7 @@ def claim_fallback_job(
               )
             FOR UPDATE SKIP LOCKED
             RETURNING data
-            """,
+            """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
             {
                 "pk": FALLBACK_JOB_PK, "sk": sk, "owner": owner_token,
                 "expires": now + max(1, int(lease_seconds)), "now": now,
@@ -314,11 +314,11 @@ def notify_fallback_job() -> None:
 
     Called by the fallback consumer (grug#2261 follow-up). Not invoked by
     the webhook producer in this PR."""
-    try:  # noqa: S110 - notify is best-effort; the 10s fallback poll covers silence
+    try:
         with get_pool().connection() as conn:
             conn.execute(f"NOTIFY {_NOTIFY_CHANNEL}, 'fallback_job'")  # noqa: S608 - _NOTIFY_CHANNEL is a module constant, not input
     except Exception:
-        pass  # notify is best-effort; the 10s fallback poll covers silence
+        pass  # noqa: S110 - notify is best-effort; the 10s fallback poll covers silence
 
 
 def reap_dead_fallback_jobs() -> int:
