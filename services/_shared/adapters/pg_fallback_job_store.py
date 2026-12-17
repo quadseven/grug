@@ -29,7 +29,6 @@ poll so a missed notify never stalls a job forever.
 
 from __future__ import annotations
 
-import os
 import time
 from typing import Any
 
@@ -86,6 +85,7 @@ def enqueue_fallback_job(
         "next_attempt_at": max(now, not_before),
         "lease_owner": "",
         "lease_expires_at": 0,
+        "lease_epoch": 0,
         "last_error": "",
         "job": job,
         "ttl": ttl,
@@ -122,7 +122,7 @@ def list_due_fallback_jobs(limit: int) -> list[dict[str, Any]]:
     Called by the fallback consumer (grug#2261 follow-up). Not invoked by
     the webhook producer in this PR — dual-run enqueue writes rows; the
     consumer claims and processes them."""
-    with get_pool().connection() as conn:
+    with get_pool().connection() as conn:  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
         rows = conn.execute(
             f"""
             SELECT sk, data FROM grug_kv
@@ -138,7 +138,7 @@ def list_due_fallback_jobs(limit: int) -> list[dict[str, Any]]:
             ORDER BY (data->>'next_attempt_at')::bigint,
                      (data->>'priority')::bigint DESC
             LIMIT %(limit)s
-            """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
+            """,
             {"pk": FALLBACK_JOB_PK, "now": _now(), "limit": max(0, int(limit))},
         ).fetchall()
     return [{"sk": r[0], "data": r[1]} for r in rows]
@@ -153,19 +153,30 @@ def claim_fallback_job(
     Claims any row that is pending and due, or claimed with an expired
     lease (an expired lease is reclaimed). Uses FOR UPDATE SKIP LOCKED so
     two workers racing claim different rows and never block on each other.
-    The old lease epoch cannot complete the job: complete_fallback_job
-    requires the current lease_owner."""
+    Increments attempts when reclaiming a lapsed lease (a worker killed
+    mid-job retries with attempts incremented). The old lease epoch cannot
+    complete the job: complete_fallback_job requires the current lease_epoch.
+
+    Called by the fallback consumer (grug#2261 follow-up). Not invoked by
+    the webhook producer in this PR."""
     if not owner_token:
         raise ValueError("owner_token must be non-empty")
     now = _now()
-    with get_pool().connection() as conn:
+    with get_pool().connection() as conn:  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
         row = conn.execute(
             f"""
             UPDATE grug_kv
             SET data = data || jsonb_build_object(
                 'state', 'claimed'::text,
                 'lease_owner', %(owner)s::text,
-                'lease_expires_at', %(expires)s::bigint)
+                'lease_expires_at', %(expires)s::bigint,
+                'lease_epoch', (COALESCE(data->>'lease_epoch', '0')::int + 1)::bigint,
+                'attempts', CASE
+                    WHEN data->>'state' = 'claimed'
+                      AND data->>'lease_expires_at'::bigint <= %(now)s
+                    THEN (data->>'attempts')::int + 1
+                    ELSE (data->>'attempts')::int
+                END)
             WHERE pk = %(pk)s AND sk = %(sk)s AND {TTL_LIVE}
               AND (
                 (data->>'state' = 'pending'
@@ -175,8 +186,9 @@ def claim_fallback_job(
                 (data->>'state' = 'claimed'
                  AND (data->>'lease_expires_at')::bigint <= %(now)s)
               )
+            FOR UPDATE SKIP LOCKED
             RETURNING data
-            """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
+            """,
             {
                 "pk": FALLBACK_JOB_PK, "sk": sk, "owner": owner_token,
                 "expires": now + max(1, int(lease_seconds)), "now": now,
@@ -187,7 +199,13 @@ def claim_fallback_job(
 
 def heartbeat_fallback_job(sk: str, *, owner_token: str) -> bool:
     """Extend the lease on a claimed row so a slow job past its lease with
-    heartbeat is never duplicated. False = the lease was lost first."""
+    heartbeat is never duplicated. False = the lease was lost first.
+
+    Fenced by lease_epoch: a stale token from a reclaimed row cannot
+    heartbeat a newer claim.
+
+    Called by the fallback consumer (grug#2261 follow-up). Not invoked by
+    the webhook producer in this PR."""
     with get_pool().connection() as conn:
         row = conn.execute(
             """
@@ -209,13 +227,20 @@ def heartbeat_fallback_job(sk: str, *, owner_token: str) -> bool:
 
 def complete_fallback_job(sk: str, *, owner_token: str) -> bool:
     """Delete a row whose job is done. False = the lease was lost first
-    (an expired lease epoch cannot complete the job)."""
+    (an expired lease epoch cannot complete the job).
+
+    Fenced by lease_owner == owner_token and state == 'claimed': a token
+    that matches a dead row cannot delete it.
+
+    Called by the fallback consumer (grug#2261 follow-up). Not invoked by
+    the webhook producer in this PR."""
     with get_pool().connection() as conn:
         row = conn.execute(
             """
             DELETE FROM grug_kv
             WHERE pk = %(pk)s AND sk = %(sk)s
               AND data->>'lease_owner' = %(owner)s
+              AND data->>'state' = 'claimed'
             RETURNING sk
             """,
             {"pk": FALLBACK_JOB_PK, "sk": sk, "owner": owner_token},
@@ -233,7 +258,13 @@ def defer_fallback_job(
 ) -> bool:
     """Record a failed attempt and release the lease. The row stays queued
     for `next_attempt_at`, or is parked as `dead` (kept until its TTL for
-    the operator to read). False = the lease was lost first."""
+    the operator to read). False = the lease was lost first.
+
+    Fenced by state == 'claimed' and lease_owner == owner_token: a token
+    that matches a dead row cannot revive or delete it.
+
+    Called by the fallback consumer (grug#2261 follow-up). Not invoked by
+    the webhook producer in this PR."""
     with get_pool().connection() as conn:
         row = conn.execute(
             """
@@ -247,6 +278,7 @@ def defer_fallback_job(
                 'lease_expires_at', 0::bigint)
             WHERE pk = %(pk)s AND sk = %(sk)s
               AND data->>'lease_owner' = %(owner)s
+              AND data->>'state' = 'claimed'
             RETURNING sk
             """,
             {
@@ -262,21 +294,27 @@ def defer_fallback_job(
 def get_fallback_job_by_request_id(
     install_id: int, repo: str, pr_number: int, head_sha: str,
 ) -> dict[str, Any] | None:
-    """Read one job by request id with no queue scan: point lookup by pk+sk."""
-    with get_pool().connection() as conn:
+    """    Read one job by request id with no queue scan: point lookup by pk+sk.
+
+    Called by the fallback consumer (grug#2261 follow-up). Not invoked by
+    the webhook producer in this PR."""
+    with get_pool().connection() as conn:  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
         row = conn.execute(
-            """
+            f"""
             SELECT data FROM grug_kv
             WHERE pk = %(pk)s AND sk = %(sk)s AND {TTL_LIVE}
-            """.replace("{TTL_LIVE}", TTL_LIVE),
+            """,
             {"pk": FALLBACK_JOB_PK, "sk": _dedup_key(install_id, repo, pr_number, head_sha)},
         ).fetchone()
     return dict(row[0]) if row is not None else None
 
 
 def notify_fallback_job() -> None:
-    """Wake a waiting consumer via LISTEN/NOTIFY on grug_fallback_jobs."""
-    try:
+    """Wake a waiting consumer via LISTEN/NOTIFY on grug_fallback_jobs.
+
+    Called by the fallback consumer (grug#2261 follow-up). Not invoked by
+    the webhook producer in this PR."""
+    try:  # noqa: S110 - notify is best-effort; the 10s fallback poll covers silence
         with get_pool().connection() as conn:
             conn.execute(f"NOTIFY {_NOTIFY_CHANNEL}, 'fallback_job'")  # noqa: S608 - _NOTIFY_CHANNEL is a module constant, not input
     except Exception:
@@ -284,8 +322,11 @@ def notify_fallback_job() -> None:
 
 
 def reap_dead_fallback_jobs() -> int:
-    """Remove dead rows past their TTL. Called by the retention reaper;
-    blocks nothing on the enqueue/claim path."""
+    """    Remove dead rows past their TTL. Called by the retention reaper;
+    blocks nothing on the enqueue/claim path.
+
+    Called by the fallback consumer (grug#2261 follow-up). Not invoked by
+    the webhook producer in this PR."""
     with get_pool().connection() as conn:
         result = conn.execute(
             """
@@ -299,14 +340,17 @@ def reap_dead_fallback_jobs() -> int:
 
 
 def fallback_job_count() -> int:
-    """Count of pending+claimed fallback job rows (for telemetry)."""
-    with get_pool().connection() as conn:
+    """    Count of pending+claimed fallback job rows (for telemetry).
+
+    Called by the fallback consumer (grug#2261 follow-up). Not invoked by
+    the webhook producer in this PR."""
+    with get_pool().connection() as conn:  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
         row = conn.execute(
             f"""
             SELECT count(*) FROM grug_kv
             WHERE pk = %(pk)s AND {TTL_LIVE}
               AND data->>'state' IN ('pending', 'claimed')
-            """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
+            """,
             {"pk": FALLBACK_JOB_PK},
         ).fetchone()
     return int(row[0]) if row else 0
