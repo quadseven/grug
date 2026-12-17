@@ -274,6 +274,31 @@ def get_smasher_network_policy_enforced() -> bool:
     return value in ("true", "1", "yes", "on")
 
 
+def get_fallback_postgres_enabled() -> bool:
+    """Whether the fallback lane writes job rows to Postgres (grug#2260),
+    from the `/grug/elder-fallback-postgres-enabled` SSM param (plain
+    String, e.g. "true").
+
+    FALLBACK-SAFE: returns `False` on a missing / unreadable param, an SSM
+    error, or any unrecognized value. When off, the lane enqueues to SQS
+    only (the shipped path). When on, the lane dual-runs: enqueues to both
+    Postgres and SQS until the operator flips the cutover flag and removes
+    the SQS path. Read only on the rare `all_failed` path, intentionally
+    NOT cached — toggling takes effect without a container recycle."""
+    name = os.getenv("GRUG_FALLBACK_POSTGRES_ENABLED_SSM", "")
+    if not name:
+        return False
+    try:
+        value = _ssm.get_parameter(Name=name)["Parameter"]["Value"].strip().lower()
+    except Exception as e:  # noqa: BLE001 — best-effort config; never break a review
+        log.warning(
+            "fallback_postgres_enabled_fetch_failed",
+            extra={"param": name, "kind": type(e).__name__},
+        )
+        return False
+    return value in ("true", "1", "yes", "on")
+
+
 def get_fallback_enabled() -> bool:
     """Whether the Elder cave-fallback (ADR-0005) is enabled, from the
     `/grug/elder-fallback-enabled` SSM param (plain String, e.g. "true").

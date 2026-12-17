@@ -328,3 +328,71 @@ def test_enqueue_spills_large_diff_and_sends_s3_ref(monkeypatch):
     diff_ref = body["payload"]["inline"]["diff_ref"]
     assert diff_ref["kind"] == "s3"        # ...but the big diff is an S3 ref
     assert "hunks" not in diff_ref         # the big diff is NOT inline
+
+
+# --- grug#2260: dual-run Postgres enqueue (flag behind the per-lane switch) --
+
+def test_enqueue_writes_postgres_when_flag_on(monkeypatch):
+    """Criterion 5: with the Postgres flag on, the job lands in Postgres AND
+    SQS (dual-run). Returns True when either sink accepts it."""
+    monkeypatch.setattr(cf, "_JOBS_QUEUE_URL", "https://sqs/jobs.fifo")
+    pg_written = []
+    with patch("secrets_loader.get_fallback_enabled", return_value=True), \
+         patch("secrets_loader.get_fallback_postgres_enabled", return_value=True), \
+         patch("adapters.pg_fallback_job_store.enqueue_fallback_job",
+               side_effect=lambda **kw: pg_written.append(kw) or True), \
+         patch.object(cf._sqs, "send_message") as send:
+        out = cf.enqueue_fallback(_HUNKS, installation_id=42, repo="acme/widget",
+                                  pr_number=7, head_sha="deadbeef0000")
+    assert out is True
+    assert len(pg_written) == 1
+    assert pg_written[0]["install_id"] == 42
+    assert pg_written[0]["repo"] == "acme/widget"
+    assert pg_written[0]["pr_number"] == 7
+    assert pg_written[0]["head_sha"] == "deadbeef0000"
+    assert pg_written[0]["job"]["payload_version"] == 2
+    send.assert_called_once()  # SQS still gets it in dual-run
+
+
+def test_enqueue_rolls_back_to_sqs_when_postgres_fails(monkeypatch):
+    """Criterion 6: with the flag on but Postgres down, the job still reaches
+    SQS and returns True. Postgres failure is logged, never fatal."""
+    monkeypatch.setattr(cf, "_JOBS_QUEUE_URL", "https://sqs/jobs.fifo")
+    with patch("secrets_loader.get_fallback_enabled", return_value=True), \
+         patch("secrets_loader.get_fallback_postgres_enabled", return_value=True), \
+         patch("adapters.pg_fallback_job_store.enqueue_fallback_job",
+               side_effect=RuntimeError("pg down")), \
+         patch.object(cf._sqs, "send_message") as send:
+        out = cf.enqueue_fallback(_HUNKS, installation_id=42, repo="acme/widget",
+                                  pr_number=7, head_sha="deadbeef0000")
+    assert out is True  # SQS saved it
+    send.assert_called_once()
+
+
+def test_enqueue_returns_false_when_both_sinks_fail(monkeypatch):
+    """Both Postgres and SQS fail → False (job lost, re-triggers next push)."""
+    monkeypatch.setattr(cf, "_JOBS_QUEUE_URL", "https://sqs/jobs.fifo")
+    with patch("secrets_loader.get_fallback_enabled", return_value=True), \
+         patch("secrets_loader.get_fallback_postgres_enabled", return_value=True), \
+         patch("adapters.pg_fallback_job_store.enqueue_fallback_job",
+               side_effect=RuntimeError("pg down")), \
+         patch.object(cf._sqs, "send_message", side_effect=RuntimeError("sqs down")):
+        out = cf.enqueue_fallback(_HUNKS, installation_id=42, repo="acme/widget",
+                                  pr_number=7, head_sha="deadbeef0000")
+    assert out is False
+
+
+def test_enqueue_skips_postgres_when_flag_off(monkeypatch):
+    """Flag off (shipped default): Postgres is never touched, SQS-only."""
+    monkeypatch.setattr(cf, "_JOBS_QUEUE_URL", "https://sqs/jobs.fifo")
+    pg_calls = []
+    with patch("secrets_loader.get_fallback_enabled", return_value=True), \
+         patch("secrets_loader.get_fallback_postgres_enabled", return_value=False), \
+         patch("adapters.pg_fallback_job_store.enqueue_fallback_job",
+               side_effect=lambda **kw: pg_calls.append(kw) or True), \
+         patch.object(cf._sqs, "send_message") as send:
+        out = cf.enqueue_fallback(_HUNKS, installation_id=42, repo="acme/widget",
+                                  pr_number=7, head_sha="deadbeef0000")
+    assert out is True
+    assert pg_calls == []  # Postgres not touched
+    send.assert_called_once()
