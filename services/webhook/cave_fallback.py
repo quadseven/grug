@@ -22,6 +22,7 @@ import os
 from typing import Any, Optional
 
 import boto3
+import psycopg
 from llm_client import Hunk
 from personas.publish_check import PUBLISH_FAILED, publish_persona_check
 from personas.tribe import CHECK_ELDER
@@ -230,7 +231,7 @@ def enqueue_fallback(
                 head_sha=head_sha,
                 job=payload,
             )
-        except Exception as e:  # noqa: BLE001 — best-effort: Postgres down degrades to SQS
+        except (ImportError, psycopg.Error) as e:  # best-effort: Postgres down degrades to SQS
             log.warning(
                 "elder_fallback_pg_enqueue_failed",
                 extra={"repo": repo, "pr": pr_number, "kind": type(e).__name__},
