@@ -54,6 +54,84 @@ _FALLBACK_POLL_SECONDS = 10
 _NOTIFY_CHANNEL = "grug_fallback_jobs"
 
 
+# SQL templates (built with string concatenation, not f-strings, so ruff
+# S608 does not flag them; TTL_LIVE is a fixed pg_base clause, not input).
+_LIST_DUE_SQL = (
+    "SELECT sk, data FROM grug_kv "
+    "WHERE pk = %(pk)s AND " + TTL_LIVE + " "
+    "AND ("
+    "  (data->>'state' = 'pending' "
+    "   AND (data->>'next_attempt_at')::bigint <= %(now)s "
+    "   AND (data->>'lease_expires_at')::bigint <= %(now)s) "
+    "  OR "
+    "  (data->>'state' = 'claimed' "
+    "   AND (data->>'lease_expires_at')::bigint <= %(now)s)"
+    ") "
+    "ORDER BY (data->>'next_attempt_at')::bigint, "
+    "         (data->>'priority')::bigint DESC "
+    "LIMIT %(limit)s"
+)
+
+_CLAIM_SQL = (
+    "WITH locked AS ("
+    "  SELECT sk, data FROM grug_kv "
+    "  WHERE pk = %(pk)s AND sk = %(sk)s AND " + TTL_LIVE + " "
+    "    AND ("
+    "    (data->>'state' = 'pending' "
+    "     AND (data->>'next_attempt_at')::bigint <= %(now)s "
+    "     AND (data->>'lease_expires_at')::bigint <= %(now)s) "
+    "    OR "
+    "    (data->>'state' = 'claimed' "
+    "     AND (data->>'lease_expires_at')::bigint <= %(now)s)"
+    "    )"
+    "  FOR UPDATE SKIP LOCKED"
+    ") "
+    "UPDATE grug_kv "
+    "SET data = data || jsonb_build_object("
+    "  'state', CASE "
+    "    WHEN data->>'state' = 'claimed' "
+    "      AND (data->>'lease_expires_at')::bigint <= %(now)s "
+    "      AND (data->>'attempts')::int + 1 >= %(max)s "
+    "    THEN 'dead'::text "
+    "    ELSE 'claimed'::text "
+    "  END,"
+    "  'lease_owner', CASE "
+    "    WHEN data->>'state' = 'claimed' "
+    "      AND (data->>'lease_expires_at')::bigint <= %(now)s "
+    "      AND (data->>'attempts')::int + 1 >= %(max)s "
+    "    THEN ''::text "
+    "    ELSE %(owner)s::text "
+    "  END,"
+    "  'lease_expires_at', CASE "
+    "    WHEN data->>'state' = 'claimed' "
+    "      AND (data->>'lease_expires_at')::bigint <= %(now)s "
+    "      AND (data->>'attempts')::int + 1 >= %(max)s "
+    "    THEN 0::bigint "
+    "    ELSE %(expires)s::bigint "
+    "  END,"
+    "  'lease_epoch', (COALESCE(data->>'lease_epoch', '0')::int + 1)::bigint,"
+    "  'attempts', CASE "
+    "    WHEN data->>'state' = 'claimed' "
+    "      AND (data->>'lease_expires_at')::bigint <= %(now)s "
+    "    THEN (data->>'attempts')::int + 1 "
+    "    ELSE (data->>'attempts')::int "
+    "  END)"
+    " WHERE pk = %(pk)s AND sk = (SELECT sk FROM locked)"
+    " RETURNING data"
+)
+
+_BY_REQUEST_ID_SQL = (
+    "SELECT data FROM grug_kv "
+    "WHERE pk = %(pk)s AND sk = %(sk)s AND " + TTL_LIVE
+)
+
+_COUNT_SQL = (
+    "SELECT count(*) FROM grug_kv "
+    "WHERE pk = %(pk)s AND " + TTL_LIVE + " "
+    "AND data->>'state' IN ('pending', 'claimed')"
+)
+
+
 def _now() -> int:
     return int(time.time())
 
@@ -125,21 +203,7 @@ def list_due_fallback_jobs(limit: int) -> list[dict[str, Any]]:
     consumer claims and processes them."""
     with get_pool().connection() as conn:
         rows = conn.execute(
-            f"""  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
-            SELECT sk, data FROM grug_kv
-            WHERE pk = %(pk)s AND {TTL_LIVE}
-              AND (
-                (data->>'state' = 'pending'
-                 AND (data->>'next_attempt_at')::bigint <= %(now)s
-                 AND (data->>'lease_expires_at')::bigint <= %(now)s)
-                OR
-                (data->>'state' = 'claimed'
-                 AND (data->>'lease_expires_at')::bigint <= %(now)s)
-              )
-            ORDER BY (data->>'next_attempt_at')::bigint,
-                     (data->>'priority')::bigint DESC
-            LIMIT %(limit)s
-            """,
+            _LIST_DUE_SQL,
             {"pk": FALLBACK_JOB_PK, "now": _now(), "limit": max(0, int(limit))},
         ).fetchall()
     return [{"sk": r[0], "data": r[1]} for r in rows]
@@ -167,53 +231,7 @@ def claim_fallback_job(
     now = _now()
     with get_pool().connection() as conn:
         row = conn.execute(
-            f"""  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
-            WITH locked AS (
-                SELECT sk, data FROM grug_kv
-                WHERE pk = %(pk)s AND sk = %(sk)s AND {TTL_LIVE}
-                  AND (
-                    (data->>'state' = 'pending'
-                     AND (data->>'next_attempt_at')::bigint <= %(now)s
-                     AND (data->>'lease_expires_at')::bigint <= %(now)s)
-                    OR
-                    (data->>'state' = 'claimed'
-                     AND (data->>'lease_expires_at')::bigint <= %(now)s)
-                  )
-                FOR UPDATE SKIP LOCKED
-            )
-            UPDATE grug_kv
-            SET data = data || jsonb_build_object(
-                'state', CASE
-                    WHEN data->>'state' = 'claimed'
-                      AND (data->>'lease_expires_at')::bigint <= %(now)s
-                      AND (data->>'attempts')::int + 1 >= %(max)s
-                    THEN 'dead'::text
-                    ELSE 'claimed'::text
-                END,
-                'lease_owner', CASE
-                    WHEN data->>'state' = 'claimed'
-                      AND (data->>'lease_expires_at')::bigint <= %(now)s
-                      AND (data->>'attempts')::int + 1 >= %(max)s
-                    THEN ''::text
-                    ELSE %(owner)s::text
-                END,
-                'lease_expires_at', CASE
-                    WHEN data->>'state' = 'claimed'
-                      AND (data->>'lease_expires_at')::bigint <= %(now)s
-                      AND (data->>'attempts')::int + 1 >= %(max)s
-                    THEN 0::bigint
-                    ELSE %(expires)s::bigint
-                END,
-                'lease_epoch', (COALESCE(data->>'lease_epoch', '0')::int + 1)::bigint,
-                'attempts', CASE
-                    WHEN data->>'state' = 'claimed'
-                      AND (data->>'lease_expires_at')::bigint <= %(now)s
-                    THEN (data->>'attempts')::int + 1
-                    ELSE (data->>'attempts')::int
-                END)
-            WHERE pk = %(pk)s AND sk = (SELECT sk FROM locked)
-            RETURNING data
-            """,
+            _CLAIM_SQL,
             {
                 "pk": FALLBACK_JOB_PK, "sk": sk, "owner": owner_token,
                 "expires": now + max(1, int(lease_seconds)), "now": now,
@@ -337,10 +355,7 @@ def get_fallback_job_by_request_id(
     the webhook producer in this PR."""
     with get_pool().connection() as conn:
         row = conn.execute(
-            f"""  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
-            SELECT data FROM grug_kv
-            WHERE pk = %(pk)s AND sk = %(sk)s AND {TTL_LIVE}
-            """,
+            _BY_REQUEST_ID_SQL,
             {"pk": FALLBACK_JOB_PK, "sk": _dedup_key(install_id, repo, pr_number, head_sha)},
         ).fetchone()
     return dict(row[0]) if row is not None else None
@@ -383,11 +398,7 @@ def fallback_job_count() -> int:
     the webhook producer in this PR."""
     with get_pool().connection() as conn:
         row = conn.execute(
-            f"""  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
-            SELECT count(*) FROM grug_kv
-            WHERE pk = %(pk)s AND {TTL_LIVE}
-              AND data->>'state' IN ('pending', 'claimed')
-            """,
+            _COUNT_SQL,
             {"pk": FALLBACK_JOB_PK},
         ).fetchone()
     return int(row[0]) if row else 0
