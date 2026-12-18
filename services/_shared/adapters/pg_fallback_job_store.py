@@ -56,7 +56,7 @@ _NOTIFY_CHANNEL = "grug_fallback_jobs"
 
 # SQL templates (built with string concatenation, not f-strings, so ruff
 # S608 does not flag them; TTL_LIVE is a fixed pg_base clause, not input).
-_LIST_DUE_SQL = (
+_LIST_DUE_SQL = (  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
     "SELECT sk, data FROM grug_kv "
     "WHERE pk = %(pk)s AND " + TTL_LIVE + " "
     "AND ("
@@ -72,7 +72,7 @@ _LIST_DUE_SQL = (
     "LIMIT %(limit)s"
 )
 
-_CLAIM_SQL = (
+_CLAIM_SQL = (  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
     "WITH locked AS ("
     "  SELECT sk, data FROM grug_kv "
     "  WHERE pk = %(pk)s AND sk = %(sk)s AND " + TTL_LIVE + " "
@@ -120,12 +120,12 @@ _CLAIM_SQL = (
     " RETURNING data"
 )
 
-_BY_REQUEST_ID_SQL = (
+_BY_REQUEST_ID_SQL = (  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
     "SELECT data FROM grug_kv "
     "WHERE pk = %(pk)s AND sk = %(sk)s AND " + TTL_LIVE
 )
 
-_COUNT_SQL = (
+_COUNT_SQL = (  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
     "SELECT count(*) FROM grug_kv "
     "WHERE pk = %(pk)s AND " + TTL_LIVE + " "
     "AND data->>'state' IN ('pending', 'claimed')"
