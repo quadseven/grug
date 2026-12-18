@@ -125,7 +125,7 @@ def list_due_fallback_jobs(limit: int) -> list[dict[str, Any]]:
     consumer claims and processes them."""
     with get_pool().connection() as conn:
         rows = conn.execute(
-            f"""
+            f"""  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
             SELECT sk, data FROM grug_kv
             WHERE pk = %(pk)s AND {TTL_LIVE}
               AND (
@@ -139,7 +139,7 @@ def list_due_fallback_jobs(limit: int) -> list[dict[str, Any]]:
             ORDER BY (data->>'next_attempt_at')::bigint,
                      (data->>'priority')::bigint DESC
             LIMIT %(limit)s
-            """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
+            """,
             {"pk": FALLBACK_JOB_PK, "now": _now(), "limit": max(0, int(limit))},
         ).fetchall()
     return [{"sk": r[0], "data": r[1]} for r in rows]
@@ -167,7 +167,7 @@ def claim_fallback_job(
     now = _now()
     with get_pool().connection() as conn:
         row = conn.execute(
-            f"""
+            f"""  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
             WITH locked AS (
                 SELECT sk, data FROM grug_kv
                 WHERE pk = %(pk)s AND sk = %(sk)s AND {TTL_LIVE}
@@ -213,7 +213,7 @@ def claim_fallback_job(
                 END)
             WHERE pk = %(pk)s AND sk = (SELECT sk FROM locked)
             RETURNING data
-            """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
+            """,
             {
                 "pk": FALLBACK_JOB_PK, "sk": sk, "owner": owner_token,
                 "expires": now + max(1, int(lease_seconds)), "now": now,
@@ -337,10 +337,10 @@ def get_fallback_job_by_request_id(
     the webhook producer in this PR."""
     with get_pool().connection() as conn:
         row = conn.execute(
-            f"""
+            f"""  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
             SELECT data FROM grug_kv
             WHERE pk = %(pk)s AND sk = %(sk)s AND {TTL_LIVE}
-            """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
+            """,
             {"pk": FALLBACK_JOB_PK, "sk": _dedup_key(install_id, repo, pr_number, head_sha)},
         ).fetchone()
     return dict(row[0]) if row is not None else None
@@ -383,11 +383,11 @@ def fallback_job_count() -> int:
     the webhook producer in this PR."""
     with get_pool().connection() as conn:
         row = conn.execute(
-            f"""
+            f"""  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
             SELECT count(*) FROM grug_kv
             WHERE pk = %(pk)s AND {TTL_LIVE}
               AND data->>'state' IN ('pending', 'claimed')
-            """,  # noqa: S608 - TTL_LIVE is a fixed pg_base clause, not input
+            """,
             {"pk": FALLBACK_JOB_PK},
         ).fetchone()
     return int(row[0]) if row else 0
