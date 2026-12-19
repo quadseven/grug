@@ -862,3 +862,77 @@ def test_mutating_commands_never_execute_inline(monkeypatch, verb):
     assert res == {"status": "dispatched", "verb": verb}
     assert len(enqueued) == 1
     assert enqueued[0]["verb"] == verb
+
+
+
+# --- #2268: an idle-head `/grug improve` on an unchanged head ---------------
+
+@pytest.fixture
+def _preenqueue(monkeypatch):
+    """Stand in for rerun's pre-enqueue check, which reads GitHub. Each test
+    sets `fn` to the answer it needs; `calls` records every call."""
+    import sys
+    import types
+
+    seam = {"fn": lambda **k: None, "calls": []}
+
+    def _check(**k):
+        seam["calls"].append(k)
+        return seam["fn"](**k)
+
+    fake = types.ModuleType("rerun")
+    fake.already_reviewed_before_enqueue = _check
+    fake.enqueue_rerun = lambda **k: None
+    monkeypatch.setitem(sys.modules, "rerun", fake)
+    return seam
+
+
+def _improve(enq):
+    return interactive.run_command(
+        "improve", "", install_id=1, owner="o", repo="r", pr_number=2,
+        comment_id=1, token_fn=_tok, claim=lambda k: True,
+        enqueue=lambda **k: enq.append(k), head_sha=_HEAD,
+    )
+
+
+def test_improve_on_an_unchanged_head_is_answered_without_a_queue_job(monkeypatch, _preenqueue):
+    fake = _FakeHttp(); monkeypatch.setattr(interactive, "httpx", fake)
+    _elder_state(monkeypatch)
+    _preenqueue["fn"] = lambda **k: {"persona": "code_reviewer", "result": "pass", "already_reviewed": True}
+    enq = []
+    res = _improve(enq)
+    assert enq == []
+    assert res["status"] == "no_op" and res["reason"] == "already_reviewed"
+    assert any("+1" in str(c) for c in fake.calls)
+
+
+def test_improve_on_a_changed_head_still_queues(monkeypatch, _preenqueue):
+    fake = _FakeHttp(); monkeypatch.setattr(interactive, "httpx", fake)
+    _elder_state(monkeypatch)
+    enq = []
+    res = _improve(enq)
+    assert len(enq) == 1 and enq[0]["persona"] == "code_reviewer"
+    assert res["status"] == "dispatched"
+    assert _preenqueue["calls"][0]["head_sha"] == _HEAD
+
+
+def test_a_raising_preenqueue_check_queues_the_command(monkeypatch, _preenqueue):
+    fake = _FakeHttp(); monkeypatch.setattr(interactive, "httpx", fake)
+    _elder_state(monkeypatch)
+
+    def _boom(**k):
+        raise RuntimeError("github read failed")
+
+    _preenqueue["fn"] = _boom
+    enq = []
+    res = _improve(enq)
+    assert len(enq) == 1 and res["status"] == "dispatched"
+
+
+def test_a_head_with_an_elder_review_in_flight_is_not_pre_checked(monkeypatch, _preenqueue):
+    fake = _FakeHttp(); monkeypatch.setattr(interactive, "httpx", fake)
+    _elder_state(monkeypatch, "running")
+    enq = []
+    _improve(enq)
+    assert _preenqueue["calls"] == []
+    assert len(enq) == 1

@@ -3270,6 +3270,30 @@ def _carry_request(run: _ReviewRun, base_repo_config: RepoConfig) -> carry_verdi
     )
 
 
+def already_reviewed_before_enqueue(payload: dict[str, Any], *, blocking: bool) -> dict[str, Any] | None:
+    """`/grug improve` answered before it is queued (#2268): the structured
+    already-reviewed result when the PR's current head is one Elder passed
+    unchanged, else None.
+
+    It reads the same inputs dispatch reads for the consumer's run (the
+    steering config, the skip rules, the carry request), so an unchanged
+    head gets the same answer whichever side asks. Read-only."""
+    run = _start_review_run(payload, blocking, None)
+    base_repo_config = _load_pr_repo_config(
+        run.pr, run.installation_id, run.owner, run.repo_name,
+        steering_ref=run.pr_context["pr_base_sha"],
+    )
+    if pr_skip_rule(run.pr, run.installation_id, run.owner, run.repo_name, config=base_repo_config) is not None:
+        return None
+    full_pr_diff = functools.cache(functools.partial(
+        _fetch_full_pr_diff, run.installation_id, run.owner, run.repo_name,
+        run.pull_number, base_sha=run.base_sha, head_sha=run.head_sha,
+    ))
+    return carry_verdict.already_reviewed(
+        _carry_request(run, base_repo_config), fetch_pr_diff=full_pr_diff,
+    )
+
+
 def _files_fallback_note(omitted_paths: tuple[str, ...], truncated: bool) -> str:
     """Summary note explaining that Elder reconstructed the diff from `/files`
     after HTTP 406 `too_large`, naming any omitted or truncated coverage."""
