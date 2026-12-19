@@ -22,6 +22,7 @@ import os
 from typing import Any, Optional
 
 import boto3
+import psycopg
 from llm_client import Hunk
 from personas.publish_check import PUBLISH_FAILED, publish_persona_check
 from personas.tribe import CHECK_ELDER
@@ -174,27 +175,25 @@ def enqueue_fallback(
     pr_number: int,
     head_sha: str,
 ) -> bool:
-    """Enqueue a `FallbackJob` to `grug-cave-jobs` — the Elder owned-LLM fallback.
+    """Enqueue a `FallbackJob` — the Elder owned-LLM fallback — to Postgres
+    (grug#2260, behind a per-lane flag) and/or SQS (`grug-cave-jobs`).
 
     Call ONLY when `review_diff` returned `all_failed`. No-op (returns `False`)
-    when the SSM flag is off, the queue URL is unset, or there are no hunks.
-    BEST-EFFORT: never raises — a SendMessage failure logs
-    `elder_fallback_enqueue_failed` and returns `False` so the already-published
-    `errored` verdict stands and the fallback re-triggers on the next push.
+    when the SSM flag is off, there are no hunks, or the diff can't be packed.
+    BEST-EFFORT: never raises — a failure logs and returns `False` so the
+    already-published `errored` verdict stands and the fallback re-triggers on
+    the next push.
 
-    Returns `True` iff a job was actually enqueued.
-    """
+    Dual-run: when `get_fallback_postgres_enabled()` is true, the job is
+    written to Postgres AND SQS until the operator flips the cutover flag and
+    removes the SQS path. With the flag off (shipped default), SQS-only.
+
+    Returns `True` iff a job was actually enqueued to at least one sink."""
     # Lazy import keeps the SSM read off this module's import path (and lets
     # tests patch `secrets_loader.get_fallback_enabled` at the lookup site).
-    from secrets_loader import get_fallback_enabled
+    from secrets_loader import get_fallback_enabled, get_fallback_postgres_enabled
 
     if not get_fallback_enabled():
-        return False
-    if not _JOBS_QUEUE_URL:
-        log.warning(
-            "elder_fallback_no_queue_url",
-            extra={"repo": repo, "pr": pr_number},
-        )
         return False
     if not hunks:
         return False
@@ -217,32 +216,66 @@ def enqueue_fallback(
         "head_sha": head_sha,
         "diff_ref": diff_ref,
     }
-    try:
-        _sc_enqueue(
-            sqs=_sqs,
-            queue_url=_JOBS_QUEUE_URL,
-            persona=_PERSONA,
-            principal_id=str(installation_id),
-            request_id=_request_id(repo, pr_number, head_sha),
-            payload=payload,
-        )
-    except Exception as e:  # noqa: BLE001 — best-effort: a lost fallback re-triggers next push
+
+    pg_enqueued = False
+    sqs_enqueued = False
+
+    # Postgres write: durable job row behind the per-lane flag (grug#2260).
+    if get_fallback_postgres_enabled():
+        try:
+            from adapters.pg_fallback_job_store import enqueue_fallback_job
+            pg_enqueued = enqueue_fallback_job(
+                install_id=installation_id,
+                repo=repo,
+                pr_number=pr_number,
+                head_sha=head_sha,
+                job=payload,
+            )
+        except (ImportError, psycopg.Error) as e:  # best-effort: Postgres down degrades to SQS
+            log.warning(
+                "elder_fallback_pg_enqueue_failed",
+                extra={"repo": repo, "pr": pr_number, "kind": type(e).__name__},
+            )
+
+    # SQS write: the shipped path, kept until the operator removes it at cutover.
+    if _JOBS_QUEUE_URL:
+        try:
+            _sc_enqueue(
+                sqs=_sqs,
+                queue_url=_JOBS_QUEUE_URL,
+                persona=_PERSONA,
+                principal_id=str(installation_id),
+                request_id=_request_id(repo, pr_number, head_sha),
+                payload=payload,
+            )
+            sqs_enqueued = True
+        except Exception as e:  # noqa: BLE001 — best-effort: a lost fallback re-triggers next push
+            log.warning(
+                "elder_fallback_enqueue_failed",
+                extra={"repo": repo, "pr": pr_number, "kind": type(e).__name__},
+            )
+    else:
         log.warning(
-            "elder_fallback_enqueue_failed",
-            extra={"repo": repo, "pr": pr_number, "kind": type(e).__name__},
+            "elder_fallback_no_queue_url",
+            extra={"repo": repo, "pr": pr_number},
         )
-        return False
-    log.info(
-        "elder_fallback_enqueued",
-        extra={
-            "repo": repo,
-            "pr": pr_number,
-            "head_sha": head_sha[:8],
-            "hunks": len(hunks),
-            "diff_kind": diff_ref["kind"],  # inline | s3
-        },
-    )
-    return True
+
+    if pg_enqueued or sqs_enqueued:
+        log.info(
+            "elder_fallback_enqueued",
+            extra={
+                "repo": repo,
+                "pr": pr_number,
+                "head_sha": head_sha[:8],
+                "hunks": len(hunks),
+                "diff_kind": diff_ref["kind"],  # inline | s3
+                "sinks": ",".join(
+                    s for s, ok in (("pg", pg_enqueued), ("sqs", sqs_enqueued)) if ok
+                ),
+            },
+        )
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
