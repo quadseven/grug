@@ -268,6 +268,43 @@ def _defer_elder_review(
     return {"status": "deferred", "reason": "github_rate_limited", "verb": verb}
 
 
+def _already_reviewed_answer(
+    *, install_id: int, owner: str, repo: str, pr_number: int, comment_id: int,
+    token_fn, claim, head_sha: str,
+) -> dict[str, str] | None:
+    """Answer a `/grug improve` on a head Elder already passed, unchanged,
+    without queueing it (#2268). None means queue the command as before.
+
+    The answer is a `+1` on the comment and the structured result. No
+    comment is posted: nothing changed, and every comment emails the operator. The
+    reaction is posted before the claim, so a reaction that did not land
+    leaves the command answerable on redelivery."""
+    from rerun import already_reviewed_before_enqueue  # type: ignore
+
+    try:
+        result = already_reviewed_before_enqueue(
+            install_id=install_id, owner=owner, repo_name=repo, pr_number=pr_number,
+            head_sha=head_sha,
+        )
+    except Exception as error:  # noqa: BLE001 - an unproven head is queued
+        log.warning(
+            "interactive_preenqueue_check_failed",
+            extra={"repo": f"{owner}/{repo}", "pr": pr_number, "kind": type(error).__name__},
+        )
+        return None
+    if result is None:
+        return None
+    log.info(
+        "interactive_elder_rerun_already_reviewed",
+        extra={"repo": f"{owner}/{repo}", "pr": pr_number, "head_sha": head_sha[:8]},
+    )
+    if not _react(token_fn, owner, repo, comment_id, "+1"):
+        return {"status": "skip", "reason": "reaction_failed", "verb": "improve"}
+    if not claim(f"grugcmd:{comment_id}"):
+        return {"status": "no_op", "reason": "comment already handled", "verb": "improve"}
+    return {"status": "no_op", "reason": "already_reviewed", "verb": "improve"}
+
+
 def _already_reviewing(
     *, verb: str, owner: str, repo: str, pr_number: int, comment_id: int,
     token_fn, claim, head_sha: str, state: str = "running",
@@ -449,6 +486,15 @@ def _run_persona_rerun(
         elder_state = _elder_review_state(
             token_fn=token_fn, owner=owner, repo=repo, head_sha=head_sha,
         )
+        if elder_state == "idle":
+            # #2268: an unchanged head Elder passed is answered here, before
+            # any job is queued. Any doubt queues the command as before.
+            answer = _already_reviewed_answer(
+                install_id=install_id, owner=owner, repo=repo, pr_number=pr_number,
+                comment_id=comment_id, token_fn=token_fn, claim=claim, head_sha=head_sha,
+            )
+            if answer is not None:
+                return answer
     try:
         enqueue(install_id=install_id, repo=repo_full, pr_number=pr_number,
                 persona=persona, **extra)

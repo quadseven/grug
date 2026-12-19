@@ -58,6 +58,7 @@ from personas.code_reviewer.dispatch import (
     RETRIED_DEGRADATIONS,
     SUPERSEDED_BY_LATER_RUN,
     _REVIEW_PERSONA_TAG,
+    already_reviewed_before_enqueue as _dispatch_already_reviewed,
     dispatch_code_review,
 )
 from github_reviews_client import list_reviews
@@ -1942,6 +1943,40 @@ def _fetch_current_pr(
         install_id,
         lambda tok: _gh_get(tok, _current_pr_url(owner, repo_name, pr_number)),
     )
+
+
+def already_reviewed_before_enqueue(
+    *, install_id: int, owner: str, repo_name: str, pr_number: int, head_sha: str,
+) -> dict[str, Any] | None:
+    """`/grug improve` on an idle head, before it is queued (#2268): the
+    structured already-reviewed result when the PR's current head is one
+    Elder passed unchanged, else None so the command enqueues as before.
+
+    Built from the consumer's own inputs (`_review_payload`, the repo config
+    the consumer loads). Any read that fails, and any doubt, returns None: a
+    repeat review beats a lost one."""
+    if not head_sha:
+        return None
+    try:
+        pr = _fetch_current_pr(install_id, owner, repo_name, pr_number)
+        if str((pr.get("head") or {}).get("sha") or "") != head_sha:
+            return None
+        repo_id = int(((pr.get("base") or {}).get("repo") or {})["id"])
+        cfg = get_repo_config(install_id, repo_id)
+        payload = _review_payload(
+            install_id=install_id, owner=owner, repo_name=repo_name,
+            pr_number=pr_number, pr=pr, action="rerun",
+        )
+        return _dispatch_already_reviewed(
+            payload, blocking=bool(cfg.get("code_reviewer_blocking", False)),
+        )
+    except Exception as error:  # noqa: BLE001 - an unproven head is reviewed
+        log.warning(
+            "rerun_preenqueue_check_failed",
+            extra={"repo": f"{owner}/{repo_name}", "pr": pr_number,
+                   "kind": type(error).__name__},
+        )
+        return None
 
 
 def _complete_forbidden_pr_read(

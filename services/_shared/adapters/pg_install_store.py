@@ -1008,12 +1008,16 @@ def put_elder_last_reviewed(
     patch_id: str = "",
     context_id: str = "",
     change_id: str = "",
+    thread_state: str = "",
 ) -> None:
     """Record the head Elder just finished reviewing for this PR.
 
     `patch_id` and `context_id` (#1648) let a later head whose PR diff and
     review context are unchanged carry this head's verdict; `change_id`
-    (#2146) lets a base merge that only moved context lines carry it."""
+    (#2146) lets a base merge that only moved context lines carry it.
+    `thread_state` (#2268) is a digest of the PR's review threads at that
+    head, so a repeat `/grug improve` is answered before it is queued only
+    when no thread has changed since."""
     if not head_sha:
         return
     ttl = int(datetime.now(timezone.utc).timestamp() + _ELDER_LAST_TTL_DAYS * 86400)
@@ -1028,6 +1032,8 @@ def put_elder_last_reviewed(
         attrs["context_id"] = context_id
         if change_id:
             attrs["change_id"] = change_id
+        if thread_state:
+            attrs["thread_state"] = thread_state
     with get_pool().connection() as conn:
         conn.execute(
             """
@@ -1065,14 +1071,14 @@ def get_elder_carry_record(
     repo: str,
     pr_number: int,
 ) -> dict[str, str] | None:
-    """The last Elder-reviewed head with its patch, context and change ids
-    (#1648, #2146); a record written before #2146 has no change id."""
+    """The last Elder-reviewed head with its patch, context, change and thread
+    ids (#1648, #2146, #2268); a record written before one of them lacks it."""
     item = _get_item(_inst_pk(install_id), _elder_last_sk(repo, pr_number))
     if not item or not item.get("head_sha"):
         return None
     return {
         key: str(item.get(key) or "")
-        for key in ("head_sha", "patch_id", "context_id", "change_id")
+        for key in ("head_sha", "patch_id", "context_id", "change_id", "thread_state")
     }
 
 

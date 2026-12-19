@@ -34,6 +34,7 @@ fails, returns None and the caller runs the normal review.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -50,6 +51,7 @@ from github_checks_client import CheckRunResult, list_check_runs_for_ref, post_c
 from personas.code_reviewer import carry_forward
 from personas.code_reviewer.elder_review import check_review_job_cancelled
 from personas.code_reviewer.review_timing import ReviewTiming
+from personas.code_reviewer.thread_resolver import MAX_LISTED_THREADS
 from personas.tribe import CHECK_ELDER
 
 log = logging.getLogger(
@@ -142,6 +144,29 @@ def carried_note(prior: str) -> str:
 def context_id(*parts: str) -> str:
     """An id of the other review inputs: any change re-reviews."""
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+
+
+# The thread listing stops at this many threads. A listing that reached it may have lost
+# threads, so it has no digest and an unchanged head is reviewed again.
+MAX_DIGEST_THREADS = MAX_LISTED_THREADS
+
+
+def thread_digest(threads: list[dict]) -> str:
+    """A digest of the PR's review threads: the thread state an unchanged head
+    stores with its verdict (#2268). A reply, a resolution, an outdated
+    thread or a new thread each gives another digest.
+
+    The result is a fixed 64-character hash, hashed one thread at a time so
+    the whole listing is never serialized at once. A listing at the cap
+    (`MAX_DIGEST_THREADS`) is incomplete and gives "" (no digest stored,
+    none trusted)."""
+    if len(threads) >= MAX_DIGEST_THREADS:
+        return ""
+    digest = hashlib.sha256()
+    for thread in sorted(threads, key=lambda t: str(t.get("id") or "")):
+        digest.update(json.dumps(thread, sort_keys=True, default=str).encode())
+        digest.update(b"\0")
+    return digest.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -281,6 +306,9 @@ class _Carried:
     ids: DiffIds
     line: str
     same_head: bool = False
+    # The thread digest stored with the passed head ("" for a record from
+    # before #2268, which a same-head answer never trusts).
+    thread_state: str = ""
 
 
 def _carried_from(req: CarryRequest, fetch_pr_diff: Callable[[], str]) -> _Carried | None:
@@ -291,6 +319,7 @@ def _carried_from(req: CarryRequest, fetch_pr_diff: Callable[[], str]) -> _Carri
     if not record:
         return None
     prior, stored = record.get("head_sha", ""), record.get("patch_id", "")
+    stored_threads = record.get("thread_state", "")
     same_head = req.action == "rerun"
     if not prior or not stored or (prior == req.head_sha) != same_head:
         return None
@@ -306,7 +335,7 @@ def _carried_from(req: CarryRequest, fetch_pr_diff: Callable[[], str]) -> _Carri
         return None
     if current.patch == stored:
         return _Carried(prior, current, f"carried from {prior[:12]}: diff unchanged",
-                        same_head=same_head)
+                        same_head=same_head, thread_state=stored_threads)
     if same_head:
         return None
     stored_change = record.get("change_id", "")
@@ -344,6 +373,11 @@ def store_record(req: CarryRequest, *, ids: DiffIds) -> None:
     """Move the Living Hunt baseline to this head, with its diff and context ids."""
     from adapters.install_store import put_elder_last_reviewed
 
+    # The thread state a same-head answer later compares against (#2268).
+    # A failed listing stores none, so the next repeat reviews.
+    threads = carry_forward.list_threads(
+        req.installation_id, req.owner, req.repo_name, req.pull_number,
+    ) if ids.patch else None
     put_elder_last_reviewed(
         install_id=req.installation_id,
         repo=f"{req.owner}/{req.repo_name}",
@@ -352,7 +386,46 @@ def store_record(req: CarryRequest, *, ids: DiffIds) -> None:
         patch_id=ids.patch,
         context_id=req.context if ids.patch else "",
         change_id=ids.change,
+        thread_state=thread_digest(threads) if threads is not None else "",
     )
+
+
+def _same_head_answer(req: CarryRequest, carried: _Carried) -> dict[str, Any] | None:
+    """The structured already-reviewed answer for an unchanged head, or None
+    so the review runs (#2268).
+
+    The thread state must be the one stored with the passed head: no open
+    carried thread and a digest equal to the stored one. A thread that was
+    resolved, replied to or added since the pass reviews again. So does a
+    thread listing that fails, and a record with no digest (written before
+    #2268)."""
+    threads = carry_forward.list_threads(
+        req.installation_id, req.owner, req.repo_name, req.pull_number,
+    )
+    if threads is None or not carried.thread_state:
+        return None
+    if carry_forward.select_carried(threads, ()) or thread_digest(threads) != carried.thread_state:
+        log.info("elder_already_reviewed_threads_changed", extra={"pr": req.pr, "head": req.head_sha[:8]})
+        return None
+    log.info("elder_already_reviewed", extra={"pr": req.pr, "head": req.head_sha[:8]})
+    return {"persona": "code_reviewer", "result": "pass",
+            "carried_from": carried.prior, "already_reviewed": True}
+
+
+def already_reviewed(req: CarryRequest, *, fetch_pr_diff: Callable[[], str]) -> dict[str, Any] | None:
+    """The answer to `/grug improve` on the PR's current head, before it is
+    queued (#2268): the structured already-reviewed result when that head is
+    one Elder passed unchanged, else None so the command enqueues as before.
+
+    Read-only: it publishes no check and stores nothing. The same checks
+    run again after dequeue (`carry_if_unchanged`), so a head that changed
+    between the two is reviewed there."""
+    if req.action != "rerun":
+        return None
+    carried = _carried_from(req, fetch_pr_diff)
+    if carried is None or not carried.same_head:
+        return None
+    return _same_head_answer(req, carried)
 
 
 def carry_if_unchanged(
@@ -367,6 +440,8 @@ def carry_if_unchanged(
     carried = _carried_from(req, fetch_pr_diff)
     if carried is None:
         return None
+    if carried.same_head:
+        return _same_head_answer(req, carried)
     prior, line = carried.prior, carried.line
     threads = carry_forward.list_threads(
         req.installation_id, req.owner, req.repo_name, req.pull_number,
@@ -374,12 +449,6 @@ def carry_if_unchanged(
     if threads is None:
         return None
     selected = carry_forward.select_carried(threads, ())
-    if carried.same_head:
-        if selected:
-            return None
-        log.info("elder_already_reviewed", extra={"pr": req.pr, "head": req.head_sha[:8]})
-        return {"persona": "code_reviewer", "result": "pass",
-                "carried_from": prior, "already_reviewed": True}
     timing.advance("post")
     conclusion, title, summary = carry_forward.apply_to_check(
         selected,

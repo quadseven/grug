@@ -30,8 +30,8 @@ _DIFF_SHIFTED = _DIFF.replace("1111111..2222222", "3333333..4444444").replace(
 _DIFF_ONE_LINE_MORE = _DIFF + "+new3\n"
 
 _APP_ID = "4242"
-_PRIOR = "prior000000000aaaa"
-_HEAD = "head0000000000bbbb"
+_PRIOR = "a" * 40
+_HEAD = "b" * 40
 
 
 class _ReviewRan(Exception):
@@ -105,8 +105,9 @@ def world(monkeypatch):
     return state
 
 
-def _record(diff=_DIFF, *, body="b", blocking=True, labels=(), head=_PRIOR):
-    """The record a passed review of `_payload()` on `head` stored."""
+def _record(diff=_DIFF, *, body="b", blocking=True, labels=(), head=_PRIOR, thread_state=None):
+    """The record a passed review of `_payload()` on `head` stored. The thread
+    digest defaults to the digest of the fixture's empty thread list (#2268)."""
     pr = _payload()["pull_request"]
     context = cv.CarryRequest(
         action="review", installation_id=11, owner="o", repo_name="r",
@@ -117,6 +118,7 @@ def _record(diff=_DIFF, *, body="b", blocking=True, labels=(), head=_PRIOR):
     return {
         "head_sha": head, "patch_id": cv.patch_id(diff), "context_id": context,
         "change_id": cv.change_id(diff),
+        "thread_state": cv.thread_digest([]) if thread_state is None else thread_state,
     }
 
 
@@ -627,3 +629,116 @@ def test_same_head_open_thread_rerun_reviews(world, monkeypatch):
     monkeypatch.setattr(cv.carry_forward, "select_carried", lambda *a, **k: (object(),))
     with pytest.raises(_ReviewRan):
         cr_dispatch.dispatch_code_review(_payload(action="rerun"), blocking=True)
+
+
+# --- #2268: a pre-enqueue answer for an unchanged head ----------------------
+
+_THREAD = {
+    "id": "T1", "isResolved": False, "isOutdated": False,
+    "comments": {"nodes": [{"id": "C1", "body": "a note"}], "totalCount": 1},
+}
+
+
+def test_thread_digest_sees_a_reply_a_resolution_or_a_new_thread():
+    base = cv.thread_digest([_THREAD])
+    assert cv.thread_digest([dict(_THREAD, isResolved=True)]) != base
+    assert cv.thread_digest([dict(_THREAD, comments={"nodes": [], "totalCount": 2})]) != base
+    assert cv.thread_digest([_THREAD, dict(_THREAD, id="T2")]) != base
+    assert cv.thread_digest([]) != base
+
+
+def test_thread_digest_is_fixed_size_and_gives_none_for_a_listing_at_the_cap():
+    many = [dict(_THREAD, id=f"T{i}") for i in range(cv.MAX_DIGEST_THREADS - 1)]
+    assert len(cv.thread_digest(many)) == 64
+    assert cv.thread_digest(many + [dict(_THREAD, id="last")]) == ""
+
+
+def test_a_listing_at_the_cap_is_never_answered_before_it_is_queued(world):
+    capped = [dict(_THREAD, id=f"T{i}") for i in range(cv.MAX_DIGEST_THREADS)]
+    world["threads"] = capped
+    world["record"] = _record(head=_HEAD, thread_state=cv.thread_digest(capped))
+    assert cr_dispatch.already_reviewed_before_enqueue(_payload(action="rerun"), blocking=True) is None
+
+
+def test_store_record_stores_no_digest_for_a_listing_at_the_cap(world):
+    world["threads"] = [dict(_THREAD, id=f"T{i}") for i in range(cv.MAX_DIGEST_THREADS)]
+    cv.store_record(_request(), ids=cv.DiffIds(cv.patch_id(_DIFF), cv.change_id(_DIFF)))
+    assert world["stored"][0]["thread_state"] == ""
+
+
+def test_thread_digest_ignores_the_order_of_the_listing():
+    other = dict(_THREAD, id="T2")
+    assert cv.thread_digest([_THREAD, other]) == cv.thread_digest([other, _THREAD])
+
+
+def test_preenqueue_unchanged_head_is_already_reviewed_with_no_post_or_store(world):
+    world["threads"] = [_THREAD]
+    world["record"] = _record(head=_HEAD, thread_state=cv.thread_digest([_THREAD]))
+    out = cr_dispatch.already_reviewed_before_enqueue(_payload(action="rerun"), blocking=True)
+    assert out == {"persona": "code_reviewer", "result": "pass",
+                   "carried_from": _HEAD, "already_reviewed": True}
+    assert world["posted"] == [] and world["stored"] == [] and world["model_calls"] == 0
+
+
+@pytest.mark.parametrize("change", [
+    {"threads": [dict(_THREAD, isResolved=True)]},
+    {"threads": [_THREAD, dict(_THREAD, id="T2")]},
+    {"threads": None},
+    {"runs": [_elder_run("failure")]},
+    {"runs": [_elder_run(status="in_progress", conclusion=None)]},
+    {"pr_diff": _DIFF_ONE_LINE_MORE},
+    {"record": _record(head=_HEAD, body="changed", thread_state=cv.thread_digest([_THREAD]))},
+    {"record": _record(head=_HEAD, thread_state="")},
+    {"record": _record(head=_PRIOR, thread_state=cv.thread_digest([_THREAD]))},
+])
+def test_preenqueue_unproven_head_is_reviewed(world, change):
+    world["threads"] = [_THREAD]
+    world["record"] = _record(head=_HEAD, thread_state=cv.thread_digest([_THREAD]))
+    world.update(change)
+    assert cr_dispatch.already_reviewed_before_enqueue(_payload(action="rerun"), blocking=True) is None
+
+
+def test_preenqueue_open_carried_thread_is_reviewed(world, monkeypatch):
+    world["threads"] = [_THREAD]
+    world["record"] = _record(head=_HEAD, thread_state=cv.thread_digest([_THREAD]))
+    monkeypatch.setattr(cv.carry_forward, "select_carried", lambda *a, **k: (object(),))
+    assert cr_dispatch.already_reviewed_before_enqueue(_payload(action="rerun"), blocking=True) is None
+
+
+def test_same_head_rerun_after_dequeue_reviews_when_a_thread_changed(world):
+    world["threads"] = [dict(_THREAD, isResolved=True)]
+    world["record"] = _record(head=_HEAD, thread_state=cv.thread_digest([_THREAD]))
+    with pytest.raises(_ReviewRan):
+        cr_dispatch.dispatch_code_review(_payload(action="rerun"), blocking=True)
+
+
+def _request(head=_HEAD):
+    return cv.CarryRequest(
+        action="review", installation_id=11, owner="o", repo_name="r",
+        pull_number=5, head_sha=head, blocking=True, title="t", body="b",
+        config=repr(None),
+    )
+
+
+def test_store_record_keeps_the_thread_digest_beside_the_passed_head(world):
+    world["threads"] = [_THREAD]
+    cv.store_record(_request(), ids=cv.DiffIds(cv.patch_id(_DIFF), cv.change_id(_DIFF)))
+    assert world["stored"][0]["thread_state"] == cv.thread_digest([_THREAD])
+
+
+def test_store_record_stores_no_thread_digest_when_the_listing_failed_or_nothing_passed(world):
+    world["threads"] = None
+    cv.store_record(_request(), ids=cv.DiffIds(cv.patch_id(_DIFF), cv.change_id(_DIFF)))
+    world["threads"] = [_THREAD]
+    cv.store_record(_request(), ids=cv.DiffIds())
+    assert [k["thread_state"] for k in world["stored"]] == ["", ""]
+
+
+@pytest.mark.parametrize("sha", ["", "b" * 39, "B" * 40, "b" * 39 + "g", "b" * 40 + "\n", "../" + "b" * 37])
+def test_preenqueue_refuses_a_head_sha_that_is_not_full_hex(world, sha):
+    world["threads"] = [_THREAD]
+    world["record"] = _record(head=_HEAD, thread_state=cv.thread_digest([_THREAD]))
+    payload = _payload(action="rerun")
+    payload["pull_request"]["head"]["sha"] = sha
+    assert cr_dispatch.already_reviewed_before_enqueue(payload, blocking=True) is None
+    assert world["model_calls"] == 0
