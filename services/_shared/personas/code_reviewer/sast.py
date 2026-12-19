@@ -24,7 +24,7 @@ import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 from llm_client import _cave_judge_config, FindingJudgement, Hunk, JudgeFindingRepr, PrContext, judge_findings
 from review_evidence import assemble_evidence, without_author_text
@@ -215,7 +215,8 @@ def _opengrep_home_env(scan_tmp: str) -> dict[str, str]:
 
 
 def scan_opengrep(
-    hunks: tuple[DiffHunk, ...], file_contents: dict[str, str]
+    hunks: tuple[DiffHunk, ...], file_contents: dict[str, str], *,
+    scan_report: Callable[[dict, str, set[str]], None] | None = None,
 ) -> tuple[Candidate, ...]:
     """Semgrep OSS engine over the vendored offline rules (#401). Writes the
     changed files to a temp dir, runs `opengrep scan --config <rules>` (NO
@@ -295,6 +296,8 @@ def scan_opengrep(
             # make the scanner unusable - but never stay silent about reduced
             # coverage.
             _log_unscanned_files(data, tmp_prefix, set(kept_files))
+            if scan_report is not None:
+                scan_report(data, tmp_prefix, set(kept_files))
     except SandboxUnavailable:
         # Fail closed (#1576): no scan without the kernel boundary.
         log.warning("sast_opengrep_sandbox_unavailable")
@@ -397,6 +400,7 @@ def scan_candidates(
     hunks: tuple[DiffHunk, ...],
     file_contents: dict[str, str] | None = None,
     engine: str | None = None,
+    *, scan_report: Callable[[dict, str, set[str]], None] | None = None,
 ) -> tuple[Candidate, ...]:
     """The vendor-neutral detection boundary (ADR-0006). Dispatches to the
     configured engine: Semgrep OSS over the vendored rules (`engine="semgrep"`,
@@ -410,6 +414,8 @@ def scan_candidates(
     # degrade to the builtin engine - a quiet downgrade of a security control is
     # exactly the failure mode this file already warns about elsewhere.
     if eng in ("opengrep", "semgrep") and file_contents:
+        if scan_report is not None:
+            return scan_opengrep(hunks, file_contents, scan_report=scan_report)
         return scan_opengrep(hunks, file_contents)
     return scan_builtin(hunks)
 
@@ -465,6 +471,7 @@ def judge_candidates(
     *,
     pr_context: Optional[PrContext] = None,
     file_contents: dict[str, str] | None = None,
+    judge_status: Callable[[bool], None] | None = None,
 ) -> tuple[Finding, ...]:
     """Precision layer: LLM-judge each candidate for real exploitability and
     return Findings for the KEPT (exploitable) ones, suppressing the rest.
@@ -495,11 +502,13 @@ def judge_candidates(
     if cave is None or not secrets:
         # Single-call path. Redact iff no secret candidate rides along
         # (a secret candidate on SaaS still needs its raw value).
-        kept, _ok = _judge_batch(
+        kept, ok = _judge_batch(
             candidates, hunks, installation_id,
             pr_context=pr_context, file_contents=file_contents,
             config=None, redact=not secrets,
         )
+        if judge_status is not None:
+            judge_status(ok)
         return kept
 
     kept, cave_ok = _judge_batch(
@@ -507,6 +516,8 @@ def judge_candidates(
         pr_context=pr_context, file_contents=file_contents,
         config=cave, redact=False,
     )
+    if judge_status is not None:
+        judge_status(cave_ok)
     if not cave_ok:
         # The Cave judge FAILED (transport/config/parse - NOT an
         # all-suppressed verdict, which returns judged_ok=True with an
@@ -528,11 +539,13 @@ def judge_candidates(
             extra={"installation_id": installation_id, "secrets": len(secrets),
                    "kept": len(kept)},
         )
-    others_kept, _ok = _judge_batch(
+    others_kept, others_ok = _judge_batch(
         others, hunks, installation_id,
         pr_context=pr_context, file_contents=file_contents,
         config=None, redact=True,
     )
+    if judge_status is not None and others:
+        judge_status(others_ok)
     return kept + others_kept
 
 
@@ -563,18 +576,41 @@ def _judge_batch(
     evidence = assemble_evidence(
         (Hunk(path=h.file_path, body=h.body) for h in hunks),
         pr_context=without_author_text(pr_context), file_contents=file_contents,
-    )
-    try:
-        judgements = judge_findings(
-            reprs, evidence, installation_id, config=config, redact=redact,
-        )
-    except Exception as e:  # noqa: BLE001 — judge failure must not crash the review
-        log.warning(
-            "sast_judge_unavailable_candidates_suppressed",
-            extra={"installation_id": installation_id, "candidates": len(candidates),
-                   "kind": type(e).__name__},
-        )
-        return (), False
+    ).scoped_to(c.file for c in candidates)
+    def call_judge(config, redact: bool) -> tuple[FindingJudgement, ...]:
+        try:
+            return judge_findings(
+                reprs, evidence, installation_id, config=config, redact=redact,
+            )
+        except Exception as e:  # noqa: BLE001 — judge failure must not crash the review
+            log.warning(
+                "sast_judge_unavailable_candidates_suppressed",
+                extra={"installation_id": installation_id, "candidates": len(candidates),
+                       "backend": config.backend.value if config is not None else None,
+                       "kind": type(e).__name__},
+            )
+            return ()
+
+    judgements = call_judge(config, redact)
+    # Non-secret SAST candidates normally use the per-install SaaS judge with
+    # redacted evidence. If that pick is disabled or unavailable, the Cave is
+    # the unpaid, in-cluster fallback. Private reviews already use only Cave
+    # inside judge_findings, so do not issue a duplicate Cave request there.
+    # Exposed-secret batches are never eligible: their separate routing above
+    # keeps their raw value off SaaS and fails closed when Cave is unavailable.
+    if (
+        not judgements
+        and config is None
+        and redact
+        and not bool((pr_context or {}).get("engine_private"))
+    ):
+        cave = _cave_judge_config()
+        if cave is not None:
+            log.info(
+                "sast_judge_falling_back_to_cave",
+                extra={"installation_id": installation_id, "candidates": len(candidates)},
+            )
+            judgements = call_judge(cave, False)
     if not judgements:
         # judge_findings' ()-on-failure shape for a non-empty batch.
         return (), False

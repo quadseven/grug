@@ -72,6 +72,39 @@ def load_configs(bot_manager, config_file: str = "bot_configs.json"):
         load_configs_from_json(bot_manager, config_file)
 
 
+def sync_configs(bot_manager) -> None:
+    """Bring bot_manager.bots in line with the config another replica may have written.
+
+    New bots are added, changed configs replace the stored ones (taking effect
+    at the next start), and bots removed from the config are dropped unless
+    they run here or still hold a live gateway session.
+    """
+    from .lifecycle import has_live_session
+
+    if not bot_manager.config_manager:
+        return
+    bot_configs = bot_manager.config_manager.list_bot_configs()
+    with bot_manager._lock:
+        for bot_id, config_data in bot_configs.items():
+            try:
+                config = BotConfig(**config_data)
+            except Exception as e:
+                log.error("Failed to load bot config", extra={"bot_id": bot_id, "error": str(e)})
+                continue
+            instance = bot_manager.bots.get(config.bot_id)
+            if instance is None:
+                bot_logger = get_logger(f"grugthink.bot.{config.bot_id}", bot_id=config.bot_id)
+                bot_manager.bots[config.bot_id] = BotInstance(config=config, bot_manager=bot_manager, logger=bot_logger)
+            else:
+                instance.config = config
+        for bot_id in [b for b in bot_manager.bots if b not in bot_configs]:
+            instance = bot_manager.bots[bot_id]
+            # A bot still starting may already hold a gateway session; keep it so
+            # stop_all_bots can close it.
+            if instance.runtime_status != "running" and not has_live_session(instance):
+                del bot_manager.bots[bot_id]
+
+
 def load_configs_from_json(bot_manager, config_file: str):
     """Legacy method to load from JSON file."""
     if os.path.exists(config_file):

@@ -15,14 +15,16 @@ Each part of the review is a persona with its own check run, named
 
 | Check | What it looks at | When it fails |
 |---|---|---|
-| `Grug - Chief` | The PR body, read as a Hunt Plan (see Contributing). Runs at once, no LLM. | An operator hold is pending, a required section is missing or empty, the PR is `Size: XL`, or a linked ticket has no epic. |
+| `Grug - Chief` | The PR body, read as a Hunt Plan (see Contributing). Runs at once, no LLM. | An operator hold is pending, a required section is missing or empty, the PR is `Size: XL`, a linked ticket has no epic, or a ticket the PR delivers (`Refs #N`) has a box not quoted with its proof under `## Ticket evidence`. |
 | `Grug - Elder` | The code. An LLM review with whole-file and cross-file context, posted as inline findings plus a findings table in the check summary. | It finds a real problem. A degraded review (model outage, unreadable answer) ends `neutral`, never a block, on a repo where Elder only warns. Where Elder blocks, it fails closed, except that a sustained backend outage (20 minutes by default) publishes a neutral `Elder advisory: review backends down` until the backends return (ADR-0027). |
 | `Grug - Guard` | Security: SAST, secrets on added lines, dependency CVEs, and Terraform, Kubernetes and Dockerfile misconfigs. An LLM judge drops the noise first. | Advisory by default: findings post as `neutral` until the repo turns on Guard blocking. |
 
 Also on by default:
 
-- **Teller** (`Grug - Teller`) writes a walkthrough of the change into its
-  check run and the PR's board comment.
+- **Teller** (`Grug - Teller`) is enabled on repositories by default, but
+  requires per-PR opt-in via `/grug walkthrough` (queues immediately) or
+  manually adding the `grug:walkthrough` label (runs on the next push or
+  reopen) to write a walkthrough into its check run and the PR's board comment.
 - **Haunt** comments once when a PR closes over an unresolved critical
   finding.
 
@@ -34,7 +36,7 @@ the bot is `grug-tribe[bot]`, and the at-sign handle belongs to someone else.
 
 | Command | What it does |
 |---|---|
-| `/grug improve` | Elder reviews the PR again and re-posts its findings. The eyes reaction on the command flips to +1 once Elder posts a verdict, or -1 when the review degraded or was not run. |
+| `/grug improve` | Elder reviews the PR again and re-posts its findings; an exact unchanged approved head with no open carried thread is already reviewed and posts no new formal review. The eyes reaction on the command flips to +1 once Elder posts a verdict, or -1 when the review degraded or was not run. |
 | `/grug recheck` | Chief re-runs the Hunt Plan checks. |
 | `/grug ask <question>` | Answers a question about the diff as a reply. A placeholder reply goes up first and turns into the answer in place; the eyes reaction on the question flips to +1 (answered) or -1 (no answer). |
 | `/grug fix` | Applies every unresolved suggested fix as one commit. |
@@ -45,9 +47,9 @@ the bot is `grug-tribe[bot]`, and the at-sign handle belongs to someone else.
 `/grug review`, `/grug resume` and `/grug test-gaps` (Smasher) also end
 with +1 on the command for a verdict, or -1 when none was posted.
 
-The full list, including `test-gaps`, `learnings` and `accept-removal`, is
-at the top of
-[`services/webhook/grug_commands.py`](services/webhook/grug_commands.py).
+The full command reference — including `test-gaps`, `learnings`,
+`accept-removal`, `walkthrough`, `docstrings`, `tests`, authorization gates,
+and PR label triggers — is in [`docs/COMMANDS.md`](docs/COMMANDS.md).
 
 ## Quick start
 
@@ -65,8 +67,11 @@ To make Grug gate merges, add `Grug - Elder` (and `Grug - Chief` if you
 want the Hunt Plan enforced) as required status checks on the branch.
 
 To run your own Grug instead (it is AGPL-3.0), follow
-[`docs/SELF_HOST.md`](docs/SELF_HOST.md); Configuration below lists what you
-must bring.
+[`docs/SELF_HOST.md`](docs/SELF_HOST.md). The checked-in `infra/pulumi/`,
+`k8s/`, and `.github/workflows/` files target the hosted `quadseven/grug`
+fleet and require completing the fork customization checklist in
+[`docs/SELF_HOST.md`](docs/SELF_HOST.md); Configuration below summarizes what
+you must bring.
 
 ## How it works
 
@@ -142,7 +147,8 @@ make pg-test
 
 Without `GRUG_TEST_DATABASE_URL` the store tests skip, and without
 `opengrep` or `semgrep` on your PATH the SAST rule tests skip; CI has both.
-`make test` runs the first three targets in one go.
+`make test` runs the first three targets in one go. `scripts-test` ends with
+`make review-lint`, Elder's own lint rules on the lines you added.
 
 The web app, as `check.web.yml` runs it:
 
@@ -156,16 +162,23 @@ npm run dev        # local server on port 5173
 
 ## Configuration
 
-**Per repo**, an optional `.grug.yaml` at the repo root tunes Elder. Grug
-reads it from the PR's base commit, so a PR cannot loosen its own review.
+**Per repo**, an optional `.grug.yaml` at the repo root tunes Elder. On PRs
+targeting the default branch, Elder reads it from the PR's base commit; on PRs
+targeting any other branch, it reads from the default branch head (falling back
+to the default branch name or an empty ref if lookup fails), so author-writable
+steering files never load and a PR cannot loosen its own review.
 
 | Key | Effect |
 |---|---|
 | `ignore` | Path globs Elder never reviews |
 | `path_instructions` | Extra review instructions for files matching a path |
 | `min_inline_severity` | Findings below this level stay in the summary, with no inline comment |
-| `elder_mute_min_labeled`, `elder_mute_below_precision`, `elder_mute_locked_classes` | A finding class with enough labeled history (default 20) and a fixed-rate below the threshold (default 0.2) stops posting inline and shows on the board and summary as muted; high and critical findings and locked classes still post inline |
 | `skip_prs` | Skip Elder and Teller for PRs matching `authors`, `labels` or `title_patterns` |
+| `security_review_paths` | Path globs that replace the default sensitive-path list for the code-only security pass (an empty list turns the pass off for the repo) |
+| `elder_blocking_cap` | Max blocking model findings per PR that post inline (default `5`; `0` for no cap); requires `GRUG_COMMENT_BUDGET` on the deployment |
+| `elder_drip_feed` | Hold new below-critical model findings on unchanged lines in later review rounds (default `true`); requires `GRUG_COMMENT_BUDGET` on the deployment |
+| `elder_fast_lane` | Let a low-risk PR (docs only, tests only, or a small diff off sensitive paths, judged from the diff alone) take Elder's fast review lane (default `true`); `false` puts every PR in the full lane. Each Elder summary names the lane and why (ADR-0029) |
+| `elder_mute_min_labeled`, `elder_mute_below_precision`, `elder_mute_locked_classes` | A finding class with enough labeled history (default 20) and a fixed-rate below the threshold (default 0.2) stops posting inline and shows on the board and summary as muted; high and critical findings, locked classes, and security or SAST findings never mute, even below high severity |
 
 ```yaml
 ignore:
@@ -182,20 +195,26 @@ personas run, and whether Elder and Guard block, is set per repo in the
 dashboard. `/grug autofix` has a separate per-repo switch there and is off by
 default.
 
-**Self-hosting**, you supply:
+**Self-hosting**: the checked-in `infra/pulumi/`, `k8s/`, and
+`.github/workflows/` files target the hosted `quadseven/grug` fleet and
+require fork edits before deploying to your own account and cluster (complete
+the [fork customization checklist](docs/SELF_HOST.md#fork-customization-checklist)
+in [`docs/SELF_HOST.md`](docs/SELF_HOST.md)). You supply:
 
 | Setting | Where | What it does |
 |---|---|---|
 | GitHub App ID, private key, webhook secret, OAuth client ID and secret | SSM under `/grug/` | Your own App; [`docs/HITL_PREREQUISITES.md`](docs/HITL_PREREQUISITES.md) registers it |
 | Database URL | SSM `/grug/database-url` | Your Postgres for the `grug_kv` table |
-| Domain, AWS region, Cloudflare zone and token | Pulumi stack config, from [`Pulumi.dev.yaml.example`](infra/pulumi/Pulumi.dev.yaml.example) | Provisions SQS, KMS, S3 and DNS |
-| LLM API keys | SSM, named by the `*_SSM` env vars in [`k8s/`](k8s/) | Elder's model backends |
+| Domain, AWS region, Cloudflare zone and token | Pulumi stack config (`Pulumi.prod.yaml` for `iac.deploy.yml`, or `Pulumi.dev.yaml` from [`Pulumi.dev.yaml.example`](infra/pulumi/Pulumi.dev.yaml.example) for local `make pulumi-*`) | Provisions SQS, KMS, S3 and IAM |
+| LLM API keys | SSM, named by the `*_SSM` env vars in [`k8s/`](k8s/) and read by `infra/pulumi/__main__.py` | Elder's model backends |
 | `GRUG_APP_FOOTER_AUTHORS` | Env of the webhook, consumer, and poller | Comma-separated GitHub App bot logins whose Loom footer supplies Elder's author family, for example `example-lane[bot]`. Logins match exactly, ignoring case. Other Apps can use `GRUG_APP_AUTHOR_FAMILIES` with semicolon-separated `login:family` pairs. |
 | `GRUG_DATADOG_ENABLED` | Env of each Deployment and CronJob (services), and a repository Actions variable read by `web.deploy.yml` (web RUM) | Off unless truthy; see [`docs/SELF_HOST.md`](docs/SELF_HOST.md). Datadog has been off on the hosted instance since 2026-10-05. |
 
 Not in this repo: an AWS account, a Cloudflare account with a tunnel, a
-Kubernetes cluster with arm64 nodes and an image registry, and a Postgres
-server. [`docs/SELF_HOST.md`](docs/SELF_HOST.md) walks through each step.
+Kubernetes cluster with arm64 nodes, `cert-manager` (`pki-intermediate`
+`ClusterIssuer` for Roles Anywhere) and an image registry, and a Postgres
+server. [`docs/SELF_HOST.md`](docs/SELF_HOST.md) walks through each step and
+lists every required fork edit.
 
 ## Status
 
@@ -205,8 +224,8 @@ Open work is tracked in the goal
 ## Contributing
 
 Changes land through a pull request; direct pushes to `main` are refused.
-The branch rules require `grug python tests` and `Grug - Chief`, and a PR
-merges only once `Grug - Elder` also passes on its head commit.
+The branch rules require `grug python tests`, `Grug - Chief` and
+`Grug - Elder`, and a PR merges only once Elder passes on its head commit.
 Read [`AGENTS.md`](AGENTS.md) first: this repository is public.
 
 Grug reviews its own repo, so fill in the Hunt Plan from the
@@ -220,6 +239,7 @@ Grug reviews its own repo, so fill in the Hunt Plan from the
 | `scope-fence` | `## Out of scope` is not empty | yes |
 | `linked-issue-completeness` | Every ticket closed by a closing keyword has its boxes ticked | yes |
 | `linked-issue-epic` | Every ticket the body names is an epic or belongs to one | yes |
+| `ticket-evidence` | Every unticked box of each `Refs` or closing-keyword ticket is quoted under `## Ticket evidence` with an `Evidence:` or `Proof:` line | yes |
 | `operator-hold` | Every step under `## Operator steps before merge` is checked and no unchecked box says to hold the merge | yes |
 | `issue-link` | The body links a ticket, e.g. `Refs #N` or `Part of #N` | advisory |
 | `loom-footer` | A PR naming a Loom ticket carries the Loom audit footer | advisory |
@@ -237,6 +257,13 @@ pass and 1 when it would hold the PR:
 make chief-check REPO=owner/name BODY=pr.md   # a body you are about to post
 make chief-check REPO=owner/name PR=123       # an open PR
 ```
+
+`scripts/chief_check.py --skeleton-ticket N` quotes a ticket's unticked
+boxes verbatim with empty Evidence and Proof slots. `--token-env NAME`
+uses an App installation token from that environment variable instead of
+an interactive login, and `--create-pr --title T --head B` posts the pull
+request only after the real evaluator fully passes; a failed or skipped
+ticket read creates nothing.
 
 ## Tools
 
@@ -288,15 +315,24 @@ one count. Each source needs a baseline known to emit in the window; a
 target is `missing` only when two checks 30 seconds apart both see the
 baseline live. Exit codes: 0 observed, 1 missing, 2 unverifiable.
 
+## Troubleshooting
+
+If Grug silently skips a PR, refuses a `/grug` command, blocks a merge with
+`diff_too_large`, defers a rerun on low GitHub API budget, or pauses after
+rapid pushes, see [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) for
+exact symptoms, causes, and recovery steps.
+
 ## Docs
 
 | Doc | What is in it |
 |---|---|
 | [`CONTEXT.md`](CONTEXT.md) | Glossary: every term in the code |
+| [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) | Common PR and slash-command errors, causes, and recovery steps |
 | [`docs/RUNBOOK.md`](docs/RUNBOOK.md) | Operations: first deploy, secret rotation, tear-down and rebuild |
 | [`docs/SELF_HOST.md`](docs/SELF_HOST.md) | Running your own Grug |
 | [`docs/HITL_PREREQUISITES.md`](docs/HITL_PREREQUISITES.md) | Registering the GitHub App |
 | [`docs/NETWORK-TOPOLOGY.md`](docs/NETWORK-TOPOLOGY.md) | Request flows, placement, trust boundaries |
+| [`docs/COMMANDS.md`](docs/COMMANDS.md) | Slash commands, authorization gates, and PR label triggers |
 | [`docs/REPO_CONFIG.md`](docs/REPO_CONFIG.md) | `.grug.yaml` reference |
 | [`docs/adr/`](docs/adr/) | Architecture decision records |
 

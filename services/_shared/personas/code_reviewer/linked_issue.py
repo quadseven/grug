@@ -185,8 +185,13 @@ _HEADER = (
     "'(tests)', or 'tests show') is `acceptance-criterion-unmet` only when the "
     "PR body names no existing test for it and no added or changed test in the "
     "diff exercises it, so when the PR body names an existing test for such a "
-    "criterion, do not flag it as unmet. A ticked box is the author's "
-    "claim, not evidence. For each criterion, name the diff hunk that "
+    "criterion, do not flag it as unmet. Before raising "
+    "`acceptance-criterion-unmet` for any criterion that asks for test "
+    "evidence, search the full PR head, not only the diff, for an existing "
+    "test that exercises the criterion: when one exists, do not raise the "
+    "finding and cite the test's path and name when describing the coverage. "
+    "A ticked box is the author's claim, not evidence. For each criterion, "
+    "name the diff hunk that "
     "satisfies it. When no hunk can satisfy a criterion that describes "
     "runtime behavior (for example, the only new code is a function nothing "
     "outside tests calls), report a high `intent-mismatch` that quotes the "
@@ -314,8 +319,11 @@ def build_linked_issue_context(
     pr_body: str, *, fetch_issue: IssueDetailsFetcher, owner: str = "", repo: str = "",
     fetch_siblings: SiblingFetcher | None = None,
     live_criteria_count: list[int] | None = None,
+    failed_fetches: list[int] | None = None,
 ) -> str | None:
-    """The block for this PR's linked issues, or None. Never raises."""
+    """The block for this PR's linked issues, or None. Never raises.
+    `failed_fetches` collects each linked issue that could not be read, so
+    a caller can tell a partial block from a complete one (grug#2156)."""
     criteria_by_issue: dict[int, list[Criterion]] = {}
     health_by_issue: dict[int, str] = {}
     for number in linked_issue_numbers(pr_body, owner=owner, repo=repo):
@@ -338,6 +346,8 @@ def build_linked_issue_context(
                 "linked_issue_fetch_failed",
                 extra={"issue_number": number, "kind": type(e).__name__, "status": status},
             )
+            if failed_fetches is not None:
+                failed_fetches.append(number)
             continue
         criteria = extract_criteria(issue_body)
         if criteria:

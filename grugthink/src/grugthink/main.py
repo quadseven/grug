@@ -13,10 +13,14 @@ import signal
 import sys
 from typing import Any, Dict
 
+from .api.forwarding import LeaderForwarder
 from .api.server import create_app
 from .bot_manager import BotManager
 from .config.manager import ConfigManager
 from .grug_structured_logger import get_logger
+from .leadership import LeaderElector, LeaseStore, replica_address, replica_identity
+from .state_db import default_state_db
+from .state_import import import_legacy_state
 
 # Initialize Sentry monitoring if configured (after imports to avoid E402)
 SENTRY_DSN = os.getenv("SENTRY_DSN")
@@ -90,10 +94,37 @@ class GrugThinkContainer:
         global _global_bot_manager
         # Allow config path override for local development
         config_path = os.getenv("GRUGTHINK_CONFIG_PATH", "/data/grugthink_config.yaml")
+        state_db = default_state_db()
+        if state_db is not None:
+            # State lives in Postgres; copy any file state left by an older
+            # release in once, before the config is read.
+            import_legacy_state(state_db, data_dir=os.getenv("GRUGBOT_DATA_DIR", "/data"), config_path=config_path)
         self.config_manager = ConfigManager(config_path)
         self.bot_manager = BotManager(config_manager=self.config_manager)
+
+        # With shared state, replicas elect one Discord owner; the rest serve
+        # the dashboard and forward API calls to it.
+        self.elector = None
+        forwarder = None
+        if state_db is not None:
+            lease_store = LeaseStore(state_db)
+            self.elector = LeaderElector(
+                lease_store,
+                holder=replica_identity(),
+                address=None,  # set in start() once the API port is known
+                on_elected=self._on_elected,
+                on_demoted=self.bot_manager.stop_all_bots,
+                ttl_seconds=float(os.getenv("GRUGTHINK_LEASE_TTL_SECONDS", "15")),
+                renew_seconds=float(os.getenv("GRUGTHINK_LEASE_RENEW_SECONDS", "2")),
+                margin_seconds=float(os.getenv("GRUGTHINK_LEASE_MARGIN_SECONDS", "5")),
+            )
+            self.bot_manager.may_run_bots = lambda: self.elector.is_leader
+            self.bot_manager.fence = self.elector.fence
+            forwarder = LeaderForwarder(self.elector, lease_store)
+        self.forwarder = forwarder
+
         # Create the FastAPI app using the function-based approach
-        self.app = create_app(self.bot_manager, self.config_manager)
+        self.app = create_app(self.bot_manager, self.config_manager, forwarder=forwarder)
 
         # Set global reference for cross-bot communication
         _global_bot_manager = self.bot_manager
@@ -125,6 +156,7 @@ class GrugThinkContainer:
         """Start the container system."""
         try:
             self.running = True
+            self._loop = asyncio.get_running_loop()
             self._install_signal_handlers()
             log.info("Starting GrugThink Container", extra={"start_bots": start_bots, "api_port": api_port})
 
@@ -135,8 +167,14 @@ class GrugThinkContainer:
             monitoring_task = asyncio.create_task(self.bot_manager.monitor_bots())
             self.tasks.append(monitoring_task)
 
-            # Start all configured bots if requested
-            if start_bots:
+            if self.elector is not None:
+                # The lease holder starts the bots (see _on_elected); every
+                # replica serves the API right away.
+                self.elector.address = replica_address(api_port)
+                self._start_bots_on_election = start_bots
+                self.tasks.append(asyncio.create_task(self.elector.run()))
+                log.info("Discord lease election started", extra={"holder": self.elector.holder})
+            elif start_bots:
                 log.info("About to call _start_configured_bots")
                 await self._start_configured_bots()
             else:
@@ -158,6 +196,13 @@ class GrugThinkContainer:
             log.error("Error starting container", extra={"error": str(e)})
             await self.shutdown()
             raise
+
+    async def _on_elected(self):
+        """This replica took the Discord lease: load the shared bot list and start it."""
+        await asyncio.to_thread(self.config_manager._reload_config)
+        self.bot_manager.sync_from_config()
+        if getattr(self, "_start_bots_on_election", True):
+            await self._start_configured_bots()
 
     async def _start_configured_bots(self):
         """Start all bots marked for auto-start in configuration."""
@@ -240,6 +285,12 @@ class GrugThinkContainer:
         """Handle configuration changes."""
         log.info("Configuration changed", extra={"config_keys": list(new_config.keys()), "env_vars": len(new_env)})
 
+        # Another replica may have created, changed or deleted a bot. The
+        # revision poller calls this from its thread; apply on the event loop.
+        loop = getattr(self, "_loop", None)
+        if self.elector is not None and loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(self.bot_manager.sync_from_config)
+
         # TODO: Handle specific configuration changes
         # - Restart bots if their config changed
         # - Update API keys
@@ -259,6 +310,13 @@ class GrugThinkContainer:
         self.running = False
 
         try:
+            # Hand the Discord lease on first: stop this replica's bots, then
+            # release, so a standby connects as soon as these sessions close.
+            if self.elector is not None:
+                await self.elector.stop()
+            if self.forwarder is not None:
+                await self.forwarder.close()
+
             # Stop all bots
             await self.bot_manager.stop_all_bots()
 

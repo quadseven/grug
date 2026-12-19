@@ -107,8 +107,52 @@ kubectl port-forward -n grugthink svc/grugthink 8080:8080
 
 In the dashboard: add each Discord bot token (they're in SSM at
 `/quadseven/grugthink/discord_token_*`), pick a personality template
-(Grug, Big Rob, ...), and Start. The gateway serves the LLM; the PVC persists
-config + memory across restarts.
+(Grug, Big Rob, ...), and Start. The gateway serves the LLM; Postgres keeps
+config, personality state and memory across restarts (see State below).
+
+## State
+
+With `GRUGTHINK_DATABASE_URL` set (the `grugthink-db` Secret), every piece of
+mutable state lives in the grugthink Postgres database, so a pod on any host
+reads the same state:
+
+- `grugthink_state_config`: the config document the dashboard writes (bot configs,
+  Discord tokens, API keys, inline personalities), one row with a revision.
+  Each replica polls the revision every `GRUGTHINK_CONFIG_POLL_SECONDS`
+  (default 3) and reloads when another replica wrote.
+- `grugthink_state_personalities`: per bot, per server personality state.
+- `grugthink_state_chat_frequencies`: per bot, per server chat frequency.
+- `grugthink_facts`: long-term memory (pgvector, `docs/pgvector-memory.md`).
+
+On start, `state_import.py` copies the files an older release left under
+`GRUGBOT_DATA_DIR` (`grugthink_config.yaml`, `<bot_id>/personalities.db`,
+`<bot_id>/chat_frequencies.json`) into the database once: the config only while
+the database holds none, a bot's rows only while it has none. Each copy is read
+back and compared, and a mismatch stops the process. The log line
+`Legacy state import finished` carries the counts, never the values. The files
+stay where they are. Without a DSN, the file and SQLite backends work as before.
+
+## Replicas and the Discord lease
+
+The Deployment runs two replicas that never share a host (required hostname
+anti-affinity), rolls with `maxUnavailable: 0`, and a PodDisruptionBudget keeps
+one up through a drain. Only one replica may open the Discord gateway sessions,
+or every message gets two replies, so `leadership.py` keeps a lease row
+(`grugthink_state_leader`) in Postgres:
+
+- The holder renews every `GRUGTHINK_LEASE_RENEW_SECONDS` (2). A lease lasts
+  `GRUGTHINK_LEASE_TTL_SECONDS` (15) in database time.
+- A holder that cannot renew stops its bots `GRUGTHINK_LEASE_MARGIN_SECONDS` (5)
+  before any standby may take the lease, so two holders never overlap.
+- On SIGTERM the holder stops its bots and releases the lease; a standby takes
+  it on its next attempt. A lost host hands over within the TTL.
+- Personality writes carry the lease generation and are refused once it moves.
+- A standby serves the dashboard and forwards `/api/` calls (health and version
+  excepted) to the holder's pod IP (`GRUGTHINK_POD_IP`); when the holder does not
+  answer, it handles them from the shared database.
+
+The pod log lines `Took the Discord lease`, `Giving up the Discord lease` and
+`Released the Discord lease` trace every handover.
 
 ## Dashboard access and `DISABLE_OAUTH`
 
@@ -163,7 +207,7 @@ the Service any wider than above.
   the "GitHub" category - the same one-time step already done for
   Hermes. See the module docstrings for the full security model.
 - `readOnlyRootFilesystem: true` is set, so the container writes only to
-  `/data` (the PVC) and `/tmp` (an emptyDir). Personalities created through
-  the API are written to `$GRUGBOT_DATA_DIR/personalities` (`/data/personalities`
-  here), or to `GRUGTHINK_PERSONALITIES_DIR` when set; the image's own
-  `/app/personalities` is read-only and loads first.
+  `/data` and `/tmp`. With a database, personalities created through the API
+  live inline in the config document only. Without one they are also written
+  to `$GRUGBOT_DATA_DIR/personalities`, or to `GRUGTHINK_PERSONALITIES_DIR` when
+  set; the image's own `/app/personalities` is read-only and loads first.

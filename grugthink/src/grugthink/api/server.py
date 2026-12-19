@@ -1,6 +1,7 @@
 """FastAPI server setup and configuration."""
 
 import asyncio
+import hmac
 import os
 import secrets
 from pathlib import Path
@@ -18,7 +19,7 @@ from ..__version__ import __version__
 from ..bot_manager import BotManager
 from ..config.manager import ConfigManager
 from ..logging_config import get_logger, setup_logging
-from . import dependencies
+from . import dependencies, forwarding
 from .routers import admin, bots, config, memories, personalities, system
 
 log = get_logger(__name__)
@@ -34,7 +35,7 @@ if SENTRY_ENABLED:
         SENTRY_ENABLED = False
 
 
-def create_app(bot_manager: BotManager, config_manager: ConfigManager) -> FastAPI:
+def create_app(bot_manager: BotManager, config_manager: ConfigManager, forwarder=None) -> FastAPI:
     """Create and configure the FastAPI application."""
     app = FastAPI(
         title="GrugThink Management API",
@@ -72,8 +73,20 @@ def create_app(bot_manager: BotManager, config_manager: ConfigManager) -> FastAP
         # ephemeral per-process secret (sessions do not survive a restart).
         session_secret = secrets.token_urlsafe(32)
 
+    # Default to Secure cookies (CWE-614); allow explicit opt-out for local HTTP dev.
+    if config_manager:
+        session_cookie_secure_raw = config_manager.get_env_var("SESSION_COOKIE_SECURE", "true")
+    else:
+        session_cookie_secure_raw = os.getenv("SESSION_COOKIE_SECURE", "true")
+    https_only = str(session_cookie_secure_raw).strip().lower() != "false"
+
     # Always add SessionMiddleware, but if OAuth is disabled we use an ephemeral secret (already set above if needed)
-    app.add_middleware(SessionMiddleware, secret_key=session_secret)
+    app.add_middleware(
+        SessionMiddleware,
+        secret_key=session_secret,
+        https_only=https_only,
+        same_site="lax",
+    )
 
     # CORS: restrict to a configured allowlist - never "*" with credentials.
     allowed_origins = "http://localhost:8080"
@@ -99,6 +112,10 @@ def create_app(bot_manager: BotManager, config_manager: ConfigManager) -> FastAP
             log.info("Sentry monitoring enabled for API requests")
         except Exception as e:
             log.warning(f"Failed to add Sentry middleware: {e}")
+
+    # A standby replica forwards API calls to the Discord lease holder.
+    if forwarder is not None:
+        forwarding.install(app, forwarder)
 
     # Include routers
     app.include_router(bots.router)
@@ -185,7 +202,7 @@ def create_app(bot_manager: BotManager, config_manager: ConfigManager) -> FastAP
         # CSRF: the `state` must match the one we stored at /login.
         expected_state = request.session.pop("oauth_state", None)
         received_state = request.query_params.get("state")
-        if not expected_state or received_state != expected_state:
+        if not expected_state or not received_state or not hmac.compare_digest(received_state, expected_state):
             return {"error": "Invalid OAuth state"}
 
         # Get Discord OAuth settings from config manager
@@ -239,10 +256,10 @@ def create_app(bot_manager: BotManager, config_manager: ConfigManager) -> FastAP
         request.session["user"] = {"id": str(user["id"]), "username": user["username"]}
         return RedirectResponse("/")
 
-    @app.get("/logout")
+    @app.post("/logout")
     async def logout(request: Request):
         request.session.clear()
-        return RedirectResponse("/")
+        return RedirectResponse("/", status_code=303)
 
     @app.get("/api/user")
     async def get_user(request: Request):

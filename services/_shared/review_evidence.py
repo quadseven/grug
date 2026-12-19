@@ -40,6 +40,13 @@ if TYPE_CHECKING:
 # snippet (#468).
 MAX_FILE_CONTEXT_LINES = 800
 MAX_FILE_CONTEXT_CHARS = 40_000
+# grug#2225: a file within that budget but longer than this renders only
+# windows of FILE_WINDOW_LINES around its changes, with the signatures of
+# the scopes that enclose them. The whole file was most of a review's
+# prompt on 8 of 10 recorded PRs, while the mitigations the block exists
+# to show (a later `finally`, a cleanup step) sit near the change.
+WHOLE_FILE_MAX_LINES = 200
+FILE_WINDOW_LINES = 40
 MAX_PR_INTENT_TITLE_CHARS = 500
 MAX_PR_INTENT_BODY_CHARS = 12_000
 
@@ -62,6 +69,33 @@ class EvidenceView(NamedTuple):
     @property
     def text(self) -> str:
         return "\n\n".join(self.blocks)
+
+
+# A rendered block as (section, text) pieces, so a prompt can say what it is
+# made of (grug#2223). Sections: intent, review_map, hunks, whole_file,
+# file_window, signature, column_reads, cross_file, runtime, ci, repo_docs, linked_issue,
+# and framing (the headings, fences and separators around the others).
+_Piece = tuple[str, str]
+
+
+def _view(blocks: list[list[_Piece]], has_intent: bool) -> EvidenceView:
+    return EvidenceView(["".join(text for _, text in pieces) for pieces in blocks], has_intent)
+
+
+def _composition(blocks: list[list[_Piece]]) -> dict[str, int]:
+    """Chars per section of the view `_view(blocks)` renders. The blank
+    line between blocks counts as framing, so the values sum to the length
+    of the view's `text`. Sections with no chars are left out."""
+    out: dict[str, int] = {}
+    for index, pieces in enumerate(blocks):
+        for name, text in ([("framing", "\n\n")] if index else []) + pieces:
+            if text:
+                out[name] = out.get(name, 0) + len(text)
+    return out
+
+
+def _whole(section: str, block: str) -> list[_Piece]:
+    return [(section, block)]
 
 
 def seal(text: str, *, redact: bool) -> str:
@@ -305,20 +339,105 @@ def _render_enclosing_signature(path: str, content: str | None, body: str) -> st
     )
 
 
+def _new_side_span(body: str) -> tuple[int, int] | None:
+    """First and last new-side line a hunk covers, or None when its header
+    does not parse."""
+    lines = body.splitlines()
+    m = _HUNK_NEW_START_RE.match(lines[0]) if lines else None
+    if m is None:
+        return None
+    start = int(m.group(1))
+    count = sum(1 for ln in lines[1:] if not ln.startswith(("-", "\\")))
+    return start, max(start, start + count - 1)
+
+
+def _windows(bodies: Iterable[str], total: int) -> list[tuple[int, int]]:
+    """Merged 1-based line ranges, FILE_WINDOW_LINES either side of each
+    hunk's new-side span, clipped to the file."""
+    spans = sorted(
+        (max(1, a - FILE_WINDOW_LINES), min(total, b + FILE_WINDOW_LINES))
+        for a, b in filter(None, map(_new_side_span, bodies))
+    )
+    merged: list[tuple[int, int]] = []
+    for a, b in spans:
+        if merged and a <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def _signatures_above(path: str, content: str, body: str, floor: int) -> list[str]:
+    """Numbered signature lines of the Python scopes enclosing a hunk that
+    start above `floor`, the first line its window shows (#1227)."""
+    if not path.endswith((".py", ".pyi")):
+        return []
+    line = _first_changed_new_line(body)
+    m = _HUNK_NEW_START_RE.match(body)
+    if line is None or m is None:
+        return []
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError):
+        return []
+    src = content.splitlines()
+    hunk_start = int(m.group(1))
+    return [
+        rendered
+        for node in _scope_chain(tree, line)
+        if node.lineno < floor and not isinstance(node, ast.ClassDef)
+        for rendered in _signature_lines(node, src, min(hunk_start, floor))
+    ]
+
+
+def _render_file_windows(path: str, content: str, bodies: Sequence[str]) -> str:
+    """Numbered windows of the current file around every hunk of `path`,
+    each led by the signatures of the defs that enclose it from above."""
+    src = content.splitlines()
+    windows = _windows(bodies, len(src))
+    if not windows:
+        return ""
+    parts: list[str] = []
+    for a, b in windows:
+        inside = [body for body in bodies if (span := _new_side_span(body)) and a <= span[0] <= b]
+        signature = list(dict.fromkeys(
+            line for body in inside for line in _signatures_above(path, content, body, a)
+        ))
+        if signature:
+            parts.append("\n".join(signature) + "\n...")
+        parts.append("\n".join(f"{i}: {src[i - 1]}" for i in range(a, b + 1)))
+    shown = ", ".join(f"{a}-{b}" for a, b in windows)
+    return (
+        f"FILE CONTEXT (current content, lines {shown} of {len(src)} around the "
+        "changes, with the signatures of the defs that enclose them; flag only "
+        "diff additions; the rest of the file is not shown):\n```\n"
+        + "\n...\n".join(parts) + "\n```\n"
+    )
+
+
 def _render_hunk_context(
     path: str, content: str | None, body: str, shown: dict[str, bool],
-) -> str:
-    """Per-hunk context prefix: the full-file block on a path's first hunk,
-    else - when the file is too large for that block - the enclosing
-    signature of THIS hunk (#1227)."""
+    path_bodies: Sequence[str] = (),
+) -> tuple[str, str]:
+    """Per-hunk context prefix and its section. On a path's first hunk: the
+    whole file when it is short, else windows around all of the path's
+    hunks (grug#2225). A file over the whole-file budget gets the enclosing
+    signature of each hunk instead (#1227)."""
     if path not in shown:
+        if content and _within_file_budget(content) and (
+            len(content.splitlines()) > WHOLE_FILE_MAX_LINES
+        ):
+            block = _render_file_windows(path, content, path_bodies or (body,))
+            shown[path] = bool(block)
+            if block:
+                return block, "file_window"
         block = _render_file_block(path, content)
         shown[path] = bool(block)
         if block:
-            return block
+            return block, "whole_file"
     if shown[path]:
-        return ""
-    return _render_enclosing_signature(path, content, body)
+        return "", "signature"
+    return _render_enclosing_signature(path, content, body), "signature"
 
 
 def _pr_intent_scope(pr_context: PrContext) -> tuple[str, str]:
@@ -451,16 +570,22 @@ class ElderEvidence:
             },
         )
 
-    def _diff_blocks(self, cross_file_template: str) -> list[str]:
+    def _diff_blocks(self, cross_file_template: str) -> list[list[_Piece]]:
         """Hunks (each with its full-file or signature context), the
         size-independent column reads for each changed file, then the
         cross-file snippets for paths outside the rendered hunks, so the
         diff stays primary. The full-file block renders once per path."""
         shown: dict[str, bool] = {}
-        blocks: list[str] = []
+        blocks: list[list[_Piece]] = []
         for h in self.hunks:
-            ctx = _render_hunk_context(h.path, self.file_contents.get(h.path), h.body, shown)
-            blocks.append(f"### {h.path}\n{ctx}```diff\n{h.body}\n```")
+            ctx, context_section = _render_hunk_context(
+                h.path, self.file_contents.get(h.path), h.body, shown,
+                [x.body for x in self.hunks if x.path == h.path],
+            )
+            blocks.append([
+                ("framing", f"### {h.path}\n"), (context_section, ctx),
+                ("framing", "```diff\n"), ("hunks", h.body), ("framing", "\n```"),
+            ])
         for path in dict.fromkeys(h.path for h in self.hunks):
             content = self.file_contents.get(path)
             if not content:
@@ -470,10 +595,15 @@ class ElderEvidence:
                 [h for h in self.hunks if h.path == path],
             )
             if column_block:
-                blocks.append(f"### {path} (SQL column reads)\n{column_block}")
+                blocks.append([
+                    ("framing", f"### {path} (SQL column reads)\n"),
+                    ("column_reads", column_block),
+                ])
         for path, content in self.cross_file_contents.items():
             if path not in shown:
-                blocks.append(cross_file_template.format(path=path, content=content))
+                blocks.append(_whole(
+                    "cross_file", cross_file_template.format(path=path, content=content),
+                ))
         return blocks
 
     def reviewer_view(self, review_map: str = "") -> EvidenceView:
@@ -481,32 +611,52 @@ class ElderEvidence:
         signals - production signal (#470), CI status (#902), repo docs
         (#903), linked-issue criteria (#904). Each absent signal leaves the
         prompt byte-identical to the shape before it existed."""
-        intent = _render_pr_intent(self.pr_context)
-        blocks = [intent] if intent else []
-        if review_map:
-            blocks.append(review_map)
-        blocks.extend(self._diff_blocks(_REVIEWER_CROSS_FILE))
-        if self.runtime_context:
-            blocks.append(f"### PRODUCTION SIGNAL\n{self.runtime_context}")
-        if self.ci_context:
-            blocks.append(f"### CI STATUS\n{self.ci_context}")
-        if self.repo_docs_context:
-            blocks.append(f"### REPO DOCS\n{self.repo_docs_context}")
-        blocks.extend(_linked_issue_parts(self.pr_context))
-        return EvidenceView(blocks, bool(intent))
+        return _view(*self._reviewer_blocks(review_map))
+
+    def reviewer_composition(self, review_map: str = "") -> dict[str, int]:
+        """Chars per section of `reviewer_view(review_map).text`."""
+        return _composition(self._reviewer_blocks(review_map)[0])
 
     def judge_view(self) -> EvidenceView:
         """Judge order: intent, linked-issue criteria, diff, production
         signal. The criteria come before the diff: without them a
         requirement finding looks unsupported by the code alone and is
         refuted (seen live 2026-10-05, #904)."""
+        return _view(*self._judge_blocks())
+
+    def _reviewer_blocks(self, review_map: str) -> tuple[list[list[_Piece]], bool]:
         intent = _render_pr_intent(self.pr_context)
-        blocks = [intent] if intent else []
-        blocks.extend(_linked_issue_parts(self.pr_context))
+        blocks = [_whole("intent", intent)] if intent else []
+        if review_map:
+            blocks.append(_whole("review_map", review_map))
+        blocks.extend(self._diff_blocks(_REVIEWER_CROSS_FILE))
+        if self.runtime_context:
+            blocks.append([
+                ("framing", "### PRODUCTION SIGNAL\n"), ("runtime", self.runtime_context),
+            ])
+        if self.ci_context:
+            blocks.append([("framing", "### CI STATUS\n"), ("ci", self.ci_context)])
+        if self.repo_docs_context:
+            blocks.append([
+                ("framing", "### REPO DOCS\n"), ("repo_docs", self.repo_docs_context),
+            ])
+        blocks.extend(
+            _whole("linked_issue", part) for part in _linked_issue_parts(self.pr_context)
+        )
+        return blocks, bool(intent)
+
+    def _judge_blocks(self) -> tuple[list[list[_Piece]], bool]:
+        intent = _render_pr_intent(self.pr_context)
+        blocks = [_whole("intent", intent)] if intent else []
+        blocks.extend(
+            _whole("linked_issue", part) for part in _linked_issue_parts(self.pr_context)
+        )
         blocks.extend(self._diff_blocks(_JUDGE_CROSS_FILE))
         if self.runtime_context:
-            blocks.append(f"### PRODUCTION SIGNAL\n{self.runtime_context}")
-        return EvidenceView(blocks, bool(intent))
+            blocks.append([
+                ("framing", "### PRODUCTION SIGNAL\n"), ("runtime", self.runtime_context),
+            ])
+        return blocks, bool(intent)
 
 
 def assemble_evidence(

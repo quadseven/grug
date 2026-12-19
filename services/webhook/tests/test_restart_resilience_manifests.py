@@ -33,6 +33,19 @@ def test_consumer_rollout_surges_and_never_dips_below_full_capacity():
     assert spec["strategy"]["rollingUpdate"] == {"maxSurge": 1, "maxUnavailable": 0}
 
 
+def test_consumer_runs_three_rerun_workers_per_pod_for_six_slots():
+    """The 6-slot budget from the #701 split (3 per pod x 2 replicas). #2232
+    tried 4 per pod and was reverted after two review-deadline restarts on
+    the added worker. The Postgres pool must stay above the per-pod worker
+    count, because each worker's claim heartbeat also holds a connection."""
+    doc = _consumer()
+    env = _env(doc["spec"]["template"]["spec"]["containers"][0])
+    workers = int(env["GRUG_RERUN_WORKERS"])
+    assert workers == 3
+    assert workers * doc["spec"]["replicas"] == 6
+    assert int(env["GRUG_PG_POOL_MAX"]) > workers
+
+
 def test_consumer_pdb_still_lets_a_node_drain():
     """A rollout ignores PDBs, so capacity through a deploy comes from the
     strategy above. The PDB must keep allowing one voluntary disruption:

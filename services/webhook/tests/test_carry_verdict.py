@@ -30,8 +30,8 @@ _DIFF_SHIFTED = _DIFF.replace("1111111..2222222", "3333333..4444444").replace(
 _DIFF_ONE_LINE_MORE = _DIFF + "+new3\n"
 
 _APP_ID = "4242"
-_PRIOR = "prior000000000aaaa"
-_HEAD = "head0000000000bbbb"
+_PRIOR = "a" * 40
+_HEAD = "b" * 40
 
 
 class _ReviewRan(Exception):
@@ -105,8 +105,9 @@ def world(monkeypatch):
     return state
 
 
-def _record(diff=_DIFF, *, body="b", blocking=True, labels=(), head=_PRIOR):
-    """The record a passed review of `_payload()` on `head` stored."""
+def _record(diff=_DIFF, *, body="b", blocking=True, labels=(), head=_PRIOR, thread_state=None):
+    """The record a passed review of `_payload()` on `head` stored. The thread
+    digest defaults to the digest of the fixture's empty thread list (#2268)."""
     pr = _payload()["pull_request"]
     context = cv.CarryRequest(
         action="review", installation_id=11, owner="o", repo_name="r",
@@ -114,7 +115,11 @@ def _record(diff=_DIFF, *, body="b", blocking=True, labels=(), head=_PRIOR):
         labels=frozenset(labels), author_family=cr_dispatch._author_family(pr) or "",
         config=repr(None),
     ).context
-    return {"head_sha": head, "patch_id": cv.patch_id(diff), "context_id": context}
+    return {
+        "head_sha": head, "patch_id": cv.patch_id(diff), "context_id": context,
+        "change_id": cv.change_id(diff),
+        "thread_state": cv.thread_digest([]) if thread_state is None else thread_state,
+    }
 
 
 # --- patch-id -------------------------------------------------------------
@@ -145,10 +150,11 @@ def test_only_a_passed_head_stores_a_patch_id():
     def boom():
         raise RuntimeError("diff unreadable")
 
-    assert cv.passed_diff_id("failure", full_diff=_DIFF, fetch_pr_diff=boom) == ""
-    assert cv.passed_diff_id("success", full_diff=_DIFF, fetch_pr_diff=boom) == cv.patch_id(_DIFF)
-    assert cv.passed_diff_id("success", full_diff=None, fetch_pr_diff=lambda: _DIFF) == cv.patch_id(_DIFF)
-    assert cv.passed_diff_id("success", full_diff=None, fetch_pr_diff=boom) == ""
+    ids = cv.DiffIds(cv.patch_id(_DIFF), cv.change_id(_DIFF))
+    assert cv.passed_diff_id("failure", full_diff=_DIFF, fetch_pr_diff=boom) == cv.DiffIds()
+    assert cv.passed_diff_id("success", full_diff=_DIFF, fetch_pr_diff=boom) == ids
+    assert cv.passed_diff_id("success", full_diff=None, fetch_pr_diff=lambda: _DIFF) == ids
+    assert cv.passed_diff_id("success", full_diff=None, fetch_pr_diff=boom) == cv.DiffIds()
 
 
 def test_an_unvouched_pass_stores_no_patch_id():
@@ -156,7 +162,7 @@ def test_an_unvouched_pass_stores_no_patch_id():
     # vouch for (an unfinished security pass) must never become carryable.
     assert cv.passed_diff_id(
         "success", full_diff=_DIFF, fetch_pr_diff=lambda: _DIFF, vouched=False,
-    ) == ""
+    ) == cv.DiffIds()
 
 
 def test_store_writes_patch_and_context_ids_beside_the_head(monkeypatch):
@@ -177,9 +183,11 @@ def test_store_writes_patch_and_context_ids_beside_the_head(monkeypatch):
     monkeypatch.setattr(store, "get_pool", lambda: type("P", (), {"connection": lambda s: _Conn()})())
     store.put_elder_last_reviewed(
         install_id=9, repo="o/r", pr_number=7, head_sha="h", patch_id="p", context_id="c",
+        change_id="x",
     )
     data = executed[0]["data"].obj
     assert (data["head_sha"], data["patch_id"], data["context_id"]) == ("h", "p", "c")
+    assert data["change_id"] == "x"
     assert datetime.fromisoformat(data["reviewed_at"]) <= datetime.now(timezone.utc)
 
 
@@ -339,3 +347,398 @@ def test_a_carried_pass_on_grugs_own_pr_does_not_approve(world, monkeypatch):
 
     assert out["result"] == "pass"
     assert world["approvals"] == []
+
+
+# --- base merge that leaves the PR's own changes as they were (#2146) -----
+# The #2146 case: Elder passed head e5aab1d, then a no-conflict merge from main
+# made head 6c0f460. Main had added lines just below one of the PR's added
+# lines, so a context line of that hunk changed and the strict patch-id no
+# longer matched; Elder re-judged unchanged code and blocked it.
+
+_K_DIFF = """diff --git a/k/kustomization.yaml b/k/kustomization.yaml
+index 55a655bcb..a46d334bf 100644
+--- a/k/kustomization.yaml
++++ b/k/kustomization.yaml
+@@ -223,6 +224,7 @@ configMapGenerator:
+       - app/one.txt
+       - app/two.txt
+       - app/three.txt
++      - app/added.py
+       - app/four.py
+ # the proxy sidecar: the proxy, the plan
+ # meter reader, and the hash lock with the script that builds it.
+"""
+# The same PR after `Merge main`: main added two entries below the PR's line.
+_K_DIFF_MERGED = _K_DIFF.replace("55a655bcb..a46d334bf", "308ead780..d55cd5661").replace(
+    "@@ -223,6 +224,7 @@", "@@ -230,6 +231,7 @@",
+).replace(
+    " # the proxy sidecar: the proxy, the plan\n"
+    " # meter reader, and the hash lock with the script that builds it.\n",
+    "       - app/main_one.py\n       - app/main_two.py\n",
+)
+
+
+# What main brought since the PR forked: two entries below `four.py`.
+_K_BROUGHT = """diff --git a/k/kustomization.yaml b/k/kustomization.yaml
+index 55a655bcb..308ead780 100644
+--- a/k/kustomization.yaml
++++ b/k/kustomization.yaml
+@@ -225,4 +225,6 @@ configMapGenerator:
+       - app/three.txt
+       - app/four.py
++      - app/main_one.py
++      - app/main_two.py
+ # the proxy sidecar: the proxy, the plan
+"""
+# What the clean merge changed on top of the approved head: the same lines,
+# with the PR's own line among the context.
+_K_MERGE = _K_BROUGHT.replace("55a655bcb..308ead780", "a46d334bf..d55cd5661").replace(
+    "@@ -225,4 +225,6 @@ configMapGenerator:\n       - app/three.txt\n",
+    "@@ -226,4 +226,6 @@ configMapGenerator:\n       - app/added.py\n",
+)
+# A crafted merge: it also moves the PR's line below main's new entries. The
+# PR diff keeps the same changed lines, so only the merge check sees it.
+_K_CRAFTED_MERGE = _K_MERGE.replace(
+    "       - app/added.py\n       - app/four.py\n"
+    "+      - app/main_one.py\n+      - app/main_two.py\n",
+    "-      - app/added.py\n       - app/four.py\n"
+    "+      - app/main_one.py\n+      - app/main_two.py\n"
+    "+      - app/added.py\n",
+)
+_K_CRAFTED_PR = _K_DIFF_MERGED.replace(
+    "+      - app/added.py\n       - app/four.py\n"
+    "       - app/main_one.py\n       - app/main_two.py\n",
+    "       - app/four.py\n       - app/main_one.py\n"
+    "       - app/main_two.py\n+      - app/added.py\n       - app/tail.py\n",
+)
+
+
+def _merge_world(world, monkeypatch, parents):
+    """The #2146 shape: approved prior head, then a head with `parents`
+    whose other parent is `mainhead`, on the PR's base `mainbase`."""
+    world["record"] = _record(_K_DIFF)
+    world["pr_diff"] = _K_DIFF_MERGED
+    world["on_base"] = {"status": "ahead", "behind_by": 0}
+    world["merge_diff"] = _K_MERGE
+    world["brought_diff"] = _K_BROUGHT
+    world["gets"] = []
+
+    def _get(req, path, accept):
+        world["gets"].append(path)
+        if path == f"commits/{_HEAD}":
+            if parents is None:
+                raise RuntimeError("parents unreadable")
+            return {"parents": [{"sha": sha} for sha in parents]}
+        other = next(p for p in parents if p != _PRIOR)
+        routes = {
+            f"compare/{other}...mainbase": world["on_base"],
+            f"compare/{_PRIOR}...{_HEAD}": world["merge_diff"],
+            f"compare/{_PRIOR}...{other}": world["brought_diff"],
+        }
+        return routes[path]
+
+    monkeypatch.setattr(cv, "_github_get", _get)
+
+
+def test_a_base_merge_context_shift_breaks_the_strict_patch_id():
+    assert cv.patch_id(_K_DIFF) != cv.patch_id(_K_DIFF_MERGED)
+    assert cv.change_id(_K_DIFF) == cv.change_id(_K_DIFF_MERGED)
+    # The crafted merge keeps the PR's changed lines; only placement moved.
+    assert cv.change_id(_K_CRAFTED_PR) == cv.change_id(_K_DIFF)
+    assert cv.change_id(_K_MERGE) == cv.change_id(_K_BROUGHT)
+    assert cv.change_id(_K_CRAFTED_MERGE) != cv.change_id(_K_BROUGHT)
+
+
+def test_change_id_keeps_where_blocks_of_changes_split():
+    # Two blocks of changes with context between them are not one block.
+    split = _DIFF.replace("+new2", " kept\n+new2")
+    assert cv.change_id(split) != cv.change_id(_DIFF)
+    # A longer or different run of context between them is the same.
+    assert cv.change_id(split) == cv.change_id(split.replace(" kept", " other\n more"))
+
+
+def test_a_base_merge_with_unchanged_pr_changes_carries_with_no_judge(world, monkeypatch):
+    _capture_approvals(world, monkeypatch)
+    _merge_world(world, monkeypatch, parents=(_PRIOR, "mainhead"))
+
+    out = cr_dispatch.dispatch_code_review(_payload(action="synchronize"), blocking=True)
+
+    assert out == {"persona": "code_reviewer", "result": "pass", "carried_from": _PRIOR}
+    assert world["model_calls"] == 0
+    assert world["gets"][0] == f"commits/{_HEAD}"
+    check = world["posted"][0][0][3]
+    assert (check.head_sha, check.conclusion) == (_HEAD, "success")
+    assert f"carried from {_PRIOR[:12]}: base merge" in check.title
+    (approval,) = world["approvals"]
+    assert approval["head_sha"] == _HEAD
+    assert _PRIOR in approval["note"]
+    # The new head stores both ids, so the next base merge carries too.
+    stored = world["stored"][0]
+    assert stored["head_sha"] == _HEAD
+    assert stored["change_id"] == cv.change_id(_K_DIFF)
+
+
+@pytest.mark.parametrize("edit", [
+    # A PR line itself differs after the merge (a conflict resolution).
+    lambda d: d.replace("+      - app/added.py", "+      - app/adde.py"),
+    # The PR's line now sits under another section.
+    lambda d: d.replace("@@ configMapGenerator:", "@@ secretGenerator:"),
+    # The PR gained a change in another file.
+    lambda d: d + "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
+])
+def test_a_base_merge_that_changes_the_pr_changes_gets_a_full_review(world, monkeypatch, edit):
+    _merge_world(world, monkeypatch, parents=(_PRIOR, "mainhead"))
+    world["pr_diff"] = edit(_K_DIFF_MERGED)
+
+    with pytest.raises(_ReviewRan):
+        cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+    assert world["posted"] == []
+
+
+@pytest.mark.parametrize("parents", [
+    # A plain commit: the PR's own lines may have moved among the base's.
+    (_PRIOR,),
+    # A merge that does not have the approved head as a parent.
+    ("other0000000000cc", "mainhead"),
+    # Parents unreadable.
+    None,
+])
+def test_a_context_shift_without_a_merge_of_the_approved_head_gets_a_full_review(
+    world, monkeypatch, parents,
+):
+    _merge_world(world, monkeypatch, parents=parents)
+
+    with pytest.raises(_ReviewRan):
+        cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+    assert world["posted"] == []
+
+
+def test_a_crafted_merge_that_moves_a_pr_line_gets_a_full_review(world, monkeypatch):
+    # Security (#2146 review): the PR diff keeps the approved changed lines,
+    # but the merge moved one PR line, so the PR file's content changed.
+    _merge_world(world, monkeypatch, parents=(_PRIOR, "mainhead"))
+    world["pr_diff"] = _K_CRAFTED_PR
+    world["merge_diff"] = _K_CRAFTED_MERGE
+
+    with pytest.raises(_ReviewRan):
+        cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+    assert world["posted"] == []
+
+
+@pytest.mark.parametrize("change", [
+    # The other parent is not on the PR's base.
+    {"on_base": {"status": "diverged", "behind_by": 2}},
+    {"on_base": {"status": "behind", "behind_by": 1}},
+    # A diff the ids cannot compare (binary, or empty).
+    {"merge_diff": "diff --git a/i.png b/i.png\nBinary files a/i.png and b/i.png differ\n",
+     "brought_diff": "diff --git a/i.png b/i.png\nBinary files a/i.png and b/i.png differ\n"},
+    {"merge_diff": "", "brought_diff": ""},
+])
+def test_an_unproven_merge_gets_a_full_review(world, monkeypatch, change):
+    _merge_world(world, monkeypatch, parents=(_PRIOR, "mainhead"))
+    world.update(change)
+
+    with pytest.raises(_ReviewRan):
+        cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+    assert world["posted"] == []
+
+
+def test_an_unreadable_compare_gets_a_full_review(world, monkeypatch):
+    _merge_world(world, monkeypatch, parents=(_PRIOR, "mainhead"))
+    real_get = cv._github_get
+
+    def _fails_on_compare(req, path, accept):
+        if path.startswith("compare/"):
+            raise RuntimeError("422")
+        return real_get(req, path, accept)
+
+    monkeypatch.setattr(cv, "_github_get", _fails_on_compare)
+    with pytest.raises(_ReviewRan):
+        cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+
+
+def test_an_old_record_without_a_change_id_gets_a_full_review(world, monkeypatch):
+    _merge_world(world, monkeypatch, parents=(_PRIOR, "mainhead"))
+    world["record"] = {k: v for k, v in world["record"].items() if k != "change_id"}
+
+    with pytest.raises(_ReviewRan):
+        cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+
+
+def test_the_carried_approval_names_the_head_and_supersedes_a_same_head_block(monkeypatch):
+    """The #2146 PR had two CHANGES_REQUESTED from earlier runs on the new head.
+    The carried APPROVE names the approved head and withdraws those blocks,
+    so the merge gate reads an approval as Elder's latest word on the head."""
+    posted: list = []
+    dismissed: list = []
+    monkeypatch.setattr(cr_dispatch, "with_install_token_retry", lambda i, fn: fn("tok"))
+    monkeypatch.setattr(cr_dispatch, "_pr_head_state", lambda *a, **k: "current")
+    monkeypatch.setattr(cr_dispatch, "_newer_run_started", lambda **k: False)
+    monkeypatch.setattr(cr_dispatch, "_newer_elder_verdict_review", lambda **k: False)
+    monkeypatch.setattr(cr_dispatch, "_red_required_on_head", lambda *a, **k: ())
+    monkeypatch.setattr(cr_dispatch, "_withdraw_if_red_after_approval", lambda *a, **k: False)
+    monkeypatch.setattr(
+        cr_dispatch, "post_review",
+        lambda *a, result, **k: posted.append(result) or {"html_url": "u"},
+    )
+    monkeypatch.setattr(
+        cr_dispatch, "_dismiss_superseded_reviews",
+        lambda *a, **k: dismissed.append((a, k)),
+    )
+
+    cr_dispatch._post_deferred_approval(
+        installation_id=11, owner="o", repo_name="r", pull_number=5,
+        head_sha=_HEAD, run_started_at=datetime.now(timezone.utc),
+        own_check_ids=frozenset({9}), vouched=True,
+        note=cv.carried_note(_PRIOR),
+    )
+
+    (review,) = posted
+    assert (review.event, review.commit_id) == ("APPROVE", _HEAD)
+    assert _PRIOR in review.body
+    ((args, kwargs),) = dismissed
+    assert args[4] == _HEAD and kwargs["state"] == "CHANGES_REQUESTED"
+
+
+def test_same_head_unchanged_rerun_is_already_reviewed(world, monkeypatch):
+    world["record"] = _record(head=_HEAD)
+    _capture_approvals(world, monkeypatch)
+    out = cr_dispatch.dispatch_code_review(_payload(action="rerun"), blocking=True)
+    assert out["result"] == "pass" and out["already_reviewed"] is True
+    assert world["posted"] == [] and world["approvals"] == [] and world["model_calls"] == 0
+
+
+@pytest.mark.parametrize("change", [
+    {"runs": [_elder_run("failure")]},
+    {"runs": [_elder_run("neutral")]},
+    {"runs": [_elder_run(status="in_progress", conclusion=None)]},
+    {"pr_diff": _DIFF_ONE_LINE_MORE},
+    {"record": _record(head=_HEAD, body="changed")},
+    {"record": _record(head=_HEAD, labels=("x",))},
+    {"threads": None},
+])
+def test_same_head_unproven_rerun_reviews(world, change):
+    world["record"] = _record(head=_HEAD)
+    world.update(change)
+    with pytest.raises(_ReviewRan):
+        cr_dispatch.dispatch_code_review(_payload(action="rerun"), blocking=True)
+
+
+def test_same_head_open_thread_rerun_reviews(world, monkeypatch):
+    world["record"] = _record(head=_HEAD)
+    monkeypatch.setattr(cv.carry_forward, "select_carried", lambda *a, **k: (object(),))
+    with pytest.raises(_ReviewRan):
+        cr_dispatch.dispatch_code_review(_payload(action="rerun"), blocking=True)
+
+
+# --- #2268: a pre-enqueue answer for an unchanged head ----------------------
+
+_THREAD = {
+    "id": "T1", "isResolved": False, "isOutdated": False,
+    "comments": {"nodes": [{"id": "C1", "body": "a note"}], "totalCount": 1},
+}
+
+
+def test_thread_digest_sees_a_reply_a_resolution_or_a_new_thread():
+    base = cv.thread_digest([_THREAD])
+    assert cv.thread_digest([dict(_THREAD, isResolved=True)]) != base
+    assert cv.thread_digest([dict(_THREAD, comments={"nodes": [], "totalCount": 2})]) != base
+    assert cv.thread_digest([_THREAD, dict(_THREAD, id="T2")]) != base
+    assert cv.thread_digest([]) != base
+
+
+def test_thread_digest_is_fixed_size_and_gives_none_for_a_listing_at_the_cap():
+    many = [dict(_THREAD, id=f"T{i}") for i in range(cv.MAX_DIGEST_THREADS - 1)]
+    assert len(cv.thread_digest(many)) == 64
+    assert cv.thread_digest(many + [dict(_THREAD, id="last")]) == ""
+
+
+def test_a_listing_at_the_cap_is_never_answered_before_it_is_queued(world):
+    capped = [dict(_THREAD, id=f"T{i}") for i in range(cv.MAX_DIGEST_THREADS)]
+    world["threads"] = capped
+    world["record"] = _record(head=_HEAD, thread_state=cv.thread_digest(capped))
+    assert cr_dispatch.already_reviewed_before_enqueue(_payload(action="rerun"), blocking=True) is None
+
+
+def test_store_record_stores_no_digest_for_a_listing_at_the_cap(world):
+    world["threads"] = [dict(_THREAD, id=f"T{i}") for i in range(cv.MAX_DIGEST_THREADS)]
+    cv.store_record(_request(), ids=cv.DiffIds(cv.patch_id(_DIFF), cv.change_id(_DIFF)))
+    assert world["stored"][0]["thread_state"] == ""
+
+
+def test_thread_digest_ignores_the_order_of_the_listing():
+    other = dict(_THREAD, id="T2")
+    assert cv.thread_digest([_THREAD, other]) == cv.thread_digest([other, _THREAD])
+
+
+def test_preenqueue_unchanged_head_is_already_reviewed_with_no_post_or_store(world):
+    world["threads"] = [_THREAD]
+    world["record"] = _record(head=_HEAD, thread_state=cv.thread_digest([_THREAD]))
+    out = cr_dispatch.already_reviewed_before_enqueue(_payload(action="rerun"), blocking=True)
+    assert out == {"persona": "code_reviewer", "result": "pass",
+                   "carried_from": _HEAD, "already_reviewed": True}
+    assert world["posted"] == [] and world["stored"] == [] and world["model_calls"] == 0
+
+
+@pytest.mark.parametrize("change", [
+    {"threads": [dict(_THREAD, isResolved=True)]},
+    {"threads": [_THREAD, dict(_THREAD, id="T2")]},
+    {"threads": None},
+    {"runs": [_elder_run("failure")]},
+    {"runs": [_elder_run(status="in_progress", conclusion=None)]},
+    {"pr_diff": _DIFF_ONE_LINE_MORE},
+    {"record": _record(head=_HEAD, body="changed", thread_state=cv.thread_digest([_THREAD]))},
+    {"record": _record(head=_HEAD, thread_state="")},
+    {"record": _record(head=_PRIOR, thread_state=cv.thread_digest([_THREAD]))},
+])
+def test_preenqueue_unproven_head_is_reviewed(world, change):
+    world["threads"] = [_THREAD]
+    world["record"] = _record(head=_HEAD, thread_state=cv.thread_digest([_THREAD]))
+    world.update(change)
+    assert cr_dispatch.already_reviewed_before_enqueue(_payload(action="rerun"), blocking=True) is None
+
+
+def test_preenqueue_open_carried_thread_is_reviewed(world, monkeypatch):
+    world["threads"] = [_THREAD]
+    world["record"] = _record(head=_HEAD, thread_state=cv.thread_digest([_THREAD]))
+    monkeypatch.setattr(cv.carry_forward, "select_carried", lambda *a, **k: (object(),))
+    assert cr_dispatch.already_reviewed_before_enqueue(_payload(action="rerun"), blocking=True) is None
+
+
+def test_same_head_rerun_after_dequeue_reviews_when_a_thread_changed(world):
+    world["threads"] = [dict(_THREAD, isResolved=True)]
+    world["record"] = _record(head=_HEAD, thread_state=cv.thread_digest([_THREAD]))
+    with pytest.raises(_ReviewRan):
+        cr_dispatch.dispatch_code_review(_payload(action="rerun"), blocking=True)
+
+
+def _request(head=_HEAD):
+    return cv.CarryRequest(
+        action="review", installation_id=11, owner="o", repo_name="r",
+        pull_number=5, head_sha=head, blocking=True, title="t", body="b",
+        config=repr(None),
+    )
+
+
+def test_store_record_keeps_the_thread_digest_beside_the_passed_head(world):
+    world["threads"] = [_THREAD]
+    cv.store_record(_request(), ids=cv.DiffIds(cv.patch_id(_DIFF), cv.change_id(_DIFF)))
+    assert world["stored"][0]["thread_state"] == cv.thread_digest([_THREAD])
+
+
+def test_store_record_stores_no_thread_digest_when_the_listing_failed_or_nothing_passed(world):
+    world["threads"] = None
+    cv.store_record(_request(), ids=cv.DiffIds(cv.patch_id(_DIFF), cv.change_id(_DIFF)))
+    world["threads"] = [_THREAD]
+    cv.store_record(_request(), ids=cv.DiffIds())
+    assert [k["thread_state"] for k in world["stored"]] == ["", ""]
+
+
+@pytest.mark.parametrize("sha", ["", "b" * 39, "B" * 40, "b" * 39 + "g", "b" * 40 + "\n", "../" + "b" * 37])
+def test_preenqueue_refuses_a_head_sha_that_is_not_full_hex(world, sha):
+    world["threads"] = [_THREAD]
+    world["record"] = _record(head=_HEAD, thread_state=cv.thread_digest([_THREAD]))
+    payload = _payload(action="rerun")
+    payload["pull_request"]["head"]["sha"] = sha
+    assert cr_dispatch.already_reviewed_before_enqueue(payload, blocking=True) is None
+    assert world["model_calls"] == 0

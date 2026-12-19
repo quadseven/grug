@@ -5,7 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import pytest
-from review_pipeline import ReviewCoverage, plan_review, render_review_map
+from review_pipeline import (
+    ReviewCoverage,
+    cohort_risk_key,
+    plan_review,
+    render_review_map,
+)
 
 
 @dataclass(frozen=True)
@@ -275,3 +280,42 @@ def test_coverage_fraction_is_a_number_not_a_mood() -> None:
         total_cohorts=0, completed_cohorts=0, failed_cohorts=(), cohort_labels=(),
     )
     assert empty.fraction == 1.0  # nothing planned covers all of nothing
+
+
+def test_plan_review_orders_by_risk_before_truncation() -> None:
+    """With 12 cohorts where cohorts 1..10 are implementation-only and cohorts
+    11 and 12 are high-risk (contract and implementation+verification) under
+    max_cohorts=10, sorting by cohort_risk_key before slicing keeps both
+    high-risk cohorts (which would otherwise lose the implementation+verification
+    cohort past index 9) and drops low-risk ones into plan-truncated while
+    preserving total_cohorts_planned=12."""
+    hunks = [
+        _Hunk(f"area{i}/mod.py", f"+def f{i}():\n" + "+    pass\n" * 6)
+        for i in range(10)
+    ] + [
+        _Hunk("area10/schema.py", "+class Contract:\n" + "+    x: int = 1\n" * 4),
+        _Hunk("area11/billing.py", "+def charge():\n+    return 1\n" * 2),
+        _Hunk("area11/test_billing.py", "+def test_charge():\n+    assert True\n"),
+    ]
+
+    without_order = plan_review(hunks, max_cohort_chars=100, max_cohorts=10)
+    assert "billing" not in {cohort.label for cohort in without_order.cohorts}
+
+    plan = plan_review(
+        hunks,
+        max_cohort_chars=100,
+        max_cohorts=10,
+        order_key=cohort_risk_key,
+    )
+
+    assert len(plan.cohorts) == 10
+    assert plan.total_cohorts_planned == 12
+    assert plan.truncated is True
+    kept_labels = {cohort.label for cohort in plan.cohorts}
+    assert "area10" in kept_labels
+    assert "billing" in kept_labels
+    assert set(cohort.label for cohort in plan.cohorts[:2]) == {"area10", "billing"}
+    truncated_concerns = [c for c in plan.concerns if c.kind == "plan-truncated"]
+    assert len(truncated_concerns) == 1
+    assert all(path.startswith("area") and path.endswith("/mod.py") for path in truncated_concerns[0].paths)
+

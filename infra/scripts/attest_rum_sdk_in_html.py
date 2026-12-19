@@ -52,6 +52,18 @@ SWITCH_PLACEHOLDER = "__GRUG_DATADOG_ENABLED__"
 STATIC_HTMLS = ("index.html", "Privacy.html", "Terms.html")
 
 
+def _rum_imports_sdk(rum_src: str) -> bool:
+    static_import = re.search(
+        r"import\s+\{[^}]*datadogRum[^}]*\}\s+from\s+['\"]@datadog/browser-rum['\"]",
+        rum_src,
+    )
+    dynamic_import = re.search(
+        r"import\s*\(\s*['\"]@datadog/browser-rum['\"]\s*\)",
+        rum_src,
+    )
+    return bool(static_import or dynamic_import)
+
+
 def _attest_spa_chain(failures: list[str]) -> None:
     main_tsx = SRC_DIR / "main.tsx"
     rum_ts = SRC_DIR / "rum.ts"
@@ -87,13 +99,10 @@ def _attest_spa_chain(failures: list[str]) -> None:
             "BEFORE so RUM captures initial view + cold-start errors"
         )
 
-    # rum.ts imports @datadog/browser-rum
-    if not re.search(
-        r"import\s+\{[^}]*datadogRum[^}]*\}\s+from\s+['\"]@datadog/browser-rum['\"]",
-        rum_src,
-    ):
+    # rum.ts imports @datadog/browser-rum (statically or via dynamic import())
+    if not _rum_imports_sdk(rum_src):
         failures.append(
-            "web/src/rum.ts: missing `import { datadogRum } from '@datadog/browser-rum'`"
+            "web/src/rum.ts: missing import of '@datadog/browser-rum'"
         )
 
     # rum.ts calls datadogRum.init({...})

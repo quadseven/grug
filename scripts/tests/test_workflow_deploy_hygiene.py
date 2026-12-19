@@ -307,6 +307,12 @@ _DEPLOY_TAILNET_JOBS = {
 }
 _COMPOSITE = _ROOT / ".github" / "actions" / "join-tailnet" / "action.yml"
 
+# The image-build check reads its OWN key through its OWN role,
+# trusted only from pull_request runs of that workflow. It has no fallback.
+_IMAGE_BUILD_JOIN = ("check.image-build.yml", "image-build")
+_IMAGE_BUILD_ROLE = "grug-image-build-tailscale"
+_IMAGE_BUILD_PARAM = "/infra/tailscale/ci_grug_image_build_authkey"
+
 
 def _tailnet_joins() -> dict[tuple[str, str], dict]:
     joins = {}
@@ -325,12 +331,16 @@ def test_deploy_jobs_read_the_tailnet_key_from_the_parameter_store():
     for key, found in joins.items():
         env = found["job"].get("environment")
         with_ = found["step"].get("with") or {}
+        if key == _IMAGE_BUILD_JOIN:
+            continue  # its own role and key, pinned in the test below
         if env not in ("k8s-prod", "k8s-preview"):
-            # Other keys (benchmark, image build): the role does not trust
-            # them, so they must not ask for the parameter store.
+            # Other keys (benchmark): no role trusts them, so they must not
+            # ask for the parameter store.
             assert "aws-account-id" not in with_, key
             continue
         assert key in _DEPLOY_TAILNET_JOBS, f"{key}: new deploy join, add it here"
+        # Deploys use the composite's defaults: the deploy role and key.
+        assert "role-name" not in with_ and "parameter" not in with_, key
         assert with_.get("aws-account-id") == "${{ secrets.AWS_ACCOUNT_ID }}", key
         assert with_.get("aws-region") == "${{ vars.GRUG_AWS_REGION }}", key
         # The fallback stays until a later change removes it on purpose.
@@ -339,17 +349,42 @@ def test_deploy_jobs_read_the_tailnet_key_from_the_parameter_store():
         assert perms.get("id-token") == "write", f"{key}: OIDC needs id-token: write"
 
 
+def test_image_build_reads_its_own_key_with_no_repository_secret():
+    found = _tailnet_joins()[_IMAGE_BUILD_JOIN]
+    with_ = found["step"].get("with") or {}
+    assert with_.get("aws-account-id") == "${{ secrets.AWS_ACCOUNT_ID }}"
+    assert with_.get("aws-region") == "${{ vars.GRUG_AWS_REGION }}"
+    assert with_.get("role-name") == _IMAGE_BUILD_ROLE
+    assert with_.get("parameter") == _IMAGE_BUILD_PARAM
+    # No repository-secret fallback: a revoked secret failed both legs on #1959.
+    assert "authkey" not in with_
+    assert "CI_TS_AUTHKEY" not in (_ROOT / ".github/workflows/check.image-build.yml").read_text()
+    # The join runs only on a same-repo head, via the seeding step's guard.
+    assert found["step"].get("if") == "steps.seeding.outputs.seeded == 'true'"
+    seeding = next(s for s in found["job"]["steps"] if s.get("id") == "seeding")
+    assert seeding["if"] == "github.event.pull_request.head.repo.full_name == github.repository"
+    perms = found["job"].get("permissions") or {}
+    assert perms.get("id-token") == "write"
+    assert found["doc"]["permissions"] == {"contents": "read"}
+
+
 def test_join_tailnet_prefers_the_parameter_store_key():
     steps = {s.get("id") or s["name"]: s for s in yaml.safe_load(_COMPOSITE.read_text())["runs"]["steps"]}
     aws = steps["aws"]
     assert aws["uses"].startswith("aws-actions/configure-aws-credentials@")
-    assert aws["with"]["role-to-assume"].endswith(":role/grug-deploy-tailscale")
+    assert aws["with"]["role-to-assume"].endswith(":role/${{ inputs.role-name }}")
+    inputs = yaml.safe_load(_COMPOSITE.read_text())["inputs"]
+    # The defaults are the deploy role and key, so existing deploy callers
+    # are unchanged.
+    assert inputs["role-name"]["default"] == "grug-deploy-tailscale"
+    assert inputs["parameter"]["default"] == "/infra/tailscale/ci_grug_deploy_authkey"
     # Credentials stay in step outputs: nothing later in the job runs as
     # this role, and the deploy's own AWS step is unaffected.
     assert str(aws["with"]["output-env-credentials"]).lower() == "false"
     assert str(aws["with"]["output-credentials"]).lower() == "true"
     read = steps["ssm"]
-    assert "--name /infra/tailscale/ci_grug_deploy_authkey" in read["run"]
+    assert '--name "$PARAMETER"' in read["run"]
+    assert read["env"]["PARAMETER"] == "${{ inputs.parameter }}"
     script = read["run"]
     # Masked before anything else can print it, and only then written out.
     assert script.index("::add-mask::") < script.index('>> "$GITHUB_OUTPUT"')

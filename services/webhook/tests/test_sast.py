@@ -202,7 +202,7 @@ def test_scan_opengrep_points_home_beside_the_scanned_tree(monkeypatch):
     with --no-create-home on a readOnlyRootFilesystem, so inheriting the pod
     HOME crashed semgrep with a mkdir PermissionError (exit 1) before it
     scanned anything - every production scan silently degraded to zero
-    findings (2026-07-13, infra#1776 sweep; reproduced locally against real
+    findings (2026-07-13, the private tracker sweep; reproduced locally against real
     semgrep 1.169). The subprocess env must point HOME and XDG_CACHE_HOME
     inside the run's own temp dir."""
     seen = {}
@@ -446,7 +446,7 @@ def test_dispatch_publishes_kept_sast_finding_and_drives_verdict(monkeypatch):
     )
     posted_check, posted_review = [], []
     monkeypatch.setattr(guard_dispatch, "post_check_run", lambda t, o, r, result, external_id=None: posted_check.append(result) or {"id": 1})
-    monkeypatch.setattr(guard_dispatch, "post_review", lambda t, o, r, *, pull_number, result: posted_review.append(result) or {"id": 2})
+    monkeypatch.setattr(guard_dispatch, "post_review", lambda t, o, r, *, pull_number, result, timeout=10.0: posted_review.append(result) or {"id": 2})
 
     payload = {
         "action": "opened", "installation": {"id": 11},
@@ -475,7 +475,7 @@ def test_dispatch_suppressed_sast_finding_not_published(monkeypatch):
     )
     posted_check, posted_review = [], []
     monkeypatch.setattr(guard_dispatch, "post_check_run", lambda t, o, r, result, external_id=None: posted_check.append(result) or {"id": 1})
-    monkeypatch.setattr(guard_dispatch, "post_review", lambda t, o, r, *, pull_number, result: posted_review.append(result) or {"id": 2})
+    monkeypatch.setattr(guard_dispatch, "post_review", lambda t, o, r, *, pull_number, result, timeout=10.0: posted_review.append(result) or {"id": 2})
 
     payload = {
         "action": "opened", "installation": {"id": 11},
@@ -713,3 +713,227 @@ def test_sast_engine_matches_across_both_review_workloads():
         f"expected the shipped engine 'opengrep', got {engines} - semgrep was "
         "removed from the image in #858 and no longer exists to run"
     )
+
+
+# --- Judge evidence scoping & Guard degradation on failure/truncation -------
+
+
+def test_judge_batch_scopes_evidence_to_candidate_files():
+    """Exploitability judge prompts must only include hunks and file contents
+    for files that have candidates (reusing ElderEvidence.scoped_to), so
+    unrelated PR files cannot bloat or time out the judge."""
+    diff = (
+        "diff --git a/auth.py b/auth.py\n--- a/auth.py\n+++ b/auth.py\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+def login(user, password):\n"
+        '+    logging.info("password=%s", password)\n'
+        "diff --git a/unrelated.py b/unrelated.py\n--- a/unrelated.py\n+++ b/unrelated.py\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+def helper():\n"
+        "+    return 42\n"
+    )
+    hunks = parse_diff(diff)
+    file_contents = {
+        "auth.py": 'def login(user, password):\n    logging.info("password=%s", password)\n',
+        "unrelated.py": "def helper():\n    return 42\n",
+    }
+    captured = {}
+
+    def _capture_judge(reprs, evidence, installation_id, **kw):
+        captured["evidence"] = evidence
+        return (FindingJudgement(finding_index=0, is_real_bug=False, reasoning="benign"),)
+
+    with patch("personas.code_reviewer.sast.judge_findings", side_effect=_capture_judge):
+        out = judge_candidates(
+            (_C_REAL,), hunks, installation_id=1, file_contents=file_contents,
+        )
+
+    assert out == ()
+    evidence = captured["evidence"]
+    assert [h.path for h in evidence.hunks] == ["auth.py"]
+    assert set(evidence.file_contents) == {"auth.py"}
+
+
+def _wire_guard_dispatch(
+    monkeypatch, *, diff_text: str = _SECRET_DIFF, file_contents: dict[str, str] | None = None,
+):
+    posted_check: list = []
+    posted_review: list = []
+    verdicts: list[dict] = []
+    monkeypatch.setattr(guard_dispatch, "with_install_token_retry", lambda iid, fn: fn("tok"))
+    monkeypatch.setattr(guard_dispatch, "fetch_pr_diff", lambda *a, **kw: diff_text)
+    monkeypatch.setattr(
+        guard_dispatch,
+        "fetch_file_contents",
+        lambda *a, **kw: {} if file_contents is None else file_contents,
+    )
+    monkeypatch.setattr(
+        guard_dispatch,
+        "post_check_run",
+        lambda t, o, r, result, external_id=None: posted_check.append(result) or {"id": 1},
+    )
+    monkeypatch.setattr(
+        guard_dispatch,
+        "post_review",
+        lambda t, o, r, *, pull_number, result, timeout=10.0: posted_review.append(result) or {"id": 2},
+    )
+    monkeypatch.setattr(
+        guard_dispatch,
+        "record_check_verdict",
+        lambda **kw: verdicts.append(kw),
+    )
+    payload = {
+        "action": "opened",
+        "installation": {"id": 11},
+        "repository": {"id": 22, "name": "myrepo", "owner": {"login": "myorg"}},
+        "pull_request": {"number": 7, "head": {"sha": "abcd1234"}},
+    }
+    return payload, posted_check, posted_review, verdicts
+
+
+def test_dispatch_guard_degrades_on_judge_failure(monkeypatch):
+    """Per ADR-0003 ('no lies'), when the exploitability judge fails (returns ()),
+    Guard must publish conclusion='neutral' with 'Guard eyes clouded' and record
+    degraded_reason='security_judge_failed' rather than a clean pass."""
+    payload, posted_check, _posted_review, verdicts = _wire_guard_dispatch(monkeypatch)
+    monkeypatch.setattr(guard_dispatch, "scan_secrets", lambda hunks: ())
+    monkeypatch.setattr(guard_dispatch, "scan_dependencies", lambda hunks: ())
+    monkeypatch.setattr(guard_dispatch, "scan_iac", lambda hunks: ())
+    monkeypatch.setattr(
+        "personas.code_reviewer.sast.judge_findings", lambda *a, **kw: (),
+    )
+
+    out = guard_dispatch.dispatch_guard_review(payload, blocking=True)
+
+    assert out == {"persona": "guard", "result": "skipped"}
+    assert len(posted_check) == 1
+    assert posted_check[0].conclusion == "neutral"
+    assert "Guard eyes clouded" in posted_check[0].title
+    assert verdicts[0]["degraded_reason"] == "security_judge_failed"
+
+
+def test_dispatch_guard_degrades_on_scanner_exception(monkeypatch):
+    """Per ADR-0003 ('no lies'), an exception from scan_candidates must degrade
+    Guard to conclusion='neutral' with degraded_reason='security_detection_failed'
+    and return result='skipped'."""
+    payload, posted_check, _posted_review, verdicts = _wire_guard_dispatch(monkeypatch)
+    monkeypatch.setattr(guard_dispatch, "scan_secrets", lambda hunks: ())
+
+    def _boom(*a, **kw):
+        raise RuntimeError("scanner exploded")
+
+    monkeypatch.setattr(guard_dispatch, "scan_candidates", _boom)
+
+    out = guard_dispatch.dispatch_guard_review(payload, blocking=True)
+
+    assert out == {"persona": "guard", "result": "skipped"}
+    assert len(posted_check) == 1
+    assert posted_check[0].conclusion == "neutral"
+    assert "Guard eyes clouded" in posted_check[0].title
+    assert verdicts[0]["degraded_reason"] == "security_detection_failed"
+
+
+def test_dispatch_guard_degrades_on_changed_files_cap(monkeypatch):
+    """Per ADR-0003 ('no lies'), exceeding MAX_CONTEXT_FILES (20) changed files
+    truncates file context and must publish conclusion='neutral' with
+    degraded_reason='security_files_truncated' instead of 'success'."""
+    many_files_diff = "".join(
+        f"diff --git a/f{i}.py b/f{i}.py\n--- a/f{i}.py\n+++ b/f{i}.py\n"
+        f"@@ -0,0 +1,1 @@\n+x = {i}\n"
+        for i in range(21)
+    )
+    payload, posted_check, _posted_review, verdicts = _wire_guard_dispatch(
+        monkeypatch, diff_text=many_files_diff,
+    )
+    monkeypatch.setattr(guard_dispatch, "scan_secrets", lambda hunks: ())
+    monkeypatch.setattr(guard_dispatch, "scan_candidates", lambda *a, **kw: ())
+    monkeypatch.setattr(guard_dispatch, "scan_dependencies", lambda hunks: ())
+    monkeypatch.setattr(guard_dispatch, "scan_iac", lambda hunks: ())
+
+    out = guard_dispatch.dispatch_guard_review(payload, blocking=True)
+
+    assert out == {"persona": "guard", "result": "skipped"}
+    assert posted_check[0].conclusion == "neutral"
+    assert "Guard eyes clouded" in posted_check[0].title
+    assert verdicts[0]["degraded_reason"] == "security_files_truncated"
+
+
+def test_dispatch_guard_degrades_on_file_contents_fetch_error(monkeypatch):
+    """Per ADR-0003 ('no lies'), a fetch_file_contents failure truncates file
+    context and must publish conclusion='neutral' with
+    degraded_reason='security_files_truncated' instead of 'success'."""
+    payload, posted_check, _posted_review, verdicts = _wire_guard_dispatch(monkeypatch)
+
+    def _fetch_boom(*a, **kw):
+        raise httpx.RequestError("network down")
+
+    monkeypatch.setattr(guard_dispatch, "fetch_file_contents", _fetch_boom)
+    monkeypatch.setattr(guard_dispatch, "scan_secrets", lambda hunks: ())
+    monkeypatch.setattr(guard_dispatch, "scan_candidates", lambda *a, **kw: ())
+    monkeypatch.setattr(guard_dispatch, "scan_dependencies", lambda hunks: ())
+    monkeypatch.setattr(guard_dispatch, "scan_iac", lambda hunks: ())
+
+    out = guard_dispatch.dispatch_guard_review(payload, blocking=True)
+
+    assert out == {"persona": "guard", "result": "skipped"}
+    assert posted_check[0].conclusion == "neutral"
+    assert "Guard eyes clouded" in posted_check[0].title
+    assert verdicts[0]["degraded_reason"] == "security_files_truncated"
+
+
+def test_dispatch_guard_degrades_on_candidate_budget_truncation(monkeypatch):
+    """Per ADR-0003 ('no lies'), exceeding _JUDGE_MAX_FINDINGS (25) candidates
+    truncates coverage and must publish conclusion='neutral' with
+    degraded_reason='security_candidates_truncated' instead of 'success'."""
+    payload, posted_check, _posted_review, verdicts = _wire_guard_dispatch(monkeypatch)
+    cands = tuple(
+        Candidate(CLEARTEXT_SECRET_LOG, "auth.py", 2, f"snippet-{i}")
+        for i in range(26)
+    )
+    monkeypatch.setattr(guard_dispatch, "scan_secrets", lambda hunks: ())
+    monkeypatch.setattr(guard_dispatch, "scan_candidates", lambda *a, **kw: cands)
+    monkeypatch.setattr(guard_dispatch, "scan_dependencies", lambda hunks: ())
+    monkeypatch.setattr(guard_dispatch, "scan_iac", lambda hunks: ())
+    monkeypatch.setattr(
+        "personas.code_reviewer.sast.judge_findings",
+        lambda reprs, *a, **kw: tuple(
+            FindingJudgement(finding_index=i, is_real_bug=False, reasoning="benign")
+            for i in range(len(reprs))
+        ),
+    )
+
+    out = guard_dispatch.dispatch_guard_review(payload, blocking=True)
+
+    assert out == {"persona": "guard", "result": "skipped"}
+    assert posted_check[0].conclusion == "neutral"
+    assert "Guard eyes clouded" in posted_check[0].title
+    assert verdicts[0]["degraded_reason"] == "security_candidates_truncated"
+
+
+def test_dispatch_guard_keeps_confirmed_blocking_finding_on_partial_degradation(monkeypatch):
+    """When one judge batch confirms a blocking finding and another batch fails,
+    Guard must keep conclusion='failure' in blocking mode and render the findings
+    table rather than hiding it behind the degraded banner."""
+    payload, posted_check, _posted_review, verdicts = _wire_guard_dispatch(monkeypatch)
+    monkeypatch.setattr(guard_dispatch, "scan_secrets", lambda hunks: ())
+    monkeypatch.setattr(guard_dispatch, "scan_candidates", lambda *a, **kw: (_C_REAL,))
+    monkeypatch.setattr(guard_dispatch, "scan_dependencies", lambda hunks: ())
+    monkeypatch.setattr(guard_dispatch, "scan_iac", lambda hunks: ())
+
+    def _partial_judge(candidates, hunks, installation_id, *, judge_status=None, **kw):
+        if judge_status is not None:
+            judge_status(True)
+            judge_status(False)
+        return (_HIGH,)
+
+    monkeypatch.setattr(guard_dispatch, "judge_candidates", _partial_judge)
+
+    out = guard_dispatch.dispatch_guard_review(payload, blocking=True)
+
+    assert out == {"persona": "guard", "result": "fail"}
+    assert posted_check[0].conclusion == "failure"
+    assert "Guard see evil" in posted_check[0].title
+    assert "Guard eyes clouded" not in posted_check[0].title
+    assert "auth.py" in posted_check[0].summary
+    assert verdicts[0]["degraded_reason"] is None
+

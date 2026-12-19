@@ -30,6 +30,12 @@ and the offline corpus runner call exactly the same code:
   the deterministic mapping cannot decide; the corpus runner does not.
 - sanitisers (#1497): a text-stripping function that changes ordinary
   text, or that has no test asserting ordinary text comes back unchanged.
+- HA bar: a Kubernetes workload the diff adds or changes without replicas,
+  spread, a PodDisruptionBudget or node-free state, and no ticketed
+  `ha-exempt` comment. Advisory, and only for repos in `ha_bar.HA_OWNERS`.
+- state and concurrency race (#2150): a read of shared state, an await or a
+  yield, then a write that depends on the read. Medium and advisory, in
+  TypeScript, Rust, Swift and Kotlin only (`state_race`).
 
 Pure: diff text, parsed hunks, file contents and PR text in; findings out.
 """
@@ -41,6 +47,7 @@ import re
 from collections.abc import Callable, Iterable
 
 from personas.code_reviewer.criteria_coverage import (
+    UNMET_PREFIX,
     LinkedCriterion,
     scan_criteria_coverage,
 )
@@ -48,17 +55,24 @@ from personas.code_reviewer.dead_on_arrival import drop_superseded, scan_dead_on
 from personas.code_reviewer.destructive_edit import scan_destructive_edits
 from personas.code_reviewer.diff_parser import DiffHunk, FileChange, file_changes
 from personas.code_reviewer.fabricated_result import scan_fabricated_results
+from personas.code_reviewer.ha_bar import scan_ha_bar
 from personas.code_reviewer.intent_filter import body_claims_box
 from personas.code_reviewer.measurement_only import scan_measurement_only
 from personas.code_reviewer.partial_delivery import CriteriaJudge, scan_partial_delivery
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.sanitizer_review import scan_sanitizers
+from personas.code_reviewer.state_race import scan_state_races
+from personas.code_reviewer.unbacked_claim import MESSAGE_MARK as UNBACKED_MARK
+from personas.code_reviewer.unbacked_claim import MESSAGE_PREFIX as UNBACKED_PREFIX
+from personas.code_reviewer.unbacked_claim import RULE as UNBACKED_RULE
 from personas.code_reviewer.unbacked_claim import scan_unbacked_claims
 from personas.code_reviewer.weakened_verification import scan_weakened_verification
 from personas.code_reviewer.wrong_target import scan_wrong_target
 from personas.tpm.ticket_compliance import closes_refs
 
 log = logging.getLogger(__name__)
+
+STATE_RACE = "state-concurrency-race"
 
 # The footer a Loom lane writes on every pull request it opens.
 _LANE_FOOTER_RE = re.compile(r"^Loom ticket \S+, lane \S+", re.MULTILINE)
@@ -74,14 +88,16 @@ def is_lane_pr(pr_body: str) -> bool:
 
 
 def criteria_in_scope(
-    boxes: Iterable[LinkedBox], pr_body: str,
+    boxes: Iterable[LinkedBox], pr_body: str, *,
+    claimed_states: frozenset[str] = frozenset({"open"}),
 ) -> tuple[LinkedCriterion, ...]:
     """The linked criteria this PR must meet.
 
     Those of an issue the PR closes; every linked criterion of a lane PR,
-    whose ticket the station closes on merge; and, on any other PR, an open
-    box whose text the body repeats or names by number (a claim). A criterion
-    a merged PR on the ticket delivered is none of these (grug#1530)."""
+    whose ticket the station closes on merge; and, on any other PR, a box in
+    `claimed_states` (open by default) whose text the body repeats or names
+    by number (a claim). A criterion a merged PR on the ticket delivered is
+    none of these (grug#1530)."""
     body = pr_body or ""
     boxes = tuple(boxes)
     closed = set(closes_refs(body))
@@ -94,9 +110,18 @@ def criteria_in_scope(
         if state != "delivered"
         and (
             issue in closed or lane
-            or (state == "open" and body_claims_box((issue, number, state, text), body, single))
+            or (
+                state in claimed_states
+                and body_claims_box((issue, number, state, text), body, single)
+            )
         )
     )
+
+
+# grug#2160: what the ticket SAYS about a deleted test does not change when
+# its box is ticked. Reading only open boxes flipped one head's
+# `weakened-test` from medium to high when the boxes it claimed were ticked.
+_SAID_STATES = frozenset({"open", "ticked"})
 
 
 def _open_only(
@@ -105,6 +130,49 @@ def _open_only(
     """The criteria whose box is still open on the issue."""
     ticked = {(b[0], b[1]) for b in boxes if b[2] != "open"}
     return tuple(c for c in criteria if (c.issue, c.number) not in ticked)
+
+
+# The lane-work rules whose finding names the whole PR, not a line a later
+# push may leave alone: every review measures them again over the full PR
+# diff (#1343), so a thread one of them opened that a clean pass does not
+# raise again is gone (#2156).
+CRITERIA_COVERAGE = "criteria-coverage"
+UNBACKED_CLAIMS = "unbacked-claims"
+_REMEASURED = frozenset({CRITERIA_COVERAGE, UNBACKED_CLAIMS})
+# Each check's own sentence, in the exact shape it writes it: the fixed
+# opening, then the count or the `#N criterion K "` reference it renders.
+_UNBACKED_WORDING_RE = re.compile(
+    re.escape(UNBACKED_PREFIX) + r" \d+ box(?:es)? " + re.escape(UNBACKED_MARK) + ": ",
+)
+_UNMET_WORDING_RE = re.compile(re.escape(UNMET_PREFIX) + r' #\d+ criterion \d+ "')
+
+
+def remeasured_by(rule_name: str, message: str) -> str | None:
+    """The lane-work rule that wrote a finding with this rule and message,
+    when every review measures it again; else None. A finding is matched by
+    its check's own sentence, in the exact shape that check renders it,
+    never by rule name alone: the model writes `intent-mismatch`, and any
+    other producer may reuse a rule name, so a thread without that sentence
+    stays carried (fail closed)."""
+    if rule_name == UNBACKED_RULE and _UNBACKED_WORDING_RE.search(message):
+        return UNBACKED_CLAIMS
+    if rule_name == "intent-mismatch" and _UNMET_WORDING_RE.search(message):
+        return CRITERIA_COVERAGE
+    return None
+
+
+def measured_cleanly(
+    failed: Iterable[tuple[str, str]], *, inputs_complete: bool, has_criteria: bool,
+) -> frozenset[str]:
+    """The re-measured rules that ran this pass without raising, on inputs
+    that let them judge again. Both read the PR body and the linked
+    criteria, so neither counts when this pass could not read the current
+    body or every linked ticket (`inputs_complete`), or had no criterion in
+    scope: an earlier thread names a criterion, and a pass with none to
+    read cannot say it is met (fail closed: the thread stays carried)."""
+    if not (inputs_complete and has_criteria):
+        return frozenset()
+    return _REMEASURED - {name for name, _ in failed}
 
 
 def _run_rule(
@@ -138,6 +206,8 @@ def lane_work_findings(
     health_issues: Iterable[int] = (),
     criteria_judge: CriteriaJudge | None = None,
     failed: list[tuple[str, str]] | None = None,
+    repo: str = "",
+    stacked: bool = False,
 ) -> tuple[Finding, ...]:
     """Every deterministic lane-work finding for one PR.
 
@@ -150,7 +220,11 @@ def lane_work_findings(
     without it a PR title starting `Health:` marks one. `criteria_judge`
     decides the criteria the partial-delivery mapping cannot (#1389).
     Each rule runs apart: one that raises is appended to `failed` as
-    (rule name, exception kind) and the rest still run (#1834)."""
+    (rule name, exception kind) and the rest still run (#1834). `repo`
+    (`owner/name`) gates the HA bar check to `ha_bar.HA_OWNERS`. `stacked`:
+    the PR targets a branch other than the default branch, whose own open
+    work may deliver criteria this diff never shows, so partial delivery
+    is not judged from it (#2142); the base PR is judged on its own."""
     if changes is None:
         changes = file_changes(diff_text)
     boxes = tuple(boxes() if callable(boxes) else boxes)
@@ -161,7 +235,7 @@ def lane_work_findings(
     def run(name: str, rule: Callable[[], Iterable[Finding]]) -> None:
         findings.extend(_run_rule(name, rule, failed))
 
-    run("criteria-coverage", lambda: scan_criteria_coverage(
+    run(CRITERIA_COVERAGE, lambda: scan_criteria_coverage(
         hunks, file_contents, criteria=criteria,
         pr_title=pr_title, pr_body=pr_body,
         new_files=frozenset(c.path for c in changes if c.status == "added"),
@@ -176,12 +250,16 @@ def lane_work_findings(
         pr_title=pr_title, hunks=hunks,
     ))
     run("weakened-verification", lambda: scan_weakened_verification(
-        changes, hunks, criteria=criteria, pr_title=pr_title, diff_text=diff_text,
+        changes, hunks,
+        criteria=criteria_in_scope(boxes, pr_body, claimed_states=_SAID_STATES),
+        pr_title=pr_title, diff_text=diff_text,
         file_contents=file_contents,
     ))
     run("sanitizers", lambda: scan_sanitizers(changes, hunks))
     run("fabricated-results", lambda: scan_fabricated_results(changes, hunks))
-    run("unbacked-claims", lambda: scan_unbacked_claims(
+    run("ha-bar", lambda: scan_ha_bar(hunks, file_contents, repo=repo))
+    run(STATE_RACE, lambda: scan_state_races(hunks, file_contents))
+    run(UNBACKED_CLAIMS, lambda: scan_unbacked_claims(
         pr_body, criteria=criteria, hunks=hunks,
     ))
     # A ticked box was delivered by an earlier slice; only open boxes can
@@ -194,7 +272,9 @@ def lane_work_findings(
     ))
     # Criteria coverage already reports every runtime criterion unmet when
     # nothing in the diff runs; partial delivery would say it again.
-    if not any(f.rule_name == "intent-mismatch" and f.severity == "high" for f in findings):
+    if not stacked and not any(
+        f.rule_name == "intent-mismatch" and f.severity == "high" for f in findings
+    ):
         run("partial-delivery", lambda: scan_partial_delivery(
             _open_only(criteria, boxes), changes, hunks, judge=criteria_judge,
         ))

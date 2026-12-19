@@ -19,11 +19,14 @@ to record":
 """
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from typing import Optional, cast
+from typing import Callable, Optional, TypeVar, cast
 
 from llm_client import (
     BackendConfig,
@@ -33,7 +36,9 @@ from llm_client import (
     JUDGE_MAX_FINDINGS,
     JudgeFindingRepr,
     PrContext,
+    _REVIEW_DEADLINE,
     _cave_judge_config,
+    _review_deadline,
     cloud_judge_configs,
     judge_findings,
     submit_finding_evaluation,
@@ -43,6 +48,8 @@ from personas.code_reviewer.intent_filter import INTENT_MISMATCH
 from personas.code_reviewer.persona import CodeReviewEvaluation, Finding
 from personas.code_reviewer.quarantine import quarantined_evidence, switch_on
 from personas.code_reviewer.sast import EXPOSED_SECRET
+from personas.code_reviewer.state_race import RULE as STATE_RACE_RULE
+from personas.code_reviewer.state_race import refutation_names_guard
 from personas.code_reviewer.verify_only import should_demote_inline
 from ledger import VERIFIER_REVIEWER
 from redact import redact_secrets
@@ -60,6 +67,46 @@ _JUDGE_CONFIDENCE_FLOOR = 0.7
 # ALWAYS publishes, so a judge FP on a critical can never hide it (#346).
 _SUPPRESSIBLE_SEVERITIES: frozenset[Severity] = frozenset(("low", "medium"))
 
+# Bounded concurrency caps for independent adjudication calls.
+_JUDGE_MAX_WORKERS = 3
+_FALSIFIER_MAX_WORKERS = 4
+_FALSIFIER_MAX_WORKERS_ENV = "GRUG_FALSIFIER_MAX_WORKERS"
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+
+
+def _falsifier_max_workers() -> int:
+    raw = os.getenv(_FALSIFIER_MAX_WORKERS_ENV, "").strip()
+    if not raw:
+        return _FALSIFIER_MAX_WORKERS
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return _FALSIFIER_MAX_WORKERS
+    return parsed if parsed >= 1 else _FALSIFIER_MAX_WORKERS
+
+
+def _map_bounded(
+    items: list[_T],
+    fn: Callable[[_T], _R],
+    *,
+    max_workers: int,
+) -> list[_R]:
+    """Run `fn` across `items` in input order, bounding worker concurrency.
+
+    Skips creating a thread pool when there is at most one item (or cap is 1).
+    Each worker receives a fresh `contextvars.copy_context()` snapshot taken on
+    the calling thread so `_REVIEW_DEADLINE`, `_SPARK_JOB`, and cancellation
+    contextvars propagate into every worker.
+    """
+    if len(items) <= 1 or max_workers <= 1:
+        return [fn(item) for item in items]
+    workers = min(max_workers, len(items))
+    contexts = [contextvars.copy_context() for _ in items]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(lambda ctx, item: ctx.run(fn, item), contexts, items))
+
 
 def _batch_evidence(
     findings: list[JudgeFindingRepr], evidence: ElderEvidence,
@@ -74,6 +121,14 @@ def _batch_evidence(
     return evidence.scoped_to(finding["file"] for finding in findings)
 
 
+def _is_cancelled(cancel_event: threading.Event | None) -> bool:
+    return cancel_event is not None and cancel_event.is_set()
+
+
+def _cancel_kwargs(cancel_event: threading.Event | None) -> dict[str, threading.Event]:
+    return {"cancel_event": cancel_event} if cancel_event is not None else {}
+
+
 def _judge_evidence_packet(
     findings: list[JudgeFindingRepr],
     evidence: ElderEvidence,
@@ -81,6 +136,7 @@ def _judge_evidence_packet(
     *,
     refute: bool = False,
     avoid_families: frozenset[str] = frozenset(),
+    cancel_event: threading.Event | None = None,
 ) -> tuple[FindingJudgement, ...]:
     """Grade one evidence packet, trying backends in order until one returns
     a complete verdict set.
@@ -93,9 +149,13 @@ def _judge_evidence_packet(
     at its output cap, is a failed attempt, never a verdict. `avoid_families`
     moves a backend of those model families behind the others, so a different
     lineage answers first when the pool has one (#1567)."""
+    if _is_cancelled(cancel_event):
+        return ()
     expected_indices = set(range(len(findings)))
 
     def attempt(config: BackendConfig | None, *, redact: bool, label: str):
+        if _is_cancelled(cancel_event):
+            return None
         try:
             verdicts = judge_findings(
                 findings,
@@ -104,6 +164,7 @@ def _judge_evidence_packet(
                 config=config,
                 redact=redact,
                 refute=refute,
+                **_cancel_kwargs(cancel_event),
             )
         except Exception as e:  # noqa: BLE001 - bounded fallback below
             log.error(
@@ -125,16 +186,24 @@ def _judge_evidence_packet(
         )
         return None
 
+    # An `engine:private` review's judge never leaves the house (box 3 of
+    # quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work): the owned Cave arm only, no cloud judge list.
+    private = bool((getattr(evidence, "pr_context", None) or {}).get("engine_private"))
     cave_config: BackendConfig | None = _cave_judge_config()
-    cloud_configs = sorted(
-        cloud_judge_configs(),
-        key=lambda config: model_family(config.model) in avoid_families,
+    cloud_configs = (
+        [] if private
+        else sorted(
+            cloud_judge_configs(),
+            key=lambda config: model_family(config.model) in avoid_families,
+        )
     )
     if cloud_configs:
         for config in cloud_configs:
             verdicts = attempt(config, redact=True, label=config.backend.value)
             if verdicts is not None:
                 return verdicts
+            if _is_cancelled(cancel_event):
+                return ()
         if cave_config is not None:
             verdicts = attempt(cave_config, redact=False, label="cave")
             if verdicts is not None:
@@ -145,6 +214,11 @@ def _judge_evidence_packet(
         verdicts = attempt(cave_config, redact=False, label="cave")
         if verdicts is not None:
             return verdicts
+    if private or _is_cancelled(cancel_event):
+        # A marked PR's judge stays on the owned arm: never the per-install
+        # SaaS pick that answers for everyone else. The empty verdict set is
+        # the judge's usual failed-attempt shape; the caller walks on.
+        return ()
     return judge_findings(
         findings,
         evidence,
@@ -152,6 +226,7 @@ def _judge_evidence_packet(
         config=None,
         redact=True,
         refute=refute,
+        **_cancel_kwargs(cancel_event),
     )
 
 
@@ -224,6 +299,8 @@ def grade_findings(
     evaluation: CodeReviewEvaluation,
     evidence: ElderEvidence,
     installation_id: int,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[FindingJudgement, ...]:
     """Run the judge LLM over the evaluation's findings and return its
     verdicts (#467). Fail-OPEN: an empty finding set or an LLM/parse error
@@ -250,16 +327,25 @@ def grade_findings(
                 "ungraded": ungraded_due_to_cap,
             },
         )
-    for start in range(0, len(graded_reprs), JUDGE_BATCH_SIZE):
-        batch = graded_reprs[start:start + JUDGE_BATCH_SIZE]
+    batches = [
+        (start, graded_reprs[start:start + JUDGE_BATCH_SIZE])
+        for start in range(0, len(graded_reprs), JUDGE_BATCH_SIZE)
+    ]
+
+    def _grade_batch(
+        item: tuple[int, list[JudgeFindingRepr]],
+    ) -> tuple[tuple[FindingJudgement, ...], bool]:
+        start, batch = item
+        if _is_cancelled(cancel_event):
+            return (), False
         try:
             batch_verdicts = _judge_evidence_packet(
                 batch,
                 _batch_evidence(batch, evidence),
                 installation_id=installation_id,
+                **_cancel_kwargs(cancel_event),
             )
         except Exception as e:  # noqa: BLE001 - fail-open per bounded batch
-            failed_batches += 1
             log.error(
                 "judge_grade_batch_failed",
                 extra={
@@ -269,11 +355,21 @@ def grade_findings(
                 },
                 exc_info=True,
             )
-            continue
-        verdicts.extend(
+            return (), True
+        return tuple(
             replace(verdict, finding_index=verdict.finding_index + start)
             for verdict in batch_verdicts
-        )
+        ), False
+
+    outcomes = (
+        [] if _is_cancelled(cancel_event)
+        else _map_bounded(batches, _grade_batch, max_workers=_JUDGE_MAX_WORKERS)
+    )
+    for batch_verdicts, failed in outcomes:
+        if failed:
+            failed_batches += 1
+        else:
+            verdicts.extend(batch_verdicts)
     result = tuple(verdicts)
     log.info(
         "judge_completed",
@@ -452,6 +548,8 @@ def refute_with_outcome(
     findings: tuple[Finding, ...],
     evidence: ElderEvidence,
     installation_id: int,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> RefuteOutcome:
     """Adversarial evidence-check (#714) for the HIGH/CRITICAL findings
     that survived the deterministic verification pass. One refute-framed
@@ -464,18 +562,29 @@ def refute_with_outcome(
     late in the list. Fail-open per batch: a batch no backend answered is
     recorded in `unavailable` and grades nothing. Callers pass ONLY the
     high/critical subset (cost bound: typically 0-2 findings)."""
-    verdicts: list[FindingJudgement] = []
-    unavailable: set[int] = set()
-    for start in range(0, len(findings), JUDGE_BATCH_SIZE):
-        reprs = [
-            _finding_to_repr(f) for f in findings[start:start + JUDGE_BATCH_SIZE]
-        ]
+    if not findings:
+        return RefuteOutcome((), frozenset())
+    if _is_cancelled(cancel_event):
+        return RefuteOutcome((), frozenset(range(len(findings))))
+    batches = [
+        (start, findings[start:start + JUDGE_BATCH_SIZE])
+        for start in range(0, len(findings), JUDGE_BATCH_SIZE)
+    ]
+
+    def _refute_batch(
+        item: tuple[int, tuple[Finding, ...]],
+    ) -> tuple[tuple[FindingJudgement, ...], tuple[int, ...]]:
+        start, batch = item
+        if _is_cancelled(cancel_event):
+            return (), tuple(range(start, start + len(batch)))
+        reprs = [_finding_to_repr(f) for f in batch]
         try:
             answered = _judge_evidence_packet(
                 reprs,
                 _batch_evidence(reprs, evidence),
                 installation_id=installation_id,
                 refute=True,
+                **_cancel_kwargs(cancel_event),
             )
         except Exception as e:  # noqa: BLE001 - fail-open, mirror grade_findings
             log.error(
@@ -485,17 +594,23 @@ def refute_with_outcome(
             )
             answered = ()
         if not answered:
-            unavailable.update(range(start, start + len(reprs)))
             log.warning(
                 "refute_gate_unavailable",
                 extra={"batch_start": start, "count": len(reprs)},
             )
-            continue
-        verdicts.extend(
+            return (), tuple(range(start, start + len(reprs)))
+        return tuple(
             replace(v, finding_index=v.finding_index + start)
             for v in answered
             if 0 <= v.finding_index < len(reprs)
-        )
+        ), ()
+
+    outcomes = _map_bounded(batches, _refute_batch, max_workers=_JUDGE_MAX_WORKERS)
+    verdicts: list[FindingJudgement] = []
+    unavailable: list[int] = []
+    for batch_verdicts, batch_unavailable in outcomes:
+        verdicts.extend(batch_verdicts)
+        unavailable.extend(batch_unavailable)
     return RefuteOutcome(tuple(verdicts), frozenset(unavailable))
 
 
@@ -534,46 +649,99 @@ class VerifierCost:
     estimated_prompt_tokens: int
 
 
+def keep_unguarded_race_refutation(
+    rule_name: str, verdict: FindingJudgement,
+) -> FindingJudgement:
+    """A race finding is refuted only by code that shows its guard (grug#2150).
+
+    "No test shows the race" is not a counter-argument. Such a refutation
+    drops to zero confidence, so the refute floor keeps the finding."""
+    if rule_name != STATE_RACE_RULE or verdict.is_real_bug:
+        return verdict
+    if refutation_names_guard(verdict.reasoning):
+        return verdict
+    return replace(verdict, confidence=0.0)
+
+
+def _falsify_one(
+    item: tuple[int, Finding],
+    *,
+    evidence: ElderEvidence,
+    installation_id: int,
+    effective_deadline: float,
+    cancel_event: threading.Event | None,
+) -> tuple[FindingJudgement | None, int | None, int, int]:
+    index, finding = item
+    if time.monotonic() >= effective_deadline or _is_cancelled(cancel_event):
+        return None, index, 0, 0
+    packet = _verifier_evidence(finding, evidence)
+    item_chars = len(packet.judge_view().text)
+    try:
+        answered = _judge_evidence_packet(
+            [_finding_to_repr(finding)], packet,
+            installation_id=installation_id, refute=True,
+            avoid_families=_reviewer_families(finding),
+            **_cancel_kwargs(cancel_event),
+        )
+    except Exception as e:  # noqa: BLE001 - fail-open, mirror the gate
+        log.error(
+            "falsification_verifier_failed",
+            extra={"kind": type(e).__name__, "rule": finding.rule_name},
+            exc_info=True,
+        )
+        answered = ()
+    if not answered or answered[0].finding_index != 0:
+        return None, index, 1, item_chars
+    verdict = replace(answered[0], finding_index=index)
+    verdict = keep_unguarded_race_refutation(finding.rule_name, verdict)
+    if not verdict.is_real_bug and not verdict.reasoning.strip():
+        # A refutation must name its counter-argument.
+        verdict = replace(verdict, confidence=0.0)
+    return verdict, None, 1, item_chars
+
+
 def falsify_with_outcome(
     findings: tuple[Finding, ...],
     evidence: ElderEvidence,
     installation_id: int,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[RefuteOutcome, VerifierCost]:
     """The falsification verifier (#1567): one fresh-context call per
     blocking finding, in the same outcome shape as the batched gate, so the
     kill floor and outage softening stay the same. Fail-open per finding."""
+    if not findings:
+        return RefuteOutcome((), frozenset()), VerifierCost(0, 0)
+    verifier_deadline = time.monotonic() + _VERIFIER_BUDGET_SECONDS
+    with _review_deadline(verifier_deadline):
+        clamped = _REVIEW_DEADLINE.get()
+        effective_deadline = verifier_deadline if clamped is None else clamped
+        if time.monotonic() >= effective_deadline or _is_cancelled(cancel_event):
+            return (
+                RefuteOutcome((), frozenset(range(len(findings)))),
+                VerifierCost(0, 0),
+            )
+        outcomes = _map_bounded(
+            list(enumerate(findings)),
+            lambda item: _falsify_one(
+                item,
+                evidence=evidence,
+                installation_id=installation_id,
+                effective_deadline=effective_deadline,
+                cancel_event=cancel_event,
+            ),
+            max_workers=_falsifier_max_workers(),
+        )
     verdicts: list[FindingJudgement] = []
-    unavailable: set[int] = set()
+    unavailable: list[int] = []
     calls = chars = 0
-    deadline = time.monotonic() + _VERIFIER_BUDGET_SECONDS
-    for index, finding in enumerate(findings):
-        if time.monotonic() >= deadline:
-            unavailable.add(index)
-            continue
-        packet = _verifier_evidence(finding, evidence)
-        calls += 1
-        chars += len(packet.judge_view().text)
-        try:
-            answered = _judge_evidence_packet(
-                [_finding_to_repr(finding)], packet,
-                installation_id=installation_id, refute=True,
-                avoid_families=_reviewer_families(finding),
-            )
-        except Exception as e:  # noqa: BLE001 - fail-open, mirror the gate
-            log.error(
-                "falsification_verifier_failed",
-                extra={"kind": type(e).__name__, "rule": finding.rule_name},
-                exc_info=True,
-            )
-            answered = ()
-        if not answered or answered[0].finding_index != 0:
-            unavailable.add(index)
-            continue
-        verdict = replace(answered[0], finding_index=index)
-        if not verdict.is_real_bug and not verdict.reasoning.strip():
-            # A refutation must name its counter-argument.
-            verdict = replace(verdict, confidence=0.0)
-        verdicts.append(verdict)
+    for verdict, missing_index, item_calls, item_chars in outcomes:
+        calls += item_calls
+        chars += item_chars
+        if verdict is not None:
+            verdicts.append(verdict)
+        if missing_index is not None:
+            unavailable.append(missing_index)
     outcome = RefuteOutcome(tuple(verdicts), frozenset(unavailable))
     return outcome, VerifierCost(calls, chars // 4)
 

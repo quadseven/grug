@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from threading import Event
@@ -262,14 +263,95 @@ _DEGENERATE_MIN_INPUT_TOKENS = 2_000
 _DEGENERATE_MIN_DIFF_CHARS = _DEGENERATE_MIN_INPUT_TOKENS * 4
 
 
+# grug#2041: the diff-size rule above misses a diff that is large in lines but
+# mechanical in content - one image tag or version string moved in 43 places.
+# Reading one hunk of it tells the reviewer what the rest do, so a short empty
+# answer is the right answer there, not a skim. The test is deliberately
+# narrow: every changed line must pair with its replacement and differ from it
+# only inside version strings. A repeated logic edit (a call dropped, `True`
+# flipped to `False`, `>` to `>=`, a limit moved from 5 to 6) is never
+# mechanical, however often it repeats, so it keeps the strict rule.
+_MECHANICAL_MIN_CHANGED_LINES = 10
+_MECHANICAL_MAX_SUBSTITUTIONS = 4
+# A version string: a dotted release with at least three parts (`1.2.3`), a
+# `v`-prefixed release (`v1.2`), each with an optional pre-release or build
+# suffix, or a hex digest of 7 to 64 characters with at least one digit and
+# one letter (a commit or image digest). A bare number, a decimal such as
+# `1.5` or a word is not one: changing it is a change of value.
+_VERSION_STRING = re.compile(
+    r"(?<![0-9A-Za-z_.])"
+    r"(?:"
+    r"[vV]?\d+(?:\.\d+){2,}(?:[-+][0-9A-Za-z][0-9A-Za-z.-]*)?"
+    r"|[vV]\d+(?:\.\d+)+(?:[-+][0-9A-Za-z][0-9A-Za-z.-]*)?"
+    r"|(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,64}"
+    r")"
+    r"(?![0-9A-Za-z_])"
+)
+
+
+def _changed_lines(body: str) -> tuple[list[str], list[str]]:
+    """The removed and added content lines of one hunk body, in order."""
+    removed: list[str] = []
+    added: list[str] = []
+    for raw in body.splitlines():
+        if raw.startswith("-"):
+            removed.append(raw[1:])
+        elif raw.startswith("+"):
+            added.append(raw[1:])
+    return removed, added
+
+
+def _version_substitution(removed: str, added: str) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """The version strings swapped between two lines, or None when the lines
+    differ anywhere outside a version string."""
+    if removed == added:
+        return None
+    if _VERSION_STRING.sub("\x00", removed) != _VERSION_STRING.sub("\x00", added):
+        return None
+    return tuple(_VERSION_STRING.findall(removed)), tuple(_VERSION_STRING.findall(added))
+
+
+def is_mechanical_diff(bodies: Sequence[str]) -> bool:
+    """True when a diff only moves version strings (grug#2041).
+
+    Every hunk must remove and add the same number of lines, and each removed
+    line must differ from its added partner only inside version strings, so
+    new code, a dropped block or any other edit is never mechanical. The diff
+    needs at least `_MECHANICAL_MIN_CHANGED_LINES` changed lines, so a small
+    edit keeps the size rule alone, and at most
+    `_MECHANICAL_MAX_SUBSTITUTIONS` distinct substitutions, so it is one bump
+    repeated rather than many unrelated ones.
+    """
+    changed = 0
+    substitutions: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
+    for body in bodies:
+        removed, added = _changed_lines(body)
+        if not removed or len(removed) != len(added):
+            return False
+        for old, new in zip(removed, added, strict=True):
+            swap = _version_substitution(old, new)
+            if swap is None:
+                return False
+            substitutions.add(swap)
+        changed += len(removed) + len(added)
+    return (
+        changed >= _MECHANICAL_MIN_CHANGED_LINES
+        and len(substitutions) <= _MECHANICAL_MAX_SUBSTITUTIONS
+    )
+
+
 def _is_degenerate_empty_review(
     findings: Sequence[Finding], usage: dict[str, int | float], diff_chars: int | None = None,
+    mechanical: bool = False,
 ) -> bool:
     """No findings, under 50 output tokens, over 2k input tokens, on a diff
     of at least `_DEGENERATE_MIN_DIFF_CHARS` (grug#1642). Missing usage
     counts is not evidence either way, so it never flags. An unknown diff
-    size keeps the token rule alone."""
+    size keeps the token rule alone. A mechanical diff (grug#2041) repeats
+    one substitution, so a short empty answer on it is trusted."""
     if findings:
+        return False
+    if mechanical:
         return False
     if diff_chars is not None and diff_chars < _DEGENERATE_MIN_DIFF_CHARS:
         return False
@@ -294,6 +376,9 @@ class _CloudPrimaryResult:
 
     answer: LlmReviewResponse | None = None
     low_confidence: LlmReviewResponse | None = None
+    # Why the chain gave no answer (its last tier's error), so a degraded
+    # reason can name every tier that was asked.
+    error: str = ""
 
 
 def _empty_confirms_nothing(key: "tuple[Backend, str]") -> bool:
@@ -425,6 +510,19 @@ def _trusted_empty_cave_models() -> frozenset[str]:
     return named or _TRUSTED_EMPTY_CAVE_MODELS
 
 
+# A short empty answer kept until a second model confirms it (grug#1097).
+_LOW_CONFIDENCE_PREFIX = "low confidence: "
+
+
+def _is_low_confidence_empty(response: LlmReviewResponse | None) -> bool:
+    return (
+        response is not None
+        and response.kind == "reviewed"
+        and not response.findings
+        and response.error.startswith(_LOW_CONFIDENCE_PREFIX)
+    )
+
+
 def _cave_empty_is_trusted(outcome: "_ArmOutcome") -> bool:
     """A named, listed model that took a real look. A reply naming no model
     fails closed."""
@@ -441,9 +539,21 @@ class ChunkAttempt:
 
     skip: frozenset[tuple[str, str]] = frozenset()
     trail: list[_LadderAttempt] = field(default_factory=list)
+    # The Sparks cannot cover the chunks still to run: this attempt leaves the
+    # self-hosted arms out, so the walk goes on to the next tier instead of
+    # the chunk never being reached.
+    skip_self_hosted: bool = False
+    # A re-run after repeated degraded passes asks the strongest allowed tier
+    # (the subscription lane) before the free pool (grug#2119).
+    strongest_first: bool = False
+    # The self-hosted arms are left out only because this is a re-run's first
+    # attempt (grug#2119), not because the Sparks are too slow. A short empty
+    # answer from the cloud still asks them for the second opinion it needs.
+    rerun_skipped_self_hosted: bool = False
 
 
 _ROUTED_REVIEW_MODELS = frozenset({"spark:warm-any", "free-pool"})
+_SELF_HOSTED = frozenset({Backend.CAVE, Backend.CAVE_REASONER})
 
 
 @dataclass(slots=True)
@@ -451,11 +561,17 @@ class ReviewWalk:
     """Routing data for a single walk, including calls made by both Cave arms."""
 
     diff_chars: int | None = None
+    # grug#2041: the reviewed diff repeats one mechanical substitution, so a
+    # short empty answer on it is trusted.
+    mechanical_diff: bool = False
     author_family: str | None = None
     same_family_only: bool = False
     chunk: ChunkAttempt | None = None
     lane_first: bool = False
     lane_asked: bool = False
+    # The lane refused on its daily limit during this walk. That is a tier
+    # skip: the walk goes on, and a degraded end still names the lane.
+    lane_spent: bool = False
     # Concurrent arms only append. Fallback ordering reads the list after both join.
     gateway_calls: list[_GatewayCall] = field(default_factory=list)
 
@@ -469,6 +585,8 @@ class ReviewWalk:
             return f"{backend.value}: {model} is gated out by model family"
         if self.chunk is not None and (backend.value, model) in self.chunk.skip:
             return f"{backend.value}: {model} already failed on this chunk"
+        if self.chunk is not None and self.chunk.skip_self_hosted and backend in _SELF_HOSTED:
+            return f"{backend.value}: {model} is too slow for the chunks left"
         return ""
 
     def routed_model_gated(self, requested_model: str, served_model: str | None) -> bool:
@@ -505,27 +623,82 @@ def walk_review(
     author_family: str | None,
     diff_chars: int,
     chunk: ChunkAttempt | None,
+    mechanical_diff: bool = False,
     cancel_event: Event | None,
     priority: str,
     repo_public: bool,
     cloud: Callable[[ReviewWalk], _CloudPrimaryResult],
     cave: Callable[[ReviewWalk], LlmReviewResponse],
     pr_context: PrContext | None,
+    engine_private: bool = False,
+    repo_private: bool = False,
 ) -> LlmReviewResponse:
-    """Try other families first, then the author's family if neither path answered."""
-    def run(same_family_only: bool) -> LlmReviewResponse:
+    """Try other families first, then the author's family if neither path answered.
+
+    On an `engine:private` review (quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work) the caller has
+    already forced the Cave-first priority, and the fallback is the
+    Nemotron family rather than a cloud family: the cloud rungs are
+    skipped for a private review, so the walk's last chance inside the
+    house is the Nemotron arms.
+
+    A diff from a private repo walks the Sparks first: no free cloud model
+    may read it, and the Cave path then asks the subscription lane, so the
+    paid OpenCode Go plan comes last rather than first."""
+    def ask_sparks_again(low_confidence: LlmReviewResponse | None) -> bool:
+        """A re-run's first attempt leaves the Sparks out (grug#2119) and a
+        short empty answer is never retried, so without them the chunk ends
+        low confidence again on every re-run. Lift that skip, and only that
+        one: a chunk the Sparks are too slow for stays off them."""
+        if low_confidence is None or chunk is None or not chunk.rerun_skipped_self_hosted:
+            return False
+        chunk.skip_self_hosted = False
+        chunk.rerun_skipped_self_hosted = False
+        return True
+
+    def sparks_first(walk: ReviewWalk) -> LlmReviewResponse:
+        response = cave(walk)
+        if cancel_event and cancel_event.is_set():
+            return response
+        if response.kind == "reviewed" and not _is_low_confidence_empty(response):
+            return response
+        result = cloud(walk)
+        if result.answer is not None and (
+            result.answer.kind == "reviewed" or not _is_low_confidence_empty(response)
+        ):
+            return result.answer
+        low_confidence = result.low_confidence
+        if ask_sparks_again(low_confidence):
+            response = cave(walk)
+        if low_confidence is not None and response.kind in ("all_failed", "parse_failed"):
+            return low_confidence
+        if response.kind == "subscription_limit_reached" and result.error:
+            return replace(response, error=f"{response.error}; cloud chain: {result.error}")
+        return response
+
+    def run(same_family_only: bool, walk_family: str | None = None) -> LlmReviewResponse:
         walk = ReviewWalk(
             diff_chars=diff_chars,
-            author_family=author_family,
+            mechanical_diff=mechanical_diff,
+            author_family=author_family if walk_family is None else walk_family,
             same_family_only=same_family_only,
             chunk=chunk,
             lane_first=_lane_reviews_first(priority, repo_public),
         )
+        if priority != "cave" and repo_private:
+            return sparks_first(walk)
         result = cloud(walk) if priority != "cave" else _CloudPrimaryResult()
         if result.answer is not None:
             return result.answer
-        response = cave(walk)
         low_confidence = result.low_confidence
+        ask_sparks_again(low_confidence)
+        response = cave(walk)
+        if walk.lane_spent and response.kind == "all_failed" and low_confidence is None:
+            parts = [
+                "subscription limit reached",
+                f"cloud chain: {result.error}" if result.error else "",
+                response.error,
+            ]
+            return replace(response, error="; ".join(part for part in parts if part))
         if low_confidence is None or response.kind not in ("all_failed", "parse_failed"):
             return response
         log.warning(
@@ -542,7 +715,16 @@ def walk_review(
         return low_confidence
 
     response = run(False)
-    if not author_family or response.kind == "reviewed" or (cancel_event and cancel_event.is_set()):
+    if response.kind == "reviewed" or (cancel_event and cancel_event.is_set()):
+        return response
+    if engine_private:
+        # The family rule's fallback for a marked PR: the Nemotron arms,
+        # never a cloud family (box 3 of quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work). When the
+        # author's own family is nemotron this is the same-family pass the
+        # rule would have run anyway.
+        nemotron = run(True, walk_family="nemotron")
+        return nemotron if nemotron.kind == "reviewed" else response
+    if not author_family:
         return response
     same_family = run(True)
     return same_family if same_family.kind == "reviewed" else response

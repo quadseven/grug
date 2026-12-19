@@ -128,3 +128,93 @@ def test_no_persona_imports_a_private_name_from_another_persona():
                 for a in node.names if a.name.startswith("_")
             ]
     assert offenders == []
+
+
+def test_fetch_pr_diff_from_files_synthesizes_unified_diff_and_tracks_omissions(
+    monkeypatch,
+):
+    """fetch_pr_diff_from_files must synthesize parse_diff-compatible unified diff
+    blocks for added, modified, renamed, and deleted files, record patchless
+    entries as omitted, and stop at 5 pages (500 files) with truncated=True."""
+    import httpx
+    from personas.code_reviewer.diff_parser import parse_diff
+
+    pages: dict[int, list[dict]] = {
+        1: [
+            {
+                "filename": "src/added.py",
+                "status": "added",
+                "patch": "@@ -0,0 +1,2 @@\n+x = 1\n+y = 2",
+            },
+            {
+                "filename": "src/mod.py",
+                "status": "modified",
+                "patch": "@@ -1,2 +1,2 @@\n-old = 1\n+new = 2\n keep = 3",
+            },
+            {
+                "filename": "src/new_name.py",
+                "previous_filename": "src/old_name.py",
+                "status": "renamed",
+                "patch": "@@ -1,1 +1,2 @@\n a = 1\n+b = 2",
+            },
+            {
+                "filename": "src/deleted.py",
+                "status": "removed",
+                "patch": "@@ -1,2 +0,0 @@\n-gone = 1\n-also_gone = 2",
+            },
+            {
+                "filename": "assets/logo.png",
+                "status": "added",
+            },
+        ],
+    }
+
+    def fake_get_single(url: str, *, params=None, **_kw):
+        page = (params or {}).get("page", 1)
+        return httpx.Response(
+            200,
+            json=pages.get(page, []),
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(rp.httpx, "get", fake_get_single)
+    diff_text, omitted, truncated = rp.fetch_pr_diff_from_files("tok", "o", "r", 9)
+
+    assert truncated is False
+    assert omitted == ("assets/logo.png",)
+    assert "diff --git a/src/added.py b/src/added.py\n" in diff_text
+    assert "new file mode 100644\n--- /dev/null\n+++ b/src/added.py\n" in diff_text
+    assert "diff --git a/src/old_name.py b/src/new_name.py\n" in diff_text
+    assert "rename from src/old_name.py\nrename to src/new_name.py\n" in diff_text
+    assert "deleted file mode 100644\n--- a/src/deleted.py\n+++ /dev/null\n" in diff_text
+
+    hunks = parse_diff(diff_text)
+    assert [h.file_path for h in hunks] == [
+        "src/added.py", "src/mod.py", "src/new_name.py",
+    ]
+
+    # Verify 5-page cap (5 x 100 = 500 files) sets truncated=True and stops at page 5.
+    seen_pages: list[int] = []
+
+    def fake_get_capped(url: str, *, params=None, **_kw):
+        page = (params or {}).get("page", 1)
+        seen_pages.append(page)
+        batch = [
+            {
+                "filename": f"pkg/f_{page}_{idx}.py",
+                "status": "modified",
+                "patch": "@@ -1,1 +1,2 @@\n a = 1\n+b = 2",
+            }
+            for idx in range(100)
+        ]
+        return httpx.Response(200, json=batch, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(rp.httpx, "get", fake_get_capped)
+    capped_diff, capped_omitted, capped_truncated = rp.fetch_pr_diff_from_files(
+        "tok", "o", "r", 9,
+    )
+    assert seen_pages == [1, 2, 3, 4, 5]
+    assert capped_truncated is True
+    assert capped_omitted == ()
+    assert len(parse_diff(capped_diff)) == 500
+

@@ -3,8 +3,8 @@
 The second of the two #190 quality-feedback loops: a developer's 👍/👎
 on a Grug inline review comment is the HUMAN ground-truth label that
 calibrates the LLM judge's `is_real_bug` guess. GitHub does not webhook
-comment reactions, so a scheduled poller (#245b) reads them via the
-reactions REST API and pipes the signal into DD LLM Obs as a
+comment reactions, so a scheduled poller (#245b) batches reaction reads by
+pull request and pipes the signal into DD LLM Obs as a
 `human_verdict` annotation attached to every producer span. New records
 trust only reactors with repository write permission; confirmed/false-positive labels also
 update the repository ledger and refresh its bounded practices/examples.
@@ -56,6 +56,48 @@ log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.persona.code_reviewe
 
 _GH_API = "https://api.github.com"
 _REACTIONS_TIMEOUT = 10
+
+# Bound all three nested connections. Unmatched comments and incomplete
+# reactor pages use the existing REST read.
+_PR_REACTIONS_QUERY = """
+query($owner: String!, $repo: String!, $pr: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $pr) {
+      reviewThreads(first: 100) {
+        nodes {
+          comments(first: 3) {
+            nodes {
+              fullDatabaseId
+              reactionGroups {
+                content
+                reactors(first: 5) {
+                  pageInfo { hasNextPage }
+                  totalCount
+                  nodes {
+                    __typename
+                    ... on User { login }
+                    ... on Bot { login }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+_GRAPHQL_REACTION_CONTENT = {
+    "THUMBS_UP": "+1",
+    "THUMBS_DOWN": "-1",
+    "LAUGH": "laugh",
+    "HOORAY": "hooray",
+    "CONFUSED": "confused",
+    "HEART": "heart",
+    "ROCKET": "rocket",
+    "EYES": "eyes",
+}
 
 
 def _annotation_targets(
@@ -413,6 +455,90 @@ def poll_comment_reactions(
     return body if isinstance(body, list) else []
 
 
+def _object(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _connection_nodes(connection: object) -> list:
+    nodes = _object(connection).get("nodes")
+    return nodes if isinstance(nodes, list) else []
+
+
+def _normalize_reaction_groups(groups: object) -> list[dict] | None:
+    """Return REST-shaped reactions only when every group is complete."""
+    if not isinstance(groups, list):
+        return None
+    reactions = []
+    for group in groups:
+        group = _object(group)
+        content = group.get("content")
+        if not isinstance(content, str) or content not in _GRAPHQL_REACTION_CONTENT:
+            return None
+        reactors = _object(group.get("reactors"))
+        nodes = reactors.get("nodes")
+        count = reactors.get("totalCount")
+        if (
+            not isinstance(nodes, list)
+            or type(count) is not int
+            or count != len(nodes)
+            or _object(reactors.get("pageInfo")).get("hasNextPage") is not False
+        ):
+            return None
+        for node in nodes:
+            actor = _object(node)
+            login, actor_type = actor.get("login"), actor.get("__typename")
+            # Reaction.user is typed as User. Reactor includes Bot, whose
+            # GraphQL login can lack the REST [bot] suffix.
+            if not isinstance(login, str) or not login or actor_type not in ("User", "Bot"):
+                return None
+            reactions.append({
+                "content": _GRAPHQL_REACTION_CONTENT[content],
+                "user": {"login": login, "type": actor_type},
+            })
+    return reactions
+
+
+def _poll_pr_reactions(
+    install_token: str, owner: str, repo: str, pr_number: int, due_ids: set[str],
+) -> dict[str, list[dict]]:
+    """Read one bounded page per connection and index complete due comments."""
+    try:
+        resp = httpx.post(
+            f"{_GH_API}/graphql",
+            headers={
+                "Authorization": f"Bearer {install_token}",
+                "Accept": "application/vnd.github+json",
+            },
+            json={
+                "query": _PR_REACTIONS_QUERY,
+                "variables": {"owner": owner, "repo": repo, "pr": pr_number},
+            },
+            timeout=_REACTIONS_TIMEOUT,
+        )
+        resp.raise_for_status()
+        payload = _object(resp.json())
+    except (httpx.HTTPStatusError, httpx.RequestError, ValueError) as exc:
+        log.warning("reaction_poll_graphql_failed", extra={"kind": type(exc).__name__})
+        return {}
+    if payload.get("errors"):
+        log.warning("reaction_poll_graphql_failed", extra={"kind": "GraphQLError"})
+        return {}
+
+    repository = _object(_object(payload.get("data")).get("repository"))
+    pr = _object(repository.get("pullRequest"))
+    covered = {}
+    for thread in _connection_nodes(pr.get("reviewThreads")):
+        for node in _connection_nodes(_object(thread).get("comments")):
+            comment = _object(node)
+            # fullDatabaseId is a BigInt and can arrive as a JSON string.
+            comment_id = str(comment.get("fullDatabaseId"))
+            if comment_id in due_ids:
+                reactions = _normalize_reaction_groups(comment.get("reactionGroups"))
+                if reactions is not None:
+                    covered[comment_id] = reactions
+    return covered
+
+
 def _dismiss_in_session(
     rec: CommentRecord, *, install_id: int, owner: str, name: str,
 ) -> None:
@@ -461,6 +587,7 @@ def _poll_and_annotate_record(
     *,
     install_id: int,
     fetch_token: Callable[[], str],
+    read_reactions: Callable[[str, str, str, int, int], list[dict]],
     permission_cache: dict[tuple[str, str], bool],
     commit_cache: dict[tuple[str, int], frozenset[str] | None],
 ) -> tuple[int, int]:
@@ -479,8 +606,8 @@ def _poll_and_annotate_record(
         return 0, 0
     try:
         install_token = fetch_token()
-        reactions = poll_comment_reactions(
-            install_token, owner, name, comment_id,
+        reactions = read_reactions(
+            install_token, owner, name, rec["pr_number"], comment_id,
         )
     except (httpx.HTTPStatusError, httpx.RequestError) as e:
         log.warning(
@@ -540,8 +667,8 @@ def poll_and_annotate(
     install_id: int,
     fetch_token: Callable[[], str],
 ) -> int:
-    """Poll reactions for each comment record and submit changed
-    verdicts to DD. Returns the count submitted.
+    """Batch reaction reads by PR and submit changed verdicts to DD.
+    Returns the count submitted.
 
     Best-effort per-record: a single comment's poll failing (GH 5xx,
     deleted comment) logs + continues — one bad comment must not abort
@@ -553,11 +680,31 @@ def poll_and_annotate(
     learned = 0
     permission_cache: dict[tuple[str, str], bool] = {}
     commit_cache: dict[tuple[str, int], frozenset[str] | None] = {}
+    due_ids = {str(rec["comment_id"]) for rec in records}
+    pr_reactions: dict[tuple[str, str, int], dict[str, list[dict]]] = {}
+    graphql_records = 0
+    rest_reaction_reads = 0
+
+    def read_reactions(
+        token: str, owner: str, repo: str, pr_number: int, comment_id: int,
+    ) -> list[dict]:
+        nonlocal graphql_records, rest_reaction_reads
+        key = (owner.lower(), repo.lower(), pr_number)
+        if key not in pr_reactions:
+            pr_reactions[key] = _poll_pr_reactions(token, owner, repo, pr_number, due_ids)
+        reactions = pr_reactions[key].get(str(comment_id))
+        if reactions is not None:
+            graphql_records += 1
+            return reactions
+        rest_reaction_reads += 1
+        return poll_comment_reactions(token, owner, repo, comment_id)
+
     for rec in records:
         s, l = _poll_and_annotate_record(
             rec,
             install_id=install_id,
             fetch_token=fetch_token,
+            read_reactions=read_reactions,
             permission_cache=permission_cache,
             commit_cache=commit_cache,
         )
@@ -570,6 +717,9 @@ def poll_and_annotate(
             "records": len(records),
             "submitted": submitted,
             "learned": learned,
+            "graphql_reaction_queries": len(pr_reactions),
+            "graphql_reaction_records": graphql_records,
+            "rest_reaction_reads": rest_reaction_reads,
         },
     )
     return submitted

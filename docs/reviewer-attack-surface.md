@@ -44,7 +44,7 @@ Opengrep is unpacked at image build time so scans share immutable engine code.
 | Guideline files (`CLAUDE.md`, `AGENTS.md` and the like) | System prompt | Base commit since #1574, default branch head since #1578 for other targets | Base only |
 | `CONTEXT.md`, `docs/adr/` | Review context, as the repo's source of truth | Base commit since #1574, default branch head since #1578 for other targets | Base only |
 | Reply-mined learnings | System prompt | Stored, write access required | Gated by the author's access; learnings mutations require repository write access, and list hides teacher logins below write access |
-| `/grug` commands | Reruns, `/grug fix`, `/grug autofix`, removal acceptance | Comment | Gated by the commenter's access and the Autofix repo flag |
+| `/grug` commands | Reruns, `/grug fix`, `/grug autofix`, `/grug docstrings`, `/grug tests`, removal acceptance | Comment | Gated by the commenter's access and the Autofix opt-in where applicable |
 | Diff, changed files, PR title and body, linked issues | Prompt, labeled as untrusted data | Head | Data, and #1569 quarantines metadata on sensitive paths |
 | CI check-run names | Prompt, labeled as data | Head | Data |
 | Inline suppression comments | Which analyzer findings exist | Head | Open, #1579 |
@@ -58,10 +58,11 @@ default branch name, never to that base.
 
 Review models have no tools. They read text and return structured findings, and
 the only effect of an instruction hidden in a diff is on what a review says.
-`/grug autofix` uses a separate file-scoped coding pass without tools, and
-opens a draft PR only when the source branch is in the same repository. Neither
-`/grug fix` nor `/grug autofix` can change workflow files through the App
-because it holds no `workflows` permission.
+Model text is neutralized before it posts, and `/grug fix`, `/grug docstrings`,
+and `/grug tests` commit only on an authorized command, never to a fork, and
+cannot change workflow files because the App holds no `workflows` permission.
+`/grug autofix` uses a tool-free coding pass and opens a same-repository draft
+pull request. The model receives file context and returns a proposed edit.
 
 ## GitHub App permissions
 
@@ -73,7 +74,7 @@ Read from the App's public record on 2026-11-01.
 | `checks` | `write` | `write` | None |
 | `issues` | `write` | `write` for comments and labels | None |
 | `pull_requests` | `write` | `write` | None |
-| `contents` | `write` | `read` for review, `write` only for `/grug fix`, `/grug autofix` and thread resolution | Shared with every review token |
+| `contents` | `write` | `read` for review, `write` only for `/grug fix`, `/grug autofix`, `/grug docstrings`, `/grug tests`, and thread resolution | Shared with every review token |
 | `administration` | `write` | `read` for detection, `write` only for ruleset enforcement | Shared with every review token, undocumented until this audit |
 
 The review token is read-only for contents and cannot change rulesets. The

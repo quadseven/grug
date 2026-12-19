@@ -512,6 +512,11 @@ def test_rerun_intent_drift_give_up_honours_the_mode(monkeypatch, blocking, want
     assert posted[0].summary.split("\n")[0] == _lead("intent_drift_exhausted")
 
 
+def _pending_id(head):
+    job = json.loads(_job())
+    return f"grug-cr-pending:{job['repo']}#{job['pr_number']}:{head}"
+
+
 def test_superseded_head_stays_neutral_in_block_mode(monkeypatch):
     """A superseded head is not the head that merges; closing it neutral is
     by design and not a degraded review of the current head."""
@@ -527,12 +532,12 @@ def test_superseded_head_stays_neutral_in_block_mode(monkeypatch):
 
     posted: list = []
     monkeypatch.setattr(rerun, "with_install_token_retry", _fake_token_retry)
-    monkeypatch.setattr(
-        rerun, "post_check_run",
-        lambda token, owner, repo, result, external_id=None: (
-            posted.append(result) or {"id": 1}
-        ),
-    )
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [{
+        "id": 17, "name": "Grug - Elder", "app": {"slug": "grug-tribe"},
+        "head_sha": "old-head", "status": "in_progress",
+        "external_id": _pending_id("old-head"),
+    }])
+    monkeypatch.setattr(rerun, "patch_check_run", lambda *args: posted.append(args[-1]))
     monkeypatch.setattr(
         rerun, "get_repo_config",
         lambda iid, rid: {"code_reviewer_blocking": True},

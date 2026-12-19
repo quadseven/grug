@@ -59,6 +59,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
 
+import github_rest
 import httpx
 
 from adapters.install_store import (
@@ -67,11 +68,14 @@ from adapters.install_store import (
     is_elder_paused,
     is_persona_enabled,
     list_check_run_reconcile_repos,
+    refresh_repo_name,
     release_stale_neutral_requeue,
 )
-from github_app_auth import with_install_token_retry
+from github_app_auth import get_install_token, is_github_permission_denied, with_install_token_retry
+from github_budget import budget_is_low
 from github_checks_client import CheckRunResult, list_check_runs_for_ref, patch_check_run
 from personas import registry as persona_registry
+from personas.tribe import CHECK_ELDER, CHECK_GUARD, CHECK_SMASHER, CHECK_TELLER
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.check_run_reconciler")
 
@@ -114,7 +118,7 @@ class StaleNeutralBudget:
         return self.requeued < self.limit
 
 
-def _list_open_pull_requests(token: str, owner: str, repo: str) -> list[dict[str, Any]]:
+def _list_open_pull_requests(token: str, owner: str, repo: str, repo_id: int) -> list[dict[str, Any]]:
     """Open PRs for one repo, paginated. Each element carries at least
     `number`, `head.sha`, `body`."""
     headers = {
@@ -132,6 +136,10 @@ def _list_open_pull_requests(token: str, owner: str, repo: str) -> list[dict[str
         )
         resp.raise_for_status()
         batch = resp.json() or []
+        # A former slug can be reused. Validate the entire listing before
+        # dispatching anything under the configured repository's policies.
+        if any(((pr.get("base") or {}).get("repo") or {}).get("id") != repo_id for pr in batch):
+            raise ValueError("pull request base does not match configured repository")
         out.extend(batch)
         if len(batch) < 100:
             break
@@ -162,11 +170,26 @@ def expected_personas(installation_id: int, repo_id: int) -> list[persona_regist
 
 _ALL_CHECK_RUN_NAMES = frozenset(spec.check_run_name for spec in persona_registry.REGISTRY)
 
-# grug#1275: only Elder and Chief stuck runs are re-queued after a sweep -
-# they are the review verdicts a restart can orphan mid-flight. Every
-# other persona's stuck run is swept to a failure and left alone.
-_ELDER_CHECK_RUN_NAME = "Grug - Elder"
-_REQUEUE_CHECK_RUN_NAMES = frozenset({_ELDER_CHECK_RUN_NAME, "Grug - Chief"})
+# grug#1275: Elder, Chief, and Teller stuck runs are re-queued after a sweep -
+# they are the runs a restart can orphan mid-flight. Every other persona's
+# stuck run is swept to a failure and left alone.
+_ELDER_CHECK_RUN_NAME = CHECK_ELDER
+_GUARD_CHECK_RUN_NAME = CHECK_GUARD
+_SMASHER_CHECK_RUN_NAME = CHECK_SMASHER
+_TELLER_CHECK_RUN_NAME = CHECK_TELLER
+_REQUEUE_CHECK_RUN_NAMES = frozenset({
+    _ELDER_CHECK_RUN_NAME,
+    "Grug - Chief",
+    _TELLER_CHECK_RUN_NAME,
+})
+_DURABLE_MISSING_PERSONAS: dict[str, str] = {
+    _GUARD_CHECK_RUN_NAME: "guard",
+    _SMASHER_CHECK_RUN_NAME: "smasher",
+}
+_DURABLE_REQUEUE_PERSONAS: dict[str, str] = {
+    _ELDER_CHECK_RUN_NAME: "elder",
+    _TELLER_CHECK_RUN_NAME: "walkthrough",
+}
 
 
 def _split_missing_present_stuck(
@@ -330,6 +353,49 @@ def enqueue_missing_elder_review(
         return False
 
 
+def _installation_blocked(error: Exception) -> bool:
+    if not isinstance(error, httpx.HTTPStatusError):
+        return False
+    response = error.response
+    return response.status_code in (401, 429) or (
+        response.status_code == 403 and not is_github_permission_denied(response)
+    )
+
+
+class _InterruptedPass(Exception):
+    """Stop the installation without retrying completed PRs or losing counts."""
+
+    def __init__(self, dispatched: int, swept: int):
+        super().__init__("installation unavailable during check recovery")
+        self.dispatched = dispatched
+        self.swept = swept
+
+
+def _refresh_verified_repo_name(
+    installation_id: int, repo_id: int, stale_full_name: str, full_name: str
+) -> None:
+    """Persist a verified rename without letting the store abort the pass.
+
+    This pass already holds the proven current name, so a failed write
+    only means a later pass rediscovers the rename; it is logged, never
+    raised into the repository or installation pass. A row that is no
+    longer live, configured, or still carrying the stale name updates
+    nothing and is logged the same way, so a refresh that did not land
+    stays visible.
+    """
+    kind = None
+    try:
+        if not refresh_repo_name(installation_id, repo_id, stale_full_name, full_name):
+            kind = "no_live_configured_row_with_stale_name"
+    except Exception as e:  # noqa: BLE001 - a store failure must not abort the pass
+        kind = type(e).__name__
+    if kind:
+        log.warning(
+            "check_run_reconcile_repo_name_refresh_failed",
+            extra={"installation_id": installation_id, "repo_id": repo_id, "kind": kind},
+        )
+
+
 def reconcile_repo(
     token: str, installation_id: int, owner: str, repo: str, repo_id: int,
     *, stale_budget: StaleNeutralBudget | None = None,
@@ -343,19 +409,54 @@ def reconcile_repo(
     swept = 0
     budget = stale_budget or StaleNeutralBudget(_STALE_NEUTRAL_REQUEUE_MAX_PER_TICK)
     elder_blocking = _elder_blocking_reader(installation_id, repo_id)
-    for pr in _list_open_pull_requests(token, owner, repo):
+    try:
+        pulls = _list_open_pull_requests(token, owner, repo, repo_id)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 301:
+            raise
+        # Never send credentials to Location. Only a rename needs discovery,
+        # and a public repository lookup alone cannot prove membership.
+        installed = github_rest.paginate_all(
+            token, f"{_GH_API}/installation/repositories", item_key="repositories",
+            max_pages=None, stop_when=lambda row: row["id"] == repo_id,
+        )
+        current = next((row for row in installed if row["id"] == repo_id), None)
+        if not current:
+            raise ValueError("repository absent from installation") from exc
+        stale_full_name = f"{owner}/{repo}"
+        owner, repo = current["full_name"].split("/")
+        pulls = _list_open_pull_requests(token, owner, repo, repo_id)
+        # #2250: membership proved the numeric ID and the listing
+        # above rejected any open PR base that is not this ID, so the
+        # rename is verified, not just discovered. Store it or every
+        # later scheduled pass repeats discovery.
+        _refresh_verified_repo_name(
+            installation_id, repo_id, stale_full_name, current["full_name"]
+        )
+    for pr in pulls:
         head_sha = (pr.get("head") or {}).get("sha")
         pr_number = pr.get("number")
         if not head_sha or not pr_number:
             continue
         try:
+            # Only the check read is safe to repeat. Refresh once here so
+            # subsequent checks and writes use the same replacement token.
+            try:
+                runs = list_check_runs_for_ref(token, owner, repo, str(head_sha))
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 401:
+                    raise
+                token = get_install_token(installation_id, force_refresh=True)
+                runs = list_check_runs_for_ref(token, owner, repo, str(head_sha))
             pr_dispatched, pr_swept = _reconcile_pr(
                 token, installation_id, owner, repo, repo_id, pr,
-                elder_blocking, budget,
+                elder_blocking, budget, runs,
             )
             dispatched += pr_dispatched
             swept += pr_swept
         except Exception as e:  # noqa: BLE001 — one PR must not abort the repo pass
+            if _installation_blocked(e):
+                raise _InterruptedPass(dispatched, swept) from e
             log.warning(
                 "check_run_reconcile_pr_failed",
                 extra={
@@ -366,10 +467,35 @@ def reconcile_repo(
     return dispatched, swept
 
 
+def _partition_recovery_personas(
+    missing: list[persona_registry.PersonaSpec],
+    requeue: list[persona_registry.PersonaSpec],
+) -> tuple[
+    set[str],
+    list[persona_registry.PersonaSpec],
+    set[str],
+    list[persona_registry.PersonaSpec],
+    set[str],
+]:
+    """Split missing/requeued personas into durable SQS vs inline dispatch."""
+    missing_elder = {s.key for s in missing if s.check_run_name == _ELDER_CHECK_RUN_NAME}
+    missing_secondary = [
+        s for s in missing if s.check_run_name in _DURABLE_MISSING_PERSONAS
+    ]
+    missing_durable = missing_elder | {s.key for s in missing_secondary}
+    inline_requeue = [
+        s for s in requeue if s.check_run_name not in _DURABLE_REQUEUE_PERSONAS
+    ]
+    to_run = ({spec.key for spec in missing} - missing_durable) | {
+        spec.key for spec in inline_requeue
+    }
+    return missing_elder, missing_secondary, missing_durable, inline_requeue, to_run
+
+
 def _reconcile_pr(
     token: str, installation_id: int, owner: str, repo: str, repo_id: int,
     pr: dict[str, Any], elder_blocking: Callable[[], bool],
-    stale_budget: StaleNeutralBudget,
+    stale_budget: StaleNeutralBudget, runs: list[dict[str, Any]],
 ) -> tuple[int, int]:
     """One PR: sweep its stuck runs, re-queue a stuck Elder/Chief once
     (grug#1275), re-queue a stale NEUTRAL Elder once (grug#1872), and
@@ -379,11 +505,20 @@ def _reconcile_pr(
 
     head_sha = str((pr.get("head") or {}).get("sha"))
     pr_number = int(pr["number"])
-    runs = list_check_runs_for_ref(token, owner, repo, head_sha)
     expected = expected_personas(installation_id, repo_id)
     missing, present_keys, stuck = _split_missing_present_stuck(runs, expected)
-    requeue = _queue_stuck_elder(
-        installation_id, owner, repo, pr_number, _requeue_specs(expected, stuck), stuck,
+    requeue = _queue_stuck_durable(
+        installation_id,
+        owner,
+        repo,
+        pr_number,
+        _requeue_specs(
+            expected,
+            stuck,
+            installation_id=installation_id,
+            repo_id=repo_id,
+        ),
+        stuck,
     )
     swept = _sweep_stuck_runs(
         token, installation_id, owner, repo, pr_number, head_sha, stuck,
@@ -391,24 +526,31 @@ def _reconcile_pr(
     )
     # Use the same snapshot claim as the webhook so a late delivery can
     # share the review already queued by the poller.
-    missing_elder = {s.key for s in missing if s.check_run_name == _ELDER_CHECK_RUN_NAME}
-    inline_requeue = [s for s in requeue if s.check_run_name != _ELDER_CHECK_RUN_NAME]
-    to_run = ({spec.key for spec in missing} - missing_elder) | {spec.key for spec in inline_requeue}
+    (
+        missing_elder,
+        missing_secondary,
+        missing_durable,
+        inline_requeue,
+        to_run,
+    ) = _partition_recovery_personas(missing, requeue)
     if to_run:
         dispatch(
             "pull_request",
             _synthetic_pull_request_payload(installation_id, owner, repo, repo_id, pr),
             delivery_id=_recovery_delivery_id(owner, repo, head_sha, inline_requeue, stuck),
-            skip_personas=frozenset((present_keys | missing_elder) - to_run),
+            skip_personas=frozenset((present_keys | missing_durable) - to_run),
         )
     missing_elder_queued = bool(missing_elder) and enqueue_missing_elder_review(
         installation_id, owner, repo, repo_id, pr,
+    )
+    missing_secondary_queued = _enqueue_missing_secondary(
+        installation_id, owner, repo, pr_number, head_sha, missing_secondary,
     )
     stale_requeued = _requeue_stale_neutral_elder(
         installation_id, owner, repo, pr_number, head_sha, runs, expected,
         elder_blocking, stale_budget,
     )
-    if not (to_run or requeue or missing_elder_queued):
+    if not (to_run or requeue or missing_elder_queued or missing_secondary_queued):
         return (1 if stale_requeued else 0), swept
     log.info(
         "check_run_reconcile_dispatched",
@@ -422,21 +564,58 @@ def _reconcile_pr(
     return 1, swept
 
 
-def _queue_stuck_elder(
+def _enqueue_missing_secondary(
+    installation_id: int,
+    owner: str,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    missing_secondary: list[persona_registry.PersonaSpec],
+) -> bool:
+    """Enqueue missing Guard/Smasher checks onto the durable rerun FIFO."""
+    queued = False
+    for spec in missing_secondary:
+        persona = _DURABLE_MISSING_PERSONAS[spec.check_run_name]
+        if _enqueue_persona_recovery(
+            installation_id,
+            owner,
+            repo,
+            pr_number,
+            persona,
+            dedup_key=f"missing:{persona}:{head_sha}",
+        ):
+            queued = True
+    return queued
+
+
+def _queue_stuck_durable(
     installation_id: int, owner: str, repo: str, pr_number: int,
     requeue: list[persona_registry.PersonaSpec], stuck: list[dict[str, Any]],
 ) -> list[persona_registry.PersonaSpec]:
-    """Send a stuck Elder's re-queue (grug#1275) and return the specs that
-    are really re-queued. Elder rides the durable rerun lane; it is
-    enqueued BEFORE the sweep so a failed send is known when the swept
-    run's summary is written - that run then honestly asks for a push
-    instead of promising a re-review."""
-    if not any(spec.check_run_name == _ELDER_CHECK_RUN_NAME for spec in requeue):
-        return requeue
-    elder_runs = [run for run in stuck if str(run.get("name") or "") == _ELDER_CHECK_RUN_NAME]
-    if _enqueue_elder_recovery(installation_id, owner, repo, pr_number, elder_runs):
-        return requeue
-    return [s for s in requeue if s.check_run_name != _ELDER_CHECK_RUN_NAME]
+    """Send stuck durable personas (Elder, Teller) onto the rerun lane and
+    return the specs that are really re-queued. Enqueued BEFORE the sweep so
+    a failed send is known when the swept run's summary is written - that run
+    then honestly asks for a push instead of promising a re-review."""
+    confirmed: list[persona_registry.PersonaSpec] = []
+    for spec in requeue:
+        persona = _DURABLE_REQUEUE_PERSONAS.get(spec.check_run_name)
+        if persona is None:
+            confirmed.append(spec)
+            continue
+        matching_runs = [
+            run for run in stuck if str(run.get("name") or "") == spec.check_run_name
+        ]
+        run_ids = ",".join(sorted(str(run.get("id")) for run in matching_runs))
+        if _enqueue_persona_recovery(
+            installation_id,
+            owner,
+            repo,
+            pr_number,
+            persona,
+            dedup_key=f"restart-recovery:{run_ids}",
+        ):
+            confirmed.append(spec)
+    return confirmed
 
 
 def _sweep_stuck_runs(
@@ -462,56 +641,79 @@ def _sweep_stuck_runs(
 
 
 def _requeue_specs(
-    expected: list[persona_registry.PersonaSpec], stuck: list[dict[str, Any]],
+    expected: list[persona_registry.PersonaSpec],
+    stuck: list[dict[str, Any]],
+    *,
+    installation_id: int | None = None,
+    repo_id: int | None = None,
 ) -> list[persona_registry.PersonaSpec]:
-    """grug#1275: a stuck Elder/Chief run is not only swept - it is
+    """grug#1275: a stuck Elder, Chief, or Teller run is not only swept - it is
     re-queued ONCE, in the same pass, with no PR comment posted. Once is
     structural, not a stored flag: sweeping completed the orphaned run, so
     no later pass can flag that run stuck again, and the re-queue is keyed
     by the orphaned run's own id. The re-queued review creates a NEW run
     with a fresh started_at, so it gets a full review deadline before it
     could ever be flagged itself. Other personas' stuck runs stay
-    sweep-only (the #947 behaviour)."""
+    sweep-only (the #947 behavior)."""
     stuck_names = {str(run.get("name") or "") for run in stuck}
-    return [
+    specs = [
         spec for spec in expected
         if spec.check_run_name in stuck_names
         and spec.check_run_name in _REQUEUE_CHECK_RUN_NAMES
     ]
+    # Teller is opt-in per PR (`posts_pr_check_run=False`), so it is absent
+    # from `expected`. A stuck `Grug - Teller` run proves this PR opted in,
+    # so requeue it when walkthrough is still enabled for the repo.
+    if (
+        _TELLER_CHECK_RUN_NAME in stuck_names
+        and not any(spec.check_run_name == _TELLER_CHECK_RUN_NAME for spec in specs)
+        and installation_id is not None
+        and repo_id is not None
+        and is_persona_enabled(installation_id, repo_id, "walkthrough")
+    ):
+        teller_spec = next(
+            (spec for spec in persona_registry.REGISTRY if spec.key == "walkthrough"),
+            None,
+        )
+        if teller_spec is not None:
+            specs.append(teller_spec)
+    return specs
 
 
-def _enqueue_elder_recovery(
-    installation_id: int, owner: str, repo: str, pr_number: int,
-    elder_runs: list[dict[str, Any]],
+def _enqueue_persona_recovery(
+    installation_id: int,
+    owner: str,
+    repo: str,
+    pr_number: int,
+    persona: str,
+    dedup_key: str,
 ) -> bool:
-    """Re-queue a stuck Elder on the durable rerun lane (grug#1275).
+    """Enqueue one persona recovery job onto the durable rerun lane.
 
-    Not through `dispatch`: the poller is a CronJob with no durable-Elder
-    env, so a dispatched Elder would run on a thread inside a process that
-    exits at the end of the pass, and its snapshot claim (the orphaned
-    review already took it) would skip it anyway. The rerun lane is the
-    path `/grug improve` uses: the grug-consumer deployment runs it,
-    against the PR's current head, bypassing the snapshot gate. The SQS
-    dedup id is keyed by the orphaned run's id, so two passes racing on
-    the same run collapse to one job. Returns False (logged, never raised)
-    when the send fails: the run is still swept, as a plain failure."""
+    The rerun lane is executed by `grug-consumer` against the PR's current
+    head, bypassing the webhook snapshot gate. Returns False (logged, never
+    raised) when the send fails so the caller can continue the pass.
+    """
     from rerun import enqueue_rerun  # local import: rerun imports this module
 
-    run_ids = ",".join(sorted(str(run.get("id")) for run in elder_runs))
     try:
         enqueue_rerun(
             install_id=installation_id,
             repo=f"{owner}/{repo}",
             pr_number=pr_number,
-            persona="elder",
-            dedup_key=f"restart-recovery:{run_ids}",
+            persona=persona,
+            dedup_key=dedup_key,
         )
-    except Exception as e:  # noqa: BLE001 - the sweep must still happen
+    except Exception as e:  # noqa: BLE001 - the sweep/pass must still continue
         log.error(
             "check_run_requeue_failed",
             extra={
-                "installation_id": installation_id, "owner": owner, "repo": repo,
-                "pr_number": pr_number, "check_run_ids": run_ids,
+                "installation_id": installation_id,
+                "owner": owner,
+                "repo": repo,
+                "pr_number": pr_number,
+                "persona": persona,
+                "dedup_key": dedup_key,
                 "kind": type(e).__name__,
             },
         )
@@ -632,27 +834,48 @@ def reconcile_installs(installs: list[int]) -> tuple[int, int]:
     total_swept = 0
     stale_budget = StaleNeutralBudget(_STALE_NEUTRAL_REQUEUE_MAX_PER_TICK)
     for install_id in installs:
+        # A tick reads every open PR's head check-runs, hundreds of charged
+        # calls on a busy installation. Below the non-urgent share of the
+        # budget it waits for a later tick so the reviews keep what is left;
+        # a review it would requeue could not run on an empty budget anyway.
+        if budget_is_low(install_id):
+            log.info("check_run_reconcile_deferred_budget_low", extra={"install_id": install_id})
+            continue
         try:
             repos = list_check_run_reconcile_repos(install_id)
-            if not repos:
-                continue
-            results = with_install_token_retry(
-                install_id,
-                lambda token, iid=install_id, rs=repos: [
-                    reconcile_repo(token, iid, r["full_name"].split("/", 1)[0],
-                                    r["full_name"].split("/", 1)[1], r["id"],
-                                    stale_budget=stale_budget)
-                    for r in rs
-                ],
-            ) or []
-            total += sum(dispatched + swept for dispatched, swept in results)
-            total_swept += sum(swept for _, swept in results)
-        except Exception as e:  # noqa: BLE001 — one install must not abort the cron
-            log.warning(
+        except Exception as e:  # noqa: BLE001 - isolate store failures by installation
+            log.exception(
                 "check_run_reconcile_install_failed",
                 extra={"install_id": install_id, "kind": type(e).__name__},
             )
             failed += 1
+            continue
+        partial = False
+        for row in repos:
+            try:
+                owner, repo = row["full_name"].split("/")
+                dispatched, swept = with_install_token_retry(
+                    install_id,
+                    lambda token, iid=install_id, org=owner, name=repo, rid=row["id"]: reconcile_repo(
+                        token, iid, org, name, rid, stale_budget=stale_budget,
+                    ),
+                )
+            except Exception as e:  # noqa: BLE001 - retain progress and count partial installs once
+                partial = True
+                log.exception(
+                    "check_run_reconcile_repo_failed",
+                    extra={"install_id": install_id, "repo_id": row.get("id"), "kind": type(e).__name__},
+                )
+                if isinstance(e, _InterruptedPass):
+                    total += e.dispatched + e.swept
+                    total_swept += e.swept
+                    break
+                if _installation_blocked(e):
+                    break
+                continue
+            total += dispatched + swept
+            total_swept += swept
+        failed += int(partial)
     _emit_stuck_check_run_metric(total_swept)
     log.info(
         "check_run_stale_neutral_tick",

@@ -34,6 +34,26 @@ class DiffParseError(ValueError):
     should catch and treat as `parse_failed` (advisory neutral)."""
 
 
+def diff_lines(text: str) -> list[str]:
+    """The lines of unified-diff text, split at newline characters only.
+
+    `str.splitlines` also breaks at a form feed, a vertical tab, a lone
+    carriage return, the file, group and record separators, U+0085, U+2028
+    and U+2029. Git ends a diff line only at a newline, and those other
+    characters are ordinary file content (a form feed is a page break in
+    Python, C and Lisp sources). Splitting there turned one added line into
+    two, numbered every later line of the hunk one too high, and dropped
+    the real line from `new_lines`. A carriage return just before the
+    newline (a CRLF file) is removed, as `splitlines` removed it. Pure."""
+    pieces = text.split("\n")
+    if pieces[-1] == "":
+        pieces.pop()
+    lines: list[str] = []
+    for line in pieces:
+        lines.append(line.removesuffix("\r"))
+    return lines
+
+
 @dataclass(frozen=True, slots=True)
 class DiffHunk:
     """One @@ ... @@ block in one file's portion of the diff.
@@ -117,14 +137,22 @@ _HUNK_BOUNDARY_PREFIXES: tuple[str, ...] = (
 # `_pb2_grpc.py`, not any `*_grpc.py`, so a hand-written `my_grpc.py` stays
 # reviewed. A hand edit inside generated output is still a path named in
 # the check summary, never silently dropped.
+# Lock files a package manager or build tool writes. Excluded at any size;
+# the lock check reads the ones it can parse. Any other `.lock` is treated as
+# hand-written and reviewed when small (#2233).
+_PACKAGE_LOCK_PATTERN = (
+    r"(?:^|/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|"
+    r"poetry\.lock|Cargo\.lock|go\.sum|Gemfile\.lock|composer\.lock|"
+    r"flake\.lock|Pipfile\.lock|Podfile\.lock|mix\.lock|pubspec\.lock|"
+    r"bun\.lock|deno\.lock|conan\.lock|renv\.lock)$"
+)
 _REVIEW_EXCLUDED_PATH_RE = re.compile(
     r"(?:^|/)("
     r"node_modules|vendor|__snapshots__|dist|__generated__|"
     r"openapi_client|openapi_server"
     r")/"
     r"|\.(?:jsonl|csv|tsv|parquet|min\.js|min\.css|svg|map|lock)$"
-    r"|(?:^|/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|"
-    r"poetry\.lock|Cargo\.lock|go\.sum|Gemfile\.lock|composer\.lock)$"
+    r"|" + _PACKAGE_LOCK_PATTERN +
     r"|\.pb\.(?:go|cc|h|swift|rb|php)$"
     r"|_pb2(?:_grpc)?\.pyi?$"
     r"|\.(?:graphql|generated)\.(?:ts|js)$"
@@ -132,6 +160,32 @@ _REVIEW_EXCLUDED_PATH_RE = re.compile(
     r"|_grpc\.(?:ts|js)$"
     r"|(?:_gen|[._]generated)\.go$"
 )
+
+# A `.tsv` this small is usually a hand-written table that code or a workflow
+# reads (a deploy target list), not a data dump. Excluding it leaves the head
+# unapprovable (#1781) and makes the model claim the change is not in the diff.
+# A `.lock` this small that is not a package manager's lock file is the same
+# shape: a hand-written pin list (#2233). The named package-manager lock files
+# stay excluded at any size; the lock check covers those.
+_SMALL_TABLE_MAX_BYTES = 4 * 1024
+_PACKAGE_LOCK_RE = re.compile(_PACKAGE_LOCK_PATTERN)
+
+
+def _small_reviewable_path(path: str) -> bool:
+    """A `.tsv`, or a `.lock` no package manager writes: kept for review when small."""
+    if path.endswith(".tsv"):
+        return True
+    return path.endswith(".lock") and _PACKAGE_LOCK_RE.search(path) is None
+
+
+def _small_table_paths(hunks: tuple[DiffHunk, ...]) -> frozenset[str]:
+    """The small `.tsv` and hand-written `.lock` paths, whose hunks together fit."""
+    sizes: dict[str, int] = {}
+    for h in hunks:
+        if _small_reviewable_path(h.file_path):
+            sizes[h.file_path] = sizes.get(h.file_path, 0) + len(h.body.encode("utf-8"))
+    return frozenset(p for p, size in sizes.items() if size <= _SMALL_TABLE_MAX_BYTES)
+
 
 REVIEW_LEDGER_PATH = "logs/review-ledger.jsonl"
 _REVIEW_LEDGER_MAX_BYTES = 12 * 1024
@@ -145,7 +199,7 @@ def is_review_excluded_path(path: str) -> bool:
 
 def _ledger_append_lines(hunk: DiffHunk, change: FileChange) -> list[str] | None:
     """Return the candidate appended lines after checking the hunk and context."""
-    header, *lines = hunk.body.splitlines()
+    header, *lines = diff_lines(hunk.body)
     match = _HUNK_HEADER_RE.match(header)
     if match is None:
         return None
@@ -203,7 +257,9 @@ def split_reviewable_hunks(
     """Partition hunks into (reviewable, excluded_paths).
 
     Excluded paths are deduped, order-preserving, so the check summary can
-    name exactly what the LLM did not see. Review preparation can admit a
+    name exactly what the LLM did not see. A small `.tsv`, and a small `.lock`
+    that no package manager writes, stay reviewable.
+    Review preparation can admit a
     bounded append from the canonical ledger's matching file change. The
     metadata-only delta check omits that exception. Pure."""
     kept: list[DiffHunk] = []
@@ -215,8 +271,9 @@ def split_reviewable_hunks(
         and len(ledger_hunks) == 1
         and _bounded_ledger_append(ledger_hunks[0], ledger_change)
     )
+    small_tables = _small_table_paths(hunks)
     for h in hunks:
-        if h.file_path == REVIEW_LEDGER_PATH and ledger_readable:
+        if (h.file_path == REVIEW_LEDGER_PATH and ledger_readable) or h.file_path in small_tables:
             kept.append(h)
         elif is_review_excluded_path(h.file_path):
             excluded[h.file_path] = None
@@ -251,11 +308,11 @@ def _whole_new_file_content(hunk: DiffHunk) -> str | None:
     at worst excluding one boilerplate-shaped block from review - never a
     wrong finding, and always named in the board (#813 acceptance: no
     silent exclusion)."""
-    m = _OLD_SIDE_RE.match(hunk.body.splitlines()[0]) if hunk.body else None
+    m = _OLD_SIDE_RE.match(diff_lines(hunk.body)[0]) if hunk.body else None
     if not m or m.group(1) != "0" or m.group(2) != "0":
         return None
     lines: list[str] = []
-    for raw in hunk.body.splitlines()[1:]:
+    for raw in diff_lines(hunk.body)[1:]:
         if raw.startswith("\\"):
             continue
         if not raw.startswith("+"):
@@ -353,7 +410,7 @@ def _file_headers(unified_diff: str) -> list[list[str]]:
     `+++ b/x` or `index 0..1` cannot be mistaken for a header. Pure."""
     headers: list[list[str]] = []
     collecting = False
-    for line in unified_diff.splitlines():
+    for line in diff_lines(unified_diff):
         if line.startswith("diff --git "):
             headers.append([line])
             collecting = True
@@ -579,7 +636,7 @@ def _split_one_hunk(
     anchored: `new_lines` of the pieces partition the original's. Up to
     `_SPLIT_OVERLAP_LINES` trailing CONTEXT lines of a piece are repeated
     at the head of the next one (context only, never counted as added)."""
-    lines = hunk.body.splitlines()
+    lines = diff_lines(hunk.body)
     m = _OLD_SIDE_RE.match(lines[0]) if lines else None
     if m is None:
         return None
@@ -598,6 +655,25 @@ def _split_one_hunk(
         pieces.append(_build_piece(hunk, body, cursors, head, start, end))
         start = end
     return _checked(pieces, max_chars)
+
+
+_NEW_SIDE_START_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)")
+
+
+def split_hunk_text(
+    path: str, body: str, max_chars: int, max_pieces: int,
+) -> tuple[str, ...] | None:
+    """`body` cut at line boundaries into hunk texts of at most `max_chars`,
+    each with a recomputed `@@` header, by the same rules as
+    `split_large_hunks` (grug#2164). `None` when the header does not parse
+    or the cut needs more than `max_pieces` pieces (or one line alone is
+    over the budget). Pure."""
+    m = _NEW_SIDE_START_RE.match(body)
+    if not path or m is None or int(m.group(1)) < 1:
+        return None
+    hunk = DiffHunk(file_path=path, new_start=int(m.group(1)), new_lines=frozenset(), body=body)
+    pieces = _split_one_hunk(hunk, max_chars, max_pieces)
+    return None if pieces is None else tuple(piece.body for piece in pieces)
 
 
 def _checked(pieces: list[DiffHunk], max_chars: int) -> tuple[DiffHunk, ...] | None:
@@ -662,7 +738,7 @@ def added_lines(hunk: DiffHunk) -> list[tuple[int, str]]:
     """
     out: list[tuple[int, str]] = []
     lineno = hunk.new_start
-    for raw in hunk.body.splitlines():
+    for raw in diff_lines(hunk.body):
         if raw.startswith(("@@", chr(92))):
             continue  # header / no-newline marker - no new-side advance
         if raw.startswith("+"):
@@ -691,7 +767,7 @@ def pre_change_aliases(hunk: DiffHunk, new_line: int) -> frozenset[int]:
     Empty when `new_line` is not a new-side line of this hunk, or when the
     header does not parse. Each alias differs from `new_line` (a number
     equal to the head line needs no rewrite)."""
-    lines = hunk.body.splitlines()
+    lines = diff_lines(hunk.body)
     m = _OLD_SIDE_RE.match(lines[0]) if lines else None
     if m is None:
         return frozenset()
@@ -725,7 +801,7 @@ def parse_diff(unified_diff: str) -> tuple[DiffHunk, ...]:
     if not unified_diff:
         return ()
 
-    lines = unified_diff.splitlines()
+    lines = diff_lines(unified_diff)
     hunks: list[DiffHunk] = []
     current_file: str | None = None
     binary_skip = False
@@ -932,7 +1008,7 @@ def file_changes(unified_diff: str) -> tuple[FileChange, ...]:
     already refuses malformed input on the same text."""
     out: list[FileChange] = []
     for block in re.split(r"(?m)^(?=diff --git )", unified_diff or ""):
-        lines = block.splitlines()
+        lines = diff_lines(block)
         m = _DIFF_GIT_RE.match(lines[0]) if lines else None
         if not m:
             continue
@@ -950,7 +1026,7 @@ def deleted_file_hunks(unified_diff: str) -> tuple[DiffHunk, ...]:
     """Whole-file deletion evidence, with no line anchors on the new side."""
     out: list[DiffHunk] = []
     for block in re.split(r"(?m)^(?=diff --git )", unified_diff):
-        lines = block.splitlines()
+        lines = diff_lines(block)
         paths = _DIFF_GIT_RE.match(lines[0]) if lines else None
         if not paths:
             continue

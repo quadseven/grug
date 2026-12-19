@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
-import { Dashboard } from "./Dashboard";
+import { Dashboard, NOTIF, SKINS } from "./Dashboard";
 
 // grug#1206: the Personas panel must read each persona's mode from the
 // repo's real config and save a change with the config PUT, not with
@@ -265,5 +265,562 @@ describe("Activity panel lazy fetch", () => {
     const rail = await screen.findByText("Activity", { selector: ".lbl" });
     fireEvent.click(rail.closest("button")!);
     await waitFor(() => expect(activityCalls()).toHaveLength(1));
+  });
+});
+
+describe("Accessible button-based controls (WCAG 2.1.1 / 4.1.2)", () => {
+  it("renders header panel switchers and sign-out as native buttons with aria-current", async () => {
+    mount();
+    const signOutBtn = await screen.findByRole("button", { name: "Sign out" });
+    const header = screen.getByRole("banner");
+    const nav = within(header).getByRole("navigation", { name: "Primary" });
+
+    const dashBtn = within(nav).getByRole("button", { name: "Dashboard" });
+    const actBtn = within(nav).getByRole("button", { name: "Activity" });
+
+    expect(dashBtn.getAttribute("type")).toBe("button");
+    expect(dashBtn.getAttribute("aria-current")).toBe("page");
+    expect(actBtn.getAttribute("aria-current")).toBeNull();
+    expect(signOutBtn.getAttribute("type")).toBe("button");
+
+    fireEvent.click(actBtn);
+    expect(actBtn.getAttribute("aria-current")).toBe("page");
+    expect(dashBtn.getAttribute("aria-current")).toBeNull();
+  });
+
+  it("renders repository, notification, and disabled account switches as native button switches", async () => {
+    mount();
+    const guardSwitch = await screen.findByRole("switch", { name: "Toggle Guard for acme/app" });
+    expect(guardSwitch.tagName).toBe("BUTTON");
+    expect(guardSwitch.getAttribute("aria-checked")).toBe("true");
+
+    const mainSwitch = screen.getByRole("switch", { name: "Toggle Grug guard for acme/app" });
+    expect(mainSwitch.tagName).toBe("BUTTON");
+
+    const notifRail = await screen.findByText("Notifications", { selector: ".lbl" });
+    fireEvent.click(notifRail.closest("button")!);
+    // NotificationsPanel switches are named by their visible FormField heading via aria-labelledby (WCAG ARIA16).
+    const emailSwitch = screen.getByRole("switch", { name: "Email on block" });
+    expect(emailSwitch.tagName).toBe("BUTTON");
+    expect(emailSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(emailSwitch.getAttribute("aria-labelledby")).toBeTruthy();
+    expect(emailSwitch.getAttribute("aria-describedby")).toBeTruthy();
+    fireEvent.click(emailSwitch);
+    expect(emailSwitch.getAttribute("aria-checked")).toBe("false");
+
+    const accountRail = await screen.findByText("Account & org", { selector: ".lbl" });
+    fireEvent.click(accountRail.closest("button")!);
+    const pauseAllSwitch = screen.getByRole("switch", { name: "Pause all personas" }) as HTMLButtonElement;
+    expect(pauseAllSwitch.tagName).toBe("BUTTON");
+    expect(pauseAllSwitch.disabled).toBe(true);
+    expect(pauseAllSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(pauseAllSwitch.getAttribute("aria-labelledby")).toBeTruthy();
+    expect(pauseAllSwitch.getAttribute("aria-describedby")).toBeTruthy();
+  });
+
+  // WCAG 2.2 SC 4.1.2 / 1.3.1 / 3.3.2: verify every form input, select, and switch
+  // across Dashboard panels exposes a programmatic accessible name.
+  it("exposes programmatic accessible names for repository search, mood sticker, BYO key, and all notification switches", async () => {
+    mount();
+
+    // ReposPanel: sr-only label paired with search input (Technique H44).
+    const searchInput = (await screen.findByLabelText("Search repositories")) as HTMLInputElement;
+    expect(searchInput.tagName).toBe("INPUT");
+    const searchLabel = document.querySelector(`label[for="${searchInput.id}"]`);
+    expect(searchLabel?.className).toContain("sr-only");
+    fireEvent.change(searchInput, { target: { value: "acme/lib" } });
+    expect(screen.queryByRole("switch", { name: "Toggle Guard for acme/app" })).toBeNull();
+    expect(screen.getByRole("switch", { name: "Toggle Guard for acme/lib" })).toBeTruthy();
+    fireEvent.change(searchInput, { target: { value: "" } });
+
+    // All 6 RepoRow switches for acme/app expose repo-scoped accessible names (Technique ARIA14 / G131).
+    for (const name of [
+      "Toggle Guard for acme/app",
+      "Toggle Grug guard for acme/app",
+      "Toggle dependency watch for acme/app",
+      "Toggle reopen watch for acme/app",
+      "Toggle guard hygiene watch for acme/app",
+      "Toggle pulse comment nudge for acme/app",
+    ]) {
+      expect(screen.getByRole("switch", { name })).toBeTruthy();
+    }
+
+    // PersonasPanel: existing Repository <select> label remains intact.
+    await openPersonas();
+    expect(screen.getByRole("combobox", { name: "Repository" })).toBeTruthy();
+
+    // AppearancePanel: Mood sticker input associated via FormField <label htmlFor> and aria-describedby.
+    const appearanceRail = await screen.findByText("Appearance", { selector: ".lbl" });
+    fireEvent.click(appearanceRail.closest("button")!);
+    const moodInput = screen.getByLabelText("Mood sticker") as HTMLInputElement;
+    expect(moodInput.tagName).toBe("INPUT");
+    expect(moodInput.getAttribute("aria-describedby")).toBeTruthy();
+
+    // NotificationsPanel: every channel in NOTIF exposes its visible heading and description.
+    const notifRail = await screen.findByText("Notifications", { selector: ".lbl" });
+    fireEvent.click(notifRail.closest("button")!);
+    for (const channel of NOTIF) {
+      const sw = screen.getByRole("switch", { name: channel.name });
+      const descId = sw.getAttribute("aria-describedby");
+      expect(descId).toBeTruthy();
+      expect(document.getElementById(descId!)?.textContent).toBe(channel.desc);
+    }
+
+    // AccountPanel: BYO model key password input associated via FormField <label htmlFor> and aria-describedby.
+    const accountRail = await screen.findByText("Account & org", { selector: ".lbl" });
+    fireEvent.click(accountRail.closest("button")!);
+    const keyInput = screen.getByLabelText("BYO model key") as HTMLInputElement;
+    expect(keyInput.tagName).toBe("INPUT");
+    expect(keyInput.type).toBe("password");
+    expect(keyInput.disabled).toBe(true);
+    expect(keyInput.getAttribute("aria-describedby")).toBeTruthy();
+  });
+
+  it("supports WAI-ARIA radio group keyboard navigation across skin cards in AppearancePanel", async () => {
+    mount();
+    const appearanceRail = await screen.findByText("Appearance", { selector: ".lbl" });
+    fireEvent.click(appearanceRail.closest("button")!);
+
+    const group = screen.getByRole("radiogroup", { name: "Active skin" });
+    const radios = within(group).getAllByRole("radio");
+    expect(radios).toHaveLength(SKINS.length);
+
+    const lastIdx = SKINS.length - 1;
+    const expectRovingState = (selectedIdx: number, checkFocus: boolean) => {
+      radios.forEach((radio, idx) => {
+        expect(radio.getAttribute("aria-checked")).toBe(String(idx === selectedIdx));
+        expect(radio.tabIndex).toBe(idx === selectedIdx ? 0 : -1);
+      });
+      if (checkFocus) {
+        expect(document.activeElement).toBe(radios[selectedIdx]);
+      }
+    };
+
+    expectRovingState(0, false);
+
+    radios[0].focus();
+    fireEvent.keyDown(radios[0], { key: "ArrowRight" });
+    expectRovingState(1, true);
+
+    fireEvent.keyDown(radios[1], { key: "ArrowLeft" });
+    expectRovingState(0, true);
+
+    // Wrap-around from first to last on ArrowLeft.
+    fireEvent.keyDown(radios[0], { key: "ArrowLeft" });
+    expectRovingState(lastIdx, true);
+
+    // Wrap-around from last to first on ArrowRight.
+    fireEvent.keyDown(radios[lastIdx], { key: "ArrowRight" });
+    expectRovingState(0, true);
+
+    fireEvent.keyDown(radios[0], { key: "End" });
+    expectRovingState(lastIdx, true);
+
+    fireEvent.keyDown(radios[lastIdx], { key: "Home" });
+    expectRovingState(0, true);
+  });
+});
+
+// WCAG 2.2 SC 4.1.3 (Status Messages, Techniques ARIA22 / ARIA19 / G199):
+// toasts must use a pre-mounted polite live region, and async loading/empty/
+// paused/fixing/error notices must expose role="status" or role="alert".
+describe("ARIA live regions for toasts and status messages (WCAG 2.2 SC 4.1.3)", () => {
+  function panelSection(heading: RegExp): HTMLElement {
+    return screen.getByRole("heading", { name: heading }).closest("section.panel") as HTMLElement;
+  }
+
+  it("mounts the toast live region initially, re-announces identical messages, clears after 1700ms, and cleans up on unmount", async () => {
+    const view = mount();
+    const guardSwitch = await screen.findByRole("switch", { name: "Toggle Grug guard for acme/app" });
+
+    // ARIA22 / G199: toast container is pre-mounted with live region attributes before any toast fires.
+    const toastEl = document.querySelector(".toast") as HTMLElement;
+    expect(toastEl).not.toBeNull();
+    expect(toastEl.getAttribute("role")).toBe("status");
+    expect(toastEl.getAttribute("aria-live")).toBe("polite");
+    expect(toastEl.getAttribute("aria-atomic")).toBe("true");
+    expect(toastEl.classList.contains("show")).toBe(false);
+    expect(toastEl.textContent).toBe("");
+
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(guardSwitch);
+      expect(toastEl.classList.contains("show")).toBe(true);
+      expect(toastEl.textContent).toContain("app");
+      const firstSpan = toastEl.querySelector("span");
+      const firstMessage = toastEl.textContent;
+      expect(firstSpan).not.toBeNull();
+
+      // Still visible before 1700ms elapses.
+      act(() => { vi.advanceTimersByTime(1000); });
+      expect(toastEl.classList.contains("show")).toBe(true);
+
+      // Repeated identical fireToast replaces the keyed inner span and resets the 1700ms timer.
+      fireEvent.click(guardSwitch);
+      const secondSpan = toastEl.querySelector("span");
+      expect(secondSpan).not.toBeNull();
+      expect(secondSpan).not.toBe(firstSpan);
+      expect(toastEl.textContent).toBe(firstMessage);
+
+      // 1000ms after the second call (2000ms after the first), the toast is still visible.
+      act(() => { vi.advanceTimersByTime(1000); });
+      expect(toastEl.classList.contains("show")).toBe(true);
+
+      // After the full 1700ms from the second call, the toast hides while the live region stays mounted.
+      act(() => { vi.advanceTimersByTime(700); });
+      expect(toastEl.classList.contains("show")).toBe(false);
+      expect(toastEl.textContent).toBe("");
+      expect(document.body.contains(toastEl)).toBe(true);
+
+      // Unmounting while a toast timer is pending clears the timeout cleanly.
+      fireEvent.click(guardSwitch);
+      expect(toastEl.classList.contains("show")).toBe(true);
+      view.unmount();
+      act(() => { vi.advanceTimersByTime(2000); });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("escapes dynamic HTML in toast messages while keeping plain repo names intact", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        if (path === "/api/v1/installations/1/repos") {
+          return Promise.resolve(json({
+            repos: [
+              { repo_id: REPO_ID, full_name: "acme/plain-repo", private: false, default_branch: "main", config: configs[REPO_ID] },
+              { repo_id: OTHER_REPO_ID, full_name: "acme/<img alt=x>", private: false, default_branch: "main", config: configs[OTHER_REPO_ID] },
+            ],
+          }));
+        }
+        return mockApi(input, init);
+      }),
+    );
+
+    mount();
+    const toastEl = (await screen.findByRole("switch", { name: "Toggle Grug guard for acme/plain-repo" }))
+      .closest(".grug-dash")!
+      .querySelector(".toast") as HTMLElement;
+
+    fireEvent.click(screen.getByRole("switch", { name: "Toggle Grug guard for acme/plain-repo" }));
+    expect(toastEl.textContent).toContain("plain-repo");
+
+    fireEvent.click(screen.getByRole("switch", { name: "Toggle Grug guard for acme/<img alt=x>" }));
+    expect(toastEl.querySelector("img")).toBeNull();
+    expect(toastEl.textContent).toContain("<img alt=x>");
+  });
+
+  it("exposes role='status' for loading, empty, and paused states in ReposPanel and PersonasPanel", async () => {
+    let resolveRepos!: (res: Response) => void;
+    const deferredRepos = new Promise<Response>((resolve) => { resolveRepos = resolve; });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        if (path === "/api/v1/installations/1/repos") {
+          return deferredRepos;
+        }
+        return mockApi(input, init);
+      }),
+    );
+
+    const first = mount();
+    await screen.findByRole("heading", { name: /Repositories/i });
+
+    const reposPanel = panelSection(/Repositories/i);
+    await waitFor(() => {
+      expect(within(reposPanel).getByRole("status").textContent).toContain("loading repos");
+    });
+
+    await openPersonas();
+    const personasPanel = panelSection(/Many Grugs/i);
+    await waitFor(() => {
+      expect(within(personasPanel).getByRole("status").textContent).toContain("loading repos");
+    });
+
+    // Empty install list -> both panels expose role="status" empty notices.
+    resolveRepos(json({ repos: [] }));
+    await waitFor(() => {
+      expect(within(personasPanel).getByRole("status").textContent).toContain("No repo installed");
+    });
+
+    const reposRail = screen.getByText("Repositories", { selector: ".lbl" });
+    fireEvent.click(reposRail.closest("button")!);
+    const reposPanelAfter = panelSection(/Repositories/i);
+    await waitFor(() => {
+      expect(within(reposPanelAfter).getByRole("status").textContent).toContain("No repo match");
+    });
+
+    first.unmount();
+
+    // Paused repo -> PersonasPanel exposes role="status" paused notice, and unmatched search in ReposPanel exposes role="status".
+    configs[REPO_ID] = baseConfig({ tpm_enabled: false });
+    vi.stubGlobal("fetch", vi.fn(mockApi));
+    mount();
+    await screen.findByRole("switch", { name: "Toggle Grug guard for acme/app" });
+
+    const reposPanel2 = panelSection(/Repositories/i);
+    const searchInput = screen.getByLabelText("Search repositories");
+    fireEvent.change(searchInput, { target: { value: "does-not-exist" } });
+    expect(within(reposPanel2).getByRole("status").textContent).toContain("No repo match");
+
+    await openPersonas();
+    const personasPanel2 = panelSection(/Many Grugs/i);
+    expect(within(personasPanel2).getByRole("status").textContent).toContain("PAUSED");
+  });
+
+  it("exposes role='alert' when repository loading fails in ReposPanel and PersonasPanel", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        if (path === "/api/v1/installations/1/repos") {
+          return Promise.resolve(json({ detail: "boom" }, 500));
+        }
+        return mockApi(input, init);
+      }),
+    );
+
+    mount();
+    await screen.findByRole("heading", { name: /Repositories/i });
+
+    const reposPanel = panelSection(/Repositories/i);
+    await waitFor(() => {
+      expect(within(reposPanel).getByRole("alert").textContent).toContain("failed to load repos");
+    });
+
+    await openPersonas();
+    const personasPanel = panelSection(/Many Grugs/i);
+    await waitFor(() => {
+      expect(within(personasPanel).getByRole("alert").textContent).toContain("failed to load repos");
+    });
+  });
+
+  it("exposes role='status' while fixing enforcement and role='alert' when fix fails in RepoRow", async () => {
+    let resolveFix!: (res: Response) => void;
+    const deferredFix = new Promise<Response>((resolve) => { resolveFix = resolve; });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (path === `/api/v1/installations/1/repos/${REPO_ID}/enforcement` && method === "GET") {
+          return Promise.resolve(json({ repo_id: REPO_ID, enforcement_state: "none" }));
+        }
+        if (path === `/api/v1/installations/1/repos/${REPO_ID}/enforcement` && method === "POST") {
+          return deferredFix;
+        }
+        return mockApi(input, init);
+      }),
+    );
+
+    mount();
+    const fixBtn = await screen.findByRole("button", { name: "fix" });
+    const row = fixBtn.closest(".repo") as HTMLElement;
+
+    fireEvent.click(fixBtn);
+    await waitFor(() => {
+      expect(within(row).getByRole("status").textContent).toContain("fixing");
+    });
+
+    resolveFix(json({ detail: "ruleset denied" }, 500));
+    await waitFor(() => {
+      expect(within(row).getByRole("alert").textContent).toContain("fix failed");
+    });
+  });
+
+  it("exposes role='status' for loading/empty states and role='alert' for errors in ActivityPanel", async () => {
+    let resolveActivity!: (res: Response) => void;
+    const deferredActivity = new Promise<Response>((resolve) => { resolveActivity = resolve; });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        if (path === "/api/v1/installations/1/activity") {
+          return deferredActivity;
+        }
+        return mockApi(input, init);
+      }),
+    );
+
+    const first = mount();
+    const actRail = await screen.findByText("Activity", { selector: ".lbl" });
+    fireEvent.click(actRail.closest("button")!);
+
+    const actPanel = panelSection(/What Grug/i);
+    await waitFor(() => {
+      expect(within(actPanel).getByRole("status").textContent).toContain("loading");
+    });
+
+    resolveActivity(json({ activity: [] }));
+    await waitFor(() => {
+      expect(within(actPanel).getByRole("status").textContent).toContain("No runs yet");
+    });
+
+    first.unmount();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        if (path === "/api/v1/installations/1/activity") {
+          return Promise.resolve(json({ detail: "activity down" }, 500));
+        }
+        return mockApi(input, init);
+      }),
+    );
+
+    mount();
+    const actRail2 = await screen.findByText("Activity", { selector: ".lbl" });
+    fireEvent.click(actRail2.closest("button")!);
+
+    const actPanel2 = panelSection(/What Grug/i);
+    await waitFor(() => {
+      expect(within(actPanel2).getByRole("alert").textContent).toContain("failed to load activity");
+    });
+  });
+
+  // WCAG 2.2 SC 2.2.2 (Pause, Stop, Hide; Techniques G4, G186) and SC 2.5.8:
+  // Dashboard ticker exposes accessible Pause/Play and Dismiss controls with
+  // localStorage persistence under grug_tape_paused and grug_tape_dismissed.
+  it("renders accessible Pause/Play and Dismiss controls on the dashboard ticker", async () => {
+    mount();
+
+    const pauseBtn = await screen.findByRole("button", { name: "Pause scrolling ticker" });
+    expect(pauseBtn.getAttribute("aria-pressed")).toBe("false");
+
+    const dismissBtn = screen.getByRole("button", { name: "Dismiss announcement ticker" });
+    expect(dismissBtn.tagName).toBe("BUTTON");
+    expect(dismissBtn.getAttribute("type")).toBe("button");
+
+    fireEvent.click(pauseBtn);
+    expect(pauseBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(pauseBtn.getAttribute("aria-label")).toBe("Play scrolling ticker");
+    expect(localStorage.getItem("grug_tape_paused")).toBe("1");
+    expect(document.querySelector(".tape")?.classList.contains("paused")).toBe(true);
+
+    fireEvent.click(dismissBtn);
+    expect(document.querySelector(".tape")).toBeNull();
+    expect(localStorage.getItem("grug_tape_dismissed")).toBe("1");
+  });
+});
+
+// WCAG 2.2 SC 2.4.1 (Bypass Blocks), SC 2.4.2 (Page Titled / G88), and
+// SC 1.3.1 (Info and Relationships / ARIA11 / ARIA13): Dashboard renders
+// inside PageShell during loading and loaded states with one <main>, labeled
+// navigation/complementary landmarks, and panel-aware document.title.
+describe("Dashboard PageShell landmarks and dynamic document.title (WCAG 2.2 SC 2.4.1 / 2.4.2 / 1.3.1)", () => {
+  it("keeps PageShell landmarks, skip link, and document.title rendered while me.isLoading", () => {
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => {})));
+
+    mount();
+
+    expect(document.title).toBe("Dashboard - Grug");
+    expect(screen.getByRole("link", { name: "Skip to main content" }).getAttribute("href")).toBe("#main-content");
+    expect(screen.getByRole("banner")).toBeTruthy();
+    expect(screen.getByRole("navigation", { name: "Primary" })).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: "Troubleshooting" }).getAttribute("href"),
+    ).toBe("https://github.com/quadseven/grug/blob/HEAD/docs/TROUBLESHOOTING.md");
+    const mains = screen.getAllByRole("main");
+    expect(mains).toHaveLength(1);
+    expect(mains[0].id).toBe("main-content");
+    expect(within(mains[0]).getByRole("status").textContent).toContain("loading");
+    expect(screen.getByRole("contentinfo")).toBeTruthy();
+  });
+
+  it("renders a single main landmark, labeled rail landmarks, and updates document.title on panel switch", async () => {
+    mount();
+    await screen.findByRole("heading", { level: 1 });
+
+    expect(document.title).toBe("Dashboard - Grug");
+    expect(screen.getByRole("link", { name: "Skip to main content" }).getAttribute("href")).toBe("#main-content");
+    expect(screen.getByRole("region", { name: "Announcements" })).toBeTruthy();
+    expect(screen.getByRole("navigation", { name: "Primary" })).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: "Troubleshooting" }).getAttribute("href"),
+    ).toBe("https://github.com/quadseven/grug/blob/HEAD/docs/TROUBLESHOOTING.md");
+
+    const mains = screen.getAllByRole("main");
+    expect(mains).toHaveLength(1);
+    expect(mains[0].id).toBe("main-content");
+    expect(mains[0].getAttribute("tabindex")).toBe("-1");
+    expect(mains[0].querySelector(".pagehead")).not.toBeNull();
+    expect(mains[0].querySelector(".statstrip")).not.toBeNull();
+    expect(mains[0].querySelector(".layout")).not.toBeNull();
+    expect(mains[0].querySelector("main")).toBeNull();
+
+    const railAside = within(mains[0]).getByRole("complementary", { name: "Dashboard sections" });
+    expect(within(railAside).getByRole("navigation", { name: "Dashboard sections" })).toBeTruthy();
+
+    const footer = screen.getByRole("contentinfo");
+    expect(within(footer).getByRole("link", { name: "Privacy" }).getAttribute("href")).toBe("/privacy");
+    expect(within(footer).getByRole("link", { name: "Terms" }).getAttribute("href")).toBe("/terms");
+
+    await openPersonas();
+    expect(document.title).toBe("Personas - Dashboard - Grug");
+
+    const actRail = screen.getByText("Activity", { selector: ".lbl" });
+    fireEvent.click(actRail.closest("button")!);
+    expect(document.title).toBe("Activity - Dashboard - Grug");
+
+    const reposRail = screen.getByText("Repositories", { selector: ".lbl" });
+    fireEvent.click(reposRail.closest("button")!);
+    expect(document.title).toBe("Dashboard - Grug");
+  });
+});
+
+// Conditional panel mounting and WebP thumbnails: initial /dashboard render
+// mounts only ReposPanel and loads only the single navbar WebP thumbnail,
+// deferring PersonasPanel and AppearancePanel images until their tabs open.
+describe("Conditional panel mounting and WebP thumbnails", () => {
+  it("mounts only ReposPanel initially and defers PersonasPanel and AppearancePanel images until tab click", async () => {
+    const { container } = mount();
+    await screen.findByRole("heading", { name: /Repositories/i });
+
+    // Only the active ReposPanel is mounted; hidden panels are absent from the DOM.
+    const initialPanels = container.querySelectorAll("section.panel");
+    expect(initialPanels).toHaveLength(1);
+    expect(screen.queryByRole("heading", { name: /Many Grugs/i })).toBeNull();
+    expect(screen.queryByRole("heading", { name: /How Grug/i })).toBeNull();
+
+    // Only the two navbar <img> elements (brand mark + user chip) exist on initial render,
+    // both pointing to the single shared WebP thumbnail with async decoding.
+    const initialImgs = Array.from(container.querySelectorAll("img"));
+    expect(initialImgs).toHaveLength(2);
+    for (const img of initialImgs) {
+      expect(img.getAttribute("src")).toBe("/assets/thumb/grug-angry.webp");
+      expect(img.getAttribute("decoding")).toBe("async");
+    }
+
+    // Opening Personas mounts PersonasPanel (unmounting ReposPanel) with lazy WebP portraits.
+    await openPersonas();
+    expect(container.querySelectorAll("section.panel")).toHaveLength(1);
+    expect(screen.queryByRole("heading", { name: /Repositories/i })).toBeNull();
+    const personaImgs = Array.from(container.querySelectorAll("section.panel .portrait img"));
+    expect(personaImgs.length).toBeGreaterThan(0);
+    for (const img of personaImgs) {
+      expect(img.getAttribute("src")).toMatch(/^\/assets\/thumb\/[a-z0-9_-]+\.webp$/);
+      expect(img.getAttribute("loading")).toBe("lazy");
+      expect(img.getAttribute("decoding")).toBe("async");
+    }
+
+    // Opening Appearance mounts AppearancePanel with lazy WebP skin thumbnails.
+    const appearanceRail = screen.getByText("Appearance", { selector: ".lbl" });
+    fireEvent.click(appearanceRail.closest("button")!);
+    expect(container.querySelectorAll("section.panel")).toHaveLength(1);
+    expect(screen.queryByRole("heading", { name: /Many Grugs/i })).toBeNull();
+    const skinImgs = Array.from(container.querySelectorAll("section.panel .skin .art img"));
+    expect(skinImgs).toHaveLength(SKINS.length);
+    for (const img of skinImgs) {
+      expect(img.getAttribute("src")).toMatch(/^\/assets\/thumb\/[a-z0-9_-]+\.webp$/);
+      expect(img.getAttribute("loading")).toBe("lazy");
+      expect(img.getAttribute("decoding")).toBe("async");
+    }
   });
 });

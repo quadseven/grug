@@ -1,0 +1,51 @@
+diff --git a/k8s/clean_spread_with_hpa.yaml b/k8s/clean_spread_with_hpa.yaml
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/k8s/clean_spread_with_hpa.yaml
+@@ -0,0 +1,45 @@
++apiVersion: apps/v1
++kind: Deployment
++metadata:
++  name: web
++spec:
++  selector:
++    matchLabels:
++      app: web
++  template:
++    metadata:
++      labels:
++        app: web
++    spec:
++      containers:
++        - name: web
++          image: registry.example/web:1.0
++      topologySpreadConstraints:
++        - maxSkew: 1
++          topologyKey: kubernetes.io/hostname
++          whenUnsatisfiable: DoNotSchedule
++          labelSelector:
++            matchLabels:
++              app: web
++---
++apiVersion: policy/v1
++kind: PodDisruptionBudget
++metadata:
++  name: web
++spec:
++  minAvailable: 1
++  selector:
++    matchLabels:
++      app: web
++---
++apiVersion: autoscaling/v2
++kind: HorizontalPodAutoscaler
++metadata:
++  name: web
++spec:
++  scaleTargetRef:
++    apiVersion: apps/v1
++    kind: Deployment
++    name: web
++  minReplicas: 2
++  maxReplicas: 4

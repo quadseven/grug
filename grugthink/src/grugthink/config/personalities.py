@@ -65,15 +65,22 @@ except ImportError:
     _YAML_AVAILABLE = False
 
 
-def load_external_personalities() -> Dict[str, Any]:
+def _writes_files(config_manager) -> bool:
+    """Whether this manager also keeps API-created personalities as YAML files."""
+    return getattr(config_manager, "persists_personality_files", True) is not False
+
+
+def load_external_personalities(include_writable: bool = True) -> Dict[str, Any]:
     """Load personality files: the shipped directory, then the writable one.
 
     A file in the writable directory overrides a shipped one with the same id.
+    A database-backed config holds API-created personalities inline, so it
+    passes include_writable=False and reads only the shipped directory.
     """
     personalities: Dict[str, Any] = {}
     dirs = [_PERSONALITIES_DIR]
     writable = writable_personalities_dir()
-    if os.path.abspath(writable) != os.path.abspath(_PERSONALITIES_DIR):
+    if include_writable and os.path.abspath(writable) != os.path.abspath(_PERSONALITIES_DIR):
         dirs.append(writable)
     for personalities_dir in dirs:
         personalities.update(_load_personalities_from(personalities_dir))
@@ -127,9 +134,10 @@ def add_personality(config_manager, personality_id: str, personality_config: Dic
     """Add a new personality configuration.
 
     The file is written first and the config saved only once it succeeds, so a
-    failed write leaves the config untouched.
+    failed write leaves the config untouched. A database-backed config keeps
+    the personality inline only.
     """
-    if not save_personality_to_file(personality_id, personality_config):
+    if _writes_files(config_manager) and not save_personality_to_file(personality_id, personality_config):
         log.error("Personality file write failed; config left unchanged", extra={"personality_id": personality_id})
         return False
     personalities = config_manager.get_config("personalities") or {}
@@ -145,7 +153,7 @@ def update_personality(config_manager, personality_id: str, updates: Dict[str, A
     personalities = config_manager.get_config("personalities") or {}
     if personality_id in personalities:
         updated = {**personalities[personality_id], **updates}
-        if not save_personality_to_file(personality_id, updated):
+        if _writes_files(config_manager) and not save_personality_to_file(personality_id, updated):
             log.error("Personality file write failed; config left unchanged", extra={"personality_id": personality_id})
             return False
         personalities[personality_id] = updated
@@ -190,23 +198,31 @@ def remove_personality(config_manager, personality_id: str) -> bool:
         del personalities[personality_id]
         config_manager.set_config("personalities", personalities)
 
-        # Also remove the physical file. Guard the tainted id at the sink: reject
-        # non-slug ids, then confirm the resolved path stays inside personalities/.
-        if not _SAFE_PERSONALITY_ID.fullmatch(personality_id or ""):
-            log.warning("Skipping file removal for unsafe personality id", extra={"personality_id": personality_id})
-        else:
-            # basename strips any directory component so the tainted id cannot
-            # traverse out of personalities/ (CodeQL py/path-injection sanitizer).
-            file_path = os.path.join(writable_personalities_dir(), os.path.basename(f"{personality_id}.yaml"))
-            try:
-                if os.path.exists(file_path):
-                    os.remove(file_path)
-                    log.debug("Removed personality file", extra={"personality_id": personality_id, "file": file_path})
-            except Exception as e:
-                log.warning(
-                    "Failed to remove personality file", extra={"personality_id": personality_id, "error": str(e)}
-                )
+        if _writes_files(config_manager):
+            _remove_personality_file(personality_id)
 
         log.info("Removed personality", extra={"personality_id": personality_id})
         return True
     return False
+
+
+def _remove_personality_file(personality_id: str) -> None:
+    """Remove a personality's YAML file from the writable directory, if present."""
+    # Guard the tainted id at the sink: reject non-slug ids, then confirm the
+    # resolved path stays inside personalities/.
+    if not _SAFE_PERSONALITY_ID.fullmatch(personality_id or ""):
+        log.warning("Skipping file removal for unsafe personality id", extra={"personality_id": personality_id})
+        return
+    # Resolve the path and require it to stay inside the writable directory
+    # (CodeQL py/path-injection sanitizer: realpath plus a prefix check).
+    base_dir = os.path.realpath(writable_personalities_dir())
+    file_path = os.path.realpath(os.path.join(base_dir, f"{personality_id}.yaml"))
+    if not file_path.startswith(base_dir + os.sep):
+        log.warning("Skipping file removal outside personalities/", extra={"personality_id": personality_id})
+        return
+    try:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+            log.debug("Removed personality file", extra={"personality_id": personality_id, "file": file_path})
+    except Exception as e:
+        log.warning("Failed to remove personality file", extra={"personality_id": personality_id, "error": str(e)})

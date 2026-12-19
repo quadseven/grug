@@ -284,7 +284,7 @@ def test_ci_workflow_passes_the_deny_list_on_every_invocation():
 
     The workflow once invoked the guard twice and passed --deny-list-ssm on
     neither, so CI ran with the people-catching layer off while reporting a
-    green check. CI now runs the fleet's shared reusable (infra#2997), which
+    green check. CI now runs the fleet's shared reusable (the private tracker), which
     scans the diff AND the PR text with the deny-list whenever
     `deny-list-ssm-param` is set - so that input, and the credentials to read
     it, are what must never be dropped.
@@ -313,7 +313,7 @@ FULL_TREE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "guard.private-leaks-
 
 
 def test_full_tree_sweep_is_scheduled_armed_and_enforced():
-    """infra#4639: the per-PR guard never sees text already in the tree, so a
+    """Private tracker: the per-PR guard never sees text already in the tree, so a
     weekly sweep does. Pin its wiring the same way as the PR guard's: full-tree
     mode, a schedule, the shared deny-list and a role to read it, enforce on."""
     text = FULL_TREE_WORKFLOW.read_text(encoding="utf-8")

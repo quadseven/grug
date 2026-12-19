@@ -31,6 +31,21 @@ def _plan(snapshot: dict, ledger: list[dict]) -> tuple[list[dict], list[int]]:
     repo = snapshot["repo"]
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo, re.ASCII):
         raise ValueError("snapshot repo must be OWNER/NAME")
+    excluded = snapshot.get("excluded_corrections", {})
+    if not isinstance(excluded, dict) or any(
+        not str(number).isascii() or not str(number).isdecimal()
+        or not isinstance(reason, str) or not reason.strip()
+        for number, reason in excluded.items()
+    ):
+        raise ValueError("excluded corrections need PR numbers and nonempty reasons")
+    defect_paths = snapshot.get("defect_paths", {})
+    if not isinstance(defect_paths, dict) or any(
+        not str(number).isascii() or not str(number).isdecimal()
+        or not isinstance(paths, list) or not paths
+        or any(not isinstance(path, str) or not path for path in paths)
+        for number, paths in defect_paths.items()
+    ):
+        raise ValueError("defect paths need correction PR numbers and path arrays")
     pulls, corrections = {}, []
     for entry in snapshot["pulls"]:
         number = entry["number"]
@@ -41,7 +56,8 @@ def _plan(snapshot: dict, ledger: list[dict]) -> tuple[list[dict], list[int]]:
             merged=True, files=_strings(entry["files"], "files"),
             commit_messages=_strings(entry.get("commit_messages", []), "commit_messages"),
         )
-        corrections.append(CorrectingPull(number, _time(entry["merged_at"])))
+        if str(number) not in excluded:
+            corrections.append(CorrectingPull(number, _time(entry["merged_at"])))
     findings, reviews = {}, {}
     for key, evidence in snapshot["review_evidence"].items():
         number = int(key)
@@ -58,7 +74,8 @@ def _plan(snapshot: dict, ledger: list[dict]) -> tuple[list[dict], list[int]]:
     commit_pulls = snapshot.get("commit_pulls", {})
     sources = TraceSources(pulls.get, commit_pulls.get, lambda number: findings.get(number, ()))
     return sweep_escape_rows(
-        repo, corrections, sources, reviews, ledger, now=_time(snapshot["as_of"])
+        repo, corrections, sources, reviews, ledger, now=_time(snapshot["as_of"]),
+        defect_paths={int(number): paths for number, paths in defect_paths.items()},
     )
 
 

@@ -20,7 +20,7 @@ import re
 SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"AKIA[0-9A-Z]{16}"), "[REDACTED:aws-access-key]"),
     (re.compile(r"ghp_[A-Za-z0-9]{36,}"), "[REDACTED:github-pat]"),
-    (re.compile(r"ghs_[A-Za-z0-9]{36,}"), "[REDACTED:github-app-token]"),
+    (re.compile(r"gh[ousr]_[A-Za-z0-9]{36,}"), "[REDACTED:github-token]"),
     (re.compile(r"github_pat_[A-Za-z0-9_]{82,}"), "[REDACTED:github-fine-grained-pat]"),
     (re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"), "[REDACTED:slack-token]"),
     (re.compile(r"sk-[A-Za-z0-9]{32,}"), "[REDACTED:openai-style-key]"),
@@ -34,9 +34,12 @@ SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*"),
      "[REDACTED:pem-private-key-fragment]"),
     # Generic `KEY=VALUE` env-var leak. Min-length 8 catches
-    # `secret=hunter22` but not `key=42`; longer is too strict.
+    # `secret=hunter22` but not `key=42`; longer is too strict. Only the
+    # value is masked: an opening quote is kept and a closing one is never
+    # consumed, so the redacted code still parses as the original did (a
+    # dropped quote read to Elder as an unclosed string literal).
     (re.compile(
-        r'((?:password|passwd|secret|api[-_]?key|token|access[-_]?key)\s*[:=]\s*)["\']?[A-Za-z0-9_\-+/=]{8,}["\']?',
+        r'((?:password|passwd|secret|api[-_]?key|token|access[-_]?key)\s*[:=]\s*["\']?)[A-Za-z0-9_\-+/=]{8,}',
         re.IGNORECASE,
     ), r"\1[REDACTED:env-secret]"),
 )

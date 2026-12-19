@@ -593,8 +593,9 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, int | str]:
 
     _report_second_lineage()
     polled_records, submitted, failed_installs = _reaction_poll_pass(installs)
-    # Scheduled reports wait while the budget is low. The passes that repair
-    # reviews and checks, and ruleset detection, run on every installation.
+    # Scheduled reports wait while the budget is low. The check-run
+    # reconciler gates itself per installation the same way; Chief
+    # self-heal and ruleset detection run on every installation.
     spare = [install_id for install_id in installs if not budget_is_low(install_id)]
 
     # Pulse pass (#472): the first SCHEDULED persona rides the same

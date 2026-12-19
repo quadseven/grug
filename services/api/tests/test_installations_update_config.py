@@ -441,3 +441,33 @@ def test_pulse_delivery_is_validated_at_the_edge():
     assert inst.RepoConfigPayload(pulse_delivery="comment").pulse_delivery == "comment"
     with pytest.raises(ValidationError):
         inst.RepoConfigPayload(pulse_delivery="x")
+
+
+def test_update_repo_config_non_allowlisted_install_403():
+    payload = inst.RepoConfigPayload(tpm_enabled=False)
+    install = {"installed_by_user_id": "100"}
+    with patch("installations.get_installation", return_value=install), \
+         patch("installations.is_install_allowlisted", return_value=False), \
+         patch("installations.with_install_token_retry") as gh_call:
+        with pytest.raises(HTTPException) as exc:
+            inst.update_repo_config(
+                install_id=1, repo_id=1, body=payload, user=_user(user_id="100"),
+            )
+    assert exc.value.status_code == 403
+    gh_call.assert_not_called()
+
+
+def test_update_repo_config_allowlist_lookup_error_503():
+    import psycopg
+
+    payload = inst.RepoConfigPayload(tpm_enabled=False)
+    install = {"installed_by_user_id": "100"}
+    with patch("installations.get_installation", return_value=install), \
+         patch("installations.is_install_allowlisted", side_effect=psycopg.OperationalError("db down")), \
+         patch("installations.with_install_token_retry") as gh_call:
+        with pytest.raises(HTTPException) as exc:
+            inst.update_repo_config(
+                install_id=1, repo_id=1, body=payload, user=_user(user_id="100"),
+            )
+    assert exc.value.status_code == 503
+    gh_call.assert_not_called()

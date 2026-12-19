@@ -40,6 +40,7 @@ __all__ = [
     "BENIGN_DEGRADATIONS",
     "DIFF_FETCH_TIMEOUT",
     "LOW_CONFIDENCE",
+    "MAX_CONTEXT_FILES",
     "PARTIAL_COVERAGE",
     "PUBLISHABLE_DEGRADATIONS",
     "PersonaResultStr",
@@ -48,8 +49,10 @@ __all__ = [
     "append_neutral_reason",
     "fetch_file_contents",
     "fetch_pr_diff",
+    "fetch_pr_diff_from_files",
     "fetch_pr_diff_with_scope",
     "is_blackout",
+    "is_diff_too_large",
     "is_low_confidence",
     "is_partial_coverage",
     "is_real_degradation",
@@ -77,6 +80,7 @@ DIFF_FETCH_TIMEOUT = 10
 # the safe direction) rather than risking a hard handler timeout.
 _COMMENT_FETCH_TIMEOUT = 4
 _MAX_COMMENT_PAGES = 3
+_MAX_PR_FILES_PAGES = 5
 
 # Literal (not bool) so a future "degraded"/"experimental" mode can't
 # silently invert `if not blocking` call sites.
@@ -159,67 +163,102 @@ def fetch_pr_diff(
     return diff
 
 
-def _compare_is_clean_ancestor(
-    install_token: str, owner: str, repo: str, base_sha: str, head_sha: str,
-) -> bool:
-    """Whether `base_sha` is a clean ancestor of `head_sha` per GitHub's own
-    compare `status` (grug#845) - the only shape where `base_sha..head_sha`
-    is a real, reviewable delta rather than a diff between two unrelated
-    points in history. After a force-push, rebase or amend, `base_sha` can
-    stop being an ancestor of the PR's head; GitHub's compare endpoint still
-    answers with a real diff in that case (a "diverged" or "behind"
-    comparison), not an error, so nothing about a bare diff fetch reveals
-    it. This asks the SAME compare with the JSON media type, which - unlike
-    the diff media type - carries a `status` field.
+CompareAncestryStatus = Literal["clean", "unavailable", "rejected"]
 
-    Fail closed: any 4xx/5xx, a malformed body, or a `status` other than
-    "ahead" is NOT a clean ancestor - an unreadable status is not proof of
-    a clean history, so the caller falls back to the full PR diff exactly
-    as it already does for a compare that 404s/422s outright."""
+
+def is_diff_too_large(error: Exception) -> bool:
+    """Is this GitHub's "the diff is past the API size limit" answer?
+
+    #1047: GitHub answers the diff media type with a 406 whose JSON body
+    carries `errors[].code == "too_large"` (field `diff`). Both are required.
+    A 406 alone could be media-type negotiation or a proxy, and treating that
+    as terminal would tell the author to split a PR that is not too big.
+    Reads only the machine-readable error code, never GitHub's prose."""
     try:
-        resp = httpx.get(
-            f"https://api.github.com/repos/{quote(owner, safe='')}/"
-            f"{quote(repo, safe='')}/compare/{quote(base_sha, safe='')}..."
-            f"{quote(head_sha, safe='')}",
-            headers={
-                "Authorization": f"Bearer {install_token}",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-            timeout=DIFF_FETCH_TIMEOUT,
-        )
-    except httpx.RequestError:
+        response = getattr(error, "response", None)
+    except RuntimeError:
         return False
+    if getattr(response, "status_code", None) != 406:
+        return False
+    try:
+        body = response.json()  # type: ignore[union-attr]
+    except ValueError:  # unreadable or non-JSON body: not the size limit
+        return False
+    errors = body.get("errors") if isinstance(body, dict) else None
+    if not isinstance(errors, list):
+        return False
+    return any(
+        isinstance(item, dict) and item.get("code") == "too_large"
+        for item in errors
+    )
+
+
+def _compare_ancestry_status(
+    install_token: str, owner: str, repo: str, base_sha: str, head_sha: str,
+) -> CompareAncestryStatus:
+    """Classify `base_sha...head_sha` ancestry via GitHub's JSON compare API.
+
+    Returns:
+      - `"clean"`: `status == "ahead"`, `behind_by == 0`, full commit list
+        present, and no merge commits in range (grug#845, grug#1092).
+      - `"unavailable"`: GitHub returned 404 or 422 (GC'd / fork / uncomparable).
+      - `"rejected"`: diverged, behind, merge commit present, truncated commit
+        list, or malformed JSON body.
+
+    Other HTTP >= 400 responses (403, 406, 429, 5xx) raise via
+    `resp.raise_for_status()` so callers retry instead of misclassifying
+    transient/rate-limit errors as rejected baselines."""
+    resp = httpx.get(
+        f"https://api.github.com/repos/{quote(owner, safe='')}/"
+        f"{quote(repo, safe='')}/compare/{quote(base_sha, safe='')}..."
+        f"{quote(head_sha, safe='')}",
+        headers={
+            "Authorization": f"Bearer {install_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        timeout=DIFF_FETCH_TIMEOUT,
+    )
+    if resp.status_code in {404, 422}:
+        return "unavailable"
     if resp.status_code >= 400:
-        return False
+        resp.raise_for_status()
     try:
         body = resp.json()
     except ValueError:
-        return False
+        return "rejected"
     if not isinstance(body, dict):
-        return False
-    # "ahead": base IS an ancestor, head has commits base lacks - the only
-    # trustworthy shape. "diverged" (both sides have commits the other
-    # lacks - exactly a force-push/rebase/amend) and "behind" (head is
-    # BEHIND base) both mean base is not a valid delta-review base point.
+        return "rejected"
     if not (body.get("status") == "ahead" and body.get("behind_by", 0) == 0):
-        return False
-    # grug#1092: "ahead" is also what a merge-from-main update reports, yet
-    # that range carries everything main gained, which is not the PR's work.
-    # Any merge commit in the range makes it unreviewable as a delta, so the
-    # caller falls back to the PR's own diff. The commit list is capped per
-    # page: one shorter than ahead_by cannot prove the absence of a merge.
+        return "rejected"
     commits = body.get("commits")
     ahead_by = body.get("ahead_by", 0)
-    if not isinstance(commits, list) or not isinstance(ahead_by, int):
-        return False
-    if len(commits) < ahead_by:
-        return False
+    if (
+        not isinstance(commits, list)
+        or not isinstance(ahead_by, int)
+        or isinstance(ahead_by, bool)
+        or len(commits) < ahead_by
+    ):
+        return "rejected"
     for commit in commits:
         parents = commit.get("parents") if isinstance(commit, dict) else None
         if not isinstance(parents, list) or len(parents) > 1:
-            return False
-    return True
+            return "rejected"
+    return "clean"
+
+
+def _compare_is_clean_ancestor(
+    install_token: str, owner: str, repo: str, base_sha: str, head_sha: str,
+) -> bool:
+    """Thin boolean wrapper over `_compare_ancestry_status` that fails closed
+    on transport/HTTP errors."""
+    try:
+        return (
+            _compare_ancestry_status(install_token, owner, repo, base_sha, head_sha)
+            == "clean"
+        )
+    except httpx.HTTPError:
+        return False
 
 
 def fetch_pr_diff_with_scope(
@@ -247,69 +286,159 @@ def fetch_pr_diff_with_scope(
         "Accept": "application/vnd.github.diff",
         "X-GitHub-Api-Version": "2022-11-28",
     }
+    baseline_rejected = False
     if base_sha and head_sha:
-        url = (
-            f"{repo_url}/compare/{quote(base_sha, safe='')}..."
-            f"{quote(head_sha, safe='')}"
+        # Preflight ancestry via JSON before downloading the full compare diff
+        # so diverged, behind, merge-containing, or unavailable ranges never
+        # waste bandwidth or double-download large diffs.
+        status = _compare_ancestry_status(
+            install_token, owner, repo, base_sha, head_sha,
         )
-    else:
-        url = f"{repo_url}/pulls/{pull_number}"
+        if status == "clean":
+            compare_url = (
+                f"{repo_url}/compare/{quote(base_sha, safe='')}..."
+                f"{quote(head_sha, safe='')}"
+            )
+            resp = httpx.get(compare_url, headers=headers, timeout=DIFF_FETCH_TIMEOUT)
+            if resp.status_code not in {404, 422}:
+                resp.raise_for_status()
+                return resp.text, True, False
+            # Handle the race where the branch was force-pushed between the
+            # JSON ancestry check and the diff GET.
+            log.info(
+                "immutable_compare_unavailable_falling_back",
+                extra={
+                    "owner": owner,
+                    "repo": repo,
+                    "pull_number": pull_number,
+                    "status_code": resp.status_code,
+                },
+            )
+        elif status == "unavailable":
+            log.info(
+                "immutable_compare_unavailable_falling_back",
+                extra={"owner": owner, "repo": repo, "pull_number": pull_number},
+            )
+        else:
+            log.info(
+                "immutable_compare_diverged_falling_back",
+                extra={"owner": owner, "repo": repo, "pull_number": pull_number},
+            )
+            baseline_rejected = True
+
     resp = httpx.get(
-        url,
+        f"{repo_url}/pulls/{pull_number}",
         headers=headers,
         timeout=DIFF_FETCH_TIMEOUT,
     )
-    used_compare = bool(base_sha and head_sha)
-    baseline_rejected = False
-    if used_compare and resp.status_code in {404, 422}:
-        # GitHub can reject compare requests for forked or recently rewritten
-        # histories while the PR diff remains readable. Snapshot checks before
-        # and after inference still prevent this mutable fallback from being
-        # published after the PR moves.
-        log.info(
-            "immutable_compare_unavailable_falling_back",
-            extra={
-                "owner": owner,
-                "repo": repo,
-                "pull_number": pull_number,
-                "status_code": resp.status_code,
-            },
-        )
-        resp = httpx.get(
-            f"{repo_url}/pulls/{pull_number}",
-            headers=headers,
-            timeout=DIFF_FETCH_TIMEOUT,
-        )
-        used_compare = False
-    elif used_compare and not _compare_is_clean_ancestor(
-        install_token, owner, repo, base_sha, head_sha,
-    ):
-        # grug#845: the diff-media-type compare above returned 200 with a
-        # REAL diff even though base is not an ancestor of head (diverged/
-        # rewritten history) - GitHub raises no error for this. Reviewing
-        # that diff would silently review the wrong code, reported as a
-        # partial review of the right code. Fall back to the full PR diff,
-        # same as the 404/422 branch above.
-        log.info(
-            "immutable_compare_diverged_falling_back",
-            extra={"owner": owner, "repo": repo, "pull_number": pull_number},
-        )
-        resp = httpx.get(
-            f"{repo_url}/pulls/{pull_number}",
-            headers=headers,
-            timeout=DIFF_FETCH_TIMEOUT,
-        )
-        used_compare = False
-        baseline_rejected = True
     resp.raise_for_status()
-    return resp.text, used_compare, baseline_rejected
+    return resp.text, False, baseline_rejected
+
+
+def _synthesize_file_diff(entry: dict) -> str | None:
+    """Build a `diff --git` block compatible with `parse_diff` from one
+    `/pulls/{pull_number}/files` item, or None when `patch` is absent."""
+    filename = str(entry.get("filename") or "")
+    patch = entry.get("patch")
+    if not filename or not isinstance(patch, str) or not patch.strip():
+        return None
+    status = str(entry.get("status") or "")
+    body = patch.rstrip("\n")
+    if status == "added":
+        return (
+            f"diff --git a/{filename} b/{filename}\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            f"+++ b/{filename}\n"
+            f"{body}"
+        )
+    if status == "removed":
+        return (
+            f"diff --git a/{filename} b/{filename}\n"
+            "deleted file mode 100644\n"
+            f"--- a/{filename}\n"
+            "+++ /dev/null\n"
+            f"{body}"
+        )
+    if status == "renamed":
+        previous = str(entry.get("previous_filename") or filename)
+        return (
+            f"diff --git a/{previous} b/{filename}\n"
+            f"rename from {previous}\n"
+            f"rename to {filename}\n"
+            f"--- a/{previous}\n"
+            f"+++ b/{filename}\n"
+            f"{body}"
+        )
+    return (
+        f"diff --git a/{filename} b/{filename}\n"
+        f"--- a/{filename}\n"
+        f"+++ b/{filename}\n"
+        f"{body}"
+    )
+
+
+def fetch_pr_diff_from_files(
+    install_token: str,
+    owner: str,
+    repo: str,
+    pull_number: int,
+) -> tuple[str, tuple[str, ...], bool]:
+    """Paginate `/pulls/{pull_number}/files` (up to 5 pages of 100) and
+    synthesize a unified diff compatible with `parse_diff`.
+
+    Returns `(diff_text, omitted_paths, truncated)` where `omitted_paths`
+    lists files whose GitHub `/files` entry omitted `patch` (binary or
+    individually oversized files) and `truncated` is True when page 5 was
+    full (500 files)."""
+    url = (
+        f"https://api.github.com/repos/{quote(owner, safe='')}/"
+        f"{quote(repo, safe='')}/pulls/{pull_number}/files"
+    )
+    headers = {
+        "Authorization": f"Bearer {install_token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    blocks: list[str] = []
+    omitted_paths: list[str] = []
+    truncated = False
+    for page in range(1, _MAX_PR_FILES_PAGES + 1):
+        resp = httpx.get(
+            url,
+            params={"per_page": 100, "page": page},
+            headers=headers,
+            timeout=DIFF_FETCH_TIMEOUT,
+        )
+        resp.raise_for_status()
+        batch = resp.json()
+        if not isinstance(batch, list):
+            raise ValueError("unexpected /files response payload")
+        for entry in batch:
+            if not isinstance(entry, dict):
+                continue
+            filename = str(entry.get("filename") or "")
+            if not filename:
+                continue
+            block = _synthesize_file_diff(entry)
+            if block is None:
+                omitted_paths.append(filename)
+            else:
+                blocks.append(block)
+        if len(batch) < 100:
+            break
+        if page == _MAX_PR_FILES_PAGES:
+            truncated = True
+    diff_text = "\n".join(blocks) + "\n" if blocks else ""
+    return diff_text, tuple(omitted_paths), truncated
 
 
 # Full-file context (#336). Cap the number of changed files we fetch full
 # content for, so a sweeping PR can't fan out into dozens of API calls or blow
 # the LLM context budget. Files beyond the cap (and any that error) degrade to
 # diff-only - correctness is unchanged, only the extra context is skipped.
-_MAX_CONTEXT_FILES = 20
+MAX_CONTEXT_FILES = 20
+_MAX_CONTEXT_FILES = MAX_CONTEXT_FILES
 _FETCH_MAX_WORKERS = 8
 
 
@@ -362,6 +491,91 @@ def _fetch_one_file(
         return path, None
 
 
+_GRAPHQL_URL = "https://api.github.com/graphql"
+# Files per GraphQL query. The context cap (20) fits in one; an uncapped
+# read is split so one query stays far below GraphQL's node and size limits.
+_GRAPHQL_BLOBS_PER_QUERY = 50
+
+
+class GraphQLBlobsError(RuntimeError):
+    """GitHub answered the blob query with an `errors` array. `types` holds
+    GitHub's error type codes, never the messages, which can echo paths."""
+
+    def __init__(self, types: tuple[str, ...] = ()):
+        super().__init__("graphql returned errors: " + ",".join(types))
+        self.types = types
+
+
+def _post_graphql(install_token: str, query: str, variables: dict[str, str]) -> dict:
+    """POST one GraphQL query and return its `data`. Raises on a transport
+    failure, a non-2xx status, or an `errors` array."""
+    resp = httpx.post(
+        _GRAPHQL_URL,
+        json={"query": query, "variables": variables},
+        headers={
+            "Authorization": f"Bearer {install_token}",
+            "Accept": "application/vnd.github+json",
+        },
+        timeout=DIFF_FETCH_TIMEOUT,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    if payload.get("errors"):
+        raise GraphQLBlobsError(tuple(
+            str(e.get("type") or "") for e in payload["errors"] if isinstance(e, dict)
+        ))
+    return payload.get("data") or {}
+
+
+def _blob_query(count: int) -> str:
+    """A query reading `count` blobs. Each path arrives as a variable, so no
+    repository content is ever spliced into the query text."""
+    params = "".join(f", $e{i}: String!" for i in range(count))
+    fields = "".join(
+        f" f{i}: object(expression: $e{i}) {{ __typename ... on Blob {{ text isBinary isTruncated }} }}"
+        for i in range(count)
+    )
+    return (
+        f"query($owner: String!, $name: String!{params}) "
+        f"{{ repository(owner: $owner, name: $name) {{{fields} }} }}"
+    )
+
+
+def _read_blobs_graphql(
+    install_token: str, owner: str, repo: str, paths: tuple[str, ...], ref: str,
+) -> tuple[dict[str, str], set[str]]:
+    """Read `paths` at `ref` through GraphQL, which bills its own budget
+    rather than the installation's REST core budget (grug#2020).
+
+    Returns `(texts, absent)`. A path in neither GraphQL could not answer in
+    full (binary, truncated, not a blob), so the caller reads it over REST.
+    Raises when a query fails, so the caller reads every path over REST."""
+    texts: dict[str, str] = {}
+    absent: set[str] = set()
+    for start in range(0, len(paths), _GRAPHQL_BLOBS_PER_QUERY):
+        chunk = paths[start:start + _GRAPHQL_BLOBS_PER_QUERY]
+        variables = {"owner": owner, "name": repo}
+        variables.update({f"e{i}": f"{ref}:{path}" for i, path in enumerate(chunk)})
+        data = _post_graphql(install_token, _blob_query(len(chunk)), variables)
+        repository = data.get("repository")
+        if not isinstance(repository, dict):
+            raise GraphQLBlobsError(("NO_REPOSITORY",))
+        for i, path in enumerate(chunk):
+            obj = repository.get(f"f{i}")
+            if obj is None:
+                absent.add(path)
+                continue
+            text = obj.get("text") if isinstance(obj, dict) else None
+            if (
+                obj.get("__typename") == "Blob"
+                and isinstance(text, str)
+                and not obj.get("isBinary")
+                and not obj.get("isTruncated")
+            ):
+                texts[path] = text
+    return texts, absent
+
+
 def fetch_file_contents(
     install_token: str,
     owner: str,
@@ -383,19 +597,37 @@ def fetch_file_contents(
     a file GitHub says is not there is skipped, and any other failure raises,
     as does a path list truncated by the context cap (`ContextFilesTruncated`).
     """
-    target_paths = paths[:_MAX_CONTEXT_FILES] if limit_to_context else paths
+    target_paths = paths[:MAX_CONTEXT_FILES] if limit_to_context else paths
     if only_404_skips and len(target_paths) < len(paths):
-        raise ContextFilesTruncated(f"{len(paths)} paths over {_MAX_CONTEXT_FILES}")
+        raise ContextFilesTruncated(f"{len(paths)} paths over {MAX_CONTEXT_FILES}")
     if not target_paths:
         return {}
-    if len(target_paths) == 1:
+    try:
+        texts, absent = _read_blobs_graphql(install_token, owner, repo, target_paths, ref)
+    except (httpx.HTTPError, GraphQLBlobsError, ValueError) as e:
+        # GraphQL is an optimization: any failure reads every file over REST,
+        # exactly as before grug#2020.
+        log.info(
+            "code_review_file_graphql_degraded",
+            extra={"ref": ref, "files": len(target_paths), "error": str(e)[:200]},
+        )
+        texts, absent = {}, set()
+    for path in absent:
+        log.info(
+            "code_review_file_fetch_skipped",
+            extra={"path": path, "ref": ref, "error": "absent at ref (graphql)"},
+        )
+    rest_paths = [p for p in target_paths if p not in texts and p not in absent]
+    if not rest_paths:
+        return texts
+    if len(rest_paths) == 1:
         path, text = _fetch_one_file(
-            install_token, owner, repo, target_paths[0], ref,
+            install_token, owner, repo, rest_paths[0], ref,
             only_404_skips=only_404_skips,
         )
-        return {path: text} if text is not None else {}
+        return {**texts, path: text} if text is not None else texts
 
-    workers = min(_FETCH_MAX_WORKERS, len(target_paths))
+    workers = min(_FETCH_MAX_WORKERS, len(rest_paths))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [
             pool.submit(
@@ -403,10 +635,10 @@ def fetch_file_contents(
                 install_token, owner, repo, path, ref,
                 only_404_skips=only_404_skips,
             )
-            for path in target_paths
+            for path in rest_paths
         ]
         results = [future.result() for future in futures]
-    return {path: text for path, text in results if text is not None}
+    return {**texts, **{path: text for path, text in results if text is not None}}
 
 
 def fetch_review_comment_body(
@@ -581,7 +813,7 @@ class PublishOutcome:
 def verdict_event(
     evaluation: CodeReviewEvaluation, *, conclusion: CheckConclusion,
     carried_blocking: bool = False, vouched: bool = True,
-    superseded: bool = False,
+    superseded: bool = False, lane_advisory: bool = False,
 ) -> ReviewEvent:
     """Elder's formal review state for one head (#1758).
 
@@ -605,9 +837,14 @@ def verdict_event(
     - `vouched=False` means the run could not confirm that nothing earlier
       still stands (the carry-forward listing failed, or a lock file went
       unread), so a clean pass is `COMMENT`, not `APPROVE`.
+    - `lane_advisory` (ADR-0029, the fast lane): findings never request
+      changes, so a vouched head is `APPROVE` with its findings as
+      comments. Degraded, superseded and unvouched runs still never approve.
     """
     if superseded or evaluation.degraded_reason:
         return "COMMENT"
+    if lane_advisory:
+        return "APPROVE" if vouched else "COMMENT"
     if (
         evaluation.conclusion == "failure"
         or conclusion == "failure"
@@ -622,6 +859,7 @@ def verdict_event(
 def plan_publish(
     evaluation: CodeReviewEvaluation, *, mode: ReviewMode,
     degraded_fails_closed: bool = False, outage_advisory: bool = False,
+    lane_advisory: bool = False,
 ) -> PublishOutcome:
     """Single source of truth for the advisory-vs-blocking gate.
 
@@ -642,7 +880,21 @@ def plan_publish(
     review is a sustained backend outage: the fail-closed `failure` becomes
     `neutral`, and the caller labels the check as an advisory. It changes
     nothing unless the review is a fail-closed degraded one.
+
+    `lane_advisory` (ADR-0029) is Elder's fast lane: a review that read
+    the code concludes `success` whatever it found, and its findings post
+    as comments; a degraded one concludes `neutral`, since nothing was
+    reviewed. Mode and the fail-closed rule do not apply to it.
     """
+    if lane_advisory:
+        conclusion: CheckConclusion = (
+            "neutral" if evaluation.degraded_reason else "success"
+        )
+        return PublishOutcome(
+            conclusion=conclusion, event="COMMENT",
+            eval_degraded_reason=evaluation.degraded_reason,
+            passed=evaluation.passed,
+        )
     conclusion, event = _gate(
         evaluation, mode, degraded_fails_closed, outage_advisory,
     )

@@ -22,6 +22,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 _REPO = Path(__file__).resolve().parents[3]
@@ -123,6 +124,17 @@ def test_ci_opengrep_matches_the_dockerfile_version_and_x86_digest():
         "check.python.yml checks a different x86 digest than services/Dockerfile"
     )
     assert "opengrep_manylinux_x86" in step["run"]
+
+
+@pytest.mark.parametrize("service", ["webhook", "api"])
+def test_the_tests_install_the_fastapi_range_the_image_ships(service):
+    """An uncapped install tested a FastAPI that never ships, and a release
+    outside the range failed every pull request (#1977)."""
+    requirements = (_REPO / "services" / service / "requirements.txt").read_text()
+    (shipped,) = re.findall(r"^fastapi\S+", requirements, re.MULTILINE)
+    recipe = (_REPO / "Makefile").read_text().split(f"\n{service}-test:\n")[1]
+    command = next(ln for ln in recipe.splitlines() if "uv run" in ln)
+    assert f"--with '{shipped}' " in command
 
 
 def test_signing_helper_clone_is_checked_against_a_pinned_commit():

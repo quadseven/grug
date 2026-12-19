@@ -10,6 +10,7 @@ import json
 import logging
 import threading
 import time
+import types
 from unittest.mock import ANY, MagicMock, patch
 
 import httpx
@@ -19,6 +20,9 @@ import ask_job
 import learn_job
 import rerun
 import rerun_queue
+
+# The real gate, kept before conftest's autouse fixture stubs it (grug#2275).
+_REAL_REPO_ON_INSTALLATION = rerun._repo_on_installation
 from personas.code_reviewer import elder_review
 
 
@@ -406,6 +410,101 @@ def test_hot_review_settles_then_dispatches_same_current_snapshot(monkeypatch):
     release.assert_not_called()
 
 
+def _pr_http(status, pr=None, etag="", headers=None):
+    request = httpx.Request(
+        "GET", "https://api.github.com/repos/myorg/myrepo/pulls/7",
+    )
+    all_headers = dict(headers or {})
+    if etag:
+        all_headers["ETag"] = etag
+    if pr is None:
+        return httpx.Response(status, headers=all_headers, request=request)
+    return httpx.Response(status, json=pr, headers=all_headers, request=request)
+
+
+def _script_pr_reads(monkeypatch, answers):
+    """Drive the real PR reads against scripted GitHub answers; return the
+    If-None-Match each read sent."""
+    sent, pending = [], list(answers)
+    monkeypatch.setattr(rerun, "with_install_token_retry", lambda _i, fn: fn("tok"))
+    monkeypatch.setattr(rerun, "_set_board_in_progress_note", lambda *a: None)
+
+    def _get(_url, headers=None, timeout=None):
+        sent.append((headers or {}).get("If-None-Match", ""))
+        return pending.pop(0)
+
+    monkeypatch.setattr(rerun.httpx, "get", _get)
+    return sent
+
+
+def test_hot_review_settle_reuses_the_entry_read_when_unchanged(monkeypatch):
+    """#2022: the settle re-read carries the entry ETag, so an unchanged PR
+    answers an uncharged 304 and the entry snapshot is the one dispatched."""
+    sent = _script_pr_reads(monkeypatch, [
+        _pr_http(200, _pr_data(head_sha="latest"), etag='W/"entry"'),
+        _pr_http(304),
+    ])
+    monkeypatch.setattr(rerun, "get_repo_config", lambda iid, rid: {})
+    _patch_hot_claims(monkeypatch)
+    monkeypatch.setattr(rerun.time, "sleep", lambda seconds: None)
+    dispatch = MagicMock(return_value={"persona": "code_reviewer", "result": "pass"})
+    monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
+
+    status = rerun._run_one(_job(
+        kind="review", requested_head_sha="latest", settle_seconds=90,
+    ))
+
+    assert status == "dispatched"
+    assert sent == ["", 'W/"entry"']
+    assert dispatch.call_args.args[0]["pull_request"]["title"] == "Improve review depth"
+
+
+def test_hot_review_settle_fetches_a_moved_pr_on_a_changed_etag(monkeypatch):
+    """#2022: conditional is not blind reuse. A PR that moved during the
+    quiet window comes back charged and still cancels the stale job."""
+    sent = _script_pr_reads(monkeypatch, [
+        _pr_http(200, _pr_data(head_sha="same-head", title="Before"), etag='W/"one"'),
+        _pr_http(200, _pr_data(head_sha="same-head", title="After"), etag='W/"two"'),
+    ])
+    _patch_hot_claims(monkeypatch)
+    monkeypatch.setattr(rerun.time, "sleep", lambda seconds: None)
+    requeue = MagicMock()
+    monkeypatch.setattr(rerun, "_enqueue_current_review", requeue)
+    dispatch = MagicMock()
+    monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
+
+    status = rerun._run_one(_job(
+        kind="review", requested_head_sha="same-head", settle_seconds=90,
+    ))
+
+    assert status == "stale_snapshot"
+    assert sent == ["", 'W/"one"']
+    assert requeue.call_args.kwargs["pr"]["title"] == "After"
+    dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("headers", [{}, {"X-RateLimit-Remaining": "0"}])
+def test_hot_review_settle_denial_still_propagates(monkeypatch, headers):
+    """#2022: a 304 is the only quiet answer. A denied or primary-rate-limit
+    settle read raises for redrive, never reuses the entry snapshot."""
+    sent = _script_pr_reads(monkeypatch, [
+        _pr_http(200, _pr_data(head_sha="latest"), etag='W/"entry"'),
+        _pr_http(403, {"message": "denied"}, headers=headers),
+    ])
+    _patch_hot_claims(monkeypatch)
+    monkeypatch.setattr(rerun.time, "sleep", lambda seconds: None)
+    dispatch = MagicMock()
+    monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        rerun._run_one(_job(
+            kind="review", requested_head_sha="latest", settle_seconds=90,
+        ))
+
+    assert sent == ["", 'W/"entry"']
+    dispatch.assert_not_called()
+
+
 def test_hot_review_cancels_when_snapshot_moves_during_quiet_window(monkeypatch):
     pulls = iter((
         _pr_data(head_sha="same-head", title="Before"),
@@ -719,6 +818,235 @@ def test_hot_review_pr_read_403_completes_check_without_redrive(monkeypatch):
     assert len(attempts) == 2
 
 
+def test_hot_review_held_until_budget_reset_when_pr_read_hits_primary_limit(monkeypatch):
+    """An exhausted hourly budget is not a failure: the review is hidden until
+    the window resets instead of redriving on the queue's visibility timeout,
+    which delayed reviews up to fifteen minutes past the reset and spent a
+    receive per attempt until the job dead-lettered."""
+    now = 1_800_000_000.0
+    monkeypatch.setattr(rerun, "_now", lambda: now)
+    response = httpx.Response(
+        403,
+        headers={
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": str(int(now) + 600),
+            "X-RateLimit-Resource": "core",
+        },
+        request=httpx.Request(
+            "GET", "https://api.github.com/repos/myorg/myrepo/pulls/7",
+        ),
+    )
+
+    def exhausted(iid, fn):
+        raise httpx.HTTPStatusError("Forbidden", request=response.request, response=response)
+
+    posted = []
+    monkeypatch.setattr(rerun, "with_install_token_retry", exhausted)
+    monkeypatch.setattr(
+        rerun, "post_check_run",
+        lambda token, owner, repo, result, external_id=None: posted.append(result) or {"id": 1},
+    )
+
+    with pytest.raises(rerun_queue.JobNotDue) as held:
+        rerun._run_one(_job(kind="review", requested_head_sha="queued-head"))
+
+    assert 600 <= held.value.delay_seconds <= 600 + rerun._BUDGET_RESET_SLACK_S
+    assert posted == []
+
+
+@pytest.mark.parametrize("persona", ["elder", "guard"])
+def test_persona_rerun_held_until_budget_reset_when_pr_read_hits_primary_limit(
+    monkeypatch, persona,
+):
+    """grug#2020: a persona rerun (a command or API re-run, not the hot
+    review) raised on an exhausted budget, so the queue redrove it toward
+    the DLQ. It is held until the window resets, like the hot review."""
+    now = 1_800_000_000.0
+    monkeypatch.setattr(rerun, "_now", lambda: now)
+    response = httpx.Response(
+        403,
+        headers={
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": str(int(now) + 900),
+            "X-RateLimit-Resource": "core",
+        },
+        request=httpx.Request(
+            "GET", "https://api.github.com/repos/myorg/myrepo/pulls/7",
+        ),
+    )
+
+    def exhausted(iid, fn):
+        raise httpx.HTTPStatusError("Forbidden", request=response.request, response=response)
+
+    posted = []
+    monkeypatch.setattr(rerun, "with_install_token_retry", exhausted)
+    monkeypatch.setattr(
+        rerun, "post_check_run",
+        lambda token, owner, repo, result, external_id=None: posted.append(result) or {"id": 1},
+    )
+
+    with pytest.raises(rerun_queue.JobNotDue) as held:
+        rerun._run_one(_job(persona=persona))
+
+    assert 900 <= held.value.delay_seconds <= 900 + rerun._BUDGET_RESET_SLACK_S
+    assert posted == []
+
+
+def test_hot_review_primary_rate_limit_requeues_deferred_copy_with_not_before(monkeypatch):
+    """Rate-limit deferral contract: when a hot review hits a primary rate
+    limit with message_id and _RERUN_QUEUE_URL present, it enqueues a fresh
+    deferred copy with not_before = reset + _BUDGET_RESET_SLACK_S and
+    requeue_of=message_id instead of burning SQS receives or posting a new
+    check-run."""
+    now = 1_800_000_000.0
+    reset = int(now) + 600
+    monkeypatch.setattr(rerun, "_now", lambda: now)
+    monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/jobs.fifo")
+    response = httpx.Response(
+        403,
+        headers={
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": str(reset),
+            "X-RateLimit-Resource": "core",
+        },
+        request=httpx.Request(
+            "GET", "https://api.github.com/repos/myorg/myrepo/pulls/7",
+        ),
+    )
+
+    def exhausted(iid, fn):
+        raise httpx.HTTPStatusError("Forbidden", request=response.request, response=response)
+
+    sent = []
+    posted = []
+    monkeypatch.setattr(rerun, "with_install_token_retry", exhausted)
+    monkeypatch.setattr(rerun._sqs, "send_message", lambda **kw: sent.append(kw))
+    monkeypatch.setattr(
+        rerun, "post_check_run",
+        lambda token, owner, repo, result, external_id=None: posted.append(result) or {"id": 1},
+    )
+
+    status = rerun._run_one(
+        _job(kind="review", requested_head_sha="queued-head", requested_snapshot_id="snap-1"),
+        receive_count=1,
+        message_id="msg-42",
+    )
+
+    assert status == "review_deferred_requeued"
+    assert posted == []
+    assert len(sent) == 1
+    body = json.loads(sent[0]["MessageBody"])
+    assert body["kind"] == "review"
+    assert body["not_before"] == float(reset + rerun._BUDGET_RESET_SLACK_S)
+    expected_dedup = rerun_queue.review_dedup_id(
+        11, "myorg/myrepo", 7, "snap-1",
+        not_before=float(reset + rerun._BUDGET_RESET_SLACK_S),
+        requeue_of="msg-42",
+    )
+    assert sent[0]["MessageDeduplicationId"] == expected_dedup
+
+
+def test_deferred_hot_review_holds_on_first_receive_and_requeues_on_repeat_receive(monkeypatch):
+    """Rate-limit deferral contract: a deferred hot review holds via JobNotDue
+    on receive_count=1 without fetching the PR, and replaces itself with a
+    fresh deferred copy on receive_count=2 without fetching the PR."""
+    now = 1_800_000_000.0
+    not_before = now + 600.0
+    monkeypatch.setattr(rerun, "_now", lambda: now)
+    monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/jobs.fifo")
+    fetched = []
+    monkeypatch.setattr(
+        rerun, "_fetch_pr_if_changed",
+        lambda *a, **kw: fetched.append(a) or (_pr_data(), ""),
+    )
+    sent = []
+    monkeypatch.setattr(rerun._sqs, "send_message", lambda **kw: sent.append(kw))
+
+    body = _job(
+        kind="review",
+        requested_head_sha="queued-head",
+        requested_snapshot_id="snap-1",
+        not_before=not_before,
+    )
+
+    with pytest.raises(rerun_queue.JobNotDue) as held:
+        rerun._run_one(body, receive_count=1, message_id="msg-1")
+    assert held.value.delay_seconds == 600.0
+    assert fetched == []
+    assert sent == []
+
+    status = rerun._run_one(body, receive_count=2, message_id="msg-1")
+    assert status == "review_deferred_requeued"
+    assert fetched == []
+    assert len(sent) == 1
+    requeued_body = json.loads(sent[0]["MessageBody"])
+    assert requeued_body["not_before"] == not_before
+    assert sent[0]["MessageDeduplicationId"] == rerun_queue.review_dedup_id(
+        11, "myorg/myrepo", 7, "snap-1",
+        not_before=not_before, requeue_of="msg-1",
+    )
+
+
+def test_persona_rerun_primary_rate_limit_requeues_deferred_copy(monkeypatch):
+    """Rate-limit deferral contract: a KIND_RERUN primary rate-limit refusal
+    requeues via enqueue_rerun with not_before and requeue_of when message_id
+    and _RERUN_QUEUE_URL are set."""
+    now = 1_800_000_000.0
+    reset = int(now) + 900
+    monkeypatch.setattr(rerun, "_now", lambda: now)
+    monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/jobs.fifo")
+    response = httpx.Response(
+        403,
+        headers={
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": str(reset),
+            "X-RateLimit-Resource": "core",
+        },
+        request=httpx.Request(
+            "GET", "https://api.github.com/repos/myorg/myrepo/pulls/7",
+        ),
+    )
+
+    def exhausted(iid, fn):
+        raise httpx.HTTPStatusError("Forbidden", request=response.request, response=response)
+
+    monkeypatch.setattr(rerun, "with_install_token_retry", exhausted)
+    with patch.object(rerun, "enqueue_rerun") as enq:
+        status = rerun._run_one(
+            _job(persona="elder"), receive_count=1, message_id="msg-99",
+        )
+
+    assert status == "rerun_deferred_requeued"
+    enq.assert_called_once_with(
+        install_id=11,
+        repo="myorg/myrepo",
+        pr_number=7,
+        persona="elder",
+        not_before=float(reset + rerun._BUDGET_RESET_SLACK_S),
+        requeue_of="msg-99",
+    )
+
+
+def test_persona_rerun_permission_403_still_raises_for_guard(monkeypatch):
+    """A plain permission 403 (no exhausted budget) on a Guard rerun keeps
+    its old contract: it raises so the queue retries."""
+    response = httpx.Response(
+        403,
+        json={"message": "Resource not accessible by integration"},
+        request=httpx.Request(
+            "GET", "https://api.github.com/repos/myorg/myrepo/pulls/7",
+        ),
+    )
+
+    def denied(iid, fn):
+        raise httpx.HTTPStatusError("Forbidden", request=response.request, response=response)
+
+    monkeypatch.setattr(rerun, "with_install_token_retry", denied)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        rerun._run_one(_job(persona="guard"))
+
+
 def test_hot_review_gives_up_mid_flight_once_the_redrive_cap_is_exhausted(monkeypatch):
     """grug#773 AC3's other call site: the EXPENSIVE mid-flight staleness
     path (a real dispatch already ran) must also stop redriving once the
@@ -769,6 +1097,127 @@ def test_hot_review_gives_up_mid_flight_once_the_redrive_cap_is_exhausted(monkey
     release.assert_called_once()
 
 
+def test_review_redelivery_ignores_a_timed_out_retry_check(monkeypatch):
+    monkeypatch.setattr(rerun, "with_install_token_retry", lambda install_id, fn: fn("test"))
+    monkeypatch.setattr(
+        rerun, "list_check_runs_for_ref",
+        lambda *args: [{
+            "id": 17,
+            "name": "Grug - Elder",
+            "status": "completed",
+            "conclusion": "failure",
+            "app": {"slug": "grug-tribe"},
+            "external_id": "grug-cr:myorg/myrepo#7:head-1",  # leak-guard-allow: test fixture
+            "completed_at": "2026-01-01T00:00:00Z",
+            "output": {"summary": rerun.degraded_lead_line("review_timeout")},
+        }],
+    )
+    monkeypatch.setattr(rerun, "list_reviews", lambda *args, **kwargs: [])
+
+    assert rerun._replayed_review_status(
+        install_id=11, owner="myorg", repo_name="myrepo", pr_number=7,
+        head_sha="head-1", receive_count=2, first_received_at=1_767_225_599,
+    ) is None
+
+
+@pytest.mark.parametrize(
+    ("install_id", "repo", "pr_number", "payload"),
+    [
+        (0, "myorg/myrepo", 7, {"requested_head_sha": "head-1"}),
+        (11, "myorg/myrepo", 0, {"requested_head_sha": "head-1"}),
+        (11, "not-a-repo", 7, {"requested_head_sha": "head-1"}),
+        (11, "myorg/myrepo", 7, None),
+        (11, "myorg/myrepo", 7, {"requested_head_sha": 17}),
+    ],
+)
+def test_close_timed_out_elder_check_ignores_malformed_job(
+    monkeypatch, install_id, repo, pr_number, payload,
+):
+    job = rerun_queue.QueueJob(
+        kind="review", install_id=install_id, repo=repo, pr_number=pr_number,
+        persona="elder", payload=payload,
+    )
+    monkeypatch.setattr(
+        rerun, "list_check_runs_for_ref",
+        lambda *args: pytest.fail("malformed job must not query GitHub"),
+    )
+
+    rerun.close_timed_out_elder_check(job)
+
+
+def test_close_timed_out_elder_check_logs_the_failure_with_text_and_traceback(
+    monkeypatch, caplog,
+):
+    """A failed close is logged with the error text and the traceback, and the
+    watchdog still returns instead of raising."""
+    job = rerun_queue.QueueJob(
+        kind="review", install_id=11, repo="myorg/myrepo", pr_number=7,
+        persona="elder", payload={"requested_head_sha": "head-1"},
+    )
+
+    def refuse(install_id, fn):
+        raise RuntimeError("github refused the check patch")
+
+    monkeypatch.setattr(rerun, "with_install_token_retry", refuse)
+
+    with caplog.at_level("WARNING"):
+        rerun.close_timed_out_elder_check(job)
+
+    record = next(r for r in caplog.records if r.message == "elder_review_timeout_publish_failed")
+    assert record.error == "github refused the check patch"
+    assert record.kind == "RuntimeError"
+    assert record.head_sha == "head-1"
+    assert record.exc_info is not None
+
+
+@pytest.mark.parametrize(
+    ("status", "conclusion", "slug", "patched"),
+    [
+        ("in_progress", None, "grug-tribe", True),
+        ("completed", None, "grug-tribe", False),
+        ("in_progress", "failure", "grug-tribe", False),
+        ("in_progress", None, "other-app", False),
+    ],
+)
+def test_close_timed_out_elder_check_closes_only_a_pending_grug_check(
+    monkeypatch, status, conclusion, slug, patched,
+):
+    job = rerun_queue.decode_job(_job(kind="review", requested_head_sha="head-1"))
+    run = {
+        "head_sha": "head-1",
+        "id": 17,
+        "name": "Grug - Elder",
+        "status": status,
+        "conclusion": conclusion,
+        "app": {"slug": slug},
+        "external_id": "grug-cr-pending:myorg/myrepo#7:head-1",  # leak-guard-allow: test fixture
+    }
+    monkeypatch.setattr(rerun, "with_install_token_retry", lambda iid, fn: fn("test"))
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [run, dict(run, id=18, head_sha="newer"), dict(run, id=True)])
+    monkeypatch.setattr(rerun, "elder_blocking_for", lambda *args: True)
+    writes: list[tuple] = []
+    monkeypatch.setattr(rerun, "patch_check_run", lambda *args: writes.append(args))
+
+    rerun.close_timed_out_elder_check(job)
+
+    if not patched:
+        assert writes == []
+        return
+    assert len(writes) == 1
+    _, owner, repo, run_id, result = writes[0]
+    assert (owner, repo, run_id) == ("myorg", "myrepo", 17)
+    assert (result.head_sha, result.status, result.conclusion) == (
+        "head-1", "completed", "failure",
+    )
+    assert "timed out" in result.title.lower()
+    assert "review_timeout" in result.summary
+
+
+def _pending_id(head):
+    job = json.loads(_job())
+    return f"grug-cr-pending:{job['repo']}#{job['pr_number']}:{head}"
+
+
 def test_hot_review_retires_at_entry_when_already_superseded(monkeypatch):
     """grug#892: a job whose requested_head_sha no longer matches the live
     current head retires BEFORE any claim/settle/dispatch work - the exact
@@ -786,10 +1235,12 @@ def test_hot_review_retires_at_entry_when_already_superseded(monkeypatch):
             return fn("tok")
 
     monkeypatch.setattr(rerun, "with_install_token_retry", _fake_token_retry)
-    monkeypatch.setattr(
-        rerun, "post_check_run",
-        lambda token, owner, repo, result, external_id=None: posted.append(result) or {"id": 1},
-    )
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [{
+        "id": 17, "name": "Grug - Elder", "app": {"slug": "grug-tribe"},
+        "head_sha": "stale-head", "status": "in_progress",
+        "external_id": _pending_id("stale-head"),
+    }])
+    monkeypatch.setattr(rerun, "patch_check_run", lambda *args: posted.append(args[-1]))
     acquire, complete, release = _patch_hot_claims(monkeypatch)
     dispatch = MagicMock()
     monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
@@ -821,6 +1272,7 @@ def test_hot_review_logs_the_lifecycle_step_it_ends_on(monkeypatch, caplog):
             return fn("tok")
 
     monkeypatch.setattr(rerun, "with_install_token_retry", _fake_token_retry)
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [])
     monkeypatch.setattr(rerun, "post_check_run", lambda *a, **k: {"id": 1})
     _patch_hot_claims(monkeypatch)
     with caplog.at_level(logging.INFO):
@@ -868,7 +1320,8 @@ def test_hot_review_newer_job_dispatches_when_stale_job_precedes_it_in_group(mon
         _pr_data(head_sha="fresh-head"),   # fresh job's post-settle check
     ))
     monkeypatch.setattr(rerun, "with_install_token_retry", lambda iid, fn: fn("tok"))
-    monkeypatch.setattr(rerun, "_fetch_current_pr", lambda *a, **k: next(pr_fetches))
+    monkeypatch.setattr(rerun, "_fetch_pr_if_changed", lambda *a, **k: (next(pr_fetches), ""))
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [])
     monkeypatch.setattr(rerun, "post_check_run", lambda *a, **k: {"id": 1})
     monkeypatch.setattr(rerun, "get_repo_config", lambda iid, rid: {})
     acquire, complete, release = _patch_hot_claims(monkeypatch)
@@ -901,10 +1354,12 @@ def test_hot_review_stale_with_moved_head_closes_abandoned_check(monkeypatch):
             return fn("tok")
 
     monkeypatch.setattr(rerun, "with_install_token_retry", _fake_token_retry)
-    monkeypatch.setattr(
-        rerun, "post_check_run",
-        lambda token, owner, repo, result, external_id=None: posted.append(result) or {"id": 1},
-    )
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [{
+        "id": 17, "name": "Grug - Elder", "app": {"slug": "grug-tribe"},
+        "head_sha": "old-head", "status": "in_progress",
+        "external_id": _pending_id("old-head"),
+    }])
+    monkeypatch.setattr(rerun, "patch_check_run", lambda *args: posted.append(args[-1]))
     monkeypatch.setattr(rerun, "get_repo_config", lambda iid, rid: {})
     # #819: board note not under test here
     monkeypatch.setattr(rerun, "_set_board_in_progress_note", lambda *a: None)
@@ -2318,7 +2773,7 @@ def test_staleness_watch_does_not_cancel_on_an_intent_only_edit(monkeypatch):
 
     assert _run_watch_once(monkeypatch, after, before) is False, (
         "an intent-only edit must not cancel a running review - that is what "
-        "turned infra#2157 into all_failed"
+        "turned a live review into all_failed"
     )
 
 
@@ -2397,6 +2852,30 @@ def test_staleness_watch_still_cancels_when_the_etag_moves(monkeypatch):
     ])
     assert sent == ["", 'W/"one"']
     assert cancelled is True
+
+
+def test_staleness_watch_seeded_with_the_settle_etag_sends_it_first(monkeypatch):
+    """#2022: seeded with the settle read's ETag, the first poll of an
+    unchanged PR is a free 304 instead of a charged full read."""
+    monkeypatch.setattr(elder_review, "_STALENESS_WATCH_INTERVAL_S", 0.001)
+    polled = threading.Event()
+    sent = []
+
+    def _fetch(_iid, _owner, _repo_name, _pr_number, etag):
+        sent.append(etag)
+        polled.set()
+        return None, etag
+
+    watch = elder_review.start_staleness_watch(
+        1, "o", "r", 7, "aaaa1111",
+        fetch_pr_if_changed=_fetch, etag='W/"settle"',
+    )
+    try:
+        assert polled.wait(1.0)
+    finally:
+        elder_review.stop_staleness_watch(watch)
+    assert sent[0] == 'W/"settle"'
+    assert watch.cancel.is_set() is False
 
 
 def test_diff_too_large_completes_instead_of_redriving(monkeypatch):
@@ -3041,17 +3520,20 @@ def _elder_run(age_s: float, *, now: float = 1_100.0, status="in_progress") -> d
 
 def _command_fixture(
     monkeypatch, *, running=False, last_run=None, lookup_raises=False,
-    run=None, replies=None, patched=None,
+    run=None, replies=None, patched=None, reviews=(), pr_state="open",
 ):
     """Stub the PR fetch, the Elder check state, the command-run store and
     Elder itself; return (dispatch, requeue, recorded).
 
     `running=True` is a live Elder run (a minute old); `run` is any other
     in-flight run. Replies Grug posts land in `replies`, check-run PATCHes
-    in `patched`."""
+    in `patched`. `reviews` is the PR's review list (grug#2160)."""
     monkeypatch.setattr(rerun, "_now", lambda: 1_100.0)
     monkeypatch.setattr(rerun, "with_install_token_retry", lambda iid, fn: fn("tok"))
-    monkeypatch.setattr(rerun, "_gh_get", lambda tok, url: _pr_data(head_sha="abc123"))
+    monkeypatch.setattr(
+        rerun, "_gh_get", lambda tok, url: _pr_data(head_sha="abc123", state=pr_state),
+    )
+    monkeypatch.setattr(rerun, "list_reviews", lambda *a, **k: list(reviews))
     monkeypatch.setattr(rerun, "get_repo_config", lambda iid, rid: {})
     in_flight = run if run is not None else (_elder_run(60) if running else None)
     monkeypatch.setattr(rerun, "_elder_run_in_flight", lambda *a: in_flight)
@@ -3159,6 +3641,77 @@ def test_a_held_command_keeps_its_first_hold_start(monkeypatch):
     assert requeue.call_args.kwargs["hold_started_at"] == 1_050.0
 
 
+def _scheduled_rerun_check(age_s: float, *, now: float = 1_100.0) -> dict:
+    """Elder's own pending check after a degraded pass of this head: the
+    `grug-cr:` run that carries the re-run-scheduled marker (grug#1494)."""
+    run = _elder_run(age_s, now=now)
+    run.update({
+        "app": {"slug": "grug-tribe"},
+        "external_id": "grug-cr:myorg/myrepo#7:abc123",  # leak-guard-allow: test fixture
+        "output": {"summary": f"This pass was degraded.\n\n{rerun.RERUN_SCHEDULED_MARKER}"},
+    })
+    return run
+
+
+def test_a_redelivered_command_runs_the_rerun_its_own_pass_scheduled(monkeypatch):
+    """grug#2254: a command whose pass degraded raised for the queue re-run.
+    Its redelivery found the pending check that same pass posted and held
+    behind it; nothing else concludes that check, so the hold ran to the cap
+    and the command was dropped. The redelivery runs the re-run instead."""
+    own = _scheduled_rerun_check(300)
+    dispatch, requeue, _ = _command_fixture(monkeypatch, run=own)
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *a: [own])
+
+    status = rerun._run_one(
+        _command_job(), message_id="m-20", receive_count=2,
+        first_received_at=1_100.0 - 900,
+    )
+
+    assert status == "dispatched"
+    dispatch.assert_called_once()
+    requeue.assert_not_called()
+
+
+def test_a_first_delivery_command_still_waits_behind_a_scheduled_rerun(monkeypatch):
+    """A new command is not the job that owes the re-run, so it waits behind
+    the pending check as before (grug#1430)."""
+    dispatch, requeue, _ = _command_fixture(monkeypatch, run=_scheduled_rerun_check(300))
+
+    status = rerun._run_one(_command_job(), message_id="m-21", receive_count=1)
+
+    assert status == "rerun_held_behind_review"
+    dispatch.assert_not_called()
+    requeue.assert_called_once()
+
+
+def test_a_redelivered_command_waits_behind_a_scheduled_rerun_older_than_itself(monkeypatch):
+    """A pending re-run check posted before this message was first received
+    belongs to another job, which still owes that re-run."""
+    dispatch, requeue, _ = _command_fixture(monkeypatch, run=_scheduled_rerun_check(1_200))
+
+    status = rerun._run_one(
+        _command_job(), message_id="m-22", receive_count=2,
+        first_received_at=1_100.0 - 900,
+    )
+
+    assert status == "rerun_held_behind_review"
+    dispatch.assert_not_called()
+
+
+def test_a_redelivered_command_waits_behind_a_first_pass_in_flight(monkeypatch):
+    """A first pass in flight carries no re-run marker, so a redelivered
+    command still waits for it."""
+    dispatch, requeue, _ = _command_fixture(monkeypatch, run=_elder_run(300))
+
+    status = rerun._run_one(
+        _command_job(), message_id="m-23", receive_count=2,
+        first_received_at=1_100.0 - 900,
+    )
+
+    assert status == "rerun_held_behind_review"
+    dispatch.assert_not_called()
+
+
 def test_a_held_command_runs_once_the_review_ends(monkeypatch):
     dispatch, requeue, recorded = _command_fixture(monkeypatch, running=False)
     status = rerun._run_one(_command_job(hold_started_at=1_050.0), message_id="m-3")
@@ -3169,6 +3722,27 @@ def test_a_held_command_runs_once_the_review_ends(monkeypatch):
         "install_id": 11, "repo": "myorg/myrepo", "pr_number": 7,
         "head_sha": "abc123", "started_at": 1_100.0,
     }]
+
+
+def test_a_command_run_cut_short_does_not_coalesce_its_own_redelivery(monkeypatch):
+    """grug#1983: a restart killed the review, SQS redelivered the command,
+    and the record its own run had written dropped it with a +1."""
+    dispatch, _, recorded = _command_fixture(monkeypatch, running=False)
+    monkeypatch.setattr(
+        "adapters.install_store.get_elder_command_run",
+        lambda **_k: recorded[-1] if recorded else None,
+    )
+    dispatch.side_effect = RuntimeError("consumer shut down mid-review")
+    with pytest.raises(RuntimeError):
+        rerun._run_one(_command_job(), message_id="m-9")
+    assert recorded == []
+
+    dispatch.side_effect = None
+    status = rerun._run_one(_command_job(), message_id="m-9", receive_count=2)
+
+    assert status == "dispatched"
+    assert dispatch.call_count == 2
+    assert [r["started_at"] for r in recorded] == [1_100.0]
 
 
 def test_a_held_command_is_answered_not_dropped_when_the_hold_cap_passes(monkeypatch):
@@ -3818,3 +4392,439 @@ def test_an_ask_with_a_long_repo_name_keeps_its_dedup_id_within_sqs_limits(monke
         reply_to_comment_id=5,
     )
     assert short["MessageDeduplicationId"] == "11:o/r:7:ask:5"
+
+
+# --- grug#2160: no command review after a merge; one review per command ----
+
+
+def _verdict_review(started_epoch: float, *, state="APPROVED", commit="abc123",
+                    login="grug-tribe[bot]") -> dict:
+    """An Elder verdict review whose run marker says it started at
+    `started_epoch`."""
+    from datetime import datetime, timezone
+
+    from personas.code_reviewer.markings import run_marker
+
+    started = datetime.fromtimestamp(started_epoch, tz=timezone.utc)
+    body = f"{rerun._REVIEW_PERSONA_TAG.format('elder')}\n{run_marker(started)}"
+    return {"id": 1, "state": state, "commit_id": commit, "body": body,
+            "user": {"login": login}}
+
+
+def test_a_command_on_a_merged_pr_is_skipped_before_elder_runs(monkeypatch):
+    """A `/grug improve` queued before the merge and dequeued after it
+    reviewed the merged PR and emailed a block nobody could act on. GitHub
+    reports a merged PR as state `closed`."""
+    dispatch, requeue, recorded = _command_fixture(monkeypatch, pr_state="closed")
+    calls = _record_reactions(monkeypatch)
+    assert rerun._run_one(_command_job(), message_id="m-closed") == "rerun_skipped_pr_closed"
+    dispatch.assert_not_called()
+    requeue.assert_not_called()
+    assert recorded == []
+    assert _outcome(calls) == ["-1"]
+
+
+def test_a_command_answered_by_a_later_started_verdict_is_coalesced(monkeypatch):
+    """The second command of the incident: queued at 1000, a review a body
+    edit started at 1005 already posted a verdict on the head. That verdict
+    answers the command, though the command store never saw that run."""
+    dispatch, requeue, _ = _command_fixture(
+        monkeypatch, reviews=[_verdict_review(1_005.0)],
+    )
+    assert rerun._run_one(_command_job(), message_id="m-v") == "rerun_coalesced"
+    dispatch.assert_not_called()
+    requeue.assert_not_called()
+
+
+@pytest.mark.parametrize("review", [
+    _verdict_review(999.0),                              # started before the command
+    _verdict_review(1_005.0, commit="other"),            # another head
+    _verdict_review(1_005.0, state="DISMISSED"),         # withdrawn
+    _verdict_review(1_005.0, state="COMMENTED"),         # not a verdict
+    _verdict_review(1_005.0, login="someone"),           # not the App
+])
+def test_a_command_runs_when_no_later_verdict_answers_it(monkeypatch, review):
+    dispatch, _, _ = _command_fixture(monkeypatch, reviews=[review])
+    dispatch.return_value = {"persona": "code_reviewer", "result": "pass"}
+    assert rerun._run_one(_command_job(), message_id="m-r") == "dispatched"
+    dispatch.assert_called_once()
+
+
+def test_one_command_yields_one_review_across_redeliveries(monkeypatch):
+    """The same command delivered twice: the first delivery's run records
+    its start, so the second coalesces instead of reviewing again."""
+    store = {}
+    dispatch, _, _ = _command_fixture(monkeypatch)
+    monkeypatch.setattr(
+        "adapters.install_store.get_elder_command_run", lambda **k: store.get("run"),
+    )
+    monkeypatch.setattr(
+        "adapters.install_store.record_elder_command_run",
+        lambda **k: store.update(run={"head_sha": k["head_sha"], "started_at": k["started_at"]}),
+    )
+    dispatch.return_value = {"persona": "code_reviewer", "result": "fail"}
+    statuses = [rerun._run_one(_command_job(), message_id="m-1") for _ in range(2)]
+    assert statuses == ["dispatched", "rerun_coalesced"]
+    dispatch.assert_called_once()
+
+
+def test_a_run_that_stood_down_for_a_later_verdict_counts_as_done():
+    assert rerun._command_done({
+        "persona": "code_reviewer", "result": "skipped",
+        "degraded_reason": rerun.SUPERSEDED_BY_LATER_RUN,
+    })
+    assert not rerun._command_done({
+        "persona": "code_reviewer", "result": "skipped", "degraded_reason": "pr_ineligible",
+    })
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _job(install_id=101, persona="guard"),
+        _job(install_id=101, persona="smasher"),
+        _job(install_id=101, persona="elder"),
+        _job(install_id=101, kind="review"),
+        rerun_queue.encode_ask(
+            install_id=101, repo="myorg/myrepo", pr_number=7, comment_id=5, question="why?",
+        ).body,
+        json.dumps({
+            "schema_version": 1, "kind": "learn", "install_id": 101,
+            "repo": "myorg/myrepo", "pr_number": 7, "comment_id": 5001,
+            "parent_comment_id": 4000, "reply_text": "note", "author": "teammate",
+        }),
+    ],
+)
+def test_run_one_skips_non_allowlisted_install_before_fetch_or_dispatch(
+    monkeypatch, caplog, body,
+):
+    """Defense-in-depth: a non-allowlisted installation is skipped and acked
+    before fetching the PR or dispatching any persona or job kind."""
+    monkeypatch.setattr(rerun, "is_install_allowlisted", lambda _iid: False)
+    fetch = MagicMock(side_effect=AssertionError("_fetch_current_pr must not run"))
+    monkeypatch.setattr(rerun, "_fetch_current_pr", fetch)
+    guard = MagicMock(side_effect=AssertionError("guard must not run"))
+    monkeypatch.setattr(rerun, "dispatch_guard_review", guard)
+    smasher = MagicMock(side_effect=AssertionError("smasher must not run"))
+    monkeypatch.setattr(rerun, "dispatch_smasher_review", smasher)
+    elder = MagicMock(side_effect=AssertionError("elder must not run"))
+    monkeypatch.setattr(rerun, "dispatch_code_review", elder)
+    ask = MagicMock(side_effect=AssertionError("ask must not run"))
+    monkeypatch.setattr(ask_job, "run_ask_job", ask)
+    learn = MagicMock(side_effect=AssertionError("learn must not run"))
+    monkeypatch.setattr(learn_job, "run_learn_job", learn)
+
+    with caplog.at_level(logging.INFO):
+        status = rerun._run_one(body, receive_count=1, message_id="local-test-msg-1")
+
+    assert status == "skipped_not_allowlisted"
+    fetch.assert_not_called()
+    guard.assert_not_called()
+    smasher.assert_not_called()
+    elder.assert_not_called()
+    ask.assert_not_called()
+    learn.assert_not_called()
+    skipped_logs = [r for r in caplog.records if r.msg == "rerun_skipped_not_allowlisted"]
+    assert len(skipped_logs) == 1
+    assert skipped_logs[0].install_id == 101
+
+
+def test_handle_rerun_jobs_counts_non_allowlisted_as_skipped_without_raising(monkeypatch):
+    monkeypatch.setattr(rerun, "is_install_allowlisted", lambda _iid: False)
+    monkeypatch.setattr(
+        rerun, "_fetch_current_pr",
+        MagicMock(side_effect=AssertionError("_fetch_current_pr must not run")),
+    )
+    out = rerun.handle_rerun_jobs(_event(_job(install_id=101, persona="guard")))
+    assert out == {"records": 1, "dispatched": 0, "skipped": 1}
+
+
+def test_dispatch_elder_rerun_acquires_and_releases_scoped_claim_lease(monkeypatch):
+    """Elder reruns acquire a code_reviewer_rerun claim lease, release (never
+    complete) it on success, link staleness watch to cancellation, and pass
+    cancel_event and rerun_pending(receive_count) to dispatch_code_review."""
+    events = []
+    monkeypatch.setattr(
+        "adapters.install_store.acquire_review_claim",
+        lambda **kw: events.append(("acquire", kw["persona"])) or "acquired",
+    )
+    monkeypatch.setattr(
+        "adapters.install_store.release_review_claim",
+        lambda **kw: events.append(("release", kw["persona"])) or True,
+    )
+    monkeypatch.setattr(
+        "adapters.install_store.complete_review_claim",
+        MagicMock(side_effect=AssertionError("rerun must never complete claim")),
+    )
+    monkeypatch.setattr(
+        "adapters.install_store.renew_review_claim",
+        lambda **kw: True,
+    )
+    monkeypatch.setattr(rerun, "_mark_reviewing_label", lambda **kw: True)
+    cleared = []
+    monkeypatch.setattr(rerun, "_clear_reviewing_label", lambda **kw: cleared.append(kw) or True)
+    watch_calls = []
+    watch_stopped = []
+    fake_watch = types.SimpleNamespace(cancel=threading.Event())
+    monkeypatch.setattr(
+        rerun,
+        "start_staleness_watch",
+        lambda *a, **kw: watch_calls.append((a, kw)) or fake_watch,
+    )
+    monkeypatch.setattr(rerun, "stop_staleness_watch", lambda w: watch_stopped.append(w))
+    seen = {}
+    monkeypatch.setattr(
+        rerun,
+        "dispatch_code_review",
+        lambda payload, **kw: seen.update(kw) or {"result": "pass"},
+    )
+
+    cancellation = elder_review.ReviewJobCancellation()
+    token = elder_review.review_job_cancellation.set(cancellation)
+    try:
+        pr = {"head": {"sha": "deadbeef"}, "base": {"sha": "base123"}, "title": "t", "body": "b"}
+        res = rerun._dispatch_elder_rerun(
+            {"pr_number": 7},
+            install_id=11, owner="o", repo_name="r", pr_number=7,
+            pr=pr, cfg={"code_reviewer_blocking": True}, receive_count=1,
+        )
+    finally:
+        elder_review.review_job_cancellation.reset(token)
+
+    assert res["result"] == "pass"
+    assert events == [("acquire", "code_reviewer_rerun"), ("release", "code_reviewer_rerun")]
+    assert watch_calls[0][1]["cancel"] is cancellation.inference
+    assert watch_stopped == [fake_watch]
+    assert seen["cancel_event"] is fake_watch.cancel
+    assert seen["rerun_pending"] is True
+    assert len(cleared) == 1
+
+
+def test_dispatch_elder_rerun_redrives_when_claim_is_busy(monkeypatch):
+    """Concurrent Elder rerun delivery redrives when the scoped claim is busy."""
+    monkeypatch.setattr(
+        "adapters.install_store.acquire_review_claim",
+        lambda **kw: "busy",
+    )
+    called = []
+    monkeypatch.setattr(rerun, "dispatch_code_review", lambda *a, **kw: called.append(1))
+    pr = {"head": {"sha": "deadbeef"}, "base": {"sha": "base123"}, "title": "t", "body": "b"}
+    with pytest.raises(RuntimeError, match="busy"):
+        rerun._dispatch_elder_rerun(
+            {"pr_number": 7},
+            install_id=11, owner="o", repo_name="r", pr_number=7,
+            pr=pr, cfg={}, receive_count=2,
+        )
+    assert called == []
+
+
+def test_dispatch_elder_rerun_aborts_claim_and_clears_label_on_redrive_or_cancel(
+    monkeypatch,
+):
+    """When dispatch_code_review requests redrive or consumer cancellation fires,
+    _dispatch_elder_rerun aborts the claim lease, stops the staleness watch,
+    and clears grug:reviewing in finally."""
+    events = []
+    monkeypatch.setattr(
+        "adapters.install_store.acquire_review_claim",
+        lambda **kw: events.append(("acquire", kw["persona"])) or "acquired",
+    )
+    monkeypatch.setattr(
+        "adapters.install_store.release_review_claim",
+        lambda **kw: events.append(("release", kw["persona"])) or True,
+    )
+    monkeypatch.setattr("adapters.install_store.renew_review_claim", lambda **kw: True)
+    monkeypatch.setattr(rerun, "_mark_reviewing_label", lambda **kw: True)
+    cleared = []
+    monkeypatch.setattr(rerun, "_clear_reviewing_label", lambda **kw: cleared.append(kw) or True)
+    stopped = []
+    fake_watch = types.SimpleNamespace(cancel=threading.Event())
+    monkeypatch.setattr(rerun, "start_staleness_watch", lambda *a, **kw: fake_watch)
+    monkeypatch.setattr(rerun, "stop_staleness_watch", lambda w: stopped.append(w))
+    monkeypatch.setattr(
+        rerun,
+        "dispatch_code_review",
+        lambda payload, **kw: {"result": "skipped", "rerun_scheduled": True, "degraded_reason": "timeout"},
+    )
+
+    pr = {"head": {"sha": "deadbeef"}, "base": {"sha": "base123"}, "title": "t", "body": "b"}
+    with pytest.raises(RuntimeError, match="needs redrive"):
+        rerun._dispatch_elder_rerun(
+            {"pr_number": 7},
+            install_id=11, owner="o", repo_name="r", pr_number=7,
+            pr=pr, cfg={}, receive_count=1,
+        )
+
+    assert events == [("acquire", "code_reviewer_rerun"), ("release", "code_reviewer_rerun")]
+    assert stopped == [fake_watch]
+    assert len(cleared) == 1
+
+    # Also verify consumer deadline cancellation aborts the lease and clears label.
+    events.clear()
+    cleared.clear()
+    cancellation = elder_review.ReviewJobCancellation()
+    cancellation.request()
+    token = elder_review.review_job_cancellation.set(cancellation)
+    try:
+        with pytest.raises(elder_review.ReviewJobCancelled):
+            rerun._dispatch_elder_rerun(
+                {"pr_number": 7},
+                install_id=11, owner="o", repo_name="r", pr_number=7,
+                pr=pr, cfg={}, receive_count=1,
+            )
+    finally:
+        elder_review.review_job_cancellation.reset(token)
+
+    assert events == [("acquire", "code_reviewer_rerun"), ("release", "code_reviewer_rerun")]
+    assert len(cleared) == 1
+
+
+@pytest.fixture
+def obsolete(monkeypatch):
+    pr = dict(_pr_data(head_sha="current"), state="closed", merged=True)
+    monkeypatch.setattr(rerun, "_fetch_pr_if_changed", lambda *args: (pr, ""))
+    monkeypatch.setattr(rerun, "with_install_token_retry", lambda iid, fn: fn("test"))
+    monkeypatch.setattr(rerun, "post_check_run", lambda *a, **kw: pytest.fail("created"))
+    monkeypatch.setattr(rerun, "dispatch_code_review", lambda *a, **kw: pytest.fail("reviewed"))
+    runs = []
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *a, **kw: runs)
+    writes = []
+
+    def update(token, owner, repo, run_id, result):
+        writes.append((run_id, result.conclusion))
+        next(r for r in runs if r["id"] == run_id).update(
+            status=result.status, conclusion=result.conclusion,
+        )
+
+    monkeypatch.setattr(rerun, "patch_check_run", update)
+    return runs, writes, lambda: rerun._run_one(_job(kind="review", requested_head_sha="old"))
+
+
+def _pending(head="old"):
+    return dict(id=13, name="Grug - Elder", app={"slug": "grug-tribe"}, status="in_progress",
+                head_sha=head, external_id=_pending_id(head))
+
+
+def test_duplicate_supersession(obsolete):
+    runs, writes, deliver = obsolete
+    for _ in range(100):
+        assert deliver() == "superseded_at_entry"
+    assert runs == writes == []
+
+
+def test_concurrent_supersession(obsolete):
+    from concurrent.futures import ThreadPoolExecutor
+
+    runs, writes, deliver = obsolete
+    runs.append(_pending())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(deliver) for _ in range(2)]
+        assert [job.result() for job in futures] == ["superseded_at_entry"] * 2
+    assert len(runs) == 1
+    assert writes == [(13, "neutral")]
+
+
+def test_supersession_scope(obsolete):
+    runs, writes, deliver = obsolete
+    runs.extend([_pending("current"), dict(_pending(), app={"slug": "foreign"}),
+                 dict(_pending(), status="completed", conclusion="failure"),
+                 dict(_pending(), head_sha="current"), dict(_pending(), external_id="other")])
+    deliver()
+    assert writes == []
+
+
+@pytest.mark.parametrize("method", ["list_check_runs_for_ref", "patch_check_run"])
+def test_supersession_retry(obsolete, monkeypatch, method):
+    runs, writes, deliver = obsolete
+    runs.append(_pending())
+    with monkeypatch.context() as local:
+        local.setattr(rerun, method, MagicMock(side_effect=TimeoutError))
+        with pytest.raises(TimeoutError):
+            deliver()
+    deliver()
+    assert writes == [(13, "neutral")]
+
+
+# --- grug#2275: a job for a repo off the installation is dropped up front ---
+
+
+def _installation_lists(monkeypatch, *full_names, error: Exception | None = None):
+    """Make the installation's repository list read `full_names` (or raise
+    `error`), with an empty cache. Returns the list of reads made."""
+    reads: list[str] = []
+
+    def _paginate(token, url, **kw):
+        reads.append(url)
+        if error is not None:
+            raise error
+        return [{"id": i, "full_name": name} for i, name in enumerate(full_names, 1)]
+
+    monkeypatch.setattr(rerun, "_repo_on_installation", _REAL_REPO_ON_INSTALLATION)
+    monkeypatch.setattr(rerun, "_install_repos", {})
+    monkeypatch.setattr(rerun, "with_install_token_retry", lambda _iid, fn: fn("tok"))
+    monkeypatch.setattr(rerun.github_rest, "paginate_all", _paginate)
+    return reads
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _job(persona="guard"),
+        _job(persona="elder"),
+        _job(kind="review"),
+        rerun_queue.encode_ask(
+            install_id=11, repo="myorg/myrepo", pr_number=7, comment_id=5, question="why?",
+        ).body,
+    ],
+)
+def test_a_job_for_a_repo_off_the_installation_is_dropped_before_any_work(
+    monkeypatch, caplog, body,
+):
+    """The repo is public, so the PR read would succeed and Elder would run
+    the model in full, then meet a 403 on every publish. The job is acked
+    with one log line naming the repo, before the PR read or any persona."""
+    reads = _installation_lists(monkeypatch, "myorg/grug", "myorg/agent-stuff")
+    fetch = MagicMock(side_effect=AssertionError("_fetch_current_pr must not run"))
+    monkeypatch.setattr(rerun, "_fetch_current_pr", fetch)
+    for name in ("dispatch_guard_review", "dispatch_smasher_review", "dispatch_code_review"):
+        monkeypatch.setattr(rerun, name, MagicMock(side_effect=AssertionError(f"{name} ran")))
+    monkeypatch.setattr(ask_job, "run_ask_job", MagicMock(side_effect=AssertionError("ask ran")))
+
+    with caplog.at_level(logging.INFO):
+        status = rerun._run_one(body, receive_count=1, message_id="m-2275")
+
+    assert status == "skipped_repo_not_installed"
+    assert reads == ["https://api.github.com/installation/repositories"]
+    fetch.assert_not_called()
+    lines = [r for r in caplog.records if r.msg == "rerun_skipped_repo_not_installed"]
+    assert len(lines) == 1
+    assert lines[0].repo == "myorg/myrepo"
+    assert rerun.handle_rerun_jobs(_event(body))["skipped"] == 1
+
+
+def test_a_repo_on_the_installation_passes_and_the_list_is_read_once(monkeypatch):
+    """Names compare without case, and one read serves the next five minutes."""
+    reads = _installation_lists(monkeypatch, "MyOrg/MyRepo")
+    assert rerun._repo_on_installation(11, "myorg/myrepo")
+    assert rerun._repo_on_installation(11, "myorg/myrepo")
+    assert not rerun._repo_on_installation(11, "myorg/other")
+    assert len(reads) == 1
+
+
+def test_the_list_is_read_again_after_five_minutes(monkeypatch):
+    reads = _installation_lists(monkeypatch, "myorg/myrepo")
+    clock = [1_000.0]
+    monkeypatch.setattr(rerun.time, "monotonic", lambda: clock[0])
+    assert rerun._repo_on_installation(11, "myorg/myrepo")
+    clock[0] += rerun._INSTALL_REPOS_TTL_S
+    assert rerun._repo_on_installation(11, "myorg/myrepo")
+    assert len(reads) == 2
+
+
+def test_an_unreadable_list_keeps_the_job(monkeypatch, caplog):
+    """A GitHub blip on the list read must not drop a review the
+    installation can still post: the gate fails open and says so."""
+    _installation_lists(monkeypatch, error=httpx.ConnectError("reset"))
+    with caplog.at_level(logging.WARNING):
+        assert rerun._repo_on_installation(11, "myorg/myrepo")
+    assert any(r.msg == "rerun_installation_repos_unreadable" for r in caplog.records)

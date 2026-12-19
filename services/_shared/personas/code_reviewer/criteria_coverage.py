@@ -50,6 +50,13 @@ util.slug did"). A pure rename has no hunk that runs, so without this the
 check read such a refactor as docs and imports. A criterion asking for
 anything else stays unmet.
 
+A criterion that asks for a citation ("the rule cites #4242 and the
+follow-up PR") is met by a doc hunk that adds every reference it names
+(#2156). The citation is the deliverable, and a docs-only diff that added
+it was read as missing runtime behavior. Fail-safe: the criterion needs a
+citation verb, at least one `#N` reference, every reference on an added
+doc line, and no runtime trigger in any clause.
+
 Pure: hunks, head file contents, criteria and PR text in; findings out.
 Fail-open: a production file whose head text is missing or does not
 parse counts as able to change runtime behavior, so it can never cause
@@ -63,10 +70,14 @@ import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
-from personas.code_reviewer.diff_parser import DiffHunk, added_lines
+from personas.code_reviewer.diff_parser import DiffHunk, added_lines, diff_lines
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.test_paths import is_test_file
 
+# How every unmet-criteria `intent-mismatch` this check writes begins.
+# Carry-forward reads it to tell this check's finding from a model's
+# (#2156): this one is measured again on every review.
+UNMET_PREFIX = "No hunk in this diff can satisfy"
 _DOC_SUFFIXES = (".md", ".rst", ".txt", ".adoc")
 # Repository housekeeping files: they change what git or an editor sees,
 # never what runs (#1364).
@@ -96,6 +107,30 @@ _DOC_CRITERION_RE = re.compile(
 # runtime behavior a docs-only diff can never show (#1711). A named data file
 # (.txt) is exempt for the same reason: changing it is the deliverable.
 _PATH_TOKEN_RE = re.compile(r"[\w./-]+\.[A-Za-z]{2,5}\b")
+# A criterion whose deliverable is stated text, named without a path or a
+# doc word ("both files state the rest of the shape ...", "the briefs say
+# ...") (#2125). Anchored to that subject and verb, never a bare "brief" or
+# "files" anywhere: `_is_doc_only` still checks every other clause, so
+# "the briefs state the limit and the handler rejects requests over it"
+# keeps its runtime clause.
+_STATED_TEXT_RE = re.compile(
+    r"^\s*(?:both|the|each|all|these|two)?\s*(?:files?|briefs?)\s+"
+    r"(?:states?|says?|names?|lists?|carr(?:y|ies))\b",
+    re.IGNORECASE,
+)
+# A test-only criterion in the one shape the test vocabulary cannot see:
+# a fixture pins existing behavior and the criterion itself forbids a
+# runtime hunk ("the fixture still pins the scripted-event skip and its
+# stored reason, with no runtime code change") (#2125). The whole text must
+# be that shape, and what the fixture pins may hold no clause punctuation
+# or runtime trigger, so a bare "fixture" or a trailing no-change scope
+# never exempts a compound runtime requirement.
+_TEST_ONLY_FIXTURE_RE = re.compile(
+    r"^\s*(?:the|a|an|this|that)?\s*fixtures?\s+(?:still\s+)?"
+    r"(?:pins?|covers?)\s+(?P<body>.+?)\s*,\s*with\s+no\s+runtime\s+"
+    r"(?:code\s+)?change\s*\.?\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
 # A criterion that says something is left alone ("the prompt module is not
 # edited", "README.md is left untouched"): a diff meets it by the ABSENCE of a
 # hunk, so no hunk can satisfy it and a docs-only diff meets it trivially. Read
@@ -192,6 +227,14 @@ _CI_RESULT_RE = re.compile(
     r"\b(?:succe(?:ss|eds?|ssful(?:ly)?)|pass(?:es|ed)?|green|conclu(?:des?|sion))\b",
     re.IGNORECASE,
 )
+# A criterion that asks for references in prose (#2156): a citation verb,
+# and the `#N` references it names, bare or `repo#N` / `owner/repo#N`.
+_CITE_VERB_RE = re.compile(
+    r"\b(?:cit(?:e|es|ed|ing)|links?\s+to|linked\s+to|references?|referenced"
+    r"|referencing|mentions?|mentioned|mentioning)\b",
+    re.IGNORECASE,
+)
+_ISSUE_REF_RE = re.compile(r"(?<![\w/#.-])(?:[\w.-]+/)?[\w.-]*#\d+\b")
 _ENTRY_POINT_RE = re.compile(
     r"\bentry[ -]?points?\b|\bcli\b|\bcommands?\b|\broutes?\b|"
     r"\bendpoints?\b|\b(?:exported|public)\s+api\b",
@@ -251,6 +294,12 @@ class _NewDef:
 class _ParsedFile:
     tree: ast.Module
     added: frozenset[int]
+    # Names on a `def` line the diff removes: a def re-added under one of
+    # them had its signature edited and is not new (#2142).
+    edited: frozenset[str] = frozenset()
+
+
+_REMOVED_DEF_RE = re.compile(r"^-\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(")
 
 
 def _is_doc_path(path: str) -> bool:
@@ -313,6 +362,7 @@ def _new_defs(path: str, parsed: _ParsedFile) -> list[_NewDef]:
         _NewDef(path, node.lineno, node.name, node.end_lineno or node.lineno)
         for node, cls in _defs(parsed.tree)
         if node.lineno in parsed.added
+        and node.name not in parsed.edited
         and not node.decorator_list
         and not (node.name.startswith("__") and node.name.endswith("__"))
         and not _has_base(cls)
@@ -610,11 +660,26 @@ def _split_clauses(text: str) -> list[str]:
 def _is_doc_only(text: str) -> bool:
     """True when the criterion is about documentation and no non-doc clause
     contains a runtime trigger (#1735)."""
-    if not _DOC_CRITERION_RE.search(text):
+    if not (_DOC_CRITERION_RE.search(text) or _STATED_TEXT_RE.match(text)):
         return False
     return not any(
-        _RUNTIME_TRIGGER_RE.search(clause) and not _DOC_CRITERION_RE.search(clause)
+        _RUNTIME_TRIGGER_RE.search(clause)
+        and not _DOC_CRITERION_RE.search(clause)
+        and not _STATED_TEXT_RE.match(clause)
         for clause in _split_clauses(text)
+    )
+
+
+def _is_test_only_fixture(text: str) -> bool:
+    """True only for a fixture-pins-it criterion that forbids runtime
+    change, with no other clause in it (#2125)."""
+    found = _TEST_ONLY_FIXTURE_RE.match(text)
+    if found is None:
+        return False
+    body = found.group("body")
+    return not (
+        _RUNTIME_TRIGGER_RE.search(body)
+        or any(mark in body for mark in ",;:()")
     )
 
 
@@ -659,9 +724,27 @@ def _is_runtime_criterion(text: str) -> bool:
         _LIVE_RE.match(text)
         or _TEST_CRITERION_RE.search(text)
         or _is_doc_only(text)
+        or _is_test_only_fixture(text)
         or _names_doc_path(text)
         or _is_preservation_only(text)
         or _PROCESS_CRITERION_RE.search(text)
+    )
+
+
+def _cited_by_doc_hunk(text: str, hunks: tuple[DiffHunk, ...]) -> bool:
+    """A citation criterion whose every `#N` reference an added doc line
+    carries (#2156). A clause with a runtime trigger keeps it checked."""
+    refs = {m.group(0).lower() for m in _ISSUE_REF_RE.finditer(text)}
+    if not refs or not _CITE_VERB_RE.search(text) or any(
+        _RUNTIME_TRIGGER_RE.search(clause) for clause in _split_clauses(text)
+    ):
+        return False
+    added = "\n".join(
+        line for h in hunks if _is_doc_path(h.file_path)
+        for _, line in added_lines(h)
+    ).lower()
+    return all(
+        re.search(rf"(?<![\w/#.-]){re.escape(ref)}(?!\d)", added) for ref in refs
     )
 
 
@@ -747,7 +830,7 @@ def _live_state_finding(
         severity="high",
         rule_name="intent-mismatch",
         message=(
-            f"No hunk in this diff can satisfy {named}. Each is a check of "
+            f"{UNMET_PREFIX} {named}. Each is a check of "
             f"live host, network or deploy state. {claim} diff changes no "
             f"config or code that manages that state: {only}. Make the change "
             "where that state is managed, or move these criteria to an "
@@ -812,7 +895,7 @@ def _mismatch_finding(
         severity="high",
         rule_name="intent-mismatch",
         message=(
-            f"No hunk in this diff can satisfy {named}. {claim} non-test "
+            f"{UNMET_PREFIX} {named}. {claim} non-test "
             f"change {cause}, so the runtime behavior these criteria "
             "describe cannot happen. Wire the change into the code path "
             "that runs, or narrow the linked criteria."
@@ -833,21 +916,28 @@ def _anchor(hunks: tuple[DiffHunk, ...], dead: list[_NewDef]) -> tuple[str, int]
     return None
 
 
-def _parse_production(
-    production: list[DiffHunk], file_contents: dict[str, str],
+def _parse_files(
+    hunks: list[DiffHunk], file_contents: dict[str, str],
 ) -> tuple[dict[str, _ParsedFile], str]:
-    """Parsed Python production files, and the joined text of the rest."""
+    """Parsed Python files, and the joined text of the rest."""
     added_by_path: dict[str, set[int]] = {}
-    for hunk in production:
+    edited_by_path: dict[str, set[str]] = {}
+    for hunk in hunks:
         added_by_path.setdefault(hunk.file_path, set()).update(
             n for n, _ in added_lines(hunk)
+        )
+        edited_by_path.setdefault(hunk.file_path, set()).update(
+            m.group(1) for row in diff_lines(hunk.body)
+            if (m := _REMOVED_DEF_RE.match(row))
         )
     parsed: dict[str, _ParsedFile] = {}
     other_text: list[str] = []
     for path, added in added_by_path.items():
         tree = _parse(file_contents.get(path)) if path.endswith(".py") else None
         if tree is not None:
-            parsed[path] = _ParsedFile(tree, frozenset(added))
+            parsed[path] = _ParsedFile(
+                tree, frozenset(added), frozenset(edited_by_path[path]),
+            )
         else:
             other_text.append(file_contents.get(path, ""))
     return parsed, "\n".join(other_text)
@@ -925,18 +1015,83 @@ def _exempt_by_sibling(
     return exempt
 
 
+_ALREADY_DELIVERED_RE = re.compile(r"Done:\s*(?:#\d+|[0-9a-f]{7,})", re.I)
+
+
+def _already_delivered_by_other_pr(text: str) -> bool:
+    return bool(_ALREADY_DELIVERED_RE.search(text or ""))
+
+
+# A fixture can specify its own output, and running a suite can be the
+# deliverable (#2240). Require a whole verification instruction with short
+# noun phrases. A bare mention of a fixture or suite is insufficient.
+_VERIFICATION_STEPS = (
+    re.compile(
+        r"(?:a|the) fixture using ([\w -]+) returns ([\w -]+) "
+        r"and ignores (\w+(?:, \w+)*,? and \w+)\.?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"run ([\w -]+) suite against ([\w -]+) and record the passing results?\.?",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _verification_step(text: str) -> bool:
+    """Reject embedded runtime clauses even when the outer shape matches."""
+    normalized = " ".join(text.split())
+    if len(normalized) > 256 or _LIVE_STATE_RE.search(normalized):
+        return False
+    for pattern in _VERIFICATION_STEPS:
+        match = pattern.fullmatch(normalized)
+        if match:
+            return all(
+                _is_plain_noun_phrase(part) and not _RUNTIME_TRIGGER_RE.search(part)
+                and not re.search(r"\b(?:or|then|must|shall)\b", part, re.IGNORECASE)
+                for part in match.groups()
+            ) and all(" and " not in part.lower() for part in match.groups()[:2])
+    return False
+
+
+def _is_assertion(node: ast.AST) -> bool:
+    return isinstance(node, ast.Assert) or (
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name) and node.func.value.id == "self"
+        and node.func.attr.startswith("assert")
+    )
+
+
+def _adds_test_assertion(
+    hunks: tuple[DiffHunk, ...], file_contents: dict[str, str],
+) -> bool:
+    """Require an added assertion in a test body, never a quoted example."""
+    tests = [h for h in hunks if h.file_path.endswith(".py") and is_test_file(h.file_path)]
+    parsed, _ = _parse_files(tests, file_contents)
+    return any(
+        _is_assertion(node) and node.lineno in file.added
+        for file in parsed.values()
+        for func, _ in _defs(file.tree) if func.name.startswith("test_")
+        for statement in func.body for node in ast.walk(statement)
+    )
+
+
 def _state_criteria(
     criteria: tuple[LinkedCriterion, ...], renamed: tuple[tuple[str, str], ...],
+    hunks: tuple[DiffHunk, ...] = (),
 ) -> list[LinkedCriterion]:
     """The runtime and `Live:` criteria a change must make true, less those
     a production rename in the diff meets (#1379), less a CI run that
-    happens only after the merge (#1509), and less the untaken branch of an
-    if/else pair whose other branch needs no runtime change (#1752)."""
+    happens only after the merge (#1509), less a citation a doc hunk adds
+    (#2156), and less the untaken branch of an if/else pair whose other
+    branch needs no runtime change (#1752)."""
     state = [
         c for c in criteria
         if (_is_runtime_criterion(c.text) or _is_live_criterion(c.text))
         and not _met_by_rename(c.text, renamed)
         and not is_future_post_merge_observation(c.text)
+        and not _already_delivered_by_other_pr(c.text)
+        and not _cited_by_doc_hunk(c.text, hunks)
     ]
     exempt = _exempt_by_sibling(criteria, state)
     return [c for c in state if (c.issue, c.number) not in exempt]
@@ -962,7 +1117,7 @@ def _unmet_criteria_finding(
     if any(is_production_path(p) for p in removed_files) or _names_changed_doc(hunks, pr_title):
         return None
     anchor = _anchor(hunks, dead)
-    state = _state_criteria(criteria, renamed)
+    state = _state_criteria(criteria, renamed, hunks)
     if not (state and anchor):
         return None
     if not _diff_changes_runtime(production, parsed, dead, inert):
@@ -996,7 +1151,7 @@ def scan_criteria_coverage(
     module's behavior kept is met (#1379). Empty keeps the #1179
     behavior."""
     production = [h for h in hunks if is_production_path(h.file_path)]
-    parsed, other_text = _parse_production(production, file_contents)
+    parsed, other_text = _parse_files(production, file_contents)
     py_refs = {path: list(_references(p.tree)) for path, p in parsed.items()}
     dead = sorted(
         _dead_defs(parsed, py_refs, other_text, pr_body or ""),
@@ -1008,6 +1163,9 @@ def scan_criteria_coverage(
     ]
     # None (past the scan bounds) means not evaluated: nothing is inert.
     inert = unreferenced_new_files(new_files, hunks, pr_body or "") or frozenset()
+    verification = {c for c in criteria if _verification_step(c.text)}
+    if verification and _adds_test_assertion(hunks, file_contents):
+        criteria = tuple(c for c in criteria if c not in verification)
     unmet = _unmet_criteria_finding(
         criteria, hunks, production, parsed, dead, inert, new_files, pr_title,
         removed_files, renamed,

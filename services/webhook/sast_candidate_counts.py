@@ -6,15 +6,14 @@ pre-judge candidate counts, not Guard findings or deployed coverage results.
 
 from __future__ import annotations
 
-import ast
 import shutil
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from personas.code_reviewer.diff_parser import DiffHunk, parse_diff
 from personas.code_reviewer.sast import Candidate, scan_candidates
+from sast_planted_corpus import PLANTED
 
-FIXTURE_SOURCE = Path(__file__).parent / "tests" / "test_sast_rules.py"
 LANGUAGES = ("python", "yaml", "swift")
 LANGUAGE_BY_SUFFIX = {
     ".py": "python",
@@ -25,27 +24,14 @@ LANGUAGE_BY_SUFFIX = {
 Scanner = Callable[..., tuple[Candidate, ...]]
 
 
-def load_planted(source: Path = FIXTURE_SOURCE) -> dict[str, tuple[str, str]]:
-    """Read the PLANTED literal without importing the test module or its deps."""
-    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
-    value = next(
-        (
-            node.value
-            for node in tree.body
-            if isinstance(node, ast.Assign)
-            and any(
-                isinstance(target, ast.Name) and target.id == "PLANTED"
-                for target in node.targets
-            )
-        ),
-        None,
-    )
-    if value is None:
-        raise ValueError("PLANTED fixture mapping is missing")
-    fixtures = ast.literal_eval(value)
-    if not isinstance(fixtures, dict):
-        raise TypeError("PLANTED fixtures must be a dictionary literal")
-    return fixtures
+def load_planted() -> dict[str, tuple[str, str]]:
+    """Return the planted fixtures shipped with the service image.
+
+    The corpus lives in `sast_planted_corpus`, not under `tests/`, because
+    the deployment image excludes every tests directory; reading it from
+    there is what lets the Guard measurement run on a built digest.
+    """
+    return dict(PLANTED)
 
 
 def _added_file_diff(path: str, content: str) -> str:
@@ -61,14 +47,11 @@ def _added_file_diff(path: str, content: str) -> str:
     )
 
 
-def candidate_counts(
+def build_corpus(
     fixtures: Mapping[str, tuple[str, str]] | None = None,
-    *,
-    scanner: Scanner | None = None,
-) -> dict[str, tuple[int, int]]:
-    """Return (fixtures with a candidate, fixture total) for each language."""
+) -> tuple[dict[str, str], dict[str, str], tuple[DiffHunk, ...]]:
+    """The exact planted files and added-line hunks used by both measurements."""
     planted = load_planted() if fixtures is None else fixtures
-    scan = scan_candidates if scanner is None else scanner
     contents: dict[str, str] = {}
     languages: dict[str, str] = {}
     hunks: list[DiffHunk] = []
@@ -83,8 +66,19 @@ def candidate_counts(
         contents[path] = body
         languages[path] = language
         hunks.extend(parse_diff(_added_file_diff(path, body)))
+    return contents, languages, tuple(hunks)
 
-    candidates = scan(tuple(hunks), file_contents=contents, engine="opengrep")
+
+def candidate_counts(
+    fixtures: Mapping[str, tuple[str, str]] | None = None,
+    *,
+    scanner: Scanner | None = None,
+) -> dict[str, tuple[int, int]]:
+    """Return (fixtures with a candidate, fixture total) for each language."""
+    scan = scan_candidates if scanner is None else scanner
+    contents, languages, hunks = build_corpus(fixtures)
+
+    candidates = scan(hunks, file_contents=contents, engine="opengrep")
     matched_files = {candidate.file for candidate in candidates}
     counts = {language: [0, 0] for language in LANGUAGES}
     for path, language in languages.items():

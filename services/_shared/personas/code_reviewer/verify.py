@@ -87,6 +87,13 @@ evidence contradicts:
   claimed its allowlist was stale. The kill records the covering check's
   name as its ``detail``.
 
+- ``asserted_text_added`` (#1975): an ``unsupported-claim`` marking on a
+  Python test saying nothing in the diff supports the expected text, while
+  EVERY assertion in the anchored test is a string containment check whose
+  text the diff adds to a non-test file. An f-string value stands for one
+  word. The whole test is read, not the anchored line, because the live
+  markings were anchored five lines above the assertion they quoted.
+
 Inconclusive is NOT a kill: a missing file, an unparseable module, a
 module-level line, or a suggestion with no code tokens all keep the
 finding. The bias is asymmetric on purpose - a false kill silently
@@ -106,9 +113,12 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from personas.code_reviewer.diff_parser import added_lines
+from personas.code_reviewer.test_paths import is_test_file
 from redact import SECRET_PATTERNS
 
 if TYPE_CHECKING:  # import cycle guard: persona imports nothing from here
+    from personas.code_reviewer.diff_parser import DiffHunk
     from personas.code_reviewer.persona import Finding
 
 
@@ -118,7 +128,8 @@ class KilledFinding:
     # "non_code_file" | "sync_context" | "fix_already_present" |
     # "fix_block_present" | "mitigation_present" | "collection_lockstep" |
     # "return_value_used" | "callee_not_async" | "redaction_artifact" |
-    # "covered_by_passing_check"
+    # "covered_by_passing_check" | "quoted_code_absent" |
+    # "asserted_text_added"
     reason: str
     # Free-text evidence for the kill; for covered_by_passing_check, the
     # name of the covering check run (#763). Empty for the other reasons.
@@ -709,6 +720,183 @@ def _kills_as_redaction_artifact(finding: "Finding", source: str) -> bool:
     return True
 
 
+# Quoted-code-absent kill (#1957). Elder posted a critical secret-in-log
+# marking whose message quoted `subprocess.run` and `f'key={key}'` while the
+# anchored file held neither. A backticked span counts as quoted CODE only
+# when it has code shape: a call, a string or f-string, an assignment, braces
+# or brackets, or a dotted name. A bare word, a path or a file name is not
+# evidence either way, so a finding quoting only those is kept.
+_CODE_SPAN_RE = re.compile(r"`([^`\n]+)`")
+_CODE_SHAPE_RE = re.compile(r"""[()=\[\]{}'"]|[A-Za-z_]\w*\.[A-Za-z_]\w*""")
+# Removal or absence language: the quote may be code the diff took out, code
+# the finding says is missing, or a suggested fix, all of which the head file
+# rightly lacks, so such a finding is inconclusive and kept.
+_REMOVAL_RE = re.compile(
+    r"\b(?:remov|delet|drop|no longer|used to|previous|former|was |missing|never|"
+    r"without|lacks?|should|instead|add )",
+    re.IGNORECASE,
+)
+# The kill is scoped to claims that some dangerous code IS at the anchor (the
+# #1957 class: a secret echoed, an injection, TLS turned off). Measured on 366
+# Elder comments across seven repos, an unscoped kill dropped real findings
+# that quote code in another file or a ruff message's own prose.
+_PRESENCE_CLAIM_RE = re.compile(
+    r"secret|credential|token|password|injection|tls|certificate|deseriali[sz]|"
+    r"\beval\b|\bexec\b|ssrf|traversal",
+    re.IGNORECASE,
+)
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_PATHISH_RE = re.compile(r"^[\w./-]+\.(?:py|pyi|js|ts|tsx|go|rs|ya?ml|json|toml|md|sh|txt|cfg|ini)(?::\d+)?$")
+
+
+def _quoted_code_spans(message: str) -> tuple[str, ...]:
+    """The code-shaped backticked spans of a finding's message."""
+    spans = []
+    # Pair every backtick first, then filter by length: a length-bounded
+    # pattern skips a short span such as `why` and pairs its closing
+    # backtick with the next opening one, capturing the prose between (#2068).
+    for span in _CODE_SPAN_RE.findall(message):
+        span = span.strip()
+        if not 4 <= len(span) <= 200:
+            continue
+        # Elder reads the redacted diff, so a placeholder span is not in the
+        # raw head by construction: no evidence either way.
+        if "/" in span or "[REDACTED" in span or _PATHISH_RE.match(span):
+            continue
+        if _CODE_SHAPE_RE.search(span):
+            spans.append(span)
+    return tuple(spans)
+
+
+def _kills_as_quoted_code_absent(finding: "Finding", source: str) -> bool:
+    """A claim about code the anchored file does not contain (#1957).
+
+    Kills only when the message quotes at least one code-shaped span and EVERY
+    such span names an identifier the anchored head file never uses. One span
+    whose identifiers all appear keeps the finding, so a paraphrase beside a
+    real quote never drops a real finding. Scoped to presence-claim security
+    rules (_PRESENCE_CLAIM_RE), where the claim is that the quoted code is at
+    the anchor. Prose files are out of
+    scope (their quotes describe code elsewhere), and so is a message about
+    removed code, whose quote the head file rightly lacks.
+    """
+    if _is_prose_file(finding.file) or _REMOVAL_RE.search(finding.message):
+        return False
+    if not _PRESENCE_CLAIM_RE.search(finding.rule_name):
+        return False
+    spans = _quoted_code_spans(finding.message)
+    if not spans:
+        return False
+    # Elder abbreviates and paraphrases (`zip()` for `zip(a, b)`,
+    # `peerTXT(...)` for the full call), so a span counts as present when
+    # every identifier in it appears as a word of the file; only a span naming
+    # something the file never mentions is evidence of a fabricated quote.
+    words = set(_IDENT_RE.findall(source))
+    for span in spans:
+        idents = _IDENT_RE.findall(span)
+        if not idents or all(name in words for name in idents):
+            return False
+    return True
+
+
+# The marking must deny that anything backs the expected text; an
+# unsupported-claim about something else in the same test is left alone.
+_NO_SUPPORT_RE = re.compile(
+    r"\bnothing\b[^.]{0,80}\b(?:produces?|supports?|contains?)\b"
+    r"|\bnever (?:claims|says|contains)\b",
+    re.IGNORECASE,
+)
+# Fixed characters an asserted string needs before finding it means anything.
+_MIN_ASSERTED_CHARS = 8
+
+
+def _asserted_pattern(node: ast.expr) -> re.Pattern[str] | None:
+    """The text a containment assertion expects, as a pattern, or None.
+
+    A plain interpolation in an f-string stands for one word; a conversion or
+    format spec makes the value unknowable here."""
+    parts = node.values if isinstance(node, ast.JoinedStr) else [node]
+    pattern: list[str] = []
+    fixed = 0
+    for part in parts:
+        if isinstance(part, ast.Constant) and isinstance(part.value, str):
+            pattern.append(re.escape(part.value))
+            fixed += len(part.value.strip())
+        elif (
+            isinstance(part, ast.FormattedValue)
+            and part.conversion == -1
+            and part.format_spec is None
+        ):
+            pattern.append(r"[\w.-]+")
+        else:
+            return None
+    if fixed < _MIN_ASSERTED_CHARS:
+        return None
+    return re.compile("".join(pattern))
+
+
+def _asserted_patterns(source: str, line: int) -> tuple[re.Pattern[str], ...]:
+    """The expected texts of the test function holding `line`.
+
+    Empty unless every assertion in that function is a readable positive
+    containment check (``assertIn(text, x)`` / ``assert text in x``): any
+    other assertion could be the one the marking is about."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return ()
+    chain = _function_chain(tree, line)
+    if not chain or not chain[-1].name.startswith("test"):
+        return ()
+    needles: list[ast.expr] = []
+    for node in ast.walk(chain[-1]):
+        if isinstance(node, ast.Assert):
+            test = node.test
+            if not (
+                isinstance(test, ast.Compare)
+                and len(test.ops) == 1
+                and isinstance(test.ops[0], ast.In)
+            ):
+                return ()
+            needles.append(test.left)
+        elif isinstance(node, ast.Call):
+            name = _call_name(node) or ""
+            if name == "assertIn" and node.args:
+                needles.append(node.args[0])
+            elif name.startswith(("assert", "fail")):
+                return ()
+    patterns = [_asserted_pattern(n) for n in needles]
+    if any(p is None for p in patterns):
+        return ()
+    return tuple(p for p in patterns if p is not None)
+
+
+def _kills_as_asserted_text_added(
+    finding: "Finding", source: str, hunks: tuple["DiffHunk", ...],
+) -> bool:
+    """An unsupported test expectation the diff itself supplies (#1975).
+
+    Text added only to test files is no support: a test cannot vouch for a
+    test."""
+    if (
+        finding.rule_name != "unsupported-claim"
+        or not finding.file.endswith(".py")
+        or not is_test_file(finding.file)
+        or not _NO_SUPPORT_RE.search(finding.message)
+    ):
+        return False
+    patterns = _asserted_patterns(source, finding.line)
+    if not patterns:
+        return False
+    added = [
+        text
+        for hunk in hunks
+        if not is_test_file(hunk.file_path)
+        for _, text in added_lines(hunk)
+    ]
+    return all(any(p.search(text) for text in added) for p in patterns)
+
+
 def _is_prose_file(path: str) -> bool:
     return path.lower().endswith(_PROSE_SUFFIXES)
 
@@ -880,7 +1068,10 @@ def _kills_as_mitigation_present(finding: "Finding", source: str) -> bool:
     return _all_interpolations_sanitized(window) is True
 
 
-def _verify_one(finding: "Finding", contents: dict[str, str]) -> str | None:
+def _verify_one(
+    finding: "Finding", contents: dict[str, str],
+    hunks: tuple["DiffHunk", ...] = (),
+) -> str | None:
     """Return a kill reason, or None to keep."""
     source = contents.get(finding.file)
 
@@ -951,17 +1142,28 @@ def _verify_one(finding: "Finding", contents: dict[str, str]) -> str | None:
     if _kills_as_collection_lockstep(finding, source):
         return "collection_lockstep"
 
+    # Quoted-code-absent kill (#1957): every code span the message quotes is
+    # missing from the anchored file, so the claim is about code that is not
+    # there. Last, so a more specific kill reason wins when both apply.
+    if _kills_as_quoted_code_absent(finding, source):
+        return "quoted_code_absent"
+
+    if _kills_as_asserted_text_added(finding, source, hunks):
+        return "asserted_text_added"
+
     return None
 
 
 def verify_findings(
     findings: tuple["Finding", ...], file_contents: dict[str, str],
     *, checks: tuple[CheckEvidence, ...] = (), head_sha: str = "",
+    hunks: tuple["DiffHunk", ...] = (),
 ) -> tuple[tuple["Finding", ...], tuple[KilledFinding, ...]]:
     """Partition findings into (kept, killed-with-reasons). Order-preserving.
 
     `checks` are the PR's check runs and `head_sha` the reviewed head; with
-    either empty the covered_by_passing_check kill never fires.
+    either empty the covered_by_passing_check kill never fires. `hunks` is
+    the reviewed diff; without it the asserted_text_added kill never fires.
 
     Never raises on malformed inputs: any per-finding verification error
     keeps the finding (inconclusive-keeps bias, documented above).
@@ -971,7 +1173,7 @@ def verify_findings(
     for f in findings:
         detail = ""
         try:
-            reason = _verify_one(f, file_contents)
+            reason = _verify_one(f, file_contents, hunks)
             if reason is None:
                 covering = _covering_check(f, checks, head_sha)
                 if covering is not None:
@@ -1222,3 +1424,533 @@ def _maybe_bound_names(
     if bound is None or not all(n in bound for n in names):
         return None
     return names
+
+
+# --- unanchored-quote downgrade -------------------------------------------
+#
+# A degraded review of a private repo pull request (head 9f0498b, cave arm,
+# 2026-12-08) posted three high findings at line 1 of a renamed test file.
+# Each quoted code the reviewed head does not hold there: a bare `except:`
+# that exists nowhere, `str(stop.exception)` after it, and
+# `start.index('home.mkdir')`, which the pull request had just removed from a
+# different file. The model blended the two sides of a hunk and the anchor
+# fell on the module docstring. A finding is a claim about the code at its
+# anchor, so when none of the code it quotes is there, nothing ties the claim
+# to the reviewed head. This is a downgrade, not a kill: the #1957
+# measurement showed real findings sometimes quote code from another file, so
+# the finding still publishes, as a non-blocking note marked unverified.
+
+# Lines either side of an anchor outside any function; an anchor inside a
+# function reads the whole function instead.
+_QUOTE_WINDOW_RADIUS = 5
+
+_UNANCHORED_NOTE = (
+    " [Unverified: none of the code this finding quotes is at line {line} of "
+    "the reviewed head, so it is a note and does not block.]"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class UnanchoredFinding:
+    finding: "Finding"  # the finding as the model produced it
+    spans: tuple[str, ...]  # the quoted code, none of it found at the anchor
+    # "downgraded" (published as a note), "reanchored" (moved to the line
+    # that holds the cited code) or "held" (not published).
+    action: str = "downgraded"
+
+
+# --- cited-snippet grounding (#2068) ---------------------------------------
+#
+# Live instances 2026-12-09. A high finding quoted `allOutside =
+# !reading.members.empty()` at a line of one file when the code lives only in
+# another; it kept blocking, because the words of a shorter quote sat near the
+# anchor. A finding quoted asyncio code at line 1 of a file with no asyncio in
+# it. A finding quoted an added line seven lines below its anchor. The
+# identifier test above tolerates paraphrase, so it cannot tell these apart.
+# This looks up the one snippet a finding cites, its longest code span that
+# is not its own suggested fix, as text (whitespace removed, `...` and `()`
+# as gaps) in the anchored head file.
+
+_MIN_SNIPPET_CHARS = 16
+_SNIPPET_GAP_RE = re.compile(r"(\.\.\.|…|\(\))")
+_GAP = ".{0,200}?"
+_SITE_SHAPE_RE = re.compile(r"[\w)\]]\.[A-Za-z_]|=")
+
+
+def _squash(text: str) -> str:
+    return "".join(text.split())
+
+
+def _cited_snippet(finding: "Finding") -> str | None:
+    """The longest code span the message quotes that is not part of the
+    suggested fix and is long enough to be specific; None if there is none."""
+    fix = _squash(finding.suggestion or "")
+    best = ""
+    for span in _quoted_code_spans(finding.message):
+        squashed = _squash(span)
+        if len(squashed) < _MIN_SNIPPET_CHARS or (fix and squashed in fix):
+            continue
+        # Code at a site reads as an assignment or a member access. A bare
+        # call such as `KeyError(argv[9])` is as often a hypothetical value
+        # the finding imagines as code it cites, so it is no evidence.
+        if not _SITE_SHAPE_RE.search(squashed):
+            continue
+        if len(squashed) > len(_squash(best)):
+            best = span
+    return best or None
+
+
+def _snippet_pattern(snippet: str) -> re.Pattern[str]:
+    parts = []
+    for piece in _SNIPPET_GAP_RE.split(_squash(snippet)):
+        if piece in ("...", "…"):
+            parts.append(_GAP)
+        elif piece == "()":
+            parts.append(r"\(" + _GAP + r"\)")
+        else:
+            parts.append(re.escape(piece))
+    return re.compile("".join(parts))
+
+
+def _snippet_lines(source: str, pattern: re.Pattern[str]) -> list[int]:
+    """Each 1-based line of `source` where a match of `pattern` starts,
+    matched with all whitespace removed so a quote may span lines."""
+    from bisect import bisect_right
+
+    starts: list[int] = []
+    rows: list[str] = []
+    offset = 0
+    for row in source.splitlines():
+        starts.append(offset)
+        squashed = _squash(row)
+        rows.append(squashed)
+        offset += len(squashed)
+    flat = "".join(rows)
+    return [bisect_right(starts, m.start()) for m in pattern.finditer(flat)]
+
+
+def _removed_text(path: str, hunks: tuple["DiffHunk", ...]) -> str:
+    return "\n".join(
+        row[1:] for h in hunks if h.file_path == path
+        for row in h.body.splitlines() if row.startswith("-")
+    )
+
+
+def _grounded_action(
+    finding: "Finding", source: str, hunks: tuple["DiffHunk", ...],
+) -> tuple[str, int] | None:
+    """("keep", line), ("reanchored", line) or ("held", 0) for a blocking
+    finding's cited snippet; None leaves it to the identifier test."""
+    snippet = _cited_snippet(finding)
+    if snippet is None:
+        return None
+    pattern = _snippet_pattern(snippet)
+    window = _quote_window(source, finding.line)
+    if window is not None and pattern.search(_squash(window)):
+        return "keep", finding.line
+    anchorable = {
+        n for h in hunks if h.file_path == finding.file for n in h.new_lines
+    }
+    found = [n for n in _snippet_lines(source, pattern) if n in anchorable]
+    if found:
+        return "reanchored", min(found, key=lambda n: abs(n - finding.line))
+    # Held only when the snippet names something the file never uses, and
+    # the diff did not remove it: a finding about removed code rightly
+    # quotes text the head lacks.
+    words = set(_IDENT_RE.findall(source))
+    if all(name in words for name in _IDENT_RE.findall(snippet)):
+        return None
+    if pattern.search(_squash(_removed_text(finding.file, hunks))):
+        return None
+    return "held", 0
+
+
+def _foreign_snippet(
+    finding: "Finding", source: str, hunks: tuple["DiffHunk", ...],
+) -> bool:
+    """A non-blocking finding's cited snippet is code from another file
+    (#2142). The blocking hold needs one identifier the file never uses, but
+    a note often quotes its own fix (`run(cmd, timeout=60)` beside a real
+    `run(cmd)`), so here the snippet's root name, the module or object the
+    quoted code starts from, must be one the anchored file never uses. Code
+    rooted in a name the file never mentions cannot be in the file, while a
+    fix extends a root the file already has."""
+    if _grounded_action(finding, source, hunks) != ("held", 0):
+        return False
+    names = _IDENT_RE.findall(_cited_snippet(finding) or "")
+    return bool(names) and names[0] not in set(_IDENT_RE.findall(source))
+
+
+def _quote_window(source: str, line: int) -> str | None:
+    """The head text a finding at `line` can be about: its enclosing
+    function, else a few lines either side. None when the file has no such
+    line."""
+    lines = source.splitlines()
+    if not 1 <= line <= len(lines):
+        return None
+    span = _enclosing_def_span(source, line)
+    if span is not None:
+        return "\n".join(lines[span[0] - 1 : span[1]])
+    return _anchor_window(source, line, radius=_QUOTE_WINDOW_RADIUS)
+
+
+def _unanchored_spans(
+    finding: "Finding", source: str,
+) -> tuple[str, ...] | None:
+    """The quoted spans of a blocking finding when not one of them is at its
+    anchor in the reviewed head; None keeps the finding as it is."""
+    spans = _quoted_code_spans(finding.message)
+    if not spans:
+        return None
+    window = _quote_window(source, finding.line)
+    if window is None:
+        return spans  # the anchor line is not in the head file
+    # Same paraphrase tolerance as the quoted-code kill: a span counts as at
+    # the anchor when every identifier in it is a word of the window.
+    words = set(_IDENT_RE.findall(window))
+    for span in spans:
+        idents = _IDENT_RE.findall(span)
+        if not idents or all(name in words for name in idents):
+            return None
+    return spans
+
+
+def _anchor_outcome(
+    finding: "Finding", file_contents: dict[str, str],
+    hunks: tuple["DiffHunk", ...],
+) -> tuple[str, int, tuple[str, ...]] | None:
+    """(action, line, spans) for a blocking finding whose quote is not at
+    its anchor; None keeps the finding as it is. A non-blocking finding is
+    only ever held, and only on the stricter `_foreign_snippet` evidence."""
+    if _is_prose_file(finding.file):
+        return None
+    source = file_contents.get(finding.file)
+    if source is None:
+        return None  # no evidence either way
+    if finding.severity not in _BLOCKING:
+        if _foreign_snippet(finding, source, hunks):
+            return "held", 0, (_cited_snippet(finding) or "",)
+        return None
+    grounded = _grounded_action(finding, source, hunks)
+    if grounded is not None:
+        action, line = grounded
+        if action == "keep":
+            return None
+        return action, line, (_cited_snippet(finding) or "",)
+    spans = _unanchored_spans(finding, source)
+    return ("downgraded", finding.line, spans) if spans else None
+
+
+def downgrade_unanchored_quotes(
+    findings: tuple["Finding", ...], file_contents: dict[str, str],
+    *, hunks: tuple["DiffHunk", ...] = (),
+) -> tuple[tuple["Finding", ...], tuple[UnanchoredFinding, ...]]:
+    """Check a blocking finding's quoted code against its anchor in the
+    reviewed head. The code it cites found elsewhere in the same file, on a
+    line of the diff (`hunks`), re-anchors it there; cited code naming
+    something the file never uses holds it back (not returned); otherwise a
+    finding none of whose quoted code is at its anchor becomes an unverified,
+    non-blocking note. A non-blocking finding is held when its cited code is
+    rooted in a name the file never uses (#2142), and is otherwise left
+    alone. Returns (findings, rows); order is preserved and
+    untouched findings are the same objects. Never raises: any per-finding
+    error keeps the finding."""
+    from dataclasses import replace
+
+    out: list["Finding"] = []
+    rows: list[UnanchoredFinding] = []
+    for f in findings:
+        try:
+            outcome = _anchor_outcome(f, file_contents, hunks)
+        except Exception:  # noqa: BLE001 - verification must never abort a review
+            outcome = None
+        if outcome is None:
+            out.append(f)
+            continue
+        action, line, spans = outcome
+        rows.append(UnanchoredFinding(finding=f, spans=spans, action=action))
+        if action == "reanchored":
+            out.append(replace(f, line=line))
+        elif action == "downgraded":
+            note = _UNANCHORED_NOTE.format(line=f.line)
+            out.append(replace(f, severity=_DOWNGRADED_SEVERITY, message=f.message + note))
+    return tuple(out), tuple(rows)
+
+
+# --- direction claims (#2077) ----------------------------------------------
+#
+# Live instances 2026-12-09. A high `inverted-logic` finding said an actor
+# without write permission still triggers a command; the handler returns
+# first, and it quoted no condition, only two names. A low
+# `stale-test-assertion` finding pointed the wrong way, quoting an assertion
+# from a sibling test, not the one it was anchored in. A claim that a
+# condition is reversed is only checkable against the condition itself, so
+# the finding must quote one that is in its anchored function. Whether the
+# quoted condition really reads backwards is the verifier's to trace
+# (`direction_claims.DIRECTION_GUIDANCE`); this step only asks that there is
+# a condition to trace.
+
+# A condition, comparison or assertion: what a direction claim is about.
+_CONDITION_SHAPE_RE = re.compile(
+    r"==|!=|<=|>=|&&|\|\||(?<![-<=>])<(?![<=])|(?<![-=>])>(?![>=])|![\w(]"
+    r"|\b(?:not|and|or|if|elif|unless|return|is|in|assert\w*|expect)\b"
+)
+_ANY_SPAN_RE = re.compile(r"`([^`\n]+)`")
+_DIRECTION_WINDOW_RADIUS = 25
+_DIRECTION_NOTE = (
+    " [Unverified: this finding says logic is reversed but quotes no condition "
+    "from the code around line {line} of the reviewed head, so it is a note "
+    "and does not block.]"
+)
+
+
+@dataclass(frozen=True)
+class DirectionClaimRow:
+    finding: "Finding"  # the finding as it arrived
+    spans: tuple[str, ...]  # its quoted conditions, none found at the anchor
+    # "downgraded" (published as a note) or "held" (not published).
+    action: str
+
+
+def _condition_spans(message: str) -> tuple[str, ...]:
+    """The backticked spans of `message` that read as a condition."""
+    spans = []
+    for span in _ANY_SPAN_RE.findall(message):
+        span = span.strip()
+        if 3 <= len(span) <= 200 and _CONDITION_SHAPE_RE.search(span):
+            spans.append(span)
+    return tuple(spans)
+
+
+def _direction_window(source: str, line: int) -> str | None:
+    """The anchored function, else the lines around the anchor."""
+    lines = source.splitlines()
+    if not 1 <= line <= len(lines):
+        return None
+    span = _enclosing_def_span(source, line)
+    if span is not None:
+        return "\n".join(lines[span[0] - 1 : span[1]])
+    return _anchor_window(source, line, radius=_DIRECTION_WINDOW_RADIUS)
+
+
+def _direction_outcome(
+    finding: "Finding", file_contents: dict[str, str],
+) -> tuple[str, tuple[str, ...]] | None:
+    """("downgraded" | "held", spans) for a direction claim with no quoted
+    condition at its anchor; None keeps the finding."""
+    from direction_claims import is_direction_claim, is_direction_rule
+
+    if not is_direction_claim(finding.rule_name, finding.message):
+        return None
+    if _is_prose_file(finding.file):
+        return None
+    source = file_contents.get(finding.file)
+    if source is None:
+        return None  # no evidence either way
+    spans = _condition_spans(finding.message)
+    window = _direction_window(source, finding.line)
+    if window is not None:
+        flat = _squash(window)
+        if any(_squash(span) in flat for span in spans):
+            return None
+    if finding.severity in _BLOCKING:
+        return "downgraded", spans
+    # A non-blocking note from a direction rule that cites nothing checkable
+    # is a guess about which way the code runs: held back. A finding of
+    # another rule that only uses the words keeps its note.
+    return ("held", spans) if is_direction_rule(finding.rule_name) else None
+
+
+def check_direction_claims(
+    findings: tuple["Finding", ...], file_contents: dict[str, str],
+) -> tuple[tuple["Finding", ...], tuple[DirectionClaimRow, ...]]:
+    """A finding that claims logic is inverted, backwards, reversed or in the
+    wrong order must quote a condition found in its anchored function in the
+    reviewed head. Otherwise a blocking one becomes an unverified,
+    non-blocking note, and a non-blocking one from a direction rule is held
+    back (not returned). Returns (findings, rows); order is preserved and
+    untouched findings are the same objects. Never raises: any per-finding
+    error keeps the finding."""
+    from dataclasses import replace
+
+    out: list["Finding"] = []
+    rows: list[DirectionClaimRow] = []
+    for f in findings:
+        try:
+            outcome = _direction_outcome(f, file_contents)
+        except Exception:  # noqa: BLE001 - verification must never abort a review
+            outcome = None
+        if outcome is None:
+            out.append(f)
+            continue
+        action, spans = outcome
+        rows.append(DirectionClaimRow(finding=f, spans=spans, action=action))
+        if action == "downgraded":
+            note = _DIRECTION_NOTE.format(line=f.line)
+            out.append(replace(f, severity=_DOWNGRADED_SEVERITY, message=f.message + note))
+    return tuple(out), tuple(rows)
+
+
+# --- unresolved-symbol downgrade (grug#2040) ------------------------------
+#
+# Live instance: a blocking `mock-vs-real-divergence` marking named
+# `paces_by_engine(c)` and a ledger key `pace_by_engine`, none of which
+# appears anywhere in the head tree, while its anchor sat on an unrelated
+# model-prefix check and its suggested fix called the same absent function.
+# The quoted-code kill (#1957) is scoped to security presence claims, so
+# nothing checked it. This is a DOWNGRADE, not a kill: a name can live in a
+# file the review did not fetch (a submodule, generated code), so the marking
+# still publishes, as a non-blocking note.
+
+_MIN_SYMBOL = 3
+# grug#2179: a bare backticked snake_case or private name such as
+# `_load_state` is not code-shaped to `_CODE_SHAPE_RE`, so a finding that
+# named a helper from another pull request, beside plain words, named nothing
+# and was never judged. Live instance 2026-12-13: a blocking race-condition
+# finding copied from a past review's few-shot exemplar. An underscore marks
+# a program name rather than an English word, so such a span counts, but only
+# where the message claims the code exists: "`x_y` reads ...", "`x_y` is
+# defined ...". A name the finding says is missing, or proposes adding, is
+# absent by design, and a security finding is never demoted on a bare name.
+_SNAKE_NAME_RE = re.compile(r"_?[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+|_[A-Za-z]\w*")
+_BARE_SPAN_RE = re.compile(r"`\s*([^`\n]+?)\s*`")
+_CLAUSE_END_RE = re.compile(r"[.;:,!?()]")
+# A positive claim: the name is the subject of a present-tense verb.
+_EXISTS_VERB_RE = re.compile(r"(?:is|has|does|[a-z]{3,}s)\b")
+_NEGATION_RE = re.compile(
+    r"\b(?:not|no|nothing|nowhere|miss(?:es)?|needs?|suggests?|requires?|"
+    r"wants?|deserves?|ought|could|would|must)\b",
+    re.IGNORECASE,
+)
+
+
+def _claims_presence(message: str, start: int, end: int) -> bool:
+    """Whether the clause holding the span at [start, end) says the named
+    code exists: the next word is a present-tense verb, and neither the
+    clause before the name nor the next few words use absence, removal or
+    suggestion language."""
+    before = _CLAUSE_END_RE.split(message[:start])[-1]
+    after = _CLAUSE_END_RE.split(message[end:])[0].split()[:4]
+    if not after or not _EXISTS_VERB_RE.fullmatch(after[0]):
+        return False
+    window = f"{before} {' '.join(after)}"
+    return not (_REMOVAL_RE.search(window) or _NEGATION_RE.search(window))
+
+
+def _bare_claimed_names(message: str) -> list[str]:
+    names: list[str] = []
+    for m in _BARE_SPAN_RE.finditer(message):
+        name = m.group(1)
+        if len(name) < _MIN_SYMBOL or "[REDACTED" in name or _PATHISH_RE.match(name):
+            continue
+        if _SNAKE_NAME_RE.fullmatch(name) and _claims_presence(message, m.start(), m.end()):
+            names.append(name)
+    return names
+
+
+def _is_security_finding(finding: "Finding") -> bool:
+    return (
+        getattr(finding, "category", "") == "security"
+        or bool(_PRESENCE_CLAIM_RE.search(finding.rule_name))
+    )
+
+
+def _named_symbols(message: str, *, bare: bool = True) -> tuple[str, ...]:
+    """Identifiers the message names inside code-shaped spans, plus, when
+    `bare`, a bare snake_case or private name the message claims exists, in
+    order, deduped, with one- and two-letter names dropped (an argument
+    letter proves nothing either way)."""
+    names: list[str] = []
+    for span in _quoted_code_spans(message):
+        for name in _IDENT_RE.findall(span):
+            if len(name) >= _MIN_SYMBOL and name not in names:
+                names.append(name)
+    if bare:
+        for name in _bare_claimed_names(message):
+            if name not in names:
+                names.append(name)
+    return tuple(names)
+
+
+@dataclass(frozen=True, slots=True)
+class UnresolvedSymbolFinding:
+    finding: "Finding"  # the finding as the model produced it
+    names: tuple[str, ...]  # the named identifiers that resolve nowhere
+
+
+_UNRESOLVED_NOTE = (
+    " [Downgraded to a note: the identifiers it names ({names}) appear "
+    "nowhere in this PR's head or base text.]"
+)
+
+
+def downgrade_unresolved_symbols(
+    findings: tuple["Finding", ...], *sources: dict[str, str],
+) -> tuple[tuple["Finding", ...], tuple[UnresolvedSymbolFinding, ...]]:
+    """Downgrade blocking findings that rest on unresolved symbols (grug#2040).
+
+    `sources` are the PR's head, base and cross-file text. A finding is
+    judged only when it is blocking and its own anchored file has head text
+    (an unread head is no evidence either way), and it names at least one
+    code-shaped identifier. It is demoted when at least one of those names
+    resolves in none of the sources and no named identifier appears in the
+    anchored file itself.
+
+    Scoping the keep to the anchored file is deliberate: the live finding
+    named the real, resolving `scale_spec(c, paces)` as context while the
+    `paces_by_engine` function it claimed was the defect appeared nowhere.
+    A whole-tree check let that real context symbol keep the fabricated
+    claim blocking. A finding with any named identifier in its own file is
+    kept, so a paraphrase beside a real symbol never demotes a real finding.
+    Returns (findings, downgraded); untouched findings are the same objects.
+    Never raises.
+    """
+    from dataclasses import replace
+
+    words: set[str] = set()
+    local: dict[str, set[str]] = {}
+    for source in sources:
+        for path, text in source.items():
+            idents = set(_IDENT_RE.findall(text))
+            words.update(idents)
+            local.setdefault(path, set()).update(idents)
+    head = sources[0] if sources else {}
+    out: list["Finding"] = []
+    downgraded: list[UnresolvedSymbolFinding] = []
+    for f in findings:
+        try:
+            names = _maybe_unresolved(f, head, words, local)
+        except Exception:  # noqa: BLE001 - verification must never abort a review
+            names = None
+        if not names:
+            out.append(f)
+            continue
+        shown = ", ".join(f"`{n}`" for n in names)
+        out.append(
+            replace(
+                f,
+                severity=_DOWNGRADED_SEVERITY,
+                message=f.message + _UNRESOLVED_NOTE.format(names=shown),
+            )
+        )
+        downgraded.append(UnresolvedSymbolFinding(finding=f, names=names))
+    return tuple(out), tuple(downgraded)
+
+
+def _maybe_unresolved(
+    finding: "Finding", head: dict[str, str], words: set[str],
+    local: dict[str, set[str]],
+) -> tuple[str, ...] | None:
+    if finding.severity not in _BLOCKING:
+        return None
+    if _is_prose_file(finding.file):
+        return None
+    if finding.file not in head:
+        return None
+    names = _named_symbols(finding.message, bare=not _is_security_finding(finding))
+    if not names:
+        return None
+    if any(name in local.get(finding.file, ()) for name in names):
+        return None
+    unresolved = tuple(name for name in names if name not in words)
+    return unresolved or None

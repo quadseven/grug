@@ -31,7 +31,7 @@ def _required_terms(name: str) -> list[dict]:
 
 @pytest.mark.parametrize("name", _DEPLOYMENTS)
 def test_never_schedules_on_memory_constrained_nodes(name):
-    # infra#5502. Terms are ORed, so EVERY term must carry the exclusion.
+    # Private tracker. Terms are ORed, so EVERY term must carry the exclusion.
     terms = _required_terms(name)
     assert terms
     for term in terms:
@@ -85,3 +85,14 @@ def test_cave_models_match_the_webhook():
     consumer, webhook = _env("consumer-deployment.yaml"), _env("webhook-deployment.yaml")
     for key in ("GRUG_CAVE_JUDGE_MODEL", "GRUG_CAVE_REVIEW_MODEL", "GRUG_CAVE_REASONER_MODEL"):
         assert consumer.get(key) == webhook.get(key), key
+
+
+def test_consumer_queue_telemetry_interval_is_300_seconds():
+    """#2259 sets the interval to 300 seconds, the consumer clamp's cap.
+
+    The expected value comes from that ticket, not from the manifest. The
+    webhook runs no queue-telemetry loop, so the knob belongs only on the
+    consumer.
+    """
+    assert _env("consumer-deployment.yaml").get("GRUG_QUEUE_TELEMETRY_INTERVAL_S") == "300"
+    assert "GRUG_QUEUE_TELEMETRY_INTERVAL_S" not in _env("webhook-deployment.yaml")

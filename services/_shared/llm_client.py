@@ -54,6 +54,7 @@ from typing import (
 import httpx
 
 from code_review_prompt import _RULE_NAME_RE, PromptVariant, build_system_prompt
+from direction_claims import DIRECTION_GUIDANCE, is_direction_claim
 from openrouter_free_limiter import is_free_tier_model
 from operator_alert import alert_backend_unusable
 from llm_backend import Backend as Backend, BackendConfig as BackendConfig
@@ -76,6 +77,7 @@ from review_pipeline import (
     ReviewCohort,
     ReviewCoverage,
     ReviewPlan,
+    cohort_risk_key,
     plan_review,
     render_review_map,
 )
@@ -85,19 +87,23 @@ from reviewability import (
     assess_reviewability,
     dimension_score,
 )
-from review_evidence import Hunk, ElderEvidence, seal
+from review_evidence import ElderEvidence, Hunk, seal
 from model_family import ReviewFamilies, model_family, review_families
 from datadog_switch import datadog_enabled
+from personas.code_reviewer.diff_parser import split_hunk_text
 import call_report
 import review_ladder
 from review_ladder import (
     ChunkAttempt,
     ReviewWalk,
+    is_mechanical_diff,
     _CAVE_REVIEW_CODER_DEFAULT_MODEL,
     _CAVE_REVIEW_REASONER_DEFAULT_MODEL,
     _ChunkLadder,
     _CloudPrimaryResult,
     _DEGENERATE_MAX_OUTPUT_TOKENS,
+    _DEGENERATE_MIN_DIFF_CHARS,
+    _LOW_CONFIDENCE_PREFIX,
     _cave_empty_is_trusted,
     _empty_answers_agree,
     _empty_confirms_nothing,
@@ -262,6 +268,9 @@ class PrContext(TypedDict, total=False):
     base_sha: str
     # The PR's own base commit, on every pass. Steering files read this (#1574).
     pr_base_sha: str
+    # The PR targets a branch other than the default branch: it is stacked on
+    # other work its diff does not show (grug#2142). Unset means not stacked.
+    stacked_base: bool
     title: str
     body: str
     review_phase: str
@@ -279,10 +288,16 @@ class PrContext(TypedDict, total=False):
     merge_hold_open_refs: frozenset[int]
     # Cited issues past the per-review read cap; any fails the check closed.
     merge_hold_unchecked: int
+    # The whole-PR lane-work rules this pass ran cleanly (grug#2156).
+    lane_work_measured: frozenset[str]
     # The fetched diff is relative to a previous Elder-reviewed head.
     incremental_diff: bool
     review_scope: str
     sensitive_review: bool
+    # Elder's review lane, "fast" or "full", and its reason (ADR-0029).
+    review_lane: str
+    review_lane_reason: str
+    review_lane_line: str
     # A quarantined pass reads no text the PR's author could write (grug#1569).
     code_only: bool
     # The falsification verifier's fresh context (grug#1567).
@@ -293,6 +308,17 @@ class PrContext(TypedDict, total=False):
     # The model family that wrote this pull request, read from its footer
     # (grug#1437). Unset means unknown, which keeps today's arm order.
     author_family: str
+    # The dispatch's `engine:private` read (box 3 of quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work):
+    # the PR's linked ticket, or that ticket's parent epic, carries the
+    # label — or the read failed closed. Written only by dispatch, and only
+    # an explicit True restricts: the walk then runs the Spark arms first,
+    # falls back to the Nemotron family rather than a cloud family, and the
+    # judges make no cloud call. Unset (direct callers, canaries) keeps
+    # today's arm order.
+    engine_private: bool
+    # How many earlier passes of this review message did not settle, from the
+    # queue's delivery count (grug#2119). Unset or 0 is a first pass.
+    prior_degraded_passes: int
 
 
 def _elapsed_ms(start_ns: int) -> int:
@@ -402,7 +428,7 @@ _OPENROUTER_FREE_REVIEW_EXTRA_BODY: dict[str, Any] = {
 # slow pass, not just an average one: a large-diff Elder review on the
 # reasoner arm (qwen3.5:122b) was measured at ~318s live on 2026-07-13 —
 # with the old 150s value BOTH arms timed out and every big-diff review
-# degraded to all_failed (infra#1776 follow-up). The value is bounded above
+# degraded to all_failed (the private tracker follow-up). The value is bounded above
 # by the durable-review deadline hierarchy, worst case both arms exhausting
 # sequentially: 2 x 330s = 660s, inside GRUG_REVIEW_JOB_TIMEOUT_S (720s),
 # itself inside the 900s SQS visibility fallback. The clamp ceiling (350)
@@ -547,18 +573,22 @@ _CAVE_JOB_HEADERS: dict[str, Callable[[], str | None]] = {
 
 @contextlib.contextmanager
 def _cohort_share(index: int, count: int) -> Iterator[None]:
-    """Run one cohort under its share of the time left, less the lane's reserve.
+    """Run one cohort under its fair share of the time left, less any lane reserve.
 
-    Time a fast cohort leaves unspent rolls on to the rest. With no deadline,
-    or a lane that cannot answer, there is nothing to reserve."""
+    Time a fast cohort leaves unspent rolls on to the rest. When the
+    subscription lane cannot answer, no lane reserve is held, but the fair
+    per-cohort cap still applies so early cohorts cannot starve later ones."""
     deadline = _REVIEW_DEADLINE.get()
-    if deadline is None or not _subscription_lane_can_answer():
+    if deadline is None:
         yield
         return
     now = time.monotonic()
     share = (deadline - now) / (count - index)
-    rungs_get = max(share - _SUBSCRIPTION_RESERVE_SECONDS, _MIN_RUNG_SECONDS)
-    token = _RUNG_DEADLINE.set(now + rungs_get)
+    lane_reserve = (
+        _SUBSCRIPTION_RESERVE_SECONDS if _subscription_lane_can_answer() else 0.0
+    )
+    rungs_get = max(share - lane_reserve, _MIN_RUNG_SECONDS)
+    token = _RUNG_DEADLINE.set(min(now + rungs_get, deadline))
     try:
         yield
     finally:
@@ -572,6 +602,31 @@ def _call_deadline(backend: "Backend") -> float | None:
     if rung is None or backend == Backend.SUBSCRIPTION:
         return deadline
     return rung if deadline is None else min(rung, deadline)
+
+
+def _rung_deadline_spent() -> bool:
+    """Whether the rungs' share is set and too little of it is left for one call."""
+    rung = _RUNG_DEADLINE.get()
+    return rung is not None and (
+        rung - time.monotonic() < provider_wire._DEADLINE_CALL_FLOOR_SECONDS
+    )
+
+
+@contextlib.contextmanager
+def _lane_reserve_released() -> Iterator[None]:
+    """Run the block under the review's deadline alone, for a lane that refused."""
+    token = _RUNG_DEADLINE.set(None)
+    try:
+        yield
+    finally:
+        _RUNG_DEADLINE.reset(token)
+
+
+def _post_lane_rung_context(lane_could_answer: bool) -> contextlib.AbstractContextManager[None]:
+    """Release the lane reserve only when the subscription lane could answer."""
+    if lane_could_answer:
+        return _lane_reserve_released()
+    return contextlib.nullcontext()
 
 
 def _deadline_passed() -> bool:
@@ -649,6 +704,22 @@ def _staged_review_budget_s() -> float:
         _MAX_STAGED_REVIEW_BUDGET_SECONDS,
         max(_MIN_STAGED_REVIEW_BUDGET_SECONDS, value),
     )
+
+
+_DEFAULT_RERUN_STRONGEST_AFTER = 2
+
+
+def _rerun_strongest_after() -> int:
+    """Earlier degraded passes on one head before a re-run asks the strongest
+    allowed tier first (GRUG_ELDER_RERUN_STRONGEST_AFTER, default 2)."""
+    raw = os.getenv("GRUG_ELDER_RERUN_STRONGEST_AFTER", "")
+    if not raw:
+        return _DEFAULT_RERUN_STRONGEST_AFTER
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        log.warning("elder_rerun_strongest_after_invalid", extra={"value": raw})
+        return _DEFAULT_RERUN_STRONGEST_AFTER
 
 
 def _review_llm_timeout_s() -> float:
@@ -1657,7 +1728,8 @@ def _deep_vllm_config(arm: deep_shadow.DeepArm) -> BackendConfig:
 # giving up entirely - "let it be used potentially if/when grug cave... are
 # overloaded", explicitly NOT the primary review path (that stays Cave-only,
 # owned-hardware-first). Deliberately reuses each backend's fast, low-latency
-# DEFAULT model (Poolside laguna-s-2.1 thinking-disabled, OpenRouter Haiku 4.5)
+# DEFAULT model (Poolside laguna-s-2.1 thinking-disabled; OpenRouter's is
+# replaced by the configured `:free` review model, `_saas_fallback_base`)
 # from `_BACKEND_CONFIGS`, NOT the Opus-plus-high-reasoning review override
 # in `_review_backend_config` - that config is tuned for a multi-minute
 # quality pass, not a bounded emergency valve. Single-shot (no retry budget):
@@ -1666,13 +1738,32 @@ def _deep_vllm_config(arm: deep_shadow.DeepArm) -> BackendConfig:
 _SAAS_OVERLOAD_FALLBACK_TIMEOUT_SECONDS = 40.0
 
 
+def _saas_fallback_base(backend: Backend) -> BackendConfig:
+    """The backend's default config, except that OpenRouter asks the configured
+    `:free` review model when its default cannot be used. Production switches
+    the paid pool off, so the paid default left this tier empty and a capped
+    lane ended the cohort with the free model never asked."""
+    base = _BACKEND_CONFIGS[backend]
+    if (
+        backend == Backend.OPENROUTER
+        and is_free_tier_model(_OPENROUTER_REVIEW_MODEL)
+        and not availability.backend_usable(backend, base.model)
+    ):
+        return replace(
+            base,
+            model=_OPENROUTER_REVIEW_MODEL,
+            extra_body={**base.extra_body, **_OPENROUTER_FREE_REVIEW_EXTRA_BODY},
+        )
+    return base
+
+
 def _saas_overload_fallback_config(backend: Backend) -> BackendConfig:
     """Poolside/OpenRouter config for the post-Cave-failure last resort. Two
     sequential single-shot attempts at this timeout (80s worst case) are sized
     to fit inside the slack GRUG_REVIEW_JOB_TIMEOUT_S reserves ahead of the
     Cave arms' own worst-case budget (see the k8s manifest comment)."""
     return replace(
-        _BACKEND_CONFIGS[backend],
+        _saas_fallback_base(backend),
         timeout_seconds=_SAAS_OVERLOAD_FALLBACK_TIMEOUT_SECONDS,
         retry_attempts=1,
         transport_retry_attempts=1,
@@ -1684,7 +1775,7 @@ def _usable_saas_fallback_backends() -> tuple[Backend, ...]:
     off or behind an open provider breaker (grug#1225)."""
     return tuple(
         b for b in (Backend.POOLSIDE, Backend.OPENROUTER)
-        if availability.backend_usable(b, _BACKEND_CONFIGS[b].model)
+        if availability.backend_usable(b, _saas_fallback_base(b).model)
     )
 
 
@@ -2025,6 +2116,47 @@ def _review_system_prompt(
     return system
 
 
+# A rough chars-per-token ratio for code and English prose, used only to
+# make the composition log readable; the provider's own count is the truth.
+_CHARS_PER_TOKEN = 4
+
+
+def prompt_composition(
+    system: str, *, base: str, system_blocks: dict[str, str], user: dict[str, int],
+) -> dict[str, int]:
+    """Chars per section of one review prompt (grug#2223), keyed
+    `system_<name>` and `user_<name>`. `system` is the rendered system
+    prompt, `base` its static rules and contract, and `system_blocks` the
+    repo-specific blocks appended to it; whatever else the system prompt
+    carries (the trust framing and output notes) is `system_framing`.
+    `user` is the evidence's `reviewer_composition`, so the values sum to
+    the length of both messages before redaction. Pure, so an offline
+    harness can print the same breakdown."""
+    out = {"system_base": len(base)}
+    for name, block in system_blocks.items():
+        if block:
+            # Its blank-line separator counts as framing.
+            out[f"system_{name}"] = len(block)
+    framing = len(system) - sum(out.values())
+    if framing:
+        out["system_framing"] = framing
+    for name, chars in user.items():
+        out[f"user_{name}"] = chars
+    return out
+
+
+def _log_prompt_composition(
+    sections: dict[str, int], pr_context: Optional[PrContext],
+) -> None:
+    total = sum(sections.values())
+    log.info("elder_prompt_composition", extra={
+        **_llmobs_tags(pr_context),
+        **{f"chars_{name}": chars for name, chars in sections.items()},
+        "chars_total": total,
+        "approx_tokens_total": total // _CHARS_PER_TOKEN,
+    })
+
+
 def _build_messages(
     evidence: ElderEvidence,
     variant: PromptVariant,
@@ -2058,6 +2190,15 @@ def _build_messages(
             "For caller-not-updated, put the caller or test location in this field. "
             "Describe the breakage in the message without repeating the citation."
         )
+    _log_prompt_composition(prompt_composition(
+        system,
+        base=(_SYSTEM_PROMPTS_SAGE if voice == "sage" else _SYSTEM_PROMPTS)[variant],
+        system_blocks={
+            "practices": team_practices, "few_shot": few_shot_examples,
+            "learnings": learnings, "guidelines": guidelines,
+        },
+        user=evidence.reviewer_composition(review_map),
+    ), evidence.pr_context)
     # The review prompt is redacted on EVERY backend, Cave included (#438):
     # a PR diff can carry a committed credential, and the Elder reviews code
     # structure, not the literal secret value, so masking does not cost
@@ -2180,6 +2321,72 @@ def _coerce_evidence_ref(raw: object) -> EvidenceReference | None:
     return None
 
 
+# Text cut off mid-answer. The Cave arms decode under a JSON schema
+# (`_CAVE_FINDINGS_RESPONSE_FORMAT`), so an unescaped `"` the model meant as
+# part of a code quote ends the string there and the grammar moves on to the
+# next key. Live 2026-12-09: a high finding published as "Grug see `node=~",
+# its PromQL selector cut at the first quote, and two fixes ended at
+# `stack.get(` and `{job=`. The lost text cannot be recovered, so a message is
+# trimmed back to its last whole sentence before the open quote, a fix that
+# stops at an open bracket is dropped, and a finding with nothing left to say
+# is not published.
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_SENTENCE_END_RE = re.compile(r"[.!?](?=\s|$)")
+_MIN_CUT_MESSAGE_CHARS = 20
+_CUT_MESSAGE_NOTE = (
+    " [Cut off: the reviewer's answer ended inside a code quote, so the rest "
+    "of this finding is missing.]"
+)
+_BRACKET_PAIRS = {"(": ")", "[": "]", "{": "}"}
+# `{` is left out: `if (ok) {` is a whole line in a brace language.
+_CUT_CODE_ENDINGS = frozenset("([=,~")
+
+
+def _open_code_span_start(text: str) -> int | None:
+    """The offset of a backtick run that opens a code span and never closes
+    (a run closes only on a later run of the same length), or None."""
+    runs = list(_BACKTICK_RUN_RE.finditer(text))
+    i = 0
+    while i < len(runs):
+        width = len(runs[i].group())
+        close = next(
+            (j for j in range(i + 1, len(runs)) if len(runs[j].group()) == width),
+            None,
+        )
+        if close is None:
+            return runs[i].start()
+        i = close + 1
+    return None
+
+
+def _trim_cut_message(message: str) -> str | None:
+    """`message` unchanged when every code span closes. Otherwise the text up
+    to its last whole sentence before the open span, with a visible note, or
+    None when no whole sentence of usable length is left."""
+    start = _open_code_span_start(message)
+    if start is None:
+        return message
+    before = message[:start]
+    ends = list(_SENTENCE_END_RE.finditer(before))
+    kept = before[: ends[-1].end()].strip() if ends else ""
+    if len(kept) < _MIN_CUT_MESSAGE_CHARS:
+        return None
+    return kept + _CUT_MESSAGE_NOTE
+
+
+def _suggestion_is_cut(suggestion: str) -> bool:
+    """True when a fix stops at `(`, `[`, `=`, `,` or `~` with more brackets
+    opened than closed: code cut off mid-expression, which a
+    committable block would paste into source half-written."""
+    stripped = suggestion.rstrip()
+    if not stripped or stripped[-1] not in _CUT_CODE_ENDINGS:
+        return False
+    return any(
+        stripped.count(opener) > stripped.count(closer)
+        for opener, closer in _BRACKET_PAIRS.items()
+    )
+
+
 def _coerce_finding(raw: Any) -> tuple[Optional[Finding], str]:
     """Validate one raw dict from the LLM into a `Finding`. Returns
     `(finding, "")` on success or `(None, reason)` on rejection so
@@ -2240,8 +2447,17 @@ def _coerce_finding(raw: Any) -> tuple[Optional[Finding], str]:
     # OUTLIVES a force-push that scrubs the diff. Every downstream surface
     # (inline comment, agent prompts, summary table) inherits this.
     message = _redact_secrets(message)
-    if len(message) > _MAX_FINDING_MESSAGE_CHARS:
+    # A message at the cap ran into it: the Cave schema enforces the same
+    # bound as `maxLength`, so the model's text stopped there unmarked.
+    if len(message) >= _MAX_FINDING_MESSAGE_CHARS:
         message = message[:_MAX_FINDING_MESSAGE_CHARS] + " [truncated]"
+    else:
+        trimmed = _trim_cut_message(message)
+        if trimmed is None:
+            return None, "message_cut_off"
+        message = trimmed
+    if suggestion is not None and _suggestion_is_cut(suggestion):
+        suggestion = None
     if suggestion is not None:
         redacted = _redact_secrets(suggestion)
         if redacted != suggestion:
@@ -3844,6 +4060,10 @@ def _partial_review_reason(
     return f"partial review: {'; '.join(reasons)}" if reasons else ""
 
 
+def _is_low_confidence_review(response: LlmReviewResponse) -> bool:
+    return response.kind == "reviewed" and response.error.startswith(_LOW_CONFIDENCE_PREFIX)
+
+
 def _with_low_confidence_cohorts(
     error: str, responses: Sequence[LlmReviewResponse],
 ) -> str:
@@ -3856,8 +4076,7 @@ def _with_low_confidence_cohorts(
     indexes = [
         index
         for index, response in enumerate(responses, start=1)
-        if response.kind == "reviewed"
-        and response.error.startswith(_LOW_CONFIDENCE_PREFIX)
+        if _is_low_confidence_review(response)
     ]
     if not indexes:
         return error
@@ -3953,6 +4172,20 @@ def _is_retryable_cohort_failure(response: LlmReviewResponse) -> bool:
     return not (response.error or "").startswith(_OVERSIZED_COHORT_ERROR)
 
 
+def _remaining_staged_budget_s(
+    started_at: float,
+    budget_seconds: float,
+    now: Callable[[], float] | None = None,
+) -> float:
+    """Seconds left in the staged budget, clamped to any active outer deadline."""
+    current = (time.monotonic if now is None else now)()
+    local_left = budget_seconds - (current - started_at)
+    outer = _REVIEW_DEADLINE.get()
+    if outer is None:
+        return local_left
+    return min(local_left, outer - current)
+
+
 def _run_staged_cohorts(
     *,
     cohort_count: int,
@@ -3985,7 +4218,7 @@ def _run_staged_cohorts(
         cancelled = cancel_event is not None and cancel_event.is_set()
         out_of_budget = (
             cohort_index > 0
-            and now() - started_at + reserve_seconds > budget_seconds
+            and _remaining_staged_budget_s(started_at, budget_seconds, now) < reserve_seconds
         )
         if cancelled or out_of_budget:
             reason = _SKIPPED_COHORT_PREFIX + (
@@ -4011,7 +4244,7 @@ def _run_staged_cohorts(
                 break
             if cancel_event is not None and cancel_event.is_set():
                 break
-            if now() - started_at + reserve_seconds > budget_seconds:
+            if _remaining_staged_budget_s(started_at, budget_seconds, now) < reserve_seconds:
                 log.warning(
                     "llm_staged_review_retry_skipped",
                     extra={
@@ -4131,11 +4364,13 @@ def review_reasoner_diff(
         max_cohort_chars=_review_cohort_chars(),
         max_cohort_paths=_review_cohort_paths(),
         max_cohorts=_review_max_cohorts(),
+        order_key=cohort_risk_key,
     )
     if not plan.staged:
-        return _review_reasoner_diff_once(
-            evidence, installation_id, voice, cancel_event,
-        )
+        with _review_deadline(time.monotonic() + _staged_review_budget_s()):
+            return _review_reasoner_diff_once(
+                evidence, installation_id, voice, cancel_event,
+            )
 
     review_map = render_review_map(plan)
     ctx = pr_context or {}
@@ -4179,13 +4414,23 @@ def review_reasoner_diff(
             cohort_evidence, installation_id, voice, cancel_event, review_map,
         )
 
-    responses = _run_staged_cohorts(
-        cohort_count=len(plan.cohorts),
-        run_cohort=run_cohort,
-        budget_seconds=_staged_review_budget_s(),
-        reserve_seconds=_review_llm_timeout_s(),
-        cancel_event=cancel_event,
-    )
+    with (
+        _review_deadline(time.monotonic() + _staged_review_budget_s()),
+        _spark_job_scope(pr_context),
+    ):
+        deadline = _REVIEW_DEADLINE.get()
+        effective_budget = (
+            max(0.0, deadline - time.monotonic())
+            if deadline is not None
+            else _staged_review_budget_s()
+        )
+        responses = _run_staged_cohorts(
+            cohort_count=len(plan.cohorts),
+            run_cohort=run_cohort,
+            budget_seconds=effective_budget,
+            reserve_seconds=_MIN_DEADLINE_COHORT_SECONDS,
+            cancel_event=cancel_event,
+        )
     return _merge_cohort_responses(responses, installation_id, pr_context, plan)
 
 
@@ -4227,7 +4472,10 @@ def _review_reasoner_diff_once(
     )
     pr_tags = _llmobs_tags(pr_context)
     arm = deep_shadow.resolve_deep_arm()
-    walk = ReviewWalk(diff_chars=sum(len(hunk.body) for hunk in hunks))
+    walk = ReviewWalk(
+        diff_chars=sum(len(hunk.body) for hunk in hunks),
+        mechanical_diff=is_mechanical_diff([hunk.body for hunk in hunks]),
+    )
     response = _deep_response(
         hunks, messages, variant, pr_tags, installation_id, pr_context,
         cancel_event, arm, walk,
@@ -4255,7 +4503,9 @@ def _deep_response(
     priority, then the reasoner arm (`_run_deep_arm`)."""
     # grug#1097: a short empty cloud answer, kept if the reasoner fails too.
     low_confidence: LlmReviewResponse | None = None
-    if _cloud_chain_enabled():
+    # An `engine:private` review's deep append runs the reasoner arm alone:
+    # the cloud chain never hears a marked PR (quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work).
+    if _cloud_chain_enabled() and not _engine_private(pr_context):
         cloud_result = _try_cloud_primary(
             hunks, messages, variant, pr_tags, installation_id, pr_context, cancel_event, walk=walk,
         )
@@ -4374,17 +4624,51 @@ def _file_split_targets(
     """0-based cohorts worth re-reviewing one file at a time: they ran, failed
     in a way a smaller input could fix, and span more than one file.
 
-    A cohort whose answer hit the token cap counts too. It is `reviewed`, so
-    the retry predicate treats it as final, but one file asks for a shorter
-    answer and may well finish under the cap."""
+    Capped and low-confidence answers retain their normal ladder results.
+    Recheck them after the original pass, where a smaller input may permit
+    a complete, trusted answer."""
     return [
         index
         for index, (cohort, response) in enumerate(zip(plan.cohorts, responses, strict=True))
-        if len(cohort.paths) > 1
+        # A one-file cohort can still be rechecked in windows (grug#2164).
+        if (len(cohort.paths) > 1 or _is_low_confidence_review(response))
         and not cohort.oversized
-        and (_is_retryable_cohort_failure(response) or _hit_token_cap(response))
+        and (
+            _is_retryable_cohort_failure(response)
+            or _hit_token_cap(response)
+            or (_is_low_confidence_review(response) and cohort.diff_chars >= _DEGENERATE_MIN_DIFF_CHARS)
+        )
         and not (response.error or "").startswith(_SKIPPED_COHORT_PREFIX)
     ]
+
+
+_LARGE_COHORT_CHAR_THRESHOLD = 40_000
+
+
+def _split_large_cohorts(plan: ReviewPlan, hunks: Sequence[Hunk]) -> ReviewPlan:
+    """Split cohorts whose diff exceeds the large-cohort threshold and that
+    span multiple files, into one file-level chunk each.
+
+    A cohort exceeding this threshold may not complete within the per-call
+    LLM timeout; breaking it into file-level chunks ensures each invocation
+    finishes within budget. This is a proactive alternative to splitting
+    only after a cohort fails (#1974)."""
+    new_cohorts: list[ReviewCohort] = []
+    for cohort in plan.cohorts:
+        if cohort.diff_chars > _LARGE_COHORT_CHAR_THRESHOLD and len(cohort.paths) > 1:
+            new_cohorts.extend(
+                _file_chunks(cohort, hunks)
+            )
+        else:
+            new_cohorts.append(cohort)
+    if len(new_cohorts) == len(plan.cohorts):
+        return plan
+    return ReviewPlan(
+        cohorts=tuple(new_cohorts),
+        total_diff_chars=plan.total_diff_chars,
+        concerns=plan.concerns,
+        total_cohorts_planned=max(len(new_cohorts), plan.total_cohorts_planned),
+    )
 
 
 def _file_chunks(cohort: ReviewCohort, hunks: Sequence[Hunk]) -> tuple[ReviewCohort, ...]:
@@ -4403,6 +4687,76 @@ def _file_chunks(cohort: ReviewCohort, hunks: Sequence[Hunk]) -> tuple[ReviewCoh
         )
         for sub in sub_plan.cohorts
     )
+
+
+def _can_recheck_empty_cohort(cohort: ReviewCohort, files: tuple[ReviewCohort, ...]) -> bool:
+    """Only recheck a short empty result when each file is small and all hunks stay covered."""
+    return (
+        all(file.diff_chars < _DEGENERATE_MIN_DIFF_CHARS for file in files)
+        and sorted(index for file in files for index in file.hunk_indexes) == sorted(cohort.hunk_indexes)
+    )
+
+
+# grug#2164: both private-safe models answer a clean chunk with the bare empty
+# findings object (7 to 9 output tokens, reasoning off), so on a chunk of
+# `_DEGENERATE_MIN_DIFF_CHARS` or more that answer is always low confidence,
+# and a re-run asks the same prompt and gets the same answer. The rule already
+# trusts a short empty on a smaller chunk, so a low-confidence chunk whose
+# files are too big for the per-file recheck is rechecked in line-anchored
+# windows under that size. Past `_MAX_EMPTY_RECHECK_WINDOWS` windows in one
+# pass the chunk stays low confidence.
+_EMPTY_RECHECK_WINDOW_CHARS = _DEGENERATE_MIN_DIFF_CHARS - 1
+_MAX_EMPTY_RECHECK_WINDOWS = 24
+
+
+def _empty_recheck_windows(
+    cohort: ReviewCohort, hunks: Sequence[Hunk], max_windows: int,
+) -> tuple[tuple[ReviewCohort, ...], tuple[Hunk, ...]] | None:
+    """Windows under `_DEGENERATE_MIN_DIFF_CHARS` that cover every line of
+    `cohort`, as (windows indexing the returned hunks, hunks), or None when
+    a hunk cannot be cut or more than `max_windows` windows are needed."""
+    if max_windows < 1:
+        return None
+    pieces: list[Hunk] = []
+    for index in cohort.hunk_indexes:
+        hunk = hunks[index]
+        if len(hunk.body) <= _EMPTY_RECHECK_WINDOW_CHARS:
+            pieces.append(hunk)
+            continue
+        bodies = split_hunk_text(hunk.path, hunk.body, _EMPTY_RECHECK_WINDOW_CHARS, max_windows)
+        if bodies is None:
+            return None
+        pieces.extend(Hunk(path=hunk.path, body=body) for body in bodies)
+    plan = plan_review(
+        pieces,
+        max_cohort_chars=_EMPTY_RECHECK_WINDOW_CHARS,
+        max_cohort_paths=1,
+        max_cohorts=max_windows,
+    )
+    if plan.total_cohorts_planned > len(plan.cohorts) or any(
+        window.diff_chars >= _DEGENERATE_MIN_DIFF_CHARS for window in plan.cohorts
+    ):
+        return None
+    windows = tuple(
+        replace(window, label=f"{cohort.label} / window {number}")
+        for number, window in enumerate(plan.cohorts, start=1)
+    )
+    return windows, tuple(pieces)
+
+
+def _windows_or_parent(
+    windows: tuple[ReviewCohort, ...],
+    results: Sequence[LlmReviewResponse],
+    parent: ReviewCohort,
+    parent_response: LlmReviewResponse,
+) -> tuple[tuple[ReviewCohort, ...], list[LlmReviewResponse]]:
+    """The window results when every window ended a full review; otherwise
+    the parent chunk and its low-confidence answer, unchanged, so a window
+    that failed or never ran cannot turn a low-confidence chunk into a
+    partial one."""
+    if all(result.kind == "reviewed" and not result.error for result in results):
+        return windows, list(results)
+    return (parent,), [parent_response]
 
 
 def _with_parent_attempts(
@@ -4447,9 +4801,11 @@ def _splice_file_chunks(
     responses: Sequence[LlmReviewResponse],
     chunks: dict[int, tuple[ReviewCohort, ...]],
     sub_responses: Sequence[LlmReviewResponse],
+    windowed: frozenset[int] = frozenset(),
 ) -> tuple[ReviewPlan, list[LlmReviewResponse]]:
     """Replace each split cohort, in place, with its file chunks and results,
-    so coverage counts and names the chunks that actually ran."""
+    so coverage counts and names the chunks that actually ran. A `windowed`
+    cohort keeps its windows only when every window ended a full review."""
     pending = iter(sub_responses)
     cohorts: list[ReviewCohort] = []
     merged: list[LlmReviewResponse] = []
@@ -4458,18 +4814,140 @@ def _splice_file_chunks(
             cohorts.append(cohort)
             merged.append(response)
             continue
-        cohorts.extend(chunks[index])
         results = [
             _with_parent_attempts(next(pending), response) for _ in chunks[index]
         ]
+        if index in windowed:
+            kept, kept_results = _windows_or_parent(chunks[index], results, cohort, response)
+            cohorts.extend(kept)
+            merged.extend(kept_results)
+            continue
+        cohorts.extend(chunks[index])
         merged.extend(_with_capped_parent(chunks[index], results, response))
-    added = sum(len(files) for files in chunks.values()) - len(chunks)
+    added = len(cohorts) - len(plan.cohorts)
     return ReviewPlan(
         cohorts=tuple(cohorts),
         total_diff_chars=plan.total_diff_chars,
         concerns=plan.concerns,
         total_cohorts_planned=plan.total_cohorts_planned + added,
     ), merged
+
+
+@dataclass(frozen=True, slots=True)
+class _RerunStart:
+    """Where a re-run's first attempt starts (grug#2119).
+
+    A pass that degraded on the self-hosted tier (a read timeout ran the whole
+    pass out, or its answer was low confidence) is redelivered by the queue,
+    and the re-run walked the same tier first and failed the same way: ten
+    degraded passes on one head in three hours. A re-run now starts at the
+    next tier up; after `_rerun_strongest_after()` earlier passes it also asks
+    the strongest allowed tier before the free pool. A skipped tier is only
+    skipped on a chunk's first attempt, so the retry, a capped lane and a
+    disabled backend fall through exactly as on a first pass."""
+
+    skip_self_hosted: bool = False
+    strongest_first: bool = False
+
+    @classmethod
+    def of(cls, pr_context: PrContext | None) -> _RerunStart:
+        try:
+            prior = int((pr_context or {}).get("prior_degraded_passes") or 0)
+        except (TypeError, ValueError):
+            prior = 0
+        if prior < 1:
+            return cls()
+        start = cls(skip_self_hosted=True, strongest_first=prior >= _rerun_strongest_after())
+        log.warning(
+            "llm_rerun_starts_above_failed_tier",
+            extra={
+                "prior_degraded_passes": prior,
+                "strongest_first": start.strongest_first,
+                "repo": (pr_context or {}).get("repo"),
+                "pr_number": (pr_context or {}).get("pr_number"),
+            },
+        )
+        return start
+
+    def apply(self, chunk: ChunkAttempt) -> ChunkAttempt:
+        chunk.rerun_skipped_self_hosted = self.skip_self_hosted and not chunk.skip_self_hosted
+        chunk.skip_self_hosted = chunk.skip_self_hosted or self.skip_self_hosted
+        chunk.strongest_first = self.strongest_first
+        return chunk
+
+
+@dataclass(slots=True)
+class _SparkTimes:
+    """Seconds the Sparks spent on the chunks of one review.
+
+    Every schedule in the review shares it, so a file split starts from what
+    the cohort pass measured (grug#1974)."""
+
+    spent: float = 0.0
+    ran: int = 0
+
+
+class _SparkPace:
+    """Whether the Sparks can still cover the chunks one schedule has left.
+
+    The Sparks answer one chunk at a time and may take minutes each. A slow
+    but healthy answer never fails, so the ladder never reached its next tier
+    and the budget ran out with the last chunks "never attempted": a partial
+    review that fails the check, and `/grug improve` asked the same Sparks the
+    same way (a private-repo review, failed twice). Once the mean time per Spark chunk says the
+    chunks left cannot finish in the time left, the rest skip the Sparks on
+    their first attempt and go to the next tier. A retry asks the Sparks again,
+    so a chunk the next tier could not serve still gets its chance.
+
+    `times` carries the measurement from one schedule of a review to the next.
+    A file split used to start with none, so its first file chunk asked the
+    Sparks the cohort pass had already found too slow, ran to the deadline,
+    and left the other file chunks never attempted (grug#1974)."""
+
+    def __init__(
+        self,
+        count: int,
+        budget_seconds: float,
+        rerun: _RerunStart | None = None,
+        times: _SparkTimes | None = None,
+    ) -> None:
+        self._rerun = rerun or _RerunStart()
+        self._count = count
+        self._budget_seconds = budget_seconds
+        self._started = time.monotonic()
+        self._times = times if times is not None else _SparkTimes()
+        self._asked: set[int] = set()
+        self._demoted = False
+
+    def route(self, index: int, chunk: ChunkAttempt) -> ChunkAttempt:
+        first_attempt = index not in self._asked
+        self._asked.add(index)
+        if first_attempt and not self._demoted and self._times.ran:
+            mean = self._times.spent / self._times.ran
+            now = time.monotonic()
+            left = self._budget_seconds - (now - self._started)
+            deadline = _REVIEW_DEADLINE.get()
+            if deadline is not None:
+                left = min(left, deadline - now)
+            left = max(0.0, left)
+            if mean * (self._count - index) > left:
+                self._demoted = True
+                log.warning(
+                    "llm_staged_review_sparks_too_slow",
+                    extra={
+                        "first_rerouted_chunk": index + 1,
+                        "chunks": self._count,
+                        "mean_chunk_s": round(mean, 1),
+                        "left_s": round(left, 1),
+                    },
+                )
+        chunk.skip_self_hosted = self._demoted and first_attempt
+        return self._rerun.apply(chunk) if first_attempt else chunk
+
+    def note(self, chunk: ChunkAttempt, seconds: float) -> None:
+        if not chunk.skip_self_hosted:
+            self._times.spent += seconds
+            self._times.ran += 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -4480,10 +4958,10 @@ class _Tier1Review:
        into bounded cohorts by `plan_review` (ADR-0021).
     2. Each chunk walks the model ladder, then gets one retry that starts at
        the next untried model (`_ChunkLadder`).
-    3. A chunk that still failed and spans several files is split by file
-       and each file chunk is reviewed on its own, inside the remaining
-       staged budget (grug#1196). Markings from every chunk merge into one
-       response, and coverage names the files reviewed and not reviewed.
+    3. A chunk that still failed or was inconclusive and spans multiple
+       files can be reviewed file by file inside the remaining budget
+       (grug#1196). Markings from every chunk merge into one response, and
+       coverage names the files reviewed and not reviewed.
 
     The whole review runs under one deadline, `started_at` + the staged
     budget (grug#1216): every model call is clamped to the time left, so the
@@ -4496,6 +4974,7 @@ class _Tier1Review:
     voice: VoiceSelection
     cancel_event: threading.Event | None
     started_at: float = field(default_factory=time.monotonic)
+    spark_times: _SparkTimes = field(default_factory=_SparkTimes)
 
     @staticmethod
     def reserve_s() -> float:
@@ -4527,6 +5006,7 @@ class _Tier1Review:
 
     def _run_cohort(
         self, cohort: ReviewCohort, index: int, count: int, review_map: str, chunk: ChunkAttempt,
+        *, hunks: Sequence[Hunk] | None = None,
     ) -> LlmReviewResponse:
         oversized = _oversized_cohort_failure(
             cohort,
@@ -4539,10 +5019,11 @@ class _Tier1Review:
         if oversized is not None:
             return oversized
         evidence = self.evidence
+        source = evidence.hunks if hunks is None else hunks
         return self._dispatch(
             replace(
                 evidence.scoped_to(
-                    cohort.paths, [evidence.hunks[i] for i in cohort.hunk_indexes],
+                    cohort.paths, [source[i] for i in cohort.hunk_indexes],
                 ),
                 pr_context=_cohort_pr_context(
                     evidence.pr_context, phase="tier1", index=index + 1, count=count,
@@ -4559,10 +5040,24 @@ class _Tier1Review:
         budget_seconds: float,
     ) -> list[LlmReviewResponse]:
         ladder = _ChunkLadder(_RETRY_SLEEP)
+        pace = _SparkPace(
+            len(cohorts), budget_seconds, _RerunStart.of(self.evidence.pr_context),
+            self.spark_times,
+        )
 
         def run_in_share(index: int) -> LlmReviewResponse:
+            routed: list[ChunkAttempt] = []
+
+            def call(chunk: ChunkAttempt) -> LlmReviewResponse:
+                routed.append(pace.route(index, chunk))
+                return run_chunk(index, chunk)
+
+            started = time.monotonic()
             with _cohort_share(index, len(cohorts)):
-                return ladder.run(index, lambda chunk: run_chunk(index, chunk))
+                response = ladder.run(index, call)
+            if routed:
+                pace.note(routed[-1], time.monotonic() - started)
+            return response
 
         return _run_staged_cohorts(
             cohort_count=len(cohorts),
@@ -4575,14 +5070,21 @@ class _Tier1Review:
     def run_whole_diff(self, plan: ReviewPlan) -> LlmReviewResponse:
         """One chunk. A success returns unchanged, exactly as before staging
         existed; a failure gets the next-model retry, then the file split. An
-        answer that hit the token cap skips the retry and goes to the split."""
+        answer that hit the token cap or was low confidence skips the retry
+        and may go to the split."""
         with self._deadline():
             return self._run_whole_diff(plan)
 
     def _run_whole_diff(self, plan: ReviewPlan) -> LlmReviewResponse:
         ladder = _ChunkLadder(_RETRY_SLEEP)
+        rerun = _RerunStart.of(self.evidence.pr_context)
+        first_attempt = True
 
         def call(chunk: ChunkAttempt) -> LlmReviewResponse:
+            nonlocal first_attempt
+            if first_attempt:
+                first_attempt = False
+                rerun.apply(chunk)
             return self._dispatch(self.evidence, chunk=chunk)
 
         response = ladder.run(0, call)
@@ -4597,10 +5099,12 @@ class _Tier1Review:
                 },
             )
             response = ladder.run(0, call)
-        # A capped answer is `reviewed` but partial: it goes on to the file
-        # split like a failure does, and through the merge, so coverage names
-        # the cap even when one file leaves nothing to split.
-        clean = response.kind == "reviewed" and not _hit_token_cap(response)
+        # A capped answer is partial even when there is nothing to split.
+        # Low-confidence answers can also try one split of a multi-file cohort.
+        clean = (
+            response.kind == "reviewed" and not _hit_token_cap(response)
+            and not _file_split_targets(plan, [response])
+        )
         if clean or self._cancelled():
             return response
         return self._split_and_merge(plan, [response])
@@ -4608,11 +5112,14 @@ class _Tier1Review:
     def _cancelled(self) -> bool:
         return self.cancel_event is not None and self.cancel_event.is_set()
 
+    def _remaining_budget_s(self) -> float:
+        local_deadline = self.started_at + _staged_review_budget_s()
+        outer = _REVIEW_DEADLINE.get()
+        deadline = local_deadline if outer is None else min(local_deadline, outer)
+        return max(0.0, deadline - time.monotonic())
+
     def _can_retry(self) -> bool:
-        elapsed = time.monotonic() - self.started_at
-        return not self._cancelled() and (
-            elapsed + self.reserve_s() <= _staged_review_budget_s()
-        )
+        return not self._cancelled() and self._remaining_budget_s() >= self.reserve_s()
 
     def run_staged(self, plan: ReviewPlan) -> LlmReviewResponse:
         review_map = render_review_map(plan)
@@ -4636,7 +5143,7 @@ class _Tier1Review:
                 lambda index, chunk: self._run_cohort(
                     plan.cohorts[index], index, count, review_map, chunk,
                 ),
-                _staged_review_budget_s(),
+                self._remaining_budget_s(),
             )
             return self._split_and_merge(plan, responses)
 
@@ -4652,7 +5159,7 @@ class _Tier1Review:
         """Seconds left for a file split, or None when it cannot afford one."""
         if self._cancelled():
             return None
-        remaining = _staged_review_budget_s() - (time.monotonic() - self.started_at)
+        remaining = self._remaining_budget_s()
         return remaining if remaining > self.reserve_s() else None
 
     def _file_split(
@@ -4674,18 +5181,49 @@ class _Tier1Review:
                 },
             )
             return plan, responses
-        chunks = {
-            index: _file_chunks(plan.cohorts[index], self.evidence.hunks)
-            for index in targets
-        }
-        flat = [chunk for index in targets for chunk in chunks[index]]
+        chunks = {}
+        # Windows are new hunks, appended after the evidence's own so every
+        # existing index still names the same hunk (grug#2164).
+        pool = list(self.evidence.hunks)
+        windowed: set[int] = set()
+        for index in targets:
+            cohort = plan.cohorts[index]
+            files = _file_chunks(cohort, self.evidence.hunks)
+            if not _is_low_confidence_review(responses[index]) or _can_recheck_empty_cohort(cohort, files):
+                chunks[index] = files
+                continue
+            spare = _MAX_EMPTY_RECHECK_WINDOWS - sum(len(chunks[i]) for i in windowed)
+            found = _empty_recheck_windows(cohort, self.evidence.hunks, spare)
+            if found is None:
+                continue
+            windows, pieces = found
+            offset = len(pool)
+            pool.extend(pieces)
+            chunks[index] = tuple(
+                replace(window, hunk_indexes=tuple(offset + i for i in window.hunk_indexes))
+                for window in windows
+            )
+            windowed.add(index)
+        if not chunks:
+            return plan, responses
+        if windowed:
+            log.info(
+                "llm_review_empty_recheck_windows",
+                extra={
+                    "cohorts": sorted(index + 1 for index in windowed),
+                    "windows": sum(len(chunks[index]) for index in windowed),
+                    "repo": ctx.get("repo"),
+                    "pr_number": ctx.get("pr_number"),
+                },
+            )
+        flat = [chunk for files in chunks.values() for chunk in files]
         review_map = render_review_map(
             ReviewPlan(cohorts=tuple(flat), total_diff_chars=sum(c.diff_chars for c in flat)),
         )
         log.info(
             "llm_review_file_split",
             extra={
-                "cohorts": [index + 1 for index in targets],
+                "cohorts": [index + 1 for index in chunks],
                 "file_chunks": len(flat),
                 "budget_s": round(budget, 1),
                 "installation_id": self.installation_id,
@@ -4695,10 +5233,16 @@ class _Tier1Review:
         )
         sub_responses = self._schedule(
             flat,
-            lambda index, chunk: self._run_cohort(flat[index], index, len(flat), review_map, chunk),
+            lambda index, chunk: self._run_cohort(
+                flat[index], index, len(flat), review_map, chunk, hunks=pool,
+            ),
             budget,
         )
-        return _splice_file_chunks(plan, responses, chunks, sub_responses)
+        if len(sub_responses) != len(flat):
+            return plan, responses
+        return _splice_file_chunks(
+            plan, responses, chunks, sub_responses, frozenset(windowed),
+        )
 
 
 def review_diff(
@@ -4771,6 +5315,7 @@ def review_diff(
         max_cohort_chars=_review_cohort_chars(),
         max_cohort_paths=_review_cohort_paths(),
         max_cohorts=_review_max_cohorts(),
+        order_key=cohort_risk_key,
     )
     # Feed review planning: high-risk cohorts receive context and budget
     # first (staged cohorts run serially, so order is budget order).
@@ -4782,6 +5327,11 @@ def review_diff(
         ordered = [by_label[label] for label in wanted if label in by_label]
         if len(ordered) == len(plan.cohorts):
             plan = replace(plan, cohorts=tuple(ordered))
+
+    # Proactively split large multi-file cohorts so each chunk completes
+    # within the per-call timeout (#1974).
+    plan = _split_large_cohorts(plan, evidence.hunks)
+
     review = _Tier1Review(
         evidence=evidence,
         installation_id=installation_id,
@@ -4881,7 +5431,7 @@ class _ArmOutcome:
 # retried and split, which spent the staged budget and left later cohorts
 # unattempted. `evaluate_diff` maps this prefix to
 # degraded_reason="low_confidence_review", which keeps the check advisory.
-_LOW_CONFIDENCE_PREFIX = "low confidence: "
+# `_LOW_CONFIDENCE_PREFIX` lives in `review_ladder`, which also reads it.
 
 
 def _review_attempt_log_context(pr_tags: dict[str, str]) -> dict[str, str]:
@@ -5116,7 +5666,7 @@ def _begin_direct_call(backend: Backend, config: BackendConfig) -> int | None:
 
 def _report_direct_call(
     backend: Backend, config: BackendConfig, outcome: "AttemptOutcome", latency_s: float,
-    diff_chars: int | None,
+    diff_chars: int | None, mechanical: bool = False,
 ) -> None:
     """One `call_report` row for a direct call that reached the network. A
     config miss made no call and is not reported. Never raises."""
@@ -5124,7 +5674,7 @@ def _report_direct_call(
         return
     try:
         degenerate = outcome.error_kind is None and _is_degenerate_empty_review(
-            outcome.findings, outcome.usage_metrics, diff_chars,
+            outcome.findings, outcome.usage_metrics, diff_chars, mechanical,
         )
         result, reason = call_report.outcome_for(
             outcome.error_kind, outcome.status_code, degenerate,
@@ -5178,6 +5728,7 @@ def _run_llm_attempt(
         _report_direct_call(
             backend, config, outcome, time.monotonic() - started,
             walk.diff_chars if walk else None,
+            walk.mechanical_diff if walk else False,
         )
     if walk is not None:
         # Record transport health before treating a family mismatch as a skip.
@@ -5450,7 +6001,10 @@ def _run_review_arm(
                     "findings_truncated": attempt.findings_truncated,
                 },
             )
-        if _is_degenerate_empty_review(findings, attempt.usage_metrics, walk.diff_chars if walk else None):
+        if _is_degenerate_empty_review(
+            findings, attempt.usage_metrics, walk.diff_chars if walk else None,
+            walk.mechanical_diff if walk else False,
+        ):
             # Model answered "no findings" while spending real tokens -
             # keep a record of the (empty) LLM Obs span for
             # post-incident forensics.
@@ -5677,6 +6231,12 @@ def decide_deep_escalation(
             escalate=True, reasons=("class_sensitive",), added_lines=added,
         )
 
+    # ADR-0029: a fast-lane review is one shallow pass, never a deep one.
+    if _fast_lane(pr_context):
+        return DeepEscalationDecision(
+            escalate=False, reasons=("fast_lane",), added_lines=added,
+        )
+
     if _deep_escalation_mode() == "on_demand":
         if _explicit_deep_request(pr_context):
             reasons.append("explicit_deep_review")
@@ -5707,6 +6267,20 @@ def decide_deep_escalation(
 
 
 _REVIEW_BACKEND_PRIORITY_VALUES = ("cave", "cloud", "subscription")
+
+
+def _fast_lane(pr_context: PrContext | None) -> bool:
+    """Whether dispatch put this review in the fast lane (ADR-0029). An
+    unset lane is a caller that never decided one, which reviews fully."""
+    return (pr_context or {}).get("review_lane") == "fast"
+
+
+def _engine_private(pr_context: PrContext | None) -> bool:
+    """Whether this review must stay inside the house: the dispatch read
+    the `engine:private` label (on the PR's linked ticket or its parent
+    epic) and it was there, or the read failed closed. Only an explicit
+    True restricts — an unset key is a caller that never asked."""
+    return bool((pr_context or {}).get("engine_private"))
 
 
 def _review_backend_priority() -> str:
@@ -5840,7 +6414,7 @@ def _cloud_chain_exhausted(
         },
     )
     # No answer: the caller falls through to the unmodified Cave path.
-    return _CloudPrimaryResult(low_confidence=low_confidence)
+    return _CloudPrimaryResult(low_confidence=low_confidence, error=last_error)
 
 
 def _try_cloud_primary(
@@ -5959,16 +6533,22 @@ def _review_diff_dispatch(
     chunk: ChunkAttempt | None = None,
 ) -> LlmReviewResponse:
     pr_context = evidence.pr_context
+    # An `engine:private` review never leads with a cloud chain, whatever
+    # the deployment's priority says (box 3 of quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work).
+    private = _engine_private(pr_context)
     return review_ladder.walk_review(
         author_family=(pr_context or {}).get("author_family"),
         diff_chars=sum(len(hunk.body) for hunk in evidence.hunks),
+        mechanical_diff=is_mechanical_diff([hunk.body for hunk in evidence.hunks]),
         chunk=chunk,
         cancel_event=cancel_event,
-        priority=_review_backend_priority(),
+        priority="cave" if private else _review_backend_priority(),
         repo_public=(pr_context or {}).get("repo_private") is False,
         cloud=partial(_review_cloud_primary, evidence, installation_id, voice, cancel_event, review_map),
         cave=partial(_review_cave_primary, evidence, installation_id, voice, cancel_event, review_map),
         pr_context=pr_context,
+        engine_private=private,
+        repo_private=(pr_context or {}).get("repo_private") is True,
     )
 
 
@@ -6003,9 +6583,11 @@ def _review_cloud_primary(
         # its plan windows and says so with a refusal, and the chain below
         # then serves the chunk. It is not asked again in this walk.
         lane = _run_subscription_fallback(
-            messages, variant, pr_tags, list(evidence.hunks), pr_context, installation_id, walk=walk,
+            messages, variant, pr_tags, list(evidence.hunks), pr_context, installation_id,
+            walk=walk, **({"cancel_event": cancel_event} if cancel_event is not None else {}),
         )
         walk.lane_asked = True
+        walk.lane_spent = lane is not None and lane.kind == "subscription_limit_reached"
         if lane is not None and lane.kind == "reviewed":
             if not (lane.error or "").startswith(_LOW_CONFIDENCE_PREFIX):
                 return _CloudPrimaryResult(answer=lane)
@@ -6030,6 +6612,7 @@ def _run_free_provider_fallback(
     pr_context: Optional[PrContext],
     installation_id: int,
     *, walk: ReviewWalk,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[
     Optional[LlmReviewResponse],
     Optional[tuple[Backend, Optional[str], str]],
@@ -6049,6 +6632,8 @@ def _run_free_provider_fallback(
     low_confidence: Optional[LlmReviewResponse] = None
     last_error = ""
     for config in _gateway_outage_order(_free_provider_fallback_configs(), walk.gateway_calls):
+        if cancel_event is not None and cancel_event.is_set():
+            break
         backend = config.backend
         attempt = _run_llm_attempt(
             backend=backend,
@@ -6056,6 +6641,7 @@ def _run_free_provider_fallback(
             messages=messages,
             variant=variant,
             pr_tags=pr_tags,
+            cancel_event=cancel_event,
             walk=walk,
             transport_log_event="llm_saas_overload_fallback_transport_failed",
         )
@@ -6071,7 +6657,9 @@ def _run_free_provider_fallback(
         if not err:
             resolved_model = model or config.model
             untrusted_empty = not findings and (
-                _is_degenerate_empty_review(findings, attempt.usage_metrics, walk.diff_chars)
+                _is_degenerate_empty_review(
+                    findings, attempt.usage_metrics, walk.diff_chars, walk.mechanical_diff,
+                )
                 or _empty_confirms_nothing((backend, config.model))
             )
             if untrusted_empty:
@@ -6148,6 +6736,7 @@ def _ask_subscription_lanes(
     pr_tags: dict[str, str],
     installation_id: int,
     *, walk: ReviewWalk,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[AttemptOutcome, str]:
     """Ask each subscription lane in order until one answers (grug#1811).
 
@@ -6165,6 +6754,7 @@ def _ask_subscription_lanes(
             messages=messages,
             variant=variant,
             pr_tags=pr_tags,
+            cancel_event=cancel_event,
             walk=walk,
             transport_log_event="llm_subscription_fallback_transport_failed",
         )
@@ -6172,7 +6762,7 @@ def _ask_subscription_lanes(
     for index, (lane, url) in enumerate(lanes[:-1]):
         attempt = ask(url)
         reason = _lane_failover_reason(attempt)
-        if not reason or _deadline_passed():
+        if not reason or _deadline_passed() or (cancel_event is not None and cancel_event.is_set()):
             return attempt, lane
         log.info("elder_subscription_lane_failover", extra={
             "lane": lane, "next_lane": lanes[index + 1][0], "reason": reason,
@@ -6197,8 +6787,20 @@ def _run_subscription_fallback(
     pr_context: Optional[PrContext],
     installation_id: int,
     *, walk: ReviewWalk,
+    cancel_event: threading.Event | None = None,
 ) -> Optional[LlmReviewResponse]:
-    """Tier 3: Try operator's subscription fallback as last resort (grug#1276)."""
+    """Tier 3: Try operator's subscription fallback as last resort (grug#1276).
+
+    A fast-lane review (ADR-0029) never asks it: the lane's daily cap is
+    kept for full-lane reviews, and a fast-lane review that no other tier
+    answers publishes as a degraded advisory instead."""
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    if _fast_lane(pr_context):
+        log.info("elder_subscription_skipped_fast_lane", extra={
+            "installation_id": installation_id, **pr_tags,
+        })
+        return None
     sub_config = _subscription_fallback_config(walk.author_family)
     status = availability.subscription_status(sub_config)
     if status == "unavailable" or sub_config is None:
@@ -6222,7 +6824,8 @@ def _run_subscription_fallback(
         )
 
     attempt, lane = _ask_subscription_lanes(
-        sub_config, messages, variant, pr_tags, installation_id, walk=walk,
+        sub_config, messages, variant, pr_tags, installation_id,
+        walk=walk, cancel_event=cancel_event,
     )
     if attempt.error_kind in ("config", "transport"):
         return LlmReviewResponse(
@@ -6248,6 +6851,10 @@ def _run_subscription_fallback(
             },
         )
         _emit_subscription_cap_metric()
+        # Every model behind the lane refused, so it cannot answer until its
+        # Retry-After. Held, it stops taking each cohort's reserve, and the
+        # Sparks get that time back.
+        availability.hold_subscription_lane(sub_config, resp)
         return LlmReviewResponse(
             kind="subscription_limit_reached",
             error="subscription limit reached",
@@ -6270,7 +6877,9 @@ def _run_subscription_fallback(
         # re-checked against.
         if not findings:
             usage = attempt.usage_metrics
-            degenerate = _is_degenerate_empty_review(findings, usage, walk.diff_chars)
+            degenerate = _is_degenerate_empty_review(
+                findings, usage, walk.diff_chars, walk.mechanical_diff,
+            )
             log.info(
                 "elder_subscription_lane_empty",
                 extra={
@@ -6358,8 +6967,8 @@ def _go_last_resort_config() -> BackendConfig | None:
     """The OpenCode Go model the last-resort tier calls, or None when the tier
     is off, the model is not one of the Go models approved for private code,
     the model is a free one (the free pool already covers those), or the Go
-    breaker is open. It rides the existing key and the existing daily cap
-    (`GRUG_OPENCODE_GO_DAILY_CAP`), so it adds no spend of its own.
+    breaker is open. It rides the existing key and the existing pace gate
+    (`GRUG_OPENCODE_GO_DAILY_FLOOR`), so it adds no spend of its own.
 
     The name comes from the environment, so it is checked against the
     approved list (`_OPENCODE_GO_PRIVATE_SAFE_MODELS`) before anything is
@@ -6387,11 +6996,14 @@ def _run_go_last_resort(
     pr_context: Optional[PrContext],
     installation_id: int,
     *, walk: ReviewWalk,
+    cancel_event: threading.Event | None = None,
 ) -> Optional[LlmReviewResponse]:
     """Tier 4: a paid OpenCode Go model called from the cluster, after the
     subscription lane. It needs no operator machine, so a sleeping laptop and
     absent Sparks still leave Elder a non-free verdict. None when the tier is
     off or cannot answer; a miss is a miss and the walk goes on."""
+    if cancel_event is not None and cancel_event.is_set():
+        return None
     config = _go_last_resort_config()
     if config is None:
         return None
@@ -6401,6 +7013,7 @@ def _run_go_last_resort(
         messages=messages,
         variant=variant,
         pr_tags=pr_tags,
+        cancel_event=cancel_event,
         walk=walk,
         transport_log_event="llm_go_last_resort_transport_failed",
     )
@@ -6411,7 +7024,7 @@ def _run_go_last_resort(
     resolved_model = attempt.model or config.model
     if not attempt.findings:
         degenerate = _is_degenerate_empty_review(
-            attempt.findings, attempt.usage_metrics, walk.diff_chars,
+            attempt.findings, attempt.usage_metrics, walk.diff_chars, walk.mechanical_diff,
         ) or _empty_confirms_nothing((Backend.OPENCODE_GO, config.model))
         if degenerate:
             return _untrusted_empty_review(
@@ -6475,11 +7088,14 @@ def review_second_lineage(
     avoid = (pr_context or {}).get("author_family") or (known[0] if known else "")
     messages = _build_messages(evidence, "v2")
     walk = ReviewWalk(
-        diff_chars=sum(len(hunk.body) for hunk in evidence.hunks), author_family=avoid or None,
+        diff_chars=sum(len(hunk.body) for hunk in evidence.hunks),
+        mechanical_diff=is_mechanical_diff([hunk.body for hunk in evidence.hunks]),
+        author_family=avoid or None,
     )
     response = _run_subscription_fallback(
         messages, "v2", _llmobs_tags(pr_context), list(evidence.hunks),
         pr_context, installation_id, walk=walk,
+        **({"cancel_event": cancel_event} if cancel_event is not None else {}),
     )
     if response is None:
         return LlmReviewResponse(kind="all_failed", error="subscription lane unavailable")
@@ -6509,6 +7125,10 @@ def _review_cave_primary(
     )
     hunks = list(evidence.hunks)
     pr_context = evidence.pr_context
+    # An `engine:private` review walks the Spark arms and then the family
+    # rule's Nemotron fallback, never the cloud rungs below (box 3 of
+    # quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work).
+    private = _engine_private(pr_context)
     messages = _build_messages(
         evidence, variant,
         team_practices=_team_practices_block(pr_context),
@@ -6673,7 +7293,16 @@ def _review_cave_primary(
         # No Cave arm gave a usable review, and a garbled answer is no review,
         # so it walks on like an outage. Try the free provider pool in fixed
         # order (gateway free pool, then free SaaS backends).
-        free_resp, free_parse_fail, free_err, free_low_confidence = _run_free_provider_fallback(
+        # When the Cave spent the rungs' share, the free tier would only be
+        # refused on the deadline. It waits for the lane instead and gets the
+        # lane's reserve if the lane cannot serve.
+        # A re-run after repeated degraded passes asks the lane first too.
+        free_deferred = _rung_deadline_spent() or (
+            walk.chunk is not None and walk.chunk.strongest_first
+        )
+        cancel_kw = {"cancel_event": cancel_event} if cancel_event is not None else {}
+        free_tier = partial(
+            _run_free_provider_fallback,
             messages=messages,
             variant=variant,
             pr_tags=pr_tags,
@@ -6681,6 +7310,10 @@ def _review_cave_primary(
             pr_context=pr_context,
             installation_id=installation_id,
             walk=walk,
+            **cancel_kw,
+        )
+        free_resp, free_parse_fail, free_err, free_low_confidence = (
+            (None, None, "", None) if (free_deferred or private) else free_tier()
         )
         if free_resp is not None:
             return free_resp
@@ -6693,7 +7326,8 @@ def _review_cave_primary(
         # Only after every self-hosted target and every free provider has failed.
         # Uses headless subscription lanes, never pay-per-token API keys.
         # Bounded by configured daily cap.
-        sub_resp = None if walk.lane_asked else _run_subscription_fallback(
+        lane_could_answer = _subscription_lane_can_answer()
+        sub_resp = None if (walk.lane_asked or private) else _run_subscription_fallback(
             messages=messages,
             variant=variant,
             pr_tags=pr_tags,
@@ -6701,17 +7335,40 @@ def _review_cave_primary(
             pr_context=pr_context,
             installation_id=installation_id,
             walk=walk,
+            **cancel_kw,
         )
         # The lane's own failure outranks only a walk with nothing better to
         # report; a parse failure stays the more specific answer below.
         if sub_resp is not None and sub_resp.kind == "reviewed":
             return sub_resp
+        if (
+            free_deferred and not private
+            and not (cancel_event is not None and cancel_event.is_set())
+        ):
+            log.info(
+                "elder_free_tier_after_lane",
+                extra={
+                    "lane": sub_resp.kind if sub_resp is not None else "not_asked",
+                    "installation_id": installation_id,
+                },
+            )
+            with _post_lane_rung_context(lane_could_answer):
+                free_resp, free_parse_fail, free_err, free_low_confidence = free_tier()
+            if free_resp is not None:
+                return free_resp
+            if free_parse_fail is not None and first_parse_fail is None:
+                first_parse_fail = free_parse_fail
+            if free_err:
+                last_error = free_err
         # Tier 4 (off by default): a paid Go model from the cluster, so the
         # walk still ends in a real verdict with no operator machine up.
         if sub_resp is None or sub_resp.kind != "reviewed":
-            go_resp = _run_go_last_resort(
-                messages=messages, variant=variant, pr_tags=pr_tags, hunks=hunks,
-                pr_context=pr_context, installation_id=installation_id, walk=walk,
+            go_resp = (
+                None if private else _run_go_last_resort(
+                    messages=messages, variant=variant, pr_tags=pr_tags, hunks=hunks,
+                    pr_context=pr_context, installation_id=installation_id, walk=walk,
+                    **cancel_kw,
+                )
             )
             if go_resp is not None and go_resp.kind == "reviewed":
                 if not (go_resp.error or "").startswith(_LOW_CONFIDENCE_PREFIX):
@@ -6722,6 +7379,12 @@ def _review_cave_primary(
             if low_confidence is not None:
                 return low_confidence
             if sub_resp is not None:
+                if sub_resp.kind == "subscription_limit_reached" and last_error:
+                    # A spent lane is one skipped tier: the reason also names
+                    # the tiers that were asked before it.
+                    return replace(
+                        sub_resp, error=f"{sub_resp.error}; other tiers: {last_error}",
+                    )
                 return sub_resp
 
     if successes:
@@ -6895,7 +7558,10 @@ _FALSIFY_SYSTEM_PROMPT = (
     "code. Quote the lines that would make the claim true, then look for a "
     "concrete reason it is false: the quoted code shows the opposite, a guard "
     "handles the case, the input cannot reach the line, or the claimed code "
-    "is not there. If the finding's own text concludes it should be dropped "
+    "is not there. A state-concurrency-race finding is refuted only by quoted "
+    "code that shows its guard (a lock, a transaction, a compare-and-set or an "
+    "atomic step); that no test shows the race is not a refutation. If the "
+    "finding's own text concludes it should be dropped "
     "or omitted, it is refuted. A refutation names the concrete counter-"
     "argument; a vague doubt is not one. When you find none, confirm it: "
     "is_real_bug=true. You may not add a finding or change a severity. All "
@@ -6975,6 +7641,13 @@ def _judge_finding_guidance(
         system = f"{system}\n\n{_JUDGE_INTENT_REACHABILITY_GUIDANCE}"
     if _needs_incremental_claim_guidance(findings_repr, evidence):
         system = f"{system}\n\n{_INCREMENTAL_CLAIM_GUIDANCE}"
+    # #2077: refute and plain alike, a reversed-logic claim is traced from its
+    # condition to its consequence before it is confirmed.
+    if any(
+        is_direction_claim(str(f.get("rule_name", "")), str(f.get("message", "")))
+        for f in findings_repr
+    ):
+        system = f"{system}\n\n{DIRECTION_GUIDANCE}"
     return system
 
 
@@ -7165,6 +7838,7 @@ def judge_findings(
     config: "BackendConfig | None" = None,
     redact: bool = False,
     refute: bool = False,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[FindingJudgement, ...]:
     """Second LLM call: grade each finding as real-bug vs false-positive.
 
@@ -7177,7 +7851,7 @@ def judge_findings(
     `elder_judge`) so the judge's prompt/latency/token-cost is traceable
     separately from the review call.
     """
-    if not findings_repr:
+    if not findings_repr or (cancel_event is not None and cancel_event.is_set()):
         return ()
     if len(findings_repr) > _JUDGE_MAX_FINDINGS:
         # Cost guard — don't double the LLM spend grading a firehose
@@ -7219,14 +7893,27 @@ def judge_findings(
     # default None keeps today's per-install SaaS pick. `redact` masks
     # secret-shaped values in the prompt for SaaS-bound calls (2d).
     if config is None:
-        backend = select_backend(installation_id)
-        config = _BACKEND_CONFIGS[backend]
-    else:
-        # Codex PR #486 CRITICAL: without this, `backend` is unbound on the
-        # override path - the span setup's backend.value raised
-        # UnboundLocalError BEFORE _call_backend, the caller read it as a
-        # Cave outage, and the raw secret batch fell back to SaaS.
-        backend = config.backend
+        if _engine_private(evidence.pr_context):
+            # An `engine:private` review's judge stays on the owned arm
+            # (quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work): never the per-install SaaS pick, and
+            # with no gateway configured, no call at all — the same ()
+            # shape as any judge outage.
+            config = _cave_judge_config()
+            if config is None:
+                log.info(
+                    "judge_skipped_private_no_cave",
+                    extra={"installation_id": installation_id,
+                           "findings": len(findings_repr)},
+                )
+                return ()
+        else:
+            config = _BACKEND_CONFIGS[select_backend(installation_id)]
+    # Codex PR #486 CRITICAL: without this, `backend` is unbound on the
+    # override path - the span setup's backend.value raised
+    # UnboundLocalError BEFORE _call_backend, the caller read it as a
+    # Cave outage, and the raw secret batch fell back to SaaS. Every
+    # config choice above leaves here with the backend its config names.
+    backend = config.backend
     pr_context = evidence.pr_context
     # A fresh context carries no prior frame: no practices, examples, or
     # learnings that could argue for or against the finding (#1567).
@@ -7257,7 +7944,11 @@ def judge_findings(
             # The judge runs outside the review's deadline, so it sets the
             # Cave job itself.
             with _spark_job_scope(pr_context):
-                resp = _call_backend(config, messages)
+                resp = (
+                    _call_backend(config, messages, cancel_event)
+                    if cancel_event is not None
+                    else _call_backend(config, messages)
+                )
         except (_BackendConfigError, httpx.RequestError, httpx.TimeoutException) as e:
             log.warning(
                 "judge_backend_failed",

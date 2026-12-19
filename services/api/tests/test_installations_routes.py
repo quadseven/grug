@@ -229,3 +229,370 @@ def test_fix_enforcement_github_4xx_still_returns_502(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         inst.fix_enforcement(1, 2, user=_user("100"))
     assert exc.value.status_code == 502
+
+
+# --- installation repo index cache + early-exit pagination -----------------
+
+def _ok_resp(json_body):
+    from unittest.mock import MagicMock
+
+    r = MagicMock()
+    r.raise_for_status = MagicMock()
+    r.json = MagicMock(return_value=json_body)
+    return r
+
+
+def _make_paginated_client(pages):
+    """Return a fake httpx.Client context manager serving `pages` in order
+    for `GET /installation/repositories` and counting page fetches."""
+    from unittest.mock import MagicMock
+
+    calls = {"count": 0}
+
+    def _get(url, *, headers=None, params=None):
+        assert url.endswith("/installation/repositories")
+        calls["count"] += 1
+        page_num = (params or {}).get("page", 1)
+        idx = page_num - 1
+        if idx < len(pages):
+            return _ok_resp({"repositories": pages[idx]})
+        return _ok_resp({"repositories": []})
+
+    client = MagicMock()
+    client.get.side_effect = _get
+    client_cls = MagicMock()
+    client_cls.return_value.__enter__.return_value = client
+    return client_cls, calls
+
+
+def test_list_then_get_enforcement_reuses_cached_repo_index(monkeypatch):
+    """Acceptance criterion: calling list_install_repos followed by R calls
+    to get_enforcement invokes /installation/repositories only during
+    list_install_repos (0 extra calls during get_enforcement)."""
+    from unittest.mock import patch
+
+    import github_rulesets_client
+    import installations as inst
+
+    pages = [
+        [
+            {"id": i, "full_name": f"myorg/repo-{i}", "private": False, "default_branch": "main"}
+            for i in range(1, 101)
+        ],
+        [
+            {"id": i, "full_name": f"myorg/repo-{i}", "private": False, "default_branch": "main"}
+            for i in range(101, 121)
+        ],
+    ]
+    client_cls, calls = _make_paginated_client(pages)
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "100"})
+    monkeypatch.setattr(inst, "get_repo_configs", lambda iid: {})
+    monkeypatch.setattr(inst, "with_install_token_retry", lambda iid, fn, **_: fn("tok"))
+    monkeypatch.setattr(
+        github_rulesets_client,
+        "detect_enforcement",
+        lambda *args, **kwargs: github_rulesets_client.EnforcementDetection("grug_managed", 7),
+    )
+
+    with patch("github_rest.httpx.Client", client_cls):
+        listed = inst.list_install_repos(install_id=42, user=_user("100"))
+        assert len(listed["repos"]) == 120
+        assert calls["count"] == 2
+
+        for rid in (1, 50, 100, 101, 120):
+            res = inst.get_enforcement(install_id=42, repo_id=rid, user=_user("100"))
+            assert res == {"repo_id": rid, "enforcement_state": "grug_managed"}
+
+    # Zero additional /installation/repositories calls across all R enforcement checks.
+    assert calls["count"] == 2
+
+
+def test_enforcement_and_config_return_404_for_repo_not_in_installation(monkeypatch):
+    """Acceptance criterion: get_enforcement, fix_enforcement, and
+    update_repo_config all return 404 for a repo_id absent from the
+    installation's /installation/repositories list."""
+    from unittest.mock import patch
+
+    import installations as inst
+
+    pages = [[{"id": 1, "full_name": "myorg/repo-1", "default_branch": "main"}]]
+    client_cls, _ = _make_paginated_client(pages)
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "100"})
+    monkeypatch.setattr(inst, "get_repo_configs", lambda iid: {})
+    monkeypatch.setattr(inst, "with_install_token_retry", lambda iid, fn, **_: fn("tok"))
+
+    with patch("github_rest.httpx.Client", client_cls):
+        inst.list_install_repos(install_id=42, user=_user("100"))
+
+        with pytest.raises(HTTPException) as exc_get:
+            inst.get_enforcement(install_id=42, repo_id=999, user=_user("100"))
+        assert exc_get.value.status_code == 404
+
+        with pytest.raises(HTTPException) as exc_fix:
+            inst.fix_enforcement(install_id=42, repo_id=999, user=_user("100"))
+        assert exc_fix.value.status_code == 404
+
+        with pytest.raises(HTTPException) as exc_cfg:
+            inst.update_repo_config(
+                install_id=42,
+                repo_id=999,
+                body=inst.RepoConfigPayload(tpm_enabled=False),
+                user=_user("100"),
+            )
+        assert exc_cfg.value.status_code == 404
+
+
+def test_uncached_lookup_stops_early_and_populates_cache(monkeypatch):
+    """Requirement 4: on a cache miss, _resolve_repo scans with early exit,
+    stops on the page containing the target repo_id, and caches discovered repos."""
+    from unittest.mock import patch
+
+    import github_rulesets_client
+    import installations as inst
+
+    pages = [
+        [{"id": i, "full_name": f"myorg/r{i}", "default_branch": "main"} for i in range(1, 101)],
+        [{"id": i, "full_name": f"myorg/r{i}", "default_branch": "main"} for i in range(101, 201)],
+        [{"id": i, "full_name": f"myorg/r{i}", "default_branch": "main"} for i in range(201, 301)],
+        [{"id": i, "full_name": f"myorg/r{i}", "default_branch": "main"} for i in range(301, 401)],
+    ]
+    client_cls, calls = _make_paginated_client(pages)
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "100"})
+    monkeypatch.setattr(inst, "with_install_token_retry", lambda iid, fn, **_: fn("tok"))
+    monkeypatch.setattr(
+        github_rulesets_client,
+        "detect_enforcement",
+        lambda *args, **kwargs: github_rulesets_client.EnforcementDetection("none", None),
+    )
+
+    with patch("github_rest.httpx.Client", client_cls):
+        # Target repo 150 lives on page 2 -> stops after page 2 (never fetches pages 3-4).
+        out = inst.get_enforcement(install_id=7, repo_id=150, user=_user("100"))
+        assert out == {"repo_id": 150, "enforcement_state": "none"}
+        assert calls["count"] == 2
+
+        # Another repo from pages 1-2 now resolves from cache with 0 GitHub calls.
+        out2 = inst.get_enforcement(install_id=7, repo_id=42, user=_user("100"))
+        assert out2 == {"repo_id": 42, "enforcement_state": "none"}
+        assert calls["count"] == 2
+
+
+@pytest.mark.parametrize("status_code", [403, 404])
+def test_downstream_403_404_invalidates_cached_repo_index(monkeypatch, status_code):
+    """Requirement 5: when GitHub returns 403 or 404 during a downstream
+    ruleset call for a cached repo, the resolver invalidates the installation's
+    cached index so subsequent lookups re-query GitHub."""
+    from unittest.mock import patch
+
+    import httpx
+    import enforcement
+    import github_rulesets_client
+    import installations as inst
+
+    pages = [[{"id": 10, "full_name": "myorg/repo-10", "default_branch": "main"}]]
+    client_cls, calls = _make_paginated_client(pages)
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "100"})
+    monkeypatch.setattr(inst, "get_repo_configs", lambda iid: {})
+    monkeypatch.setattr(inst, "get_repo_config", lambda iid, rid: {})
+    monkeypatch.setattr(inst, "with_install_token_retry", lambda iid, fn, **_: fn("tok"))
+
+    req = httpx.Request("GET", "https://api.github.com/repos/myorg/repo-10/rulesets")
+    err = httpx.HTTPStatusError(
+        f"gh {status_code}",
+        request=req,
+        response=httpx.Response(status_code, request=req, text="denied"),
+    )
+
+    with patch("github_rest.httpx.Client", client_cls), \
+         patch.object(inst, "delete_install_repo_index") as mock_del:
+        inst.list_install_repos(install_id=9, user=_user("100"))
+        assert calls["count"] == 1
+        assert inst._repo_index_cache.get(9) is not None
+
+        # get_enforcement hits cache -> downstream 403/404 -> invalidates cache.
+        monkeypatch.setattr(
+            github_rulesets_client,
+            "detect_enforcement",
+            lambda *args, **kwargs: (_ for _ in ()).throw(err),
+        )
+        res = inst.get_enforcement(install_id=9, repo_id=10, user=_user("100"))
+        assert res["degraded"] is True
+        assert inst._repo_index_cache.get(9) is None
+        assert mock_del.call_count == 1
+
+        # Re-populate cache, then test fix_enforcement invalidation on 403/404.
+        inst.list_install_repos(install_id=9, user=_user("100"))
+        assert inst._repo_index_cache.get(9) is not None
+        monkeypatch.setattr(
+            enforcement,
+            "ensure_enforcement",
+            lambda *args, **kwargs: (_ for _ in ()).throw(err),
+        )
+        with pytest.raises(HTTPException) as exc:
+            inst.fix_enforcement(install_id=9, repo_id=10, user=_user("100"))
+        assert exc.value.status_code == 502
+        assert inst._repo_index_cache.get(9) is None
+        assert mock_del.call_count == 2
+
+
+def test_update_repo_config_uses_cache_and_keeps_uncapped_miss_pagination(monkeypatch):
+    """Requirements 3 & 6: update_repo_config resolves cached repos without
+    calling GitHub, and on cache miss scans past page 10 with early exit."""
+    from unittest.mock import patch
+
+    import installations as inst
+
+    # 13 pages (1,250 repos): repo 1150 sits on page 12 (beyond the 10-page cap).
+    pages = [
+        [
+            {"id": p * 100 + i + 1, "full_name": f"myorg/r{p * 100 + i + 1}", "default_branch": "main"}
+            for i in range(100 if p < 12 else 50)
+        ]
+        for p in range(13)
+    ]
+    client_cls, calls = _make_paginated_client(pages)
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "100"})
+    monkeypatch.setattr(inst, "with_install_token_retry", lambda iid, fn, **_: fn("tok"))
+    monkeypatch.setattr(inst, "get_repo_config", lambda iid, rid: {"tpm_enabled": True})
+    monkeypatch.setattr(inst, "set_repo_config", lambda **kw: {"sentinel_enabled": True})
+    monkeypatch.setattr(inst, "_sync_enforcement_after_save", lambda *args: None)
+
+    with patch("github_rest.httpx.Client", client_cls):
+        # Cache miss for repo 1150 on page 12 -> scans pages 1..12 and exits early (skips page 13).
+        out = inst.update_repo_config(
+            install_id=55,
+            repo_id=1150,
+            body=inst.RepoConfigPayload(sentinel_enabled=True),
+            user=_user("100"),
+        )
+        assert out["full_name"] == "myorg/r1150"
+        assert calls["count"] == 12
+
+        # Second update on the same repo (now cached) makes 0 GitHub calls.
+        out2 = inst.update_repo_config(
+            install_id=55,
+            repo_id=1150,
+            body=inst.RepoConfigPayload(sentinel_enabled=True),
+            user=_user("100"),
+        )
+        assert out2["full_name"] == "myorg/r1150"
+        assert calls["count"] == 12
+
+
+def test_shared_store_index_reused_when_in_process_cache_cold(monkeypatch):
+    """Cross-replica reuse: when in-process cache is cold, _lookup_cached_repo
+    reads from grug_kv (get_install_repo_index) and skips GitHub pagination."""
+    from unittest.mock import patch
+
+    import github_rulesets_client
+    import installations as inst
+
+    client_cls, calls = _make_paginated_client([])
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "100"})
+    monkeypatch.setattr(inst, "with_install_token_retry", lambda iid, fn, **_: fn("tok"))
+    monkeypatch.setattr(
+        inst,
+        "get_install_repo_index",
+        lambda iid: {77: ("myorg/shared-repo", "develop")},
+    )
+    monkeypatch.setattr(
+        github_rulesets_client,
+        "detect_enforcement",
+        lambda *args, **kwargs: github_rulesets_client.EnforcementDetection("external", None),
+    )
+
+    with patch("github_rest.httpx.Client", client_cls):
+        out = inst.get_enforcement(install_id=88, repo_id=77, user=_user("100"))
+    assert out == {"repo_id": 77, "enforcement_state": "external"}
+    assert calls["count"] == 0
+
+
+def test_benchmark_500_repo_dashboard_load_reduces_pagination_calls(monkeypatch):
+    """Acceptance criterion benchmark: on a mocked 500-repo (5-page)
+    installation, compare uncached baseline ((500 + 1) x 6 = 3,006
+    /installation/repositories calls) vs cached dashboard load (6 calls)."""
+    from unittest.mock import patch
+
+    import github_rulesets_client
+    import installations as inst
+
+    num_pages = 5
+    per_page = 100
+    total_repos = num_pages * per_page  # 500 repos
+    pages = [
+        [
+            {"id": p * per_page + i + 1, "full_name": f"org/repo-{p * per_page + i + 1}",
+             "private": False, "default_branch": "main"}
+            for i in range(per_page)
+        ]
+        for p in range(num_pages)
+    ]
+
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "100"})
+    monkeypatch.setattr(inst, "get_repo_configs", lambda iid: {})
+    monkeypatch.setattr(inst, "with_install_token_retry", lambda iid, fn, **_: fn("tok"))
+    monkeypatch.setattr(
+        github_rulesets_client,
+        "detect_enforcement",
+        lambda *args, **kwargs: github_rulesets_client.EnforcementDetection("grug_managed", 1),
+    )
+
+    # Before (uncached baseline: no cache hit, full pagination per repo).
+    # With 500 repos at per_page=100, paginate_all makes 6 requests per scan
+    # (5 full pages of 100 + 1 terminating empty page), so 501 scans = 3,006 calls.
+    expected_pages_per_scan = num_pages + 1
+    before_client_cls, before_calls = _make_paginated_client(pages)
+    with patch("github_rest.httpx.Client", before_client_cls), \
+         patch.object(inst, "_lookup_cached_repo", return_value=None), \
+         patch.object(inst, "_store_install_repo_index", return_value=None), \
+         patch("installations.paginate_all", side_effect=lambda *a, **kw: __import__("github_rest").paginate_all(*a, **{k: v for k, v in kw.items() if k != "stop_when"})):
+        inst.list_install_repos(install_id=500, user=_user("100"))
+        for rid in range(1, total_repos + 1):
+            inst.get_enforcement(install_id=500, repo_id=rid, user=_user("100"))
+
+    assert before_calls["count"] == (total_repos + 1) * expected_pages_per_scan  # 3,006
+
+    # After (cached dashboard load: list_install_repos + 500 get_enforcement calls).
+    inst._repo_index_cache.invalidate(500)
+    after_client_cls, after_calls = _make_paginated_client(pages)
+    with patch("github_rest.httpx.Client", after_client_cls):
+        listed = inst.list_install_repos(install_id=500, user=_user("100"))
+        assert len(listed["repos"]) == total_repos
+        for rid in range(1, total_repos + 1):
+            res = inst.get_enforcement(install_id=500, repo_id=rid, user=_user("100"))
+            assert res["enforcement_state"] == "grug_managed"
+
+    assert after_calls["count"] == expected_pages_per_scan  # 6 (501x reduction from 3,006)
+
+
+def test_fix_enforcement_non_allowlisted_install_returns_403(monkeypatch):
+    import installations as inst
+
+    called = False
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "100"})
+    monkeypatch.setattr(inst, "is_install_allowlisted", lambda _iid: False)
+
+    def _never(*_a, **_k):
+        nonlocal called
+        called = True
+        return {}
+
+    monkeypatch.setattr(inst, "with_install_token_retry", _never)
+    with pytest.raises(HTTPException) as exc:
+        inst.fix_enforcement(1, 2, user=_user("100"))
+    assert exc.value.status_code == 403
+    assert not called
+
+
+def test_fix_enforcement_admin_bypasses_install_allowlist(monkeypatch):
+    import installations as inst
+
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "999"})
+    monkeypatch.setattr(inst, "is_install_allowlisted", lambda _iid: False)
+    monkeypatch.setattr(
+        inst,
+        "with_install_token_retry",
+        lambda iid, fn, **_: {"repo_id": 2, "enforcement_state": "grug_managed"},
+    )
+    out = inst.fix_enforcement(1, 2, user=_user("100", role="admin"))
+    assert out == {"repo_id": 2, "enforcement_state": "grug_managed"}

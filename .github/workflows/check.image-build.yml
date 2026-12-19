@@ -14,10 +14,14 @@ name: Check · image build · services/ Docker context
 # checks pass (single merged PR, tree-identical, manifests present, baked
 # sha verified) - anything else rebuilds, including fork PRs (no secrets
 # by GitHub's rules; the smokes still gate) and unseeded credentials.
-# Credentials are repo-level CI_* secrets (push-scoped registry credential
-# + an ephemeral tag:ci tailnet key that MUST be reusable - the matrix
-# joins twice concurrently), NOT the main-only k8s-prod environment;
-# trust boundary documented in ADR-0016.
+# Credentials are repo-level CI_* secrets for the push-scoped registry
+# credential, NOT the main-only k8s-prod environment; trust boundary
+# documented in ADR-0016. The tag:ci tailnet key (reusable - the matrix
+# joins twice concurrently) is read at run time from the parameter store
+# over OIDC through role grug-image-build-tailscale, which trusts only
+# pull_request runs of THIS workflow and reads only its own key, renewed
+# automatically. A repository secret cannot be renewed, and a
+# revoked one failed both legs on #1959.
 
 permissions:
   contents: read
@@ -39,6 +43,12 @@ jobs:
   image-build:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
+    permissions:
+      contents: read
+      # OIDC for the tailnet-key read in join-tailnet. GitHub never grants
+      # this to a fork's pull_request run, and the read is gated on a
+      # same-repo head below as well.
+      id-token: write
     strategy:
       fail-fast: false  # one service's failure must not hide the other's result
       matrix:
@@ -141,10 +151,10 @@ jobs:
           REGISTRY_HOST: ${{ vars.DEPLOY_REGISTRY_HOST }}
           CI_REGISTRY_USERNAME: ${{ secrets.CI_REGISTRY_USERNAME }}
           CI_REGISTRY_PASSWORD: ${{ secrets.CI_REGISTRY_PASSWORD }}
-          CI_TS_AUTHKEY: ${{ secrets.CI_TS_AUTHKEY }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
         run: |
           if [ -n "$REGISTRY_HOST" ] && [ -n "$CI_REGISTRY_USERNAME" ] \
-             && [ -n "$CI_REGISTRY_PASSWORD" ] && [ -n "$CI_TS_AUTHKEY" ]; then
+             && [ -n "$CI_REGISTRY_PASSWORD" ] && [ -n "$AWS_ACCOUNT_ID" ]; then
             echo "seeded=true" >> "$GITHUB_OUTPUT"
           else
             echo "seeded=false" >> "$GITHUB_OUTPUT"
@@ -161,7 +171,11 @@ jobs:
         uses: ./.github/actions/join-tailnet
         with:
           # Reusable key on purpose: both matrix legs join concurrently.
-          authkey: ${{ secrets.CI_TS_AUTHKEY }}
+          # No authkey fallback: a failed read fails this step by name.
+          aws-account-id: ${{ secrets.AWS_ACCOUNT_ID }}
+          aws-region: ${{ vars.GRUG_AWS_REGION }}
+          role-name: grug-image-build-tailscale
+          parameter: /infra/tailscale/ci_grug_image_build_authkey
 
       - name: Registry login
         if: steps.seeding.outputs.seeded == 'true'

@@ -723,71 +723,77 @@ def test_duplicate_command_no_second_reaction_no_comment(monkeypatch):
 # --- /grug fix (epic #1311, v1 autofix) -------------------------------------
 
 
-def test_fix_routes_to_fix_module(monkeypatch):
-    """`/grug fix` is routed to autofix.run_fix with the right arguments."""
+@pytest.mark.parametrize("verb", ["fix", "docstrings", "tests", "autofix"])
+def test_mutating_command_enqueues_claims_and_reacts_eyes(monkeypatch, verb):
+    """Mutating slash commands enqueue on the rerun queue first, claim
+    `grugcmd:{comment_id}` after enqueue succeeds, add an `eyes` reaction
+    when `acknowledge=True`, and return `dispatched` without running inline."""
     fake = _FakeHttp(); monkeypatch.setattr(interactive, "httpx", fake)
-    called = {}
-    import autofix as fix_module
+    events: list[tuple[str, object]] = []
 
-    def fake_run_fix(*, install_id, owner, repo, pr_number,
-                     head_sha, token_fn, **_k):
-        called.update(install_id=install_id, owner=owner, repo=repo,
-                      pr_number=pr_number, head_sha=head_sha)
-        return {"status": "dispatched", "verb": "fix"}
+    def fake_enqueue_action(**kwargs):
+        events.append(("enqueue", kwargs))
 
-    monkeypatch.setattr(fix_module, "run_fix", fake_run_fix)
+    def fake_claim(key):
+        events.append(("claim", key))
+        return True
+
     res = interactive.run_command(
-        "fix", "", install_id=3, owner="o", repo="r", pr_number=9,
-        comment_id=11, token_fn=_tok, claim=lambda k: True, head_sha="a" * 40,
+        verb, "", install_id=3, owner="o", repo="r", pr_number=9,
+        comment_id=11, token_fn=_tok, enqueue_action=fake_enqueue_action,
+        claim=fake_claim, head_sha="a" * 40, acknowledge=True,
     )
-    assert res == {"status": "dispatched", "verb": "fix"}
-    assert called == {
-        "install_id": 3, "owner": "o", "repo": "r",
-        "pr_number": 9, "head_sha": "a" * 40,
-    }
+    assert res == {"status": "dispatched", "verb": verb}
+    assert events == [
+        ("enqueue", {
+            "verb": verb, "install_id": 3, "repo": "o/r", "pr_number": 9,
+            "comment_id": 11, "head_sha": "a" * 40,
+        }),
+        ("claim", "grugcmd:11"),
+    ]
+    reaction_posts = [
+        c for c in fake.calls
+        if c[0] == "post" and "/issues/comments/11/reactions" in c[1]
+    ]
+    assert len(reaction_posts) == 1
+    assert reaction_posts[0][2] == {"content": "eyes"}
 
 
-def test_fix_claims_before_running(monkeypatch):
-    """A redelivered /grug fix comment is not run twice (claim first)."""
+@pytest.mark.parametrize("verb", ["fix", "docstrings", "tests", "autofix"])
+def test_mutating_command_skips_eyes_when_acknowledge_false(monkeypatch, verb):
+    """Label-triggered or non-acknowledged invocations do not post an eyes
+    reaction."""
+    fake = _FakeHttp(); monkeypatch.setattr(interactive, "httpx", fake)
+    enqueued = []
+    res = interactive.run_command(
+        verb, "", install_id=3, owner="o", repo="r", pr_number=9,
+        comment_id=11, token_fn=_tok,
+        enqueue_action=lambda **kw: enqueued.append(kw),
+        claim=lambda key: True, head_sha="a" * 40, acknowledge=False,
+    )
+    assert res == {"status": "dispatched", "verb": verb}
+    assert len(enqueued) == 1
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("verb", ["fix", "docstrings", "tests", "autofix"])
+def test_mutating_command_already_claimed_returns_no_op_without_eyes(monkeypatch, verb):
+    """A redelivered mutating command whose claim fails returns no_op and
+    does not post a reaction."""
     fake = _FakeHttp(); monkeypatch.setattr(interactive, "httpx", fake)
     claimed = []
-    import autofix as fix_module
-
-    def fake_run_fix(*, install_id, owner, repo, pr_number, comment_id,
-                     head_sha, token_fn, **_k):
-        return {"status": "dispatched", "verb": "fix"}
-
-    monkeypatch.setattr(fix_module, "run_fix", fake_run_fix)
     res = interactive.run_command(
-        "fix", "", install_id=1, owner="o", repo="r", pr_number=2,
-        comment_id=1, token_fn=_tok, claim=lambda k: claimed.append(k) or False,
+        verb, "", install_id=3, owner="o", repo="r", pr_number=9,
+        comment_id=11, token_fn=_tok,
+        enqueue_action=lambda **kw: None,
+        claim=lambda key: claimed.append(key) or False,
         head_sha="a" * 40,
     )
-    assert res["status"] == "no_op" and "already handled" in res["reason"]
-    assert claimed == ["grugcmd:1"]
-
-
-def test_autofix_routes_and_claims_before_running(monkeypatch):
-    fake = _FakeHttp(); monkeypatch.setattr(interactive, "httpx", fake)
-    import autofix as fix_module
-
-    called = {}
-
-    def fake_run(**kwargs):
-        called.update(kwargs)
-        return {"status": "dispatched", "verb": "autofix"}
-
-    monkeypatch.setattr(fix_module, "run_agent_autofix", fake_run)
-    claimed = []
-    result = interactive.run_command(
-        "autofix", "", install_id=3, owner="example-owner", repo="sample-repo",
-        pr_number=9, comment_id=11, token_fn=_tok,
-        claim=lambda key: claimed.append(key) or True, head_sha="a" * 40,
-    )
-
-    assert result == {"status": "dispatched", "verb": "autofix"}
+    assert res == {
+        "status": "no_op", "reason": "comment already handled", "verb": verb,
+    }
     assert claimed == ["grugcmd:11"]
-    assert called["comment_id"] == 11 and called["head_sha"] == "a" * 40
+    assert fake.calls == []
 
 
 def test_fix_is_not_an_elder_rerun_verb():
@@ -796,76 +802,137 @@ def test_fix_is_not_an_elder_rerun_verb():
     assert "fix" not in ELDER_RERUN_VERBS
 
 
-def test_fix_crash_is_answered_not_a_webhook_500(monkeypatch):
-    """The comment is claimed before run_fix runs, so GitHub never redelivers
-    it. A raise inside run_fix must be answered on the PR and returned as a
-    skip, never propagated into a webhook 500 that drops the command."""
+@pytest.mark.parametrize("verb", ["fix", "docstrings", "tests", "autofix"])
+def test_mutating_command_enqueue_failure_unclaimed_and_answers_retry(monkeypatch, verb):
+    """When SQS enqueue fails, the webhook leaves `grugcmd:{comment_id}`
+    unclaimed, posts the `_answer_enqueue_failed` retry reply, returns skip,
+    and never falls back to synchronous inline execution."""
     fake = _FakeHttp(); monkeypatch.setattr(interactive, "httpx", fake)
-    import autofix as fix_module
+    import autofix
+    import docstring_action
+    import test_action
+
+    def must_not_run(**_k):
+        raise AssertionError("mutating action must never run inline")
+
+    monkeypatch.setattr(autofix, "run_fix", must_not_run)
+    monkeypatch.setattr(docstring_action, "run_docstrings", must_not_run)
+    monkeypatch.setattr(test_action, "run_tests", must_not_run)
+
+    claimed = []
 
     def boom(**_k):
-        raise RuntimeError("git data api exploded")
+        raise RuntimeError("sqs unavailable")
 
-    monkeypatch.setattr(fix_module, "run_fix", boom)
     res = interactive.run_command(
-        "fix", "", install_id=1, owner="o", repo="r", pr_number=2,
-        comment_id=5, token_fn=_tok, claim=lambda k: True, head_sha="a" * 40,
+        verb, "", install_id=1, owner="o", repo="r", pr_number=2,
+        comment_id=5, token_fn=_tok, enqueue_action=boom,
+        claim=lambda k: claimed.append(k) or True, head_sha="a" * 40,
     )
-    assert res == {"status": "skip", "reason": "fix_failed", "verb": "fix"}
-    replies = [c for c in fake.calls if c[0] == "post"]
-    assert replies and "/grug fix" in replies[0][2]["body"]
+    assert res == {"status": "skip", "reason": "enqueue_failed", "verb": verb}
+    assert claimed == []
+    replies = [c for c in fake.calls if c[0] == "post" and "/issues/2/comments" in c[1]]
+    assert len(replies) == 1
+    assert f"/grug {verb}" in replies[0][2]["body"]
 
 
-def test_docstrings_routes_to_docstring_action(monkeypatch):
+@pytest.mark.parametrize("verb", ["fix", "docstrings", "tests", "autofix"])
+def test_mutating_commands_never_execute_inline(monkeypatch, verb):
+    """Regression guard: `run_command` must never invoke `autofix.run_fix`,
+    `docstring_action.run_docstrings`, or `test_action.run_tests` inline."""
+    fake = _FakeHttp(); monkeypatch.setattr(interactive, "httpx", fake)
+    import autofix
     import docstring_action
-    called = {}
-
-    def run_docstrings(**kwargs):
-        called.update(kwargs)
-        return {"status": "dispatched", "verb": "docstrings"}
-
-    monkeypatch.setattr(docstring_action, "run_docstrings", run_docstrings)
-    res = interactive.run_command(
-        "docstrings", "", install_id=3, owner="o", repo="r", pr_number=9,
-        comment_id=11, token_fn=_tok, claim=lambda key: True, head_sha="a" * 40,
-    )
-    assert res == {"status": "dispatched", "verb": "docstrings"}
-    assert called["head_sha"] == "a" * 40
-    assert called["pr_number"] == 9
-
-
-def test_tests_routes_to_test_action(monkeypatch):
     import test_action
-    called = {}
 
-    def run_tests(**kwargs):
-        called.update(kwargs)
-        return {"status": "dispatched", "verb": "tests"}
+    def fail_inline(**_k):
+        raise AssertionError(f"{verb} executed inline on webhook thread")
 
-    monkeypatch.setattr(test_action, "run_tests", run_tests)
+    monkeypatch.setattr(autofix, "run_fix", fail_inline)
+    monkeypatch.setattr(docstring_action, "run_docstrings", fail_inline)
+    monkeypatch.setattr(test_action, "run_tests", fail_inline)
+
+    enqueued = []
     res = interactive.run_command(
-        "tests", "", install_id=3, owner="o", repo="r", pr_number=9,
-        comment_id=11, token_fn=_tok, claim=lambda key: True, head_sha="a" * 40,
+        verb, "", install_id=3, owner="o", repo="r", pr_number=9,
+        comment_id=11, token_fn=_tok,
+        enqueue_action=lambda **kw: enqueued.append(kw),
+        claim=lambda key: True, head_sha="a" * 40,
     )
-    assert res == {"status": "dispatched", "verb": "tests"}
-    assert called["head_sha"] == "a" * 40
-    assert called["pr_number"] == 9
+    assert res == {"status": "dispatched", "verb": verb}
+    assert len(enqueued) == 1
+    assert enqueued[0]["verb"] == verb
 
 
-def test_tests_claim_failure_is_a_no_op_and_never_runs(monkeypatch):
-    import test_action
-    called = {}
 
-    def run_tests(**kwargs):
-        called.update(kwargs)
-        return {"status": "dispatched", "verb": "tests"}
+# --- #2268: an idle-head `/grug improve` on an unchanged head ---------------
 
-    monkeypatch.setattr(test_action, "run_tests", run_tests)
-    res = interactive.run_command(
-        "tests", "", install_id=3, owner="o", repo="r", pr_number=9,
-        comment_id=11, token_fn=_tok, claim=lambda key: False, head_sha="a" * 40,
+@pytest.fixture
+def _preenqueue(monkeypatch):
+    """Stand in for rerun's pre-enqueue check, which reads GitHub. Each test
+    sets `fn` to the answer it needs; `calls` records every call."""
+    import sys
+    import types
+
+    seam = {"fn": lambda **k: None, "calls": []}
+
+    def _check(**k):
+        seam["calls"].append(k)
+        return seam["fn"](**k)
+
+    fake = types.ModuleType("rerun")
+    fake.already_reviewed_before_enqueue = _check
+    fake.enqueue_rerun = lambda **k: None
+    monkeypatch.setitem(sys.modules, "rerun", fake)
+    return seam
+
+
+def _improve(enq):
+    return interactive.run_command(
+        "improve", "", install_id=1, owner="o", repo="r", pr_number=2,
+        comment_id=1, token_fn=_tok, claim=lambda k: True,
+        enqueue=lambda **k: enq.append(k), head_sha=_HEAD,
     )
-    assert res == {
-        "status": "no_op", "reason": "comment already handled", "verb": "tests",
-    }
-    assert called == {}
+
+
+def test_improve_on_an_unchanged_head_is_answered_without_a_queue_job(monkeypatch, _preenqueue):
+    fake = _FakeHttp(); monkeypatch.setattr(interactive, "httpx", fake)
+    _elder_state(monkeypatch)
+    _preenqueue["fn"] = lambda **k: {"persona": "code_reviewer", "result": "pass", "already_reviewed": True}
+    enq = []
+    res = _improve(enq)
+    assert enq == []
+    assert res["status"] == "no_op" and res["reason"] == "already_reviewed"
+    assert any("+1" in str(c) for c in fake.calls)
+
+
+def test_improve_on_a_changed_head_still_queues(monkeypatch, _preenqueue):
+    fake = _FakeHttp(); monkeypatch.setattr(interactive, "httpx", fake)
+    _elder_state(monkeypatch)
+    enq = []
+    res = _improve(enq)
+    assert len(enq) == 1 and enq[0]["persona"] == "code_reviewer"
+    assert res["status"] == "dispatched"
+    assert _preenqueue["calls"][0]["head_sha"] == _HEAD
+
+
+def test_a_raising_preenqueue_check_queues_the_command(monkeypatch, _preenqueue):
+    fake = _FakeHttp(); monkeypatch.setattr(interactive, "httpx", fake)
+    _elder_state(monkeypatch)
+
+    def _boom(**k):
+        raise RuntimeError("github read failed")
+
+    _preenqueue["fn"] = _boom
+    enq = []
+    res = _improve(enq)
+    assert len(enq) == 1 and res["status"] == "dispatched"
+
+
+def test_a_head_with_an_elder_review_in_flight_is_not_pre_checked(monkeypatch, _preenqueue):
+    fake = _FakeHttp(); monkeypatch.setattr(interactive, "httpx", fake)
+    _elder_state(monkeypatch, "running")
+    enq = []
+    _improve(enq)
+    assert _preenqueue["calls"] == []
+    assert len(enq) == 1

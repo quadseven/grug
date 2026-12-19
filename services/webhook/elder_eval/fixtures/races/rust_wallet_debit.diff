@@ -1,0 +1,19 @@
+@@ -0,0 +1,18 @@
++use std::sync::{Arc, Mutex};
++
++use crate::fees::FeeClient;
++
++pub struct Wallet {
++    pub balance: i64,
++}
++
++pub async fn debit(wallet: Arc<Mutex<Wallet>>, fees: &FeeClient, amount: i64) -> Result<i64, String> {
++    let balance = wallet.lock().unwrap().balance;
++    if balance < amount {
++        return Err("insufficient funds".into());
++    }
++    let fee = fees.quote(amount).await.map_err(|e| e.to_string())?;
++    let mut w = wallet.lock().unwrap();
++    w.balance = balance - amount - fee;
++    Ok(w.balance)
++}

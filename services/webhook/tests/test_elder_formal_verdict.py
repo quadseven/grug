@@ -16,11 +16,13 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
+import llm_client
 from github_reviews_client import ReviewResult
 from llm_client import Backend, Finding as LlmFinding, LlmReviewResponse, _build_messages
 from personas import review_publish
 from personas.code_reviewer import dispatch as cr_dispatch
 from personas.code_reviewer.carry_forward import CarriedFinding
+from personas.code_reviewer import pinned_review
 from personas.code_reviewer.markings import run_marker
 from personas.code_reviewer.persona import CodeReviewEvaluation
 from personas.review_publish import verdict_event
@@ -96,7 +98,7 @@ def _review(rid, *, state, commit="old0000", submitted_at=None):
 def _run(monkeypatch, llm, *, blocking, action="opened", threads=(),
          carried=(), reviews=(), author="alice", head_state="current",
          rerun_pending=False, diff=_DIFF, checks=None, head=_HEAD, model_prompts=None,
-         respond=None):
+         pr_body=None, respond=None):
     """Drive one Tier-1 review; return (posted reviews, dismissed ids).
     `checks`, when given, collects every posted check-run.
 
@@ -141,6 +143,8 @@ def _run(monkeypatch, llm, *, blocking, action="opened", threads=(),
     payload = _payload(action)
     payload["pull_request"]["user"]["login"] = author
     payload["pull_request"]["head"]["sha"] = head
+    if pr_body is not None:
+        payload["pull_request"]["body"] = pr_body
     with patch("httpx.get", return_value=_diff_response(diff)):
         cr_dispatch.dispatch_code_review(
             payload, blocking=blocking, rerun_pending=rerun_pending,
@@ -208,17 +212,19 @@ def test_degraded_review_never_approves(monkeypatch, blocking, llm):
 
 @pytest.mark.parametrize(
     ("llm", "expected"),
-    [(_clean(), []), (_with("medium"), ["COMMENT"])],
+    [(_clean(), ["COMMENT"]), (_with("medium"), ["COMMENT"])],
     ids=["clean", "medium_finding"],
 )
 def test_unknown_carry_forward_never_approves(monkeypatch, llm, expected):
     """No thread listing: the clean pass cannot vouch for earlier findings.
-    It posts its inline findings, if any, as exactly one COMMENT review."""
+    It posts exactly one COMMENT review, its inline findings if any, and
+    says why the head is not approved."""
     posted, _ = _run(
         monkeypatch, llm, blocking=False, action="synchronize", threads=None,
     )
     assert [r.event for r in posted] == expected
     assert "APPROVE" not in [r.event for r in posted]
+    assert "could not list its earlier findings" in posted[0].body
 
 
 @pytest.mark.parametrize(
@@ -321,6 +327,80 @@ def test_stale_rereview_withdraws_elders_older_approval(monkeypatch):
     assert dismissed == [1]
 
 
+# --- grug#2130: a same-head approval survives a re-review with no case ------
+
+
+@pytest.fixture
+def _fresh(monkeypatch):
+    """The queued `/grug improve` input is still current."""
+    monkeypatch.setattr(
+        cr_dispatch, "_review_snapshot_freshness_failure", lambda **kw: None,
+    )
+
+
+def _same_head_approval() -> list[dict]:
+    """Elder's approval of this exact head, from a run that started earlier."""
+    approval = _review(1, state="APPROVED", commit=_HEAD, submitted_at=_BEFORE_RUN)
+    approval["body"] += "\n" + run_marker(datetime(2000, 1, 1, tzinfo=timezone.utc))
+    return [approval]
+
+
+def _low_confidence() -> LlmReviewResponse:
+    """Built by the ladder's own constructor for a short empty answer no
+    later model replaced, the response infra#10063's re-reviews ended on."""
+    response = llm_client._untrusted_empty_review(
+        Backend.CAVE, "nemotron-3.5-super-vl", ("nemotron-3.5-super-vl",), None,
+        "self-hosted",
+    )
+    assert llm_client._is_low_confidence_review(response)
+    return response
+
+
+@pytest.mark.parametrize("blocking", [False, True], ids=["advisory", "blocking"])
+@pytest.mark.parametrize("rerun_pending", [True, False], ids=["held", "published"])
+@pytest.mark.usefixtures("_fresh")
+def test_low_confidence_rereview_keeps_the_same_head_approval(
+    monkeypatch, blocking, rerun_pending,
+):
+    """infra#10063: a `/grug improve` held behind the approving run started
+    right after it, withdrew the approval before any model call, then ended
+    low-confidence with nothing blocking. It read the same head and found
+    nothing against it, so the approval stands."""
+    reviews = _same_head_approval()
+    posted, dismissed = _run(
+        monkeypatch, _low_confidence(), blocking=blocking, action="review",
+        reviews=reviews, rerun_pending=rerun_pending,
+    )
+    assert dismissed == []
+    assert reviews[0]["state"] == "APPROVED"
+    assert "APPROVE" not in [r.event for r in posted]
+
+
+@pytest.mark.parametrize("blocking", [False, True], ids=["advisory", "blocking"])
+@pytest.mark.usefixtures("_fresh")
+def test_blocking_rereview_withdraws_the_same_head_approval(monkeypatch, blocking):
+    """Fail closed: a re-review that finds a block on the same head
+    withdraws the approval an earlier run gave it."""
+    posted, dismissed = _run(
+        monkeypatch, _with("high"), blocking=blocking, action="review",
+        reviews=_same_head_approval(),
+    )
+    assert [r.event for r in posted] == ["REQUEST_CHANGES"]
+    assert dismissed == [1]
+
+
+@pytest.mark.usefixtures("_fresh")
+def test_unvouched_rereview_withdraws_the_same_head_approval(monkeypatch):
+    """A non-degraded COMMENT that cannot vouch (earlier findings unlisted)
+    still withdraws the same-head approval."""
+    posted, dismissed = _run(
+        monkeypatch, _clean(), blocking=True, action="review", threads=None,
+        reviews=_same_head_approval(),
+    )
+    assert [r.event for r in posted] == ["COMMENT"]
+    assert dismissed == [1]
+
+
 @pytest.mark.parametrize("blocking", [False, True], ids=["advisory", "blocking"])
 def test_push_after_the_run_started_leaves_the_newer_block_and_no_approval(
     monkeypatch, blocking,
@@ -374,7 +454,7 @@ def test_config_skip_exit_withdraws_an_approval_on_another_commit(monkeypatch):
 def test_carried_verdict_exit_withdraws_an_approval_on_another_commit(monkeypatch):
     monkeypatch.setattr(
         cr_dispatch.carry_verdict, "carry_if_unchanged",
-        lambda *a, **k: {"persona": "code_reviewer", "result": "pass"},
+        lambda *a, **k: {"persona": "code_reviewer", "result": "pass", "carried_from": "prior"},
     )
     posted, dismissed = _run(
         monkeypatch, _clean(), blocking=True, reviews=_old_approval(),
@@ -513,10 +593,35 @@ def test_unreviewed_path_never_approves_and_is_named(monkeypatch, kind, blocking
     )
     assert "APPROVE" not in [r.event for r in posted]
     if kind == "ledger-other-path":
-        assert path not in prompts[0]
+        assert path in prompts[0]
+        assert "REVIEW COVERAGE" in prompts[0]
+        assert "Do not report `unsupported-claim` solely" in prompts[0]
     summary = checks[-1].summary
     assert "Elder does not approve this head" in summary
     assert f"`{path}`" in summary.split("Elder does not approve this head", 1)[1]
+
+
+def test_prompt_names_oversized_single_line_json_described_in_pr_body(monkeypatch):
+    """A claim about an oversized JSON path sees the exact coverage reason,
+    even while a separate changed Python file remains reviewable."""
+    path = "pr_903581e4.json"
+    payload = '{"records":"' + "x" * 3000 + '"}'
+    diff = _with_file(path, f"+{payload}\n")
+    monkeypatch.setattr(cr_dispatch, "review_cohort_char_budget", lambda: 2000)
+    prompts: list = []
+    checks: list = []
+    posted, _ = _run(
+        monkeypatch, _clean(), blocking=True, diff=diff, checks=checks,
+        model_prompts=prompts,
+        pr_body=f"This change updates generated records in `{path}`.",
+    )
+
+    assert "APPROVE" not in [review.event for review in posted]
+    assert path in prompts[0]
+    assert "This change updates generated records" in prompts[0]
+    assert "REVIEW COVERAGE" in prompts[0]
+    assert "Do not report `unsupported-claim` solely" in prompts[0]
+    assert "Elder does not approve this head" in checks[-1].summary
 
 
 def test_hunk_that_splits_into_a_few_pieces_is_read_and_the_note_says_so(monkeypatch):
@@ -534,6 +639,56 @@ def test_hunk_that_splits_into_a_few_pieces_is_read_and_the_note_says_so(monkeyp
     summary = checks[-1].summary
     assert "Compressed: the change to `src/huge.py`" in summary
     assert "Elder does not approve this head" not in summary
+
+
+def _oversized(monkeypatch) -> str:
+    """A whole-file rewrite (line endings, say) too big for any cohort."""
+    monkeypatch.setattr(cr_dispatch, "review_cohort_char_budget", lambda: 2000)
+    return _with_file(
+        "src/huge.py", "".join(f"+v{i} = {i}\n" for i in range(2000)),
+    )
+
+
+@pytest.mark.parametrize("llm", ["clean", "advisory"])
+def test_unread_path_closure_never_says_nothing_blocks(monkeypatch, llm):
+    """A head Elder will not approve never closes on "Nothing needs to
+    change" or "Nothing here blocks": the last line says it is not approved
+    and why, and names the file it did not read."""
+    checks: list = []
+    _run(
+        monkeypatch, _clean() if llm == "clean" else _with("low"), blocking=True,
+        diff=_oversized(monkeypatch), checks=checks,
+    )
+    last = checks[-1].summary.rstrip().splitlines()[-1]
+    assert "Nothing" not in last.split(" but ")[-1]
+    assert "does not approve" in last
+    assert last not in (
+        pinned_review.CLOSURE_NOTHING,
+        pinned_review.CLOSURE_ADVISORY_ONLY,
+    )
+
+
+@pytest.mark.parametrize("llm", ["clean", "advisory"])
+def test_unread_path_review_says_why_it_is_not_an_approval(monkeypatch, llm):
+    """The formal review is what a merge gate and the author read. When a
+    passing check comes without an approval, Elder posts a review that says
+    so and names the file it skipped as too large, with or without findings."""
+    posted, _ = _run(
+        monkeypatch, _clean() if llm == "clean" else _with("low"), blocking=True,
+        diff=_oversized(monkeypatch),
+    )
+    assert [r.event for r in posted] == ["COMMENT"]
+    body = posted[0].body
+    assert "Elder does not approve this head" in body
+    assert "`src/huge.py`" in body
+    assert "too large" in body
+
+
+def test_deferred_approval_comment_carries_no_withheld_note(monkeypatch):
+    """A clean head whose approval is only deferred is not a withheld one:
+    no not-approved note is posted for it."""
+    posted, _ = _run(monkeypatch, _clean(), blocking=True)
+    assert all("does not approve" not in r.body for r in posted)
 
 
 def test_unreviewed_path_still_requests_changes_on_a_block(monkeypatch):

@@ -150,19 +150,31 @@ def _numbered(title: str, findings: tuple[Finding, ...], start: int) -> list[str
     return lines
 
 
-def closure_line(evaluation: CodeReviewEvaluation) -> str:
-    """The explicit last line of the review."""
+def closure_line(evaluation: CodeReviewEvaluation, *, withheld: str = "") -> str:
+    """The explicit last line of the review.
+
+    `withheld` is why Elder does not approve a head with nothing blocking in
+    what it read (a changed path it never read, say). Such a head never
+    closes on "nothing needs to change": the green check would read as a
+    go while the review stays unapproved."""
     if is_real_degradation(evaluation.degraded_reason):
         return CLOSURE_DEGRADED
     required, advisory, _ = _split(evaluation)
     if required:
         return CLOSURE_COMPLETE
+    if withheld:
+        return withheld_line(withheld)
     if advisory:
         return CLOSURE_ADVISORY_ONLY
     return CLOSURE_NOTHING
 
 
-def pinned_tail(evaluation: CodeReviewEvaluation) -> str:
+def withheld_line(reason: str) -> str:
+    """The sentence that says a head is not approved, and why."""
+    return f"Elder does not approve this head: {reason.strip().rstrip('.')}."
+
+
+def pinned_tail(evaluation: CodeReviewEvaluation, *, withheld: str = "") -> str:
     """Required fixes, advisory markings, follow-ups to file, then closure."""
     required, advisory, follow_ups = _split(evaluation)
     lines: list[str] = []
@@ -178,14 +190,17 @@ def pinned_tail(evaluation: CodeReviewEvaluation) -> str:
         if len(follow_ups) > _LIST_CAP:
             lines.append(f"- (+{len(follow_ups) - _LIST_CAP} more)")
         lines.append("")
-    lines.append(closure_line(evaluation))
+    lines.append(closure_line(evaluation, withheld=withheld))
     return "\n".join(lines)
 
 
 def pin_review(
     body: str, evaluation: CodeReviewEvaluation, *,
-    head_sha: str, linked_issues: tuple[int, ...] = (),
+    head_sha: str, linked_issues: tuple[int, ...] = (), withheld: str = "",
 ) -> str:
     """`body` framed in the pinned style: pin line first, closure last."""
-    parts = [pin_line(head_sha, linked_issues), body.strip(), pinned_tail(evaluation)]
+    parts = [
+        pin_line(head_sha, linked_issues), body.strip(),
+        pinned_tail(evaluation, withheld=withheld),
+    ]
     return "\n\n".join(p for p in parts if p)

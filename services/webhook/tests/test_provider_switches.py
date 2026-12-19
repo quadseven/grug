@@ -128,7 +128,9 @@ def test_a_pool_entry_disables_only_that_pool(monkeypatch) -> None:
         (Backend.OPENROUTER, _FREE),
         (Backend.POOLSIDE, lc._POOLSIDE_MODEL),
     ]
-    assert lc._usable_saas_fallback_backends() == (Backend.POOLSIDE,)
+    # The paid pool is off, so the free tier asks the free review model.
+    assert lc._usable_saas_fallback_backends() == (Backend.POOLSIDE, Backend.OPENROUTER)
+    assert lc._saas_overload_fallback_config(Backend.OPENROUTER).model == _FREE
 
 
 def _shipped_env(name: str) -> str:
@@ -149,7 +151,8 @@ def test_the_shipped_chain_leads_with_go_then_the_free_cloud_tiers(monkeypatch) 
     """grug#1575: OpenCode Go leads again, then the free cloud tiers, and only
     then the Cave. OpenRouter's paid pool stays off, Poolside is off while it
     answers 400, and the OpenRouter free tier is not shipped: its model left
-    the catalogue."""
+    the catalogue. The Go fallback names the primary (grug#2031), so it
+    collapses into one tier."""
     assert not any(
         "GRUG_CLOUD_FREE_TIER_MODEL" in (Path(__file__).resolve().parents[3] / "k8s" / name).read_text()
         for name in ("consumer-deployment.yaml", "webhook-deployment.yaml", "poller-cronjob.yaml")
@@ -163,7 +166,6 @@ def test_the_shipped_chain_leads_with_go_then_the_free_cloud_tiers(monkeypatch) 
     monkeypatch.delenv("GRUG_OPENCODE_GO_SECOND_MODEL")
     assert [(t.backend, t.model) for t in lc._cloud_chain_tiers()] == [
         (Backend.OPENCODE_GO, "deepseek-v4.1-flash"),
-        (Backend.OPENCODE_GO, "beam-free"),
     ]
     assert not availability._backend_enabled(Backend.OPENROUTER, "anthropic/claude-opus-4.7")
     assert availability._backend_enabled(Backend.OPENROUTER, _FREE)
@@ -397,7 +399,7 @@ def test_a_spent_paid_limit_blocks_only_the_paid_pool() -> None:
             lc._call_backend(_or("anthropic/claude-haiku-4.5"), _MESSAGES)
     assert post.call_count == 1
     assert availability._provider_available(Backend.OPENROUTER, _FREE)
-    assert lc._usable_saas_fallback_backends() == (Backend.POOLSIDE,)
+    assert lc._usable_saas_fallback_backends() == (Backend.POOLSIDE, Backend.OPENROUTER)
     assert lc.select_backend(1) == Backend.POOLSIDE
 
 
@@ -641,3 +643,60 @@ def test_a_secret_candidate_survives_the_shipped_switches(monkeypatch) -> None:
         )
 
     assert [f.rule_name for f in kept] == [EXPOSED_SECRET]
+
+
+def test_non_secret_sast_candidate_falls_back_to_cave_with_shipped_switches(monkeypatch) -> None:
+    """The deployed paid SaaS picks are off, so the public SAST judge uses Cave."""
+    from personas.code_reviewer.diff_parser import DiffHunk
+    from personas.code_reviewer.sast import Candidate, judge_candidates
+
+    monkeypatch.setenv("GRUG_DISABLED_BACKENDS", _shipped_env("GRUG_DISABLED_BACKENDS"))
+    monkeypatch.setenv("GRUG_CAVE_JUDGE_MODEL", _shipped_env("GRUG_CAVE_JUDGE_MODEL"))
+    candidate = Candidate(
+        file="src/x.py", line=1, vuln_class="sql-injection", snippet='execute("..." + uid)',
+    )
+    hunk = DiffHunk(
+        file_path="src/x.py", new_start=1, new_lines=frozenset({1}),
+        body="@@ -1 +1 @@\n+execute(query + uid)",
+    )
+    response = _ok(
+        '{"verdicts": [{"index": 0, "is_real_bug": true, "confidence": 0.9, '
+        '"reasoning": "user input reaches the query"}]}'
+    )
+    fake = _Recorder({_CAVE_URL: response})
+
+    with patch.object(httpx, "post", side_effect=fake):
+        kept = judge_candidates((candidate,), (hunk,), installation_id=1)
+
+    assert [finding.rule_name for finding in kept] == ["sql-injection"]
+    assert fake.hosts() == {_CAVE_URL}
+
+
+def test_sast_judge_with_no_usable_backend_stays_failed(monkeypatch, caplog) -> None:
+    from personas.code_reviewer.diff_parser import DiffHunk
+    from personas.code_reviewer.sast import Candidate, judge_candidates
+
+    monkeypatch.setenv("GRUG_DISABLED_BACKENDS", "poolside,openrouter,cave")
+    candidate = Candidate(
+        file="src/x.py", line=1, vuln_class="sql-injection", snippet='execute("..." + uid)',
+    )
+    hunk = DiffHunk(
+        file_path="src/x.py", new_start=1, new_lines=frozenset({1}),
+        body="@@ -1 +1 @@\n+execute(query + uid)",
+    )
+    statuses: list[bool] = []
+
+    with caplog.at_level("WARNING"), patch.object(httpx, "post") as post:
+        kept = judge_candidates(
+            (candidate,), (hunk,), installation_id=1, judge_status=statuses.append,
+        )
+
+    assert kept == ()
+    assert statuses == [False]
+    post.assert_not_called()
+    failures = [r for r in caplog.records if r.getMessage() == "judge_backend_failed"]
+    assert any(
+        r.backend in {"openrouter", "poolside"} and r.kind == "BackendDisabledError"
+        for r in failures
+    )
+    assert any(r.backend == "cave" and r.kind == "BackendDisabledError" for r in failures)

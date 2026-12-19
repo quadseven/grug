@@ -1,6 +1,6 @@
 """Optional in-repo `.grug.yaml` review configuration.
 
-Ten keys, all optional:
+Eleven keys, all optional:
 
   ignore               list of path globs that are never reviewed
   path_instructions    list of {path: glob, instructions: text}; the text is
@@ -29,6 +29,8 @@ Ten keys, all optional:
                        on unchanged lines in a second or later round
   security_review_paths  list of path globs that replaces the default
                        sensitive-path list of the quarantined security pass
+  elder_fast_lane      boolean, default true; false sends every pull request
+                       down Elder's full review lane (ADR-0029)
 
 The caller reads the file from the PR BASE ref (never the head), so a PR
 cannot loosen its own review. This module is pure: it takes text and returns
@@ -53,7 +55,7 @@ _KNOWN_KEYS = frozenset(
         "ignore", "path_instructions", "min_inline_severity", "skip_prs",
         "elder_mute_min_labeled", "elder_mute_below_precision",
         "elder_mute_locked_classes", "security_review_paths",
-        "elder_blocking_cap", "elder_drip_feed",
+        "elder_blocking_cap", "elder_drip_feed", "elder_fast_lane",
     },
 )
 _SKIP_PRS_KEYS = ("authors", "labels", "title_patterns")
@@ -93,6 +95,7 @@ class RepoConfig:
     security_review_paths: tuple[str, ...] | None = None
     elder_blocking_cap: int = DEFAULT_BLOCKING_CAP
     elder_drip_feed: bool = True
+    elder_fast_lane: bool = True
 
 
 def _string_list(value: object, key: str, problems: list[str]) -> tuple[str, ...]:
@@ -191,12 +194,18 @@ def _blocking_cap(data: dict, problems: list[str]) -> int:
     return DEFAULT_BLOCKING_CAP
 
 
-def _drip_feed(data: dict, problems: list[str]) -> bool:
-    raw = data.get("elder_drip_feed", True)
+def _boolean(data: dict, key: str, problems: list[str]) -> bool:
+    """A true/false key that defaults to true; a bad value keeps the
+    default and is named."""
+    raw = data.get(key, True)
     if isinstance(raw, bool):
         return raw
-    problems.append("`elder_drip_feed` must be true or false")
+    problems.append(f"`{key}` must be true or false")
     return True
+
+
+def _drip_feed(data: dict, problems: list[str]) -> bool:
+    return _boolean(data, "elder_drip_feed", problems)
 
 
 def _security_paths(
@@ -253,10 +262,11 @@ def parse_repo_config(text: str | None) -> RepoConfig:
     security_paths = _security_paths(data, problems)
     blocking_cap = _blocking_cap(data, problems)
     drip_feed = _drip_feed(data, problems)
+    fast_lane = _boolean(data, "elder_fast_lane", problems)
     return RepoConfig(
         ignore, instructions, floor, tuple(problems), skip,
         min_labeled, below, locked, security_paths,
-        blocking_cap, drip_feed,
+        blocking_cap, drip_feed, fast_lane,
     )
 
 

@@ -78,6 +78,53 @@ def test_review_body_is_byte_identical_to_the_v1_wire_format():
     )
 
 
+def test_encode_review_with_not_before_and_requeue_of_produces_distinct_dedup_id():
+    """Rate-limit deferral contract: default v1 review bodies omit not_before
+    and stay byte-identical, while deferred copies carry not_before in the body
+    and hash not_before and requeue_of into distinct FIFO dedup IDs."""
+    base = rq.encode_review(
+        install_id=11, repo="myorg/myrepo", pr_number=7,
+        requested_head_sha="head-1", requested_snapshot_id="snap-1",
+        settle_seconds=90, redrive_count=0,
+    )
+    deferred = rq.encode_review(
+        install_id=11, repo="myorg/myrepo", pr_number=7,
+        requested_head_sha="head-1", requested_snapshot_id="snap-1",
+        settle_seconds=90, redrive_count=0,
+        not_before=2000.0,
+    )
+    requeued_1 = rq.encode_review(
+        install_id=11, repo="myorg/myrepo", pr_number=7,
+        requested_head_sha="head-1", requested_snapshot_id="snap-1",
+        settle_seconds=90, redrive_count=0,
+        not_before=2000.0, requeue_of="msg-1",
+    )
+    requeued_2 = rq.encode_review(
+        install_id=11, repo="myorg/myrepo", pr_number=7,
+        requested_head_sha="head-1", requested_snapshot_id="snap-1",
+        settle_seconds=90, redrive_count=0,
+        not_before=2000.0, requeue_of="msg-2",
+    )
+
+    assert "not_before" not in json.loads(base.body)
+    assert json.loads(deferred.body)["not_before"] == 2000.0
+    assert json.loads(requeued_1.body)["not_before"] == 2000.0
+    assert base.group_id == deferred.group_id == requeued_1.group_id
+
+    expected_deferred_material = "11\x1fmyorg/myrepo\x1f7\x1felder\x1fsnap-1\x1fnotbefore2000"
+    assert deferred.dedup_id == (
+        "elder-review:" + hashlib.sha256(expected_deferred_material.encode("utf-8")).hexdigest()
+    )
+    expected_requeued_material = (
+        "11\x1fmyorg/myrepo\x1f7\x1felder\x1fsnap-1\x1fnotbefore2000\x1frequeuemsg-1"
+    )
+    assert requeued_1.dedup_id == (
+        "elder-review:" + hashlib.sha256(expected_requeued_material.encode("utf-8")).hexdigest()
+    )
+    assert len({base.dedup_id, deferred.dedup_id, requeued_1.dedup_id, requeued_2.dedup_id}) == 4
+    assert len(requeued_1.dedup_id) <= 128
+
+
 def test_ask_body_is_byte_identical_to_the_v1_wire_format():
     job = rq.encode_ask(
         install_id=11, repo="myorg/myrepo", pr_number=7, comment_id=5,
@@ -113,12 +160,67 @@ def test_learn_body_is_byte_identical_to_the_v1_wire_format():
     )
 
 
+def test_action_body_is_byte_identical_to_the_v1_wire_format():
+    """Wire format pin for KIND_ACTION (SCHEMA_VERSION=1, per-comment dedup,
+    dedicated action-pr FIFO group)."""
+    job = rq.encode_action(
+        verb="fix", install_id=11, repo="myorg/myrepo", pr_number=7,
+        comment_id=5, head_sha="a" * 40,
+    )
+    assert job.body == (
+        '{"schema_version": 1, "kind": "action", "verb": "fix", '
+        '"install_id": 11, "repo": "myorg/myrepo", "pr_number": 7, '
+        '"comment_id": 5, "head_sha": "' + ("a" * 40) + '"}'
+    )
+    assert job.group_id == rq.action_group_id(11, "myorg/myrepo", 7)
+    assert job.group_id.startswith("action-pr:")
+    assert job.dedup_id == "11:myorg/myrepo:7:action:5"
+
+
+def test_action_group_id_is_isolated_from_other_pr_groups():
+    """Mutating action jobs use their own `action-pr` FIFO group so they
+    serialize back-to-back mutations per PR without blocking ask, learn,
+    review, or rerun jobs on the same PR."""
+    action_grp = rq.action_group_id(11, "myorg/myrepo", 7)
+    other_groups = {
+        rq.ask_group_id(11, "myorg/myrepo", 7),
+        rq.learn_group_id(11, "myorg/myrepo", 7),
+        rq.review_group_id(11, "myorg/myrepo", 7),
+        rq.rerun_group_id(11, "myorg/myrepo", 7, "elder"),
+    }
+    assert action_grp not in other_groups
+
+
+def test_action_dedup_id_distinguishes_comments_and_collapses_redeliveries():
+    """Two distinct comments on the same PR get distinct dedup IDs while
+    identical redeliveries collapse to the same dedup ID."""
+    first = rq.encode_action(
+        verb="fix", install_id=11, repo="myorg/myrepo", pr_number=7,
+        comment_id=5, head_sha="a" * 40,
+    )
+    redelivery = rq.encode_action(
+        verb="fix", install_id=11, repo="myorg/myrepo", pr_number=7,
+        comment_id=5, head_sha="a" * 40,
+    )
+    second = rq.encode_action(
+        verb="docstrings", install_id=11, repo="myorg/myrepo", pr_number=7,
+        comment_id=6, head_sha="a" * 40,
+    )
+    assert first.dedup_id == redelivery.dedup_id
+    assert first.dedup_id != second.dedup_id
+    assert first.group_id == second.group_id
+
+
 def test_long_repo_names_keep_every_dedup_id_inside_the_sqs_limit():
     repo = "o" * 60 + "/" + "r" * 80
     for job in (
         rq.encode_rerun(install_id=1, repo=repo, pr_number=2, persona="elder"),
         rq.encode_ask(
             install_id=1, repo=repo, pr_number=2, comment_id=3, question="q",
+        ),
+        rq.encode_action(
+            verb="tests", install_id=1, repo=repo, pr_number=2, comment_id=4,
+            head_sha="a" * 40,
         ),
     ):
         assert len(job.dedup_id) <= 128
@@ -159,6 +261,10 @@ def test_message_kwargs_feed_send_message_directly():
             install_id=11, repo="myorg/myrepo", pr_number=7, comment_id=5,
             parent_comment_id=4, reply_text="t",
         ), "learn"),
+        (rq.encode_action(
+            verb="docstrings", install_id=11, repo="myorg/myrepo", pr_number=7,
+            comment_id=5, head_sha="a" * 40,
+        ), "action"),
     ],
 )
 def test_every_kind_round_trips_through_decode(encoded, kind):

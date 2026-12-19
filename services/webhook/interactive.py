@@ -8,7 +8,10 @@ Idempotent per comment_id so a re-delivered webhook doesn't double-act.
 
 - improve   -> enqueue an Elder (code_reviewer) re-run via the rerun lane
 - test-gaps -> enqueue a Smasher re-run
-- ask <q>   -> LLM Q&A over the PR diff, posted as a reply
+- ask <q>   -> enqueue LLM Q&A over the PR diff via the rerun lane
+- fix       -> enqueue autofix commit action via the rerun lane
+- docstrings -> enqueue docstring generation action via the rerun lane
+- tests     -> enqueue unit test generation action via the rerun lane
 - resume    -> lift Elder's auto-pause and enqueue an Elder re-run (grug#1188)
 - review    -> enqueue one Elder re-run; an auto-pause stays
 - learnings list  -> list the repo's remembered markings (read-only reply)
@@ -267,6 +270,43 @@ def _defer_elder_review(
     return {"status": "deferred", "reason": "github_rate_limited", "verb": verb}
 
 
+def _already_reviewed_answer(
+    *, install_id: int, owner: str, repo: str, pr_number: int, comment_id: int,
+    token_fn, claim, head_sha: str,
+) -> dict[str, str] | None:
+    """Answer a `/grug improve` on a head Elder already passed, unchanged,
+    without queueing it (#2268). None means queue the command as before.
+
+    The answer is a `+1` on the comment and the structured result. No
+    comment is posted: nothing changed, and every comment emails the operator. The
+    reaction is posted before the claim, so a reaction that did not land
+    leaves the command answerable on redelivery."""
+    from rerun import already_reviewed_before_enqueue  # type: ignore
+
+    try:
+        result = already_reviewed_before_enqueue(
+            install_id=install_id, owner=owner, repo_name=repo, pr_number=pr_number,
+            head_sha=head_sha,
+        )
+    except Exception as error:  # noqa: BLE001 - an unproven head is queued
+        log.warning(
+            "interactive_preenqueue_check_failed",
+            extra={"repo": f"{owner}/{repo}", "pr": pr_number, "kind": type(error).__name__},
+        )
+        return None
+    if result is None:
+        return None
+    log.info(
+        "interactive_elder_rerun_already_reviewed",
+        extra={"repo": f"{owner}/{repo}", "pr": pr_number, "head_sha": head_sha[:8]},
+    )
+    if not _react(token_fn, owner, repo, comment_id, "+1"):
+        return {"status": "skip", "reason": "reaction_failed", "verb": "improve"}
+    if not claim(f"grugcmd:{comment_id}"):
+        return {"status": "no_op", "reason": "comment already handled", "verb": "improve"}
+    return {"status": "no_op", "reason": "already_reviewed", "verb": "improve"}
+
+
 def _already_reviewing(
     *, verb: str, owner: str, repo: str, pr_number: int, comment_id: int,
     token_fn, claim, head_sha: str, state: str = "running",
@@ -408,7 +448,7 @@ def _wake_elder(
 def _run_persona_rerun(
     verb: str, *, install_id: int, owner: str, repo: str, pr_number: int,
     comment_id: int, token_fn, enqueue, claim, head_sha: str = "",
-    defer_until: float = 0.0,
+    defer_until: float = 0.0, acknowledge: bool = True,
 ) -> dict[str, str]:
     """`/grug improve` (Elder) and `/grug test-gaps` (Smasher): enqueue the
     persona's re-run, label it (Elder only), and answer.
@@ -448,6 +488,15 @@ def _run_persona_rerun(
         elder_state = _elder_review_state(
             token_fn=token_fn, owner=owner, repo=repo, head_sha=head_sha,
         )
+        if elder_state == "idle":
+            # #2268: an unchanged head Elder passed is answered here, before
+            # any job is queued. Any doubt queues the command as before.
+            answer = _already_reviewed_answer(
+                install_id=install_id, owner=owner, repo=repo, pr_number=pr_number,
+                comment_id=comment_id, token_fn=token_fn, claim=claim, head_sha=head_sha,
+            )
+            if answer is not None:
+                return answer
     try:
         enqueue(install_id=install_id, repo=repo_full, pr_number=pr_number,
                 persona=persona, **extra)
@@ -475,140 +524,111 @@ def _run_persona_rerun(
             extra={"verb": verb, "repo": repo_full, "pr": pr_number,
                    "head_sha": head_sha[:8], "state": elder_state},
         )
-    # Post a reaction to the command comment as acknowledgement (no reply comment)
-    _react(token_fn, owner, repo, comment_id, "eyes")
+    # Comment commands get a reaction; label commands have no comment to react to.
+    if acknowledge:
+        _react(token_fn, owner, repo, comment_id, "eyes")
     if queued:
         return {"status": "queued", "reason": "queued_behind_review",
                 "verb": verb, "persona": persona}
     return {"status": "dispatched", "verb": verb, "persona": persona}
 
 
+def _enqueue_mutating_action(
+    verb: str, *, install_id: int, owner: str, repo: str, pr_number: int,
+    comment_id: int, token_fn, enqueue_action, claim, head_sha: str,
+    acknowledge: bool = True,
+) -> dict[str, str]:
+    """Enqueue a mutating slash command (`/grug fix`, `/grug docstrings`,
+    `/grug tests`) on the durable rerun queue so the webhook ACKs fast.
+
+    Enqueue happens BEFORE claim so a queue outage leaves `grugcmd:{comment_id}`
+    unclaimed and answers with a retry prompt via `_answer_enqueue_failed`
+    instead of falling back to inline execution or silently dropping the command.
+    """
+    if enqueue_action is None:
+        from rerun import enqueue_action as _ea  # type: ignore
+        enqueue_action = _ea
+    repo_full = f"{owner}/{repo}"
+    try:
+        enqueue_action(
+            verb=verb,
+            install_id=install_id,
+            repo=repo_full,
+            pr_number=pr_number,
+            comment_id=comment_id,
+            head_sha=head_sha,
+        )
+    except Exception as e:  # noqa: BLE001 - enqueue failure must answer, never run inline
+        log.warning(
+            "interactive_action_enqueue_failed",
+            extra={"verb": verb, "kind": type(e).__name__},
+        )
+        return _answer_enqueue_failed(
+            verb=verb, token_fn=token_fn, owner=owner, repo=repo,
+            pr_number=pr_number,
+        )
+    if not claim(f"grugcmd:{comment_id}"):
+        return {"status": "no_op", "reason": "comment already handled", "verb": verb}
+    if acknowledge:
+        _react(token_fn, owner, repo, comment_id, "eyes")
+    return {"status": "dispatched", "verb": verb}
+
+
 def _run_autofix(
     *, install_id: int, owner: str, repo: str, pr_number: int,
     comment_id: int, token_fn, claim, head_sha: str,
-) -> dict:
-    """`/grug fix` (#676): apply the open committable suggestions as one
-    bot commit.
-
-    The comment is claimed FIRST, since the command writes to the branch
-    and a redelivery must not commit twice. That claim means GitHub never
-    redelivers it, so any raise from the fix path is answered on the PR and
-    returned as a skip instead of becoming a webhook 500 that drops the
-    command in silence (grug#1430)."""
-    if not claim(f"grugcmd:{comment_id}"):
-        return {"status": "no_op", "reason": "comment already handled", "verb": "fix"}
-    try:
-        from autofix import run_fix  # type: ignore
-        return run_fix(
-            install_id=install_id, owner=owner, repo=repo,
-            pr_number=pr_number, head_sha=head_sha, token_fn=token_fn,
-        )
-    except Exception as e:  # noqa: BLE001 - claimed: answer, never 500
-        log.warning(
-            "interactive_fix_failed",
-            extra={"repo": f"{owner}/{repo}", "pr": pr_number,
-                   "kind": type(e).__name__},
-        )
-        _reply(
-            token_fn, owner, repo, pr_number,
-            "Grug could not apply the suggestions. Nothing was committed. "
-            "Comment `/grug fix` again. So speaks Grug.",
-        )
-        return {"status": "skip", "reason": "fix_failed", "verb": "fix"}
-
-
-def _run_agent_autofix(
-    *, install_id: int, owner: str, repo: str, pr_number: int,
-    comment_id: int, token_fn, claim, head_sha: str,
-) -> dict:
-    """Run an agent pass and open a separate PR for accepted changes."""
-    if not claim(f"grugcmd:{comment_id}"):
-        return {"status": "no_op", "reason": "comment already handled", "verb": "autofix"}
-    try:
-        from autofix import run_agent_autofix  # type: ignore
-        return run_agent_autofix(
-            install_id=install_id, owner=owner, repo=repo,
-            pr_number=pr_number, comment_id=comment_id, head_sha=head_sha,
-            token_fn=token_fn,
-        )
-    except Exception as e:  # noqa: BLE001 - claimed: answer, never 500
-        log.warning(
-            "interactive_agent_autofix_failed",
-            extra={"repo": f"{owner}/{repo}", "pr": pr_number,
-                   "kind": type(e).__name__},
-        )
-        _reply(
-            token_fn, owner, repo, pr_number,
-            "Grug could not complete the agent pass. No stacked pull request "
-            "was opened. Comment `/grug autofix` again. So speaks Grug.",
-        )
-        return {"status": "skip", "reason": "autofix_failed", "verb": "autofix"}
+    enqueue_action=None, acknowledge: bool = True,
+) -> dict[str, str]:
+    """`/grug fix` (#676): enqueue applying open committable suggestions as one
+    bot commit in the rerun consumer."""
+    return _enqueue_mutating_action(
+        "fix", install_id=install_id, owner=owner, repo=repo,
+        pr_number=pr_number, comment_id=comment_id, token_fn=token_fn,
+        enqueue_action=enqueue_action, claim=claim, head_sha=head_sha,
+        acknowledge=acknowledge,
+    )
 
 
 def _run_docstrings(
     *, install_id: int, owner: str, repo: str, pr_number: int,
     comment_id: int, token_fn, claim, head_sha: str,
-) -> dict:
-    """`/grug docstrings`: generate docs and land them in one bot commit."""
-    if not claim(f"grugcmd:{comment_id}"):
-        return {"status": "no_op", "reason": "comment already handled", "verb": "docstrings"}
-    try:
-        from docstring_action import run_docstrings  # type: ignore
-        return run_docstrings(
-            install_id=install_id, owner=owner, repo=repo,
-            pr_number=pr_number, head_sha=head_sha, token_fn=token_fn,
-        )
-    except Exception as e:  # noqa: BLE001 - claimed: answer, never 500
-        log.warning(
-            "interactive_docstrings_failed",
-            extra={"repo": f"{owner}/{repo}", "pr": pr_number,
-                   "kind": type(e).__name__},
-        )
-        _reply(
-            token_fn, owner, repo, pr_number,
-            "Grug could not generate docstrings. Nothing was committed. "
-            "Comment `/grug docstrings` again. So speaks Grug.",
-        )
-        return {"status": "skip", "reason": "docstrings_failed", "verb": "docstrings"}
+    enqueue_action=None, acknowledge: bool = True,
+) -> dict[str, str]:
+    """`/grug docstrings`: enqueue generating docs and landing them in one
+    bot commit in the rerun consumer."""
+    return _enqueue_mutating_action(
+        "docstrings", install_id=install_id, owner=owner, repo=repo,
+        pr_number=pr_number, comment_id=comment_id, token_fn=token_fn,
+        enqueue_action=enqueue_action, claim=claim, head_sha=head_sha,
+        acknowledge=acknowledge,
+    )
 
 
 def _run_tests(
     *, install_id: int, owner: str, repo: str, pr_number: int,
     comment_id: int, token_fn, claim, head_sha: str,
-) -> dict:
-    """`/grug tests` (#1459): generate unit tests for uncovered changed
-    paths and land them in one bot commit."""
-    if not claim(f"grugcmd:{comment_id}"):
-        return {"status": "no_op", "reason": "comment already handled", "verb": "tests"}
-    try:
-        from test_action import run_tests  # type: ignore
-        return run_tests(
-            install_id=install_id, owner=owner, repo=repo,
-            pr_number=pr_number, head_sha=head_sha, token_fn=token_fn,
-        )
-    except Exception as e:  # noqa: BLE001 - claimed: answer, never 500
-        log.warning(
-            "interactive_tests_failed",
-            extra={"repo": f"{owner}/{repo}", "pr": pr_number,
-                   "kind": type(e).__name__},
-        )
-        _reply(
-            token_fn, owner, repo, pr_number,
-            "Grug could not generate unit tests. Nothing was committed. "
-            "Comment `/grug tests` again. So speaks Grug.",
-        )
-        return {"status": "skip", "reason": "tests_failed", "verb": "tests"}
+    enqueue_action=None, acknowledge: bool = True,
+) -> dict[str, str]:
+    """`/grug tests` (#1459): enqueue generating unit tests for uncovered
+    changed paths and landing them in one bot commit in the rerun consumer."""
+    return _enqueue_mutating_action(
+        "tests", install_id=install_id, owner=owner, repo=repo,
+        pr_number=pr_number, comment_id=comment_id, token_fn=token_fn,
+        enqueue_action=enqueue_action, claim=claim, head_sha=head_sha,
+        acknowledge=acknowledge,
+    )
 
 
 def run_command(
     verb: str, arg: str, *, install_id: int, owner: str, repo: str,
     pr_number: int, comment_id: int, token_fn, enqueue=None, enqueue_ask=None,
-    claim=None, resume=None, is_paused=None, head_sha: str = "",
-    defer_until: float = 0.0, actor: str = "",
+    enqueue_action=None, claim=None, resume=None, is_paused=None,
+    head_sha: str = "", defer_until: float = 0.0, actor: str = "",
     reveal_learning_authors: bool = True,
+    acknowledge: bool = True,
 ) -> dict[str, str]:
-    """Execute a gated command. Review reruns and Q&A use the async lane;
-    code-writing commands run their bounded pass here. `enqueue`/`enqueue_ask`/`claim`/`resume`/
+    """Execute a gated command. Heavy work uses the async rerun lane.
+    `enqueue`/`enqueue_ask`/`claim`/`resume`/
     `is_paused` are injectable for tests. Claim happens AFTER a successful
     enqueue, so a claim-then-crash can't silently swallow the command.
 
@@ -649,35 +669,39 @@ def run_command(
             verb, install_id=install_id, owner=owner, repo=repo,
             pr_number=pr_number, comment_id=comment_id, token_fn=token_fn,
             enqueue=enqueue, claim=claim, head_sha=head_sha,
-            defer_until=defer_until,
+            defer_until=defer_until, acknowledge=acknowledge,
         )
 
     if verb == "fix":
         return _run_autofix(
             install_id=install_id, owner=owner, repo=repo, pr_number=pr_number,
             comment_id=comment_id, token_fn=token_fn, claim=claim,
-            head_sha=head_sha,
+            head_sha=head_sha, enqueue_action=enqueue_action,
+            acknowledge=acknowledge,
         )
 
     if verb == "autofix":
-        return _run_agent_autofix(
+        return _enqueue_mutating_action(
+            verb,
             install_id=install_id, owner=owner, repo=repo, pr_number=pr_number,
             comment_id=comment_id, token_fn=token_fn, claim=claim,
-            head_sha=head_sha,
+            enqueue_action=enqueue_action, head_sha=head_sha, acknowledge=acknowledge,
         )
 
     if verb == "tests":
         return _run_tests(
             install_id=install_id, owner=owner, repo=repo, pr_number=pr_number,
             comment_id=comment_id, token_fn=token_fn, claim=claim,
-            head_sha=head_sha,
+            head_sha=head_sha, enqueue_action=enqueue_action,
+            acknowledge=acknowledge,
         )
 
     if verb == "docstrings":
         return _run_docstrings(
             install_id=install_id, owner=owner, repo=repo, pr_number=pr_number,
             comment_id=comment_id, token_fn=token_fn, claim=claim,
-            head_sha=head_sha,
+            head_sha=head_sha, enqueue_action=enqueue_action,
+            acknowledge=acknowledge,
         )
 
     if verb == "ask":

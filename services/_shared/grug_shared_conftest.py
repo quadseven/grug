@@ -45,3 +45,36 @@ def _cf_auth_bringup_mode(monkeypatch):
     fail-closed default.
     """
     monkeypatch.setenv("GRUG_CF_AUTH_FAIL_OPEN", "1")
+
+
+@pytest.fixture(autouse=True)
+def _fast_lane_off_by_default(monkeypatch):
+    """Review in the full lane in tests by default (ADR-0029).
+
+    Most dispatch tests drive a few-line diff, which production would put
+    in the advisory fast lane, and they assert the full lane's blocking
+    behavior. The fast-lane suites turn the switch back on themselves
+    (innermost setenv wins)."""
+    monkeypatch.setenv("GRUG_ELDER_FAST_LANE", "off")
+
+
+@pytest.fixture(autouse=True)
+def _file_reads_offline(monkeypatch):
+    """Read changed files over REST in tests by default (grug#2020).
+
+    `fetch_file_contents` asks GraphQL first and falls back to REST. Most
+    tests fake only `httpx.get`, so the real GraphQL post would reach the
+    network. Failing the transport here sends every read down the REST path
+    those tests fake; the GraphQL tests patch `_post_graphql` themselves
+    (innermost patch wins). A suite run without httpx (the pg store tests)
+    cannot reach GitHub at all, so it has nothing to stub.
+    """
+    try:
+        from personas import review_publish
+    except ModuleNotFoundError:
+        return
+
+    def _offline(token, query, variables):
+        raise review_publish.GraphQLBlobsError(("OFFLINE_IN_TESTS",))
+
+    monkeypatch.setattr(review_publish, "_post_graphql", _offline)

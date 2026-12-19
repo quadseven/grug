@@ -15,7 +15,7 @@ from discord.ext import commands
 from .. import bot_settings
 from ..grug_db import make_server_manager
 from ..grug_structured_logger import get_logger
-from ..personality_engine import PersonalityEngine
+from ..personality_engine import PersonalityEngine, make_personality_store
 
 log = get_logger(__name__)
 
@@ -57,6 +57,12 @@ async def start_bot(bot_manager, bot_id: str) -> bool:
     # Check if bot is disabled in configuration
     if not config.enabled:
         instance.logger.warning("Bot is disabled in configuration")
+        return False
+
+    # Only the replica holding the Discord lease opens gateway sessions; a
+    # second one would answer every message twice.
+    if not getattr(bot_manager, "may_run_bots", lambda: True)():
+        instance.logger.info("Not starting bot: another replica holds the Discord lease")
         return False
 
     try:
@@ -129,7 +135,9 @@ async def _start_with_settings(instance, bot_id: str, config, bot_env: dict) -> 
     # Initialize personality engine with configured personality (prefer new 'personality' field)
     bot_personality = getattr(config, "personality", None) or config.force_personality
     personality_engine = PersonalityEngine(
-        db_path=os.path.join(data_dir, "personalities.db"), forced_personality=bot_personality
+        db_path=os.path.join(data_dir, "personalities.db"),
+        forced_personality=bot_personality,
+        store=make_personality_store(bot_id, fence=getattr(getattr(instance, "bot_manager", None), "fence", None)),
     )
     instance.personality_engine = personality_engine
 
@@ -177,6 +185,16 @@ async def _start_with_settings(instance, bot_id: str, config, bot_env: dict) -> 
             raise exception
 
 
+def has_live_session(instance) -> bool:
+    """True while a Discord client task exists that has not finished.
+
+    A bot cut off mid-start (status "starting") already has one, and a replica
+    giving up the Discord lease must close it too.
+    """
+    task = getattr(instance, "task", None)
+    return task is not None and not task.done()
+
+
 async def stop_bot(bot_manager, bot_id: str) -> bool:
     """Stop a specific bot instance."""
     if bot_id not in bot_manager.bots:
@@ -185,7 +203,7 @@ async def stop_bot(bot_manager, bot_id: str) -> bool:
     instance = bot_manager.bots[bot_id]
     config = instance.config
 
-    if instance.runtime_status != "running":
+    if instance.runtime_status != "running" and not has_live_session(instance):
         return True
 
     try:

@@ -62,6 +62,25 @@ def test_a_hold_with_no_issue_cited_or_a_foreign_repo_is_skipped():
     assert _holds(body) == ()
 
 
+def test_an_issue_named_before_the_hold_phrase_is_its_subject_not_its_wait():
+    # #1989: the epic was the sentence's subject, and what it is
+    # blocked by (full bags) names no issue, so nothing holds the merge.
+    body = (
+        "Molten Core stone 1 (#3733) is blocked by full bags: at the 15:06Z "
+        "pre-FORM read most raid seats had 0 or 1 free slots.\n"
+    )
+    assert _holds(body) == ()
+
+
+def test_an_issue_after_the_hold_phrase_still_holds():
+    body = "Molten Core stone 1 (#3733) is blocked by #3745, which frees the bags.\n"
+    assert [h.refs for h in _holds(body)] == [(3745,)]
+
+
+def test_an_issue_that_holds_the_merge_is_the_wait():
+    assert [h.refs for h in _holds("Issue #22 holds the merge.\n")] == [(22,)]
+
+
 def test_a_blocked_by_heading_holds_each_line_under_it():
     body = f"## Blocked by\n- #31\n- {_SAME}32\n## Summary\n- see #33\n"
     assert [h.refs for h in _holds(body)] == [(31,), (32,)]

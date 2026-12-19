@@ -8,8 +8,8 @@ from ingest_ledger import ingest_text
 
 
 def _line(**kw):
-    base = dict(repo="quadseven/grug", pr=1, reviewer="codex",
-                severity="HIGH", finding="f", verdict="fixed")
+    base = {"repo": "quadseven/grug", "pr": 1, "reviewer": "codex",
+            "severity": "HIGH", "finding": "f", "verdict": "fixed"}
     base.update(kw)
     return json.dumps({**base, "class": kw.get("finding_class", "silent-failure")})
 
@@ -48,6 +48,23 @@ def test_ingest_is_reusable_across_classes():
     ingest_text(text, put=lambda row: puts.append(row["class"]), put_practices=lambda repo, ps: None,
                       put_exemplars=lambda repo, ex: None)
     assert puts == ["silent-failure", "correctness"]
+
+
+def test_escape_telemetry_persists_without_replacing_learning_caches():
+    stored, practices, exemplars = [], [], []
+    result = ingest_text(
+        _line(pr=16, reviewer="escape-loop", finding_class="escape",
+              finding="not-seen", verdict="accepted"),
+        put=stored.append,
+        put_practices=lambda *args: practices.append(args),
+        put_exemplars=lambda *args: exemplars.append(args),
+    )
+
+    assert len(stored) == 1
+    assert stored[0]["class"] == "escape"
+    assert result["ingested"] == 1
+    assert result["repos_refreshed"] == result["exemplars_refreshed"] == 0
+    assert practices == exemplars == []
 
 
 def test_ingest_comment_table_persists_rows_and_counts_skips():
