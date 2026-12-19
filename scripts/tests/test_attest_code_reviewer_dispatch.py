@@ -33,7 +33,11 @@ def test_dispatch_attestation_accepts_the_staged_pass():
         ("evaluation, mode=run.mode, degraded_fails_closed=True,", "evaluation, mode=run.mode, degraded_fails_closed=False,", "degraded_fails_closed=True"),
         ("conclusion=plan.conclusion,\n        title=plan.title,", 'conclusion="success",\n        title=plan.title,', "CheckRunResult(conclusion=)"),
         ("        event=plan.event,\n", '        event="COMMENT",\n', "FinishedPass(event=)"),
-        ("        return _PostedCheck(failed=True)", "        return _PostedCheck()", "check-run except"),
+        (
+            "        return _PostedCheck(failed=True, rejected=rejected)",
+            "        return _PostedCheck()",
+            "check-run except",
+        ),
         (
             "        return _PostedReview(\n"
             "            response=recovered,\n"

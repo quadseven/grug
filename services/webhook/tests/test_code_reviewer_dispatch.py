@@ -3973,6 +3973,72 @@ def test_dispatch_review_publish_422_is_rejected_not_publish_failed(monkeypatch,
     assert "/pulls/7/reviews" in record.url
 
 
+# --- grug#2275: a 403 on a repo off the installation must not redrive --------
+
+_NOT_ACCESSIBLE = '{"message":"Resource not accessible by integration","status":"403"}'
+
+
+def _check_status_error(
+    status: int, body: str = "", headers: dict[str, str] | None = None,
+) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "https://api.github.com/repos/myorg/myrepo/check-runs")
+    response = httpx.Response(status, request=request, text=body, headers=headers or {})
+    return httpx.HTTPStatusError(str(status), request=request, response=response)
+
+
+def _dispatch_with_publish_errors(monkeypatch, check_error: Exception):
+    """Run one advisory dispatch whose check-run POST raises `check_error`
+    and whose review POST answers 403. Returns (result, check attempts)."""
+    monkeypatch.setattr(cr_dispatch, "review_diff", lambda *a, **kw: _one_finding_llm())
+    checks: list[object] = []
+
+    def _check(*a, **kw):
+        checks.append(a)
+        raise check_error
+
+    def _review(*a, **kw):
+        raise _review_status_error(403, _NOT_ACCESSIBLE)
+
+    monkeypatch.setattr(cr_dispatch, "post_check_run", _check)
+    monkeypatch.setattr(cr_dispatch, "post_review", _review)
+    with patch("httpx.get", return_value=_diff_response()):
+        out = cr_dispatch.dispatch_code_review(_payload(), blocking=False)
+    return out, len(checks)
+
+
+def test_a_403_on_every_publish_completes_instead_of_redriving(monkeypatch, caplog):
+    """grug#2275: a repo taken off the installation answers 403 "Resource not
+    accessible by integration" to the check run and the review alike. A
+    redrive gets the same answer, so the job completes as `review_rejected`
+    after one check-run attempt instead of `publish_failed`, which rerun
+    redrives until the worker is marked stuck."""
+    with caplog.at_level("ERROR"):
+        out, checks = _dispatch_with_publish_errors(
+            monkeypatch, _check_status_error(403, _NOT_ACCESSIBLE),
+        )
+
+    assert out["result"] == "review_rejected"
+    assert checks == 1
+    record = next(
+        r for r in caplog.records if r.message == "code_review_check_run_publish_failed"
+    )
+    assert record.permanent is True
+
+
+@pytest.mark.parametrize(
+    ("status", "headers"),
+    [(403, {"X-RateLimit-Remaining": "0"}), (403, {"Retry-After": "60"}), (502, {})],
+)
+def test_a_rate_limited_or_5xx_check_post_still_redrives(monkeypatch, status, headers):
+    """A rate-limit 403 or a 5xx on the check run clears once GitHub
+    recovers, so it stays `publish_failed` and redrives as before."""
+    out, checks = _dispatch_with_publish_errors(
+        monkeypatch, _check_status_error(status, "slow down", headers),
+    )
+    assert out["result"] == "publish_failed"
+    assert checks == 1
+
+
 @pytest.mark.parametrize("status", [500, 502, 503])
 def test_dispatch_review_publish_5xx_still_publish_failed(monkeypatch, status):
     """A 5xx is GitHub's problem, not the payload's: the durable lane must

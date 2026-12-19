@@ -49,7 +49,8 @@ import httpx
 from activity_log import record_check_verdict
 from model_family import app_author_family, app_uses_author_footer, model_family
 from github_app_auth import (
-    get_app_id, installation_permission_summary_note, with_install_token_retry,
+    get_app_id, installation_permission_summary_note, is_github_permission_denied,
+    with_install_token_retry,
 )
 from github_checks_client import (
     CheckConclusion,
@@ -2793,6 +2794,9 @@ class _Tier1Publication:
 @dataclass(frozen=True)
 class _PostedCheck:
     failed: bool = False
+    # grug#2275: GitHub denied the post outright (a 403 that is not a rate
+    # limit). A redrive gets the same answer, so the job completes.
+    rejected: bool = False
     run_id: int | None = None
     url: str = ""
 
@@ -4533,16 +4537,18 @@ def _post_tier1_check(run: _ReviewRun, plan: _Tier1Publication) -> _PostedCheck:
             url=str((check_resp or {}).get("html_url") or ""),
         )
     except (httpx.HTTPStatusError, httpx.RequestError) as e:
+        rejected = isinstance(e, httpx.HTTPStatusError) and is_github_permission_denied(e.response)
         log.error(
             "code_review_check_run_publish_failed",
             extra={
                 "installation_id": run.installation_id,
                 "pr": run.pr_name,
                 "kind": type(e).__name__,
+                "permanent": rejected,
             },
         )
         # Continue to attempt the independent review post.
-        return _PostedCheck(failed=True)
+        return _PostedCheck(failed=True, rejected=rejected)
 
 
 def _read_prior_comments(run: _ReviewRun, comments: _ReviewComments) -> _ReviewComments:
@@ -4858,9 +4864,9 @@ def _record_dispatch_outcome(
     evaluation = assessment.evaluation
     llm_response = assessment.model_response
     outcome = plan.outcome.settled(
-        check_publish_failed=check.failed,
+        check_publish_failed=check.failed and not check.rejected,
         review_publish_failed=review.failed,
-        review_publish_rejected=review.rejected,
+        review_publish_rejected=review.rejected or check.rejected,
     )
     result = outcome.result
     # Structured log carries everything needed to verify the persona
