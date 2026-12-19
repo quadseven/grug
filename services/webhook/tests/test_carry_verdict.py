@@ -30,8 +30,8 @@ _DIFF_SHIFTED = _DIFF.replace("1111111..2222222", "3333333..4444444").replace(
 _DIFF_ONE_LINE_MORE = _DIFF + "+new3\n"
 
 _APP_ID = "4242"
-_PRIOR = "prior000000000aaaa"
-_HEAD = "head0000000000bbbb"
+_PRIOR = "a" * 40
+_HEAD = "b" * 40
 
 
 class _ReviewRan(Exception):
@@ -647,6 +647,25 @@ def test_thread_digest_sees_a_reply_a_resolution_or_a_new_thread():
     assert cv.thread_digest([]) != base
 
 
+def test_thread_digest_is_fixed_size_and_gives_none_for_a_listing_at_the_cap():
+    many = [dict(_THREAD, id=f"T{i}") for i in range(cv.MAX_DIGEST_THREADS - 1)]
+    assert len(cv.thread_digest(many)) == 64
+    assert cv.thread_digest(many + [dict(_THREAD, id="last")]) == ""
+
+
+def test_a_listing_at_the_cap_is_never_answered_before_it_is_queued(world):
+    capped = [dict(_THREAD, id=f"T{i}") for i in range(cv.MAX_DIGEST_THREADS)]
+    world["threads"] = capped
+    world["record"] = _record(head=_HEAD, thread_state=cv.thread_digest(capped))
+    assert cr_dispatch.already_reviewed_before_enqueue(_payload(action="rerun"), blocking=True) is None
+
+
+def test_store_record_stores_no_digest_for_a_listing_at_the_cap(world):
+    world["threads"] = [dict(_THREAD, id=f"T{i}") for i in range(cv.MAX_DIGEST_THREADS)]
+    cv.store_record(_request(), ids=cv.DiffIds(cv.patch_id(_DIFF), cv.change_id(_DIFF)))
+    assert world["stored"][0]["thread_state"] == ""
+
+
 def test_thread_digest_ignores_the_order_of_the_listing():
     other = dict(_THREAD, id="T2")
     assert cv.thread_digest([_THREAD, other]) == cv.thread_digest([other, _THREAD])
@@ -713,3 +732,13 @@ def test_store_record_stores_no_thread_digest_when_the_listing_failed_or_nothing
     world["threads"] = [_THREAD]
     cv.store_record(_request(), ids=cv.DiffIds())
     assert [k["thread_state"] for k in world["stored"]] == ["", ""]
+
+
+@pytest.mark.parametrize("sha", ["", "b" * 39, "B" * 40, "b" * 39 + "g", "b" * 40 + "\n", "../" + "b" * 37])
+def test_preenqueue_refuses_a_head_sha_that_is_not_full_hex(world, sha):
+    world["threads"] = [_THREAD]
+    world["record"] = _record(head=_HEAD, thread_state=cv.thread_digest([_THREAD]))
+    payload = _payload(action="rerun")
+    payload["pull_request"]["head"]["sha"] = sha
+    assert cr_dispatch.already_reviewed_before_enqueue(payload, blocking=True) is None
+    assert world["model_calls"] == 0

@@ -3270,6 +3270,9 @@ def _carry_request(run: _ReviewRun, base_repo_config: RepoConfig) -> carry_verdi
     )
 
 
+_FULL_SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
 def already_reviewed_before_enqueue(payload: dict[str, Any], *, blocking: bool) -> dict[str, Any] | None:
     """`/grug improve` answered before it is queued (#2268): the structured
     already-reviewed result when the PR's current head is one Elder passed
@@ -3277,7 +3280,14 @@ def already_reviewed_before_enqueue(payload: dict[str, Any], *, blocking: bool) 
 
     It reads the same inputs dispatch reads for the consumer's run (the
     steering config, the skip rules, the carry request), so an unchanged
-    head gets the same answer whichever side asks. Read-only."""
+    head gets the same answer whichever side asks. Read-only.
+
+    The head sha rides in on the payload, so it must be a full hex sha
+    before any read or store lookup uses it; anything else is not answered."""
+    head_sha = str(((payload.get("pull_request") or {}).get("head") or {}).get("sha") or "")
+    if not _FULL_SHA_RE.fullmatch(head_sha):
+        log.warning("elder_preenqueue_bad_head_sha", extra={"length": len(head_sha)})
+        return None
     run = _start_review_run(payload, blocking, None)
     base_repo_config = _load_pr_repo_config(
         run.pr, run.installation_id, run.owner, run.repo_name,

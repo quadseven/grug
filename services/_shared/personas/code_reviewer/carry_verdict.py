@@ -51,6 +51,7 @@ from github_checks_client import CheckRunResult, list_check_runs_for_ref, post_c
 from personas.code_reviewer import carry_forward
 from personas.code_reviewer.elder_review import check_review_job_cancelled
 from personas.code_reviewer.review_timing import ReviewTiming
+from personas.code_reviewer.thread_resolver import MAX_LISTED_THREADS
 from personas.tribe import CHECK_ELDER
 
 log = logging.getLogger(
@@ -145,15 +146,27 @@ def context_id(*parts: str) -> str:
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
 
 
+# The thread listing stops at this many threads. A listing that reached it may have lost
+# threads, so it has no digest and an unchanged head is reviewed again.
+MAX_DIGEST_THREADS = MAX_LISTED_THREADS
+
+
 def thread_digest(threads: list[dict]) -> str:
     """A digest of the PR's review threads: the thread state an unchanged head
     stores with its verdict (#2268). A reply, a resolution, an outdated
-    thread or a new thread each gives another digest."""
-    body = json.dumps(
-        sorted(threads, key=lambda thread: str(thread.get("id") or "")),
-        sort_keys=True, default=str,
-    )
-    return hashlib.sha256(body.encode()).hexdigest()
+    thread or a new thread each gives another digest.
+
+    The result is a fixed 64-character hash, hashed one thread at a time so
+    the whole listing is never serialized at once. A listing at the cap
+    (`MAX_DIGEST_THREADS`) is incomplete and gives "" (no digest stored,
+    none trusted)."""
+    if len(threads) >= MAX_DIGEST_THREADS:
+        return ""
+    digest = hashlib.sha256()
+    for thread in sorted(threads, key=lambda t: str(t.get("id") or "")):
+        digest.update(json.dumps(thread, sort_keys=True, default=str).encode())
+        digest.update(b"\0")
+    return digest.hexdigest()
 
 
 @dataclass(frozen=True)

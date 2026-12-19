@@ -50,6 +50,8 @@ log = logging.getLogger(
 _GRAPHQL_URL = "https://api.github.com/graphql"
 _TIMEOUT = 10
 _MAX_THREAD_PAGES = 5
+# The most threads `_fetch_threads` returns (100 per page).
+MAX_LISTED_THREADS = _MAX_THREAD_PAGES * 100
 _COMMENTS_PER_THREAD = 20
 # A re-raised finding counts as "the same" when it lands this close to the
 # thread's original line: pushes shift lines, so exact equality under-matches
