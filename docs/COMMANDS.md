@@ -40,8 +40,9 @@ handle belongs to an unrelated account.
 | `/grug docstrings` | — | Elder | PR author or write+ collaborator | Generates docstrings for changed public functions in `.py` files only as one bot commit on the PR branch. Refuses fork PRs. Adds an eyes reaction on receipt and settles it to +1 (completed or no-op) or -1 (skipped or failed). |
 | `/grug tests` | — | Elder | PR author or write+ collaborator | Generates unit tests for uncovered changed Python paths as one bot commit on the PR branch. Refuses fork PRs. Adds an eyes reaction on receipt and settles it to +1 (completed or no-op) or -1 (skipped or failed). |
 
-Autofix reads the source PR's Hunt Board findings. For a Guard review that
-predates Guard's Hunt Board recording, rerun Guard before requesting autofix.
+Autofix reads the source PR's Hunt Board findings and open Guard threads from
+earlier reviews. Rerun Guard to include findings that appeared only in an
+earlier check summary.
 The stacked PR reports the GitHub Actions checks the repository runs for its
 head. Repositories that filter out the stacked branch or skip drafts can
 leave verification pending.

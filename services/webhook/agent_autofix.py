@@ -14,7 +14,10 @@ from urllib.parse import quote as _q
 
 from adapters.install_store import get_repo_config
 from autofix import _API, _TIMEOUT, _default_fetch_file, _default_get_session, _default_post_reply
+from bot_identity import is_own_login
 from autofix_stack import _VERIFICATION_END, _VERIFICATION_START, stacked_pr_apply
+from personas.code_reviewer.dedup import parse_rule
+from personas.code_reviewer.suggestion import _hunk_view
 from personas.code_reviewer.thread_resolver import _fetch_threads
 from review_session import FindingRecord
 
@@ -71,26 +74,66 @@ def _open_agent_findings(session: Any) -> list[FindingRecord]:
     )
 
 
-def _thread_states(token_fn, owner: str, repo: str, pr_number: int) -> dict[int, bool]:
-    """Map linked comments to their current GitHub resolution state."""
-    threads = token_fn(lambda token: _fetch_threads(token, owner, repo, pr_number))
-    return {
-        int(comment.get("fullDatabaseId") or comment["databaseId"]): thread["isResolved"]
-        for thread in threads
-        for comment in (thread.get("comments") or {}).get("nodes") or ()
-        if comment.get("fullDatabaseId") or comment.get("databaseId")
-    }
+def _legacy_guard_finding(root: dict, comment_id: int) -> FindingRecord | None:
+    """Recover a pre-Hunt-Board Guard finding from its own inline review."""
+    author = (root.get("author") or {}).get("login")
+    review_body = (root.get("pullRequestReview") or {}).get("body") or ""
+    if not is_own_login(author) or not review_body.rstrip().endswith(
+        "<!-- grug:review persona=guard -->"
+    ):
+        return None
+    rule = parse_rule(root.get("body") or "")
+    path, line = root.get("path"), root.get("originalLine")
+    if not rule or not path or not isinstance(line, int):
+        return None
+    view = _hunk_view(root.get("diffHunk") or "")
+    evidence = view.right_lines.get(line, "") if view else ""
+    sha = str((root.get("originalCommit") or {}).get("oid") or "")
+    return FindingRecord(
+        finding_id=f"guard-comment-{comment_id}", persona="guard", path=path, line=line,
+        rule=rule, category="general", severity="medium", confidence=None,
+        message=root["body"], evidence=evidence, source="review",
+        state="open", state_sha=sha, first_seen_sha=sha, last_seen_sha=sha, history=(),
+        inline_comment_ids=(comment_id,),
+    )
 
 
-def _filter_threads(candidates, *, token_fn, owner: str, repo: str, pr_number: int):
+def _thread_findings(threads, *, include_legacy_guard: bool):
+    """Read root comment state and recover findings published before Guard used the session."""
+    states: dict[int, bool] = {}
+    legacy: list[FindingRecord] = []
+    for thread in threads:
+        comments = (thread.get("comments") or {}).get("nodes") or []
+        if not comments:
+            continue
+        root = comments[0]
+        comment_id = int(root.get("fullDatabaseId") or root.get("databaseId") or 0)
+        if not comment_id:
+            continue
+        states[comment_id] = thread["isResolved"]
+        if include_legacy_guard and not thread["isResolved"]:
+            finding = _legacy_guard_finding(root, comment_id)
+            if finding:
+                legacy.append(finding)
+    return states, legacy
+
+
+def _filter_threads(
+    candidates, *, token_fn, owner: str, repo: str, pr_number: int, include_legacy_guard: bool,
+):
     """Respect human-resolved threads and skip findings whose status cannot be checked."""
-    if not any(finding.inline_comment_ids for finding in candidates):
+    if not include_legacy_guard and not any(finding.inline_comment_ids for finding in candidates):
         return candidates, []
     try:
-        states = _thread_states(token_fn, owner, repo, pr_number)
+        threads = token_fn(
+            lambda token: _fetch_threads(token, owner, repo, pr_number, include_review=include_legacy_guard)
+        )
+        states, legacy = _thread_findings(threads, include_legacy_guard=include_legacy_guard)
     except Exception as exc:  # noqa: BLE001 - report the status read failure per finding
         log.warning("autofix_thread_states_unavailable", extra={"kind": type(exc).__name__})
-        states = {}
+        if include_legacy_guard:
+            raise RuntimeError("older Guard threads could not be listed") from exc
+        states, legacy = {}, []
     open_findings = []
     skipped = []
     for finding in candidates:
@@ -98,7 +141,7 @@ def _filter_threads(candidates, *, token_fn, owner: str, repo: str, pr_number: i
             open_findings.append(finding)
         elif finding.inline_comment_ids[-1] not in states:
             skipped.append((finding, "the current review thread state could not be verified"))
-    return open_findings, skipped
+    return open_findings + legacy, skipped
 
 
 def _safe_source_path(path: str) -> bool:
@@ -441,10 +484,11 @@ def _skip_all(findings, reason: str) -> list[tuple[Any, str]]:
 
 
 def _finish_unstacked(
-    reply, applied, skipped, *, status: str, reason: str,
+    reply, applied, skipped, *, status: str, reason: str, detail: str = "",
 ) -> dict[str, Any]:
     """Reply with a no-stacked-PR summary and return the run result."""
-    reply(_agent_reply(stacked_pr_url="", applied=applied, skipped=skipped))
+    body = _agent_reply(stacked_pr_url="", applied=applied, skipped=skipped)
+    reply(f"Grug could not start autofix: {detail}.\n\n{body}" if detail and not skipped else body)
     return {"verb": "autofix", "status": status, "reason": reason}
 
 
@@ -513,23 +557,26 @@ def run_agent_autofix(
         _default_post_reply(token_fn, owner, repo, pr_number, body)
 
     session = _default_get_session(install_id, f"{owner}/{repo}", pr_number)
-    if session is None:
-        reply("Grug found no review session for this PR, so there are no findings to address.")
-        return {"verb": "autofix", "status": "skip", "reason": "no_review_session"}
-    candidates = _open_agent_findings(session)
-    if not candidates:
-        reply("Grug found no unresolved Elder or Guard findings on this PR.")
-        return {"verb": "autofix", "status": "no_op", "reason": "no_open_findings"}
+    candidates = _open_agent_findings(session) if session else []
     base_ref, reason, problem = _source_gate(
         _default_fetch_pr, token_fn, owner, repo, pr_number, head_sha, install_id,
     )
     if reason:
         return _finish_unstacked(
-            reply, [], _skip_all(candidates, problem), status="skip", reason=reason,
+            reply, [], _skip_all(candidates, problem), status="skip",
+            reason=reason, detail=problem,
         )
+    guard_recorded = bool(session and any(
+        run.persona == "guard" and run.status == "complete" for run in session.runs
+    ))
     candidates, thread_skips = _filter_threads(
         candidates, token_fn=token_fn, owner=owner, repo=repo, pr_number=pr_number,
+        include_legacy_guard=not guard_recorded,
     )
+    if not candidates and not thread_skips:
+        reply("Grug found no unresolved Elder or Guard findings on this PR.")
+        return {"verb": "autofix", "status": "no_op", "reason": "no_open_findings"}
+
     from llm_client import _review_deadline
 
     with _review_deadline(time.monotonic() + _AGENT_GENERATION_BUDGET_SECONDS):

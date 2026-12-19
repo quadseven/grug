@@ -60,7 +60,7 @@ _NEARBY_LINES = 10
 
 _LIST_QUERY = """
 query($owner: String!, $repo: String!, $pr: Int!, $after: String,
-      $perThread: Int!) {
+      $perThread: Int!, $includeReview: Boolean! = false) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $pr) {
       reviewThreads(first: 100, after: $after) {
@@ -73,6 +73,8 @@ query($owner: String!, $repo: String!, $pr: Int!, $after: String,
               id databaseId fullDatabaseId isMinimized url body path line originalLine
               author { login }
               originalCommit { oid }
+              diffHunk @include(if: $includeReview)
+              pullRequestReview @include(if: $includeReview) { body }
             }
           }
         }
@@ -141,14 +143,17 @@ def is_grug(login: str | None) -> bool:
     return is_own_login(login)
 
 
-def _fetch_threads(token: str, owner: str, repo: str, pr: int) -> list[dict]:
+def _fetch_threads(
+    token: str, owner: str, repo: str, pr: int, *, include_review: bool = False,
+) -> list[dict]:
     out: list[dict] = []
     after: str | None = None
     for _ in range(_MAX_THREAD_PAGES):
-        data = _graphql(token, _LIST_QUERY, {
-            "owner": owner, "repo": repo, "pr": pr, "after": after,
-            "perThread": _COMMENTS_PER_THREAD,
-        })
+        variables = {"owner": owner, "repo": repo, "pr": pr, "after": after,
+                     "perThread": _COMMENTS_PER_THREAD}
+        if include_review:
+            variables.update(includeReview=True, perThread=1)
+        data = _graphql(token, _LIST_QUERY, variables)
         conn = (((data.get("repository") or {}).get("pullRequest") or {})
                 .get("reviewThreads") or {})
         out.extend(conn.get("nodes") or [])

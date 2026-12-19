@@ -185,3 +185,31 @@ def test_queued_autofix_stops_when_repo_disables_it(monkeypatch, installation):
 
     assert status == "skip"
     assert "autofix is turned off" in installation[0]
+
+
+
+def test_old_guard_review_threads_recover_only_open_bot_findings(monkeypatch):
+    root = {
+        "author": {"login": bot_login()},
+        "pullRequestReview": {"body": "Guard review\n\n<!-- grug:review persona=guard -->"},
+        "body": "Check the return value.\n\n<!-- grug-rule:example-rule -->",
+        "fullDatabaseId": "3000000001",
+        "path": "src/guard.py",
+        "originalLine": 2,
+        "diffHunk": "@@ -1,2 +1,2 @@\n def check():\n+    return 'unsafe'",
+    }
+    resolved = {**root, "fullDatabaseId": "3000000002"}
+    other = {**root, "author": {"login": "another-reviewer"}, "fullDatabaseId": "3000000003"}
+    threads = [
+        {"isResolved": closed, "comments": {"nodes": [comment]}}
+        for closed, comment in [(False, root), (True, resolved), (False, other)]
+    ]
+    monkeypatch.setattr(agent_autofix, "_fetch_threads", lambda *_args, **_kwargs: threads)
+
+    findings, skipped = agent_autofix._filter_threads(
+        [], token_fn=lambda callback: callback("review"), owner="example-owner",
+        repo="sample-project", pr_number=12, include_legacy_guard=True,
+    )
+    assert len(findings) == 1 and not skipped
+    assert findings[0].inline_comment_ids == (3000000001,)
+    assert findings[0].evidence == "    return 'unsafe'"
