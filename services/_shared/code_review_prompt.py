@@ -662,6 +662,32 @@ RULES: tuple[ReviewRule, ...] = (
         "    if card not in live_ui: raise Error()",
         severity="high",
     ),
+    # ── weak-assertion class (PR #751, #752, #1420) ──
+    ReviewRule(
+        name="insufficient-assertion",
+        bug_class="correctness",
+        description=(
+            "A test, attester, or guard whose assertion is weaker than what it "
+            "claims to prove — it checks a keyword, a name, or a presence rather "
+            "than the value or behavior it means to enforce. For example, "
+            "recording only the keyword names forwarded to `set_repo_config(...)` "
+            "lets `set_repo_config(sentinel_enabled=body.guard_enabled)` (or a "
+            "constant) pass CI while the flag stays unsettable. State what the "
+            "check proves versus what it claims. Emit a finding ONLY when you can "
+            "name one concrete input that passes the assertion while breaking the "
+            "claim, and put that counterexample input in the message. If you "
+            "cannot name such a concrete input, omit the finding."
+        ),
+        bad_example=(
+            "assert forwarded == {'sentinel_enabled', 'tpm_enabled'}  # names only, "
+            "so `sentinel_enabled=body.guard_enabled` passes CI"
+        ),
+        good_example=(
+            "assert forwarded['sentinel_enabled'] == 'sentinel_enabled'  # each "
+            "keyword's source is its own flag name"
+        ),
+        severity="medium",
+    ),
     ReviewRule(
         name="stderr-folded-into-compared-value",
         bug_class="silent failure",
