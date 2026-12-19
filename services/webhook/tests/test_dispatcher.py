@@ -1709,7 +1709,7 @@ def _slash_payload(body: str, *, sender_type: str = "User") -> dict:
 
 def _run_slash(
     body: str, enabled: set[str], *, sender_type: str = "User",
-    autofix_enabled: bool = False,
+    autofix_enabled: bool = False, has_write: bool = True,
 ):
     """Dispatch one /grug comment with only `enabled` personas on. Returns
     (result, run_command mock, posted reply bodies)."""
@@ -1722,7 +1722,7 @@ def _run_slash(
                side_effect=lambda *a: a[2] in enabled), \
          patch("dispatcher.get_repo_config",
                return_value={"autofix_enabled": autofix_enabled}), \
-         patch("dispatcher._actor_has_write", return_value=True), \
+         patch("dispatcher._actor_has_write", return_value=has_write), \
          patch("dispatcher._defer_if_budget_spent", return_value=None), \
          patch("github_app_auth.with_install_token_retry",
                side_effect=lambda _i, fn, **_: fn("tok")), \
@@ -1772,6 +1772,19 @@ def test_autofix_is_off_by_default_and_requires_its_repo_flag():
     assert out == {"status": "dispatched"}
     assert run_cmd.call_args.args[0] == "autofix"
     assert replies == []
+
+
+@pytest.mark.parametrize(("sender_type", "reason"), [
+    ("Bot", "autofix requires a human comment"),
+    ("User", "sender lacks write perm"),
+])
+def test_autofix_refuses_bots_and_people_without_write_access(sender_type, reason):
+    out, run_cmd, _ = _run_slash(
+        "/grug autofix", {"code_reviewer"}, autofix_enabled=True,
+        sender_type=sender_type, has_write=False,
+    )
+    assert out == {"status": "no_op", "reason": reason}
+    run_cmd.assert_not_called()
 
 
 def test_persona_off_refusal_does_not_answer_a_bot():

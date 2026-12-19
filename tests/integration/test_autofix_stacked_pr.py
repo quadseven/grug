@@ -168,3 +168,20 @@ def test_stale_check_suite_cannot_overwrite_verification():
         find_stacked_pr=lambda *_: {"number": 51, "head": {"sha": _STACK_HEAD}},
     )
     assert result["status"] == "no_op"
+
+
+def test_queued_autofix_stops_when_repo_disables_it(monkeypatch, installation):
+    monkeypatch.setattr(agent_autofix, "get_repo_config", lambda *_: {})
+
+    def unexpected(*_args):
+        pytest.fail("autofix is off before model work or branch creation")
+
+    monkeypatch.setattr(agent_autofix, "_generate_agent_fix", unexpected)
+    monkeypatch.setattr(agent_autofix, "stacked_pr_apply", unexpected)
+    status = action_job.run_action_job({
+        "verb": "autofix", "comment_id": 91, "install_id": 7, "repo": _REPO,
+        "pr_number": 12, "head_sha": _HEAD,
+    })
+
+    assert status == "skip"
+    assert "autofix is turned off" in installation[0]
