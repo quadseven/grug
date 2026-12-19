@@ -243,7 +243,18 @@ def filter_findings(
     # Drop every finding anchored on a declared defect-corpus path (#2263):
     # the defects there are planted data, including correctness and
     # security ones, unlike the fixture rule above which keeps those.
-    corpus_globs = pr_context.get("corpus_globs") or ()
+    # The globs are validated here before `path_matches` sees them: the
+    # only writer is dispatch, which sets them from the base ref's
+    # `.grug.yaml` (`_load_pr_repo_config` resolves `steering_base_ref`,
+    # never the head, and `parse_repo_config`'s `_string_list` admits only
+    # non-empty strings), but `pr_context` is a plain mapping, so a
+    # non-string entry is dropped instead of reaching the matcher.
+    # Matching is pure glob-to-regex, never a shell, so no glob character
+    # can execute anything; the worst a glob can do is match, and only a
+    # base-ref declaration can name one.
+    corpus_globs = tuple(
+        g for g in (pr_context.get("corpus_globs") or ()) if isinstance(g, str) and g
+    )
     if corpus_globs:
         evaluation = with_findings(
             evaluation,

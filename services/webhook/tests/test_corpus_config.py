@@ -82,6 +82,11 @@ def test_apply_repo_config_drops_corpus_hunks_and_names_them():
 
 
 def test_findings_on_declared_corpus_path_are_dropped():
+    # Hand-worked oracle from #2263, not from the code under test: the
+    # ticket's case is a corpus file carrying a planted critical
+    # sql-injection and a planted null-deref, beside a real null-deref on
+    # live code. The expected result below is written from that case:
+    # both planted findings drop, the live one stays.
     evaluation = CodeReviewEvaluation(
         findings=(
             _finding(CORPUS_PATH, "sql-injection", "critical"),
@@ -116,7 +121,7 @@ def test_undeclared_excluded_path_still_unreviewed():
         excluded=(DATA_PATH,), oversized=(), ignored=(),
         corpus=(CORPUS_PATH,),
     ) == (DATA_PATH,)
-    # No corpus declared at all: unchanged #1781 behaviour.
+    # No corpus declared at all: unchanged #1781 behavior.
     assert dispatch._unreviewed_paths(
         excluded=(DATA_PATH,), oversized=(), ignored=(),
     ) == (DATA_PATH,)
@@ -129,3 +134,115 @@ def test_findings_kept_when_no_corpus_declared():
     )
     filtered = filter_findings(evaluation, {}, {}).evaluation
     assert len(filtered.findings) == 1
+
+
+# --- follow-up on #2273 review: post-funnel drops, corpus-only approval,
+# --- glob validation, one config note, ignore/corpus precedence -------------
+
+
+def test_post_funnel_corpus_findings_are_dropped():
+    # Independent review on #2273, blocking 2: deterministic analyzers merge findings
+    # AFTER filter_findings, on the unfiltered parsed hunks. The final
+    # pass in _assess_review drops anything anchored on a corpus path.
+    import personas.code_reviewer.dispatch as dispatch
+
+    cfg = rc.parse_repo_config(CORPUS_YAML)
+    evaluation = CodeReviewEvaluation(
+        findings=(
+            _finding(CORPUS_PATH, "dead-code"),
+            _finding("src/app.py", "dead-code"),
+        ),
+        conclusion="failure",
+    )
+    filtered = dispatch._drop_corpus_findings(evaluation, cfg)
+    assert [(f.rule_name, f.file) for f in filtered.findings] == [
+        ("dead-code", "src/app.py"),
+    ]
+    # No corpus declared: the evaluation passes through untouched.
+    assert dispatch._drop_corpus_findings(evaluation, rc.RepoConfig()) is evaluation
+
+
+def test_corpus_only_no_diff_evaluation_can_approve():
+    # Independent review on #2273, blocking 1: a corpus-only PR's hunks are stripped, so
+    # the model pass reports no_diff and verdict_event would COMMENT.
+    # With every changed path declared corpus and nothing unreviewed or
+    # found, the no_diff degradation clears and the verdict is APPROVE.
+    import personas.code_reviewer.dispatch as dispatch
+    from personas.review_publish import verdict_event
+
+    evaluation = CodeReviewEvaluation(
+        findings=(), conclusion="neutral", degraded_reason="no_diff",
+    )
+    cleared = dispatch._corpus_only_evaluation(
+        evaluation, corpus_paths=(CORPUS_PATH,), unreviewed_paths=(),
+    )
+    assert cleared.degraded_reason is None
+    assert cleared.conclusion == "success"
+    assert verdict_event(cleared, conclusion="success", vouched=True) == "APPROVE"
+    # An unreviewed path still withholds: unchanged evaluation.
+    assert dispatch._corpus_only_evaluation(
+        evaluation, corpus_paths=(CORPUS_PATH,), unreviewed_paths=(DATA_PATH,),
+    ) is evaluation
+    # No corpus declared: unchanged.
+    assert dispatch._corpus_only_evaluation(
+        evaluation, corpus_paths=(), unreviewed_paths=(),
+    ) is evaluation
+    # A standing finding still withholds: unchanged.
+    with_finding = CodeReviewEvaluation(
+        findings=(_finding("src/app.py", "null-deref"),),
+        conclusion="neutral", degraded_reason="no_diff",
+    )
+    assert dispatch._corpus_only_evaluation(
+        with_finding, corpus_paths=(CORPUS_PATH,), unreviewed_paths=(),
+    ) is with_finding
+
+
+def test_funnel_ignores_non_string_corpus_globs():
+    # Elder high on #2273: corpus_globs reaching the funnel are validated
+    # before path_matches sees them; a non-string entry is dropped, never
+    # matched and never raises, while real string globs still drop.
+    evaluation = CodeReviewEvaluation(
+        findings=(
+            _finding(CORPUS_PATH, "sql-injection", "critical"),
+            _finding("src/app.py", "null-deref"),
+        ),
+        conclusion="failure",
+    )
+    filtered = filter_findings(
+        evaluation, {}, {"corpus_globs": ("plants/**", 123, None)},
+    ).evaluation
+    assert [(f.rule_name, f.file) for f in filtered.findings] == [
+        ("null-deref", "src/app.py"),
+    ]
+
+
+def test_apply_repo_config_names_all_corpus_paths_in_one_note():
+    # Independent review on #2273, should-fix: the note is built once, so config problems
+    # are not duplicated and corpus paths are named in a single sentence.
+    import personas.code_reviewer.dispatch as dispatch
+
+    cfg = rc.RepoConfig(
+        corpus=("plants/**",), problems=("bad key `x` is not known",),
+    )
+    _kept, _cfg, note, _ignored = dispatch._apply_repo_config(
+        (_Hunk(CORPUS_PATH), _Hunk("src/app.py")), {}, 0, "o", "r",
+        config=cfg, corpus_paths=(CORPUS_PATH, "plants/other.py"),
+    )
+    assert note.count("bad key") == 1
+    assert note.count("treated as labeled defect corpus") == 1
+    assert CORPUS_PATH in note and "plants/other.py" in note
+
+
+def test_corpus_wins_over_ignore_for_an_overlapping_path():
+    # Independent review on #2273, should-fix: one precedence rule. A path matching both
+    # `ignore` and `corpus` is corpus: named as corpus data, not ignored,
+    # consistent with _unreviewed_paths treating corpus as reviewed.
+    import personas.code_reviewer.dispatch as dispatch
+
+    cfg = rc.RepoConfig(ignore=("plants/**",), corpus=("plants/**",))
+    kept, _cfg, note, ignored = dispatch._apply_repo_config(
+        (_Hunk(CORPUS_PATH), _Hunk("src/app.py")), {}, 0, "o", "r", config=cfg,
+    )
+    assert [h.file_path for h in kept] == ["src/app.py"]
+    assert ignored == ()
+    assert "corpus" in note
