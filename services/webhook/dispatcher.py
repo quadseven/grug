@@ -1410,27 +1410,29 @@ def _refuse_persona_disabled(
         )
 
 
-def _refuse_autofix_disabled(
-    installation_id: int, owner: str, repo_name: str, pr_number: int,
-) -> None:
-    """Explain that agent-authored stacked PRs require a repo opt-in."""
-    from github_app_auth import with_install_token_retry  # type: ignore
-    from interactive import _reply  # type: ignore
+def _autofix_refusal(
+    *, install_id: int, repo_id: int | None, owner: str, repo_name: str,
+    pr_number: int, sender: dict, comment_id: int | None,
+) -> str:
+    """An empty refusal means a human requested autofix in an opted-in repo."""
+    if sender.get("type") != "User" or not comment_id or not sender.get("login"):
+        return "autofix requires a human comment"
+    if repo_id is not None and get_repo_config(install_id, repo_id).get("autofix_enabled"):
+        return ""
+
+    from github_app_auth import with_install_token_retry
+    from interactive import _reply
 
     try:
         _reply(
-            lambda fn: with_install_token_retry(installation_id, fn),
+            lambda fn: with_install_token_retry(install_id, fn),
             owner, repo_name, pr_number,
             "Grug refused `/grug autofix`: it is turned off for this repo. "
-            "Enable Autofix in the repository settings, then comment "
-            "`/grug autofix` again.",
+            "Enable Autofix in the repository settings, then comment `/grug autofix` again.",
         )
-    except Exception as e:  # noqa: BLE001 - refusal remains a no-op if reply fails
-        log.warning(
-            "autofix_disabled_reply_failed",
-            extra={"owner": owner, "repo": repo_name, "pr_number": pr_number,
-                   "kind": type(e).__name__},
-        )
+    except Exception as exc:  # noqa: BLE001 - refusal remains a no-op if reply fails
+        log.warning("autofix_disabled_reply_failed", extra={"kind": type(exc).__name__})
+    return "autofix disabled for this repo"
 
 
 def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
@@ -1493,17 +1495,11 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
             )
         return {"status": "no_op", "reason": f"{persona} disabled for this repo"}
 
-    # Agent edits and the resulting CI runs are a separate opt-in from Elder.
-    # Missing repository identity/config stays disabled.
-    if cmd.verb == "autofix":
-        if sender_type != "User" or not comment_id or not sender_login:
-            return {"status": "no_op", "reason": "autofix requires a human comment"}
-        cfg = get_repo_config(int(installation_id), int(repo_id)) if repo_id is not None else {}
-        if not cfg.get("autofix_enabled", False):
-            _refuse_autofix_disabled(
-                int(installation_id), owner, repo_name, int(pr_number),
-            )
-            return {"status": "no_op", "reason": "autofix disabled for this repo"}
+    if cmd.verb == "autofix" and (refusal := _autofix_refusal(
+        install_id=int(installation_id), repo_id=repo_id, owner=owner, repo_name=repo_name,
+        pr_number=int(pr_number), sender=sender, comment_id=comment_id,
+    )):
+        return {"status": "no_op", "reason": refusal}
 
     # grug#1405: accepting a deleted guard clears a blocking finding, so it
     # takes a stricter gate than a re-run. The comment's author must be a

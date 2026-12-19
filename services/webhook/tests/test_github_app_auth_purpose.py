@@ -336,6 +336,7 @@ def test_branch_writes_and_thread_resolution_mint_a_commit_token():
     }
     assert commits == {
         "webhook/autofix.py",
+        "webhook/autofix_stack.py",
         "_shared/personas/code_reviewer/thread_resolver.py",
     }
 

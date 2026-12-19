@@ -289,35 +289,37 @@ def _prepare_agent_changes(
                 continue
             original[finding.path] = source
             current[finding.path] = source
-        source = current[finding.path]
-        line = _finding_line(finding, source)
-        if line is None:
-            skipped.append((finding, "the finding evidence is not unique in the current file"))
+        updated, content, reason = _propose_edit(finding, current[finding.path], generate)
+        if content is None:
+            skipped.append((updated, reason))
             continue
-        current_finding = replace(finding, line=line)
-        try:
-            raw = generate(current_finding, source)
-        except Exception as exc:  # noqa: BLE001 - per-finding failure is reported
-            log.warning(
-                "autofix_agent_generation_failed",
-                extra={"path": finding.path, "kind": type(exc).__name__},
-            )
-            skipped.append((current_finding, "the coding agent could not complete this finding"))
-            continue
-        content, reason = _agent_outcome(raw, source, line)
-        if reason:
-            skipped.append((current_finding, reason))
-            continue
-        if finding.path.endswith(".py") and not _parses_as_python(content or ""):
-            skipped.append((current_finding, "the generated Python file did not parse"))
-            continue
-        current[finding.path] = content or ""
-        applied.append(current_finding)
+        current[finding.path] = content
+        applied.append(updated)
     changes = {
         path: content for path, content in current.items()
         if content != original[path]
     }
     return applied, skipped, changes
+
+
+def _propose_edit(
+    finding: FindingRecord, source: str, generate,
+) -> tuple[FindingRecord, str | None, str]:
+    line = _finding_line(finding, source)
+    if line is None:
+        return finding, None, "the finding has no unique source anchor"
+    updated = replace(finding, line=line)
+    try:
+        response = generate(updated, source)
+    except Exception as exc:  # noqa: BLE001 - a failed model call affects this finding only
+        log.warning("autofix_agent_generation_failed", extra={"kind": type(exc).__name__})
+        return updated, None, "the coding agent could not complete this finding"
+    content, reason = _agent_outcome(response, source, line)
+    if content is None:
+        return updated, None, reason or "the agent did not return a usable change"
+    if finding.path.endswith(".py") and not _parses_as_python(content):
+        return updated, None, "the generated Python file did not parse"
+    return updated, content, ""
 
 
 def _display_text(value: Any) -> str:
@@ -355,7 +357,7 @@ def _agent_pr_body(
         f"<!-- grug-autofix:v1 parent={int(pr_number)} head={parent_sha[:8].lower()} -->",
         f"Stacked on PR #{int(pr_number)}.",
         "",
-        "## Findings addressed",
+        "## Proposed fixes",
     ]
     lines.extend(_finding_summary(finding) for finding in applied)
     lines.extend(["", "## Findings not changed"])
@@ -504,20 +506,13 @@ def _stacked_pr_result(
 
 def run_agent_autofix(
     *, install_id: int, owner: str, repo: str, pr_number: int,
-    comment_id: int, head_sha: str, token_fn, get_session=None,
-    fetch_pr=None, fetch_file=None, generate=None, create_stacked_pr=None,
-    post_reply=None,
+    comment_id: int, head_sha: str, token_fn,
 ) -> dict[str, Any]:
     """Prepare one isolated stacked PR for open Elder and Guard findings."""
-    get_session = get_session or _default_get_session
-    fetch_pr = fetch_pr or _default_fetch_pr
-    fetch_file = fetch_file or _default_fetch_file
-    generate = generate or _generate_agent_fix
-    create_stacked_pr = create_stacked_pr or stacked_pr_apply(install_id)
-    reply = post_reply or (
-        lambda body: _default_post_reply(token_fn, owner, repo, pr_number, body)
-    )
-    session = get_session(install_id, f"{owner}/{repo}", pr_number)
+    def reply(body: str) -> None:
+        _default_post_reply(token_fn, owner, repo, pr_number, body)
+
+    session = _default_get_session(install_id, f"{owner}/{repo}", pr_number)
     if session is None:
         reply("Grug found no review session for this PR, so there are no findings to address.")
         return {"verb": "autofix", "status": "skip", "reason": "no_review_session"}
@@ -526,7 +521,7 @@ def run_agent_autofix(
         reply("Grug found no unresolved Elder or Guard findings on this PR.")
         return {"verb": "autofix", "status": "no_op", "reason": "no_open_findings"}
     base_ref, reason, problem = _source_gate(
-        fetch_pr, token_fn, owner, repo, pr_number, head_sha, install_id,
+        _default_fetch_pr, token_fn, owner, repo, pr_number, head_sha, install_id,
     )
     if reason:
         return _finish_unstacked(
@@ -540,7 +535,7 @@ def run_agent_autofix(
     with _review_deadline(time.monotonic() + _AGENT_GENERATION_BUDGET_SECONDS):
         applied, skipped, changes = _prepare_agent_changes(
             candidates, token_fn=token_fn, owner=owner, repo=repo,
-            head_sha=head_sha, fetch_file=fetch_file, generate=generate,
+            head_sha=head_sha, fetch_file=_default_fetch_file, generate=_generate_agent_fix,
         )
     skipped = thread_skips + skipped
     if not changes:
@@ -548,7 +543,7 @@ def run_agent_autofix(
             reply, [], skipped, status="no_op", reason="no_confident_changes",
         )
     if not _head_still_current(
-        fetch_pr, token_fn, owner, repo, pr_number, base_ref, head_sha,
+        _default_fetch_pr, token_fn, owner, repo, pr_number, base_ref, head_sha,
     ):
         skipped.extend(_skip_all(applied, "the source PR head moved while the agent was working"))
         return _finish_unstacked(reply, [], skipped, status="skip", reason="source_head_moved")
@@ -557,7 +552,7 @@ def run_agent_autofix(
         pr_number=pr_number, parent_sha=head_sha, applied=applied, skipped=skipped,
     )
     try:
-        stacked_pr = create_stacked_pr(
+        stacked_pr = stacked_pr_apply(install_id)(
             token_fn, owner, repo, pr_number, head_sha, base_ref,
             branch_ref, changes, body,
         )

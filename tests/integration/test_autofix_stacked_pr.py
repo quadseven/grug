@@ -149,7 +149,7 @@ def test_autofix_builds_and_verifies_stacked_pr(monkeypatch, installation, concl
     assert github.writes["POST", "/git/commits"]["parents"] == [_HEAD]
     assert github.writes["POST", "/git/refs"]["ref"] == f"refs/heads/{_BRANCH}"
     created = github.writes["POST", "/pulls"]
-    assert created["base"] == "feature" and created["head"] == _BRANCH and created["draft"]
+    assert (created["base"], created["head"], created["draft"]) == ("feature", _BRANCH, True)
     updated = github.writes["PATCH", "/pulls/51"]["body"]
     assert f"Verification result: {result}" in updated
     assert "Grug could not make a confident change" in updated

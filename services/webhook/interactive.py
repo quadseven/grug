@@ -574,21 +574,6 @@ def _enqueue_mutating_action(
     return {"status": "dispatched", "verb": verb}
 
 
-def _run_autofix(
-    *, install_id: int, owner: str, repo: str, pr_number: int,
-    comment_id: int, token_fn, claim, head_sha: str,
-    enqueue_action=None, acknowledge: bool = True,
-) -> dict[str, str]:
-    """`/grug fix` (#676): enqueue applying open committable suggestions as one
-    bot commit in the rerun consumer."""
-    return _enqueue_mutating_action(
-        "fix", install_id=install_id, owner=owner, repo=repo,
-        pr_number=pr_number, comment_id=comment_id, token_fn=token_fn,
-        enqueue_action=enqueue_action, claim=claim, head_sha=head_sha,
-        acknowledge=acknowledge,
-    )
-
-
 def _run_docstrings(
     *, install_id: int, owner: str, repo: str, pr_number: int,
     comment_id: int, token_fn, claim, head_sha: str,
@@ -672,20 +657,11 @@ def run_command(
             defer_until=defer_until, acknowledge=acknowledge,
         )
 
-    if verb == "fix":
-        return _run_autofix(
-            install_id=install_id, owner=owner, repo=repo, pr_number=pr_number,
-            comment_id=comment_id, token_fn=token_fn, claim=claim,
-            head_sha=head_sha, enqueue_action=enqueue_action,
-            acknowledge=acknowledge,
-        )
-
-    if verb == "autofix":
+    if verb in {"fix", "autofix"}:
         return _enqueue_mutating_action(
-            verb,
-            install_id=install_id, owner=owner, repo=repo, pr_number=pr_number,
-            comment_id=comment_id, token_fn=token_fn, claim=claim,
-            enqueue_action=enqueue_action, head_sha=head_sha, acknowledge=acknowledge,
+            verb, install_id=install_id, owner=owner, repo=repo, pr_number=pr_number,
+            comment_id=comment_id, token_fn=token_fn, enqueue_action=enqueue_action,
+            claim=claim, head_sha=head_sha, acknowledge=acknowledge,
         )
 
     if verb == "tests":
