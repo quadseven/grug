@@ -39,7 +39,7 @@ from markdown_safety import neutralize_mentions
 from personas.code_reviewer.diff_parser import DiffParseError, parse_diff
 from personas import hunt_recorder
 from personas.code_reviewer import hunt_link
-from personas.code_reviewer.dispatch import _pair_comments, build_review_result
+from personas.code_reviewer.dispatch import build_review_result
 from personas.code_reviewer.iac_scan import scan_iac
 from personas.code_reviewer.persona import CodeReviewEvaluation, with_extra_findings
 from personas.code_reviewer.sast import judge_candidates, scan_candidates
@@ -50,6 +50,7 @@ from personas.review_publish import (
     ReviewMode,
     fetch_file_contents,
     fetch_pr_diff,
+    pair_review_comments,
     plan_publish,
     prior_finding_keys,
 )
@@ -273,7 +274,7 @@ def _guard_comment_ids(
         return {}
     return {
         (finding.file, finding.rule_name, finding.line): comment_id
-        for comment_id, finding in _pair_comments(comments, findings)
+        for comment_id, finding in pair_review_comments(comments, findings)
     }
 
 

@@ -36,7 +36,6 @@ import os
 import re
 import threading
 import time
-from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -85,6 +84,7 @@ from redact import redact_secrets
 from voice_pack import VoiceSelection, entitled_voice
 from review_evidence import ElderEvidence, assemble_evidence
 from personas.review_publish import (
+    pair_review_comments,
     DIFF_FETCH_TIMEOUT, PARTIAL_COVERAGE, PUBLISHABLE_DEGRADATIONS, PublishOutcome, ReviewMode,
     append_neutral_reason, fetch_file_contents, fetch_pr_diff, fetch_pr_diff_from_files,
     fetch_pr_diff_with_scope, fetch_review_comment_body, is_blackout, is_diff_too_large,
@@ -1501,32 +1501,6 @@ def _comment_record_origins(
     return finding_origins, review_span_context
 
 
-def _pair_comments(
-    comments: list[dict], findings: tuple[Finding, ...],
-) -> list[tuple[int, Finding]]:
-    """Match each posted inline comment to the Finding that produced it, by
-    (file, RULE) - recovered from the comment's `path` and its hidden
-    `<!-- grug-rule:NAME -->` marker (parsed by `parse_rule`, the same marker
-    `dedup` uses) - never by re-deriving a line number from anything GitHub
-    computes. See `_capture_comment_records` for why, and for the FIFO rule
-    that settles two findings of one rule in one file."""
-    queues: dict[tuple[str, str], deque[Finding]] = {}
-    for f in findings:
-        queues.setdefault((f.file, f.rule_name), deque()).append(f)
-    pairs: list[tuple[int, Finding]] = []
-    for c in comments:
-        cid, path = c.get("id"), c.get("path")
-        if cid is None or path is None:
-            continue
-        rule = parse_rule(c.get("body", ""))
-        if rule is None:
-            continue
-        queue = queues.get((path, rule))
-        if queue:
-            pairs.append((int(cid), queue.popleft()))
-    return pairs
-
-
 def _capture_comment_records(
     comments: list[dict],
     findings: tuple[Finding, ...],
@@ -1571,7 +1545,7 @@ def _capture_comment_records(
     Best-effort per comment: a single DDB blip is skipped, never raised.
     Returns count persisted."""
     persisted = 0
-    for cid, finding in _pair_comments(comments, findings):
+    for cid, finding in pair_review_comments(comments, findings):
         finding_origins, fallback_span_context = _comment_record_origins(
             finding, review_span_context,
         )
@@ -6760,7 +6734,7 @@ def _capture_review_comments(
             )
         return {
             (f.file, f.rule_name, f.line): cid
-            for cid, f in _pair_comments(comments, findings)
+            for cid, f in pair_review_comments(comments, findings)
         }
     except Exception as error:  # noqa: BLE001 - capture is best-effort
         log.warning(
