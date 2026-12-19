@@ -304,6 +304,18 @@ def _mock_rerun_install_allowlisted(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _mock_rerun_repo_on_installation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Assume every job's repo is on its installation (grug#2275).
+
+    `_run_one` reads the installation's repository list before the PR read.
+    Tests that verify that gate patch `rerun._repo_on_installation` or its
+    GitHub read themselves (innermost patch wins)."""
+    import rerun
+
+    monkeypatch.setattr(rerun, "_repo_on_installation", lambda _iid, _repo: True)
+
+
+@pytest.fixture(autouse=True)
 def _mock_rerun_review_claims(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep Elder rerun claim leases offline by default in webhook unit tests.
 

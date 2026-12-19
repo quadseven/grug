@@ -20,6 +20,9 @@ import ask_job
 import learn_job
 import rerun
 import rerun_queue
+
+# The real gate, kept before conftest's autouse fixture stubs it (grug#2275).
+_REAL_REPO_ON_INSTALLATION = rerun._repo_on_installation
 from personas.code_reviewer import elder_review
 
 
@@ -4740,3 +4743,88 @@ def test_supersession_retry(obsolete, monkeypatch, method):
             deliver()
     deliver()
     assert writes == [(13, "neutral")]
+
+
+# --- grug#2275: a job for a repo off the installation is dropped up front ---
+
+
+def _installation_lists(monkeypatch, *full_names, error: Exception | None = None):
+    """Make the installation's repository list read `full_names` (or raise
+    `error`), with an empty cache. Returns the list of reads made."""
+    reads: list[str] = []
+
+    def _paginate(token, url, **kw):
+        reads.append(url)
+        if error is not None:
+            raise error
+        return [{"id": i, "full_name": name} for i, name in enumerate(full_names, 1)]
+
+    monkeypatch.setattr(rerun, "_repo_on_installation", _REAL_REPO_ON_INSTALLATION)
+    monkeypatch.setattr(rerun, "_install_repos", {})
+    monkeypatch.setattr(rerun, "with_install_token_retry", lambda _iid, fn: fn("tok"))
+    monkeypatch.setattr(rerun.github_rest, "paginate_all", _paginate)
+    return reads
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _job(persona="guard"),
+        _job(persona="elder"),
+        _job(kind="review"),
+        rerun_queue.encode_ask(
+            install_id=11, repo="myorg/myrepo", pr_number=7, comment_id=5, question="why?",
+        ).body,
+    ],
+)
+def test_a_job_for_a_repo_off_the_installation_is_dropped_before_any_work(
+    monkeypatch, caplog, body,
+):
+    """The repo is public, so the PR read would succeed and Elder would run
+    the model in full, then meet a 403 on every publish. The job is acked
+    with one log line naming the repo, before the PR read or any persona."""
+    reads = _installation_lists(monkeypatch, "myorg/grug", "myorg/agent-stuff")
+    fetch = MagicMock(side_effect=AssertionError("_fetch_current_pr must not run"))
+    monkeypatch.setattr(rerun, "_fetch_current_pr", fetch)
+    for name in ("dispatch_guard_review", "dispatch_smasher_review", "dispatch_code_review"):
+        monkeypatch.setattr(rerun, name, MagicMock(side_effect=AssertionError(f"{name} ran")))
+    monkeypatch.setattr(ask_job, "run_ask_job", MagicMock(side_effect=AssertionError("ask ran")))
+
+    with caplog.at_level(logging.INFO):
+        status = rerun._run_one(body, receive_count=1, message_id="m-2275")
+
+    assert status == "skipped_repo_not_installed"
+    assert reads == ["https://api.github.com/installation/repositories"]
+    fetch.assert_not_called()
+    lines = [r for r in caplog.records if r.msg == "rerun_skipped_repo_not_installed"]
+    assert len(lines) == 1
+    assert lines[0].repo == "myorg/myrepo"
+    assert rerun.handle_rerun_jobs(_event(body))["skipped"] == 1
+
+
+def test_a_repo_on_the_installation_passes_and_the_list_is_read_once(monkeypatch):
+    """Names compare without case, and one read serves the next five minutes."""
+    reads = _installation_lists(monkeypatch, "MyOrg/MyRepo")
+    assert rerun._repo_on_installation(11, "myorg/myrepo")
+    assert rerun._repo_on_installation(11, "myorg/myrepo")
+    assert not rerun._repo_on_installation(11, "myorg/other")
+    assert len(reads) == 1
+
+
+def test_the_list_is_read_again_after_five_minutes(monkeypatch):
+    reads = _installation_lists(monkeypatch, "myorg/myrepo")
+    clock = [1_000.0]
+    monkeypatch.setattr(rerun.time, "monotonic", lambda: clock[0])
+    assert rerun._repo_on_installation(11, "myorg/myrepo")
+    clock[0] += rerun._INSTALL_REPOS_TTL_S
+    assert rerun._repo_on_installation(11, "myorg/myrepo")
+    assert len(reads) == 2
+
+
+def test_an_unreadable_list_keeps_the_job(monkeypatch, caplog):
+    """A GitHub blip on the list read must not drop a review the
+    installation can still post: the gate fails open and says so."""
+    _installation_lists(monkeypatch, error=httpx.ConnectError("reset"))
+    with caplog.at_level(logging.WARNING):
+        assert rerun._repo_on_installation(11, "myorg/myrepo")
+    assert any(r.msg == "rerun_installation_repos_unreadable" for r in caplog.records)

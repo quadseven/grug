@@ -31,6 +31,7 @@ from typing import Any, Callable
 from urllib.parse import quote
 
 import boto3
+import github_rest
 import httpx
 
 from adapters.install_store import (
@@ -1066,6 +1067,43 @@ def _settle_command_reaction(
     _comment_unreact(install_id, base, comment_id, False, eyes_id)
 
 
+_INSTALL_REPOS_TTL_S = 300.0
+_install_repos: dict[int, tuple[float, frozenset[str]]] = {}
+_install_repos_lock = threading.Lock()
+
+
+def _repo_on_installation(install_id: int, repo_full: str) -> bool:
+    """Is `repo_full` on the installation's repository list (grug#2275)?
+
+    A repo taken off the installation stays readable when it is public, so
+    a review of it runs the model in full and only then meets a 403 on
+    every publish. The list is read once per installation every five
+    minutes. A failed read keeps the job: a GitHub blip must not drop a
+    review the installation can still post."""
+    now = time.monotonic()
+    with _install_repos_lock:
+        cached = _install_repos.get(install_id)
+    if cached is None or now - cached[0] >= _INSTALL_REPOS_TTL_S:
+        try:
+            rows = with_install_token_retry(
+                install_id,
+                lambda tok: github_rest.paginate_all(
+                    tok, f"{_GH_API}/installation/repositories",
+                    item_key="repositories", max_pages=None,
+                ),
+            )
+        except Exception as e:  # noqa: BLE001 - fail open, the job runs as before
+            log.warning(
+                "rerun_installation_repos_unreadable",
+                extra={"install_id": install_id, "kind": type(e).__name__},
+            )
+            return True
+        cached = (now, frozenset(str(row.get("full_name") or "").lower() for row in rows))
+        with _install_repos_lock:
+            _install_repos[install_id] = cached
+    return repo_full.lower() in cached[1]
+
+
 def _run_one(
     body: str, *, receive_count: int = 0, message_id: str = "",
     first_received_at: float = 0.0,
@@ -1115,6 +1153,21 @@ def _run_one(
             },
         )
         return "skipped_not_allowlisted"
+    if not _repo_on_installation(install_id, repo_full):
+        # grug#2275: every write to a repo off the installation answers 403,
+        # so the job is dropped before the PR read and any model call.
+        log.info(
+            "rerun_skipped_repo_not_installed",
+            extra={
+                "install_id": install_id,
+                "kind": decoded.kind,
+                "persona": decoded.persona,
+                "repo": repo_full,
+                "pr": pr_number,
+                "message_id": message_id,
+            },
+        )
+        return "skipped_repo_not_installed"
     if decoded.kind == KIND_ASK:
         # Imported here: ask_job, learn_job, and action_job import rerun's
         # GitHub helpers and enqueue functions, so a top-level import would
@@ -2958,6 +3011,7 @@ def handle_rerun_jobs(event: dict[str, Any]) -> dict[str, int]:
             if status in {
                 "skipped_persona", "duplicate_snapshot", "stale_snapshot",
                 "draft_skipped", "pr_ineligible", "pr_read_forbidden", "superseded_at_entry",
+                "skipped_repo_not_installed",
                 "intent_drift_exhausted", "replay_already_reviewed",
                 "replay_review_posted", "rejected_invalid",
                 "rerun_skipped_pr_closed", "skipped_not_allowlisted",
