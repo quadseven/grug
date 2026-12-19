@@ -38,7 +38,8 @@ wire 5xx). This version asserts AST *shape and reachability*:
   Publish-independence contract (the staged pass `dispatch_code_review` calls):
     - check_run_and_review_publish_independently_per_dispatch
         → post_check_run + post_review each in their own try; the
-          check-run handler returns `_PostedCheck(failed=True)` and the
+          check-run handler returns `_PostedCheck(failed=True)` (with `rejected`
+          set on a permanent 403, grug#2275) and the
           review handler a `_PostedReview` with `failed` or `rejected` set,
           so the other surface still posts; the planned outcome is
           passed through `PublishOutcome.settled` with both publish-failed
