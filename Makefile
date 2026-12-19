@@ -239,6 +239,8 @@ elder-eval-column:
 #   make elder-eval-races                # print the per-case result
 #   make elder-eval-races ARGS=--record  # write races_baseline.json
 #   make elder-eval-races ARGS=--check   # exit 1 on regression vs baseline
+#   make elder-eval-races ARGS=--scan-check  # score the shipped scan arm
+#       against the written targets and the recorded baseline; no backend
 elder-eval-races:
 	cd services/webhook && PYTHONPATH=../_shared uv run --python 3.13 --with httpx --with pyjwt --with cryptography \
 		--with boto3 --with pyyaml --with 'psycopg[binary,pool]' --with 'ddtrace>=3.5,<4' \

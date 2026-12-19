@@ -222,9 +222,13 @@ def _reference_answers() -> dict[str, list[dict]]:
 
 
 def _recorded_reference_baseline(tmp_path, monkeypatch, answers) -> None:
-    """Record the reference reviewer as the `fake` backend's baseline."""
+    """Record the reference reviewer as the `fake` backend's baseline. The
+    baseline-beating check is switched off here: those tests subject the
+    per-case regression check, and a baseline recorded at 1.0/1.0 cannot be
+    beaten by definition. The beating check has its own tests below."""
     path = tmp_path / "races_baseline.json"
     monkeypatch.setattr(races, "BASELINE_PATH", path)
+    monkeypatch.setattr(races, "baseline_failures", lambda *args: [])
     post = _replaying(lambda c: answers[c.name])
     assert races.main(["--record"], backends=[_BACKEND], post=post) == 0
 
@@ -330,3 +334,94 @@ def test_change_gate_reports_a_later_run_against_the_baseline():
     head["backends"][name]["overall_catch"] = 1.0
     report = change_gate.render_report(base, head)
     assert "-> 1.00" in report
+
+
+# --- written targets and the scan arm (#2148: the box the first class PR
+# --- left unticked) -------------------------------------------------------------
+
+
+def test_targets_are_written_above_every_recorded_entry():
+    """The relation the spec states: a run that meets the targets also beats
+    the recorded baseline, so the two checks cannot disagree on this corpus."""
+    baseline = races.load_baseline()
+    assert baseline["backends"], "no race baseline recorded"
+    for metric, target in races.TARGETS.items():
+        assert 0.0 < target < 1.0, metric
+        for name, entry in baseline["backends"].items():
+            recorded = change_gate.replay_rates(entry)[metric]
+            assert target > recorded, (metric, name)
+
+
+def test_the_scan_arm_meets_the_targets_and_beats_the_recorded_baseline():
+    """Elder's shipped scan arm, scored through the eval's own `outcome`,
+    holds every case at its expected outcome and sits above both targets and
+    every recorded baseline rate. This is the proof the eval can run in CI,
+    with no model."""
+    cases = races.load_cases()
+    outcomes = races.scan_arm_outcomes(cases)
+    assert races.expectation_failures(cases, outcomes) == []
+    assert races.target_failures(cases, outcomes) == []
+    assert races.baseline_failures(cases, outcomes, races.load_baseline()) == []
+
+
+def test_target_failures_names_a_rate_below_its_target():
+    cases = races.load_cases()
+    outcomes = {c.name: races.SILENT for c in cases}
+    races_flagged = [c.name for c in cases if c.expected == races.FLAG][:4]
+    for name in races_flagged:
+        outcomes[name] = races.FLAG
+    reasons = races.target_failures(cases, outcomes)
+    assert len(reasons) == 1 and "recall" in reasons[0], reasons
+    assert "0.44" in reasons[0]
+
+
+def test_target_failures_passes_at_the_target():
+    """At or above: a run sitting exactly on a written target is not a miss.
+    All nine races flagged plus one control flags ten cases with one false
+    positive, so precision lands exactly on the written 0.9."""
+    cases = races.load_cases()
+    outcomes = {c.name: races.FLAG for c in cases if c.expected == races.FLAG}
+    outcomes["ctl_ts_slug_parser"] = races.FLAG
+    for case in cases:
+        outcomes.setdefault(case.name, races.SILENT)
+    rates = change_gate.replay_rates(races.summarize(cases, outcomes))
+    assert rates["precision"] == races.TARGETS["precision"]
+    assert races.target_failures(cases, outcomes) == []
+
+
+def test_baseline_failures_names_an_entry_not_beaten():
+    cases = races.load_cases()
+    outcomes = races.scan_arm_outcomes(cases)
+    baseline = {
+        "backends": {
+            "perfect": {
+                "noise_rate": 0.0,
+                "overall_catch": 1.0,
+                "clean_cases_scored": 7,
+                "clean_cases_flagged": 0,
+            }
+        }
+    }
+    reasons = races.baseline_failures(cases, outcomes, baseline)
+    assert len(reasons) == 2, reasons
+    assert all("perfect" in r for r in reasons)
+    assert any("recall" in r for r in reasons)
+    assert any("precision" in r for r in reasons)
+
+
+def test_scan_check_exits_zero_on_the_real_fixtures(capsys):
+    assert races.main(["--scan-check"]) == 0
+    out = capsys.readouterr().out
+    assert "recall 1.00" in out and "precision 1.00" in out
+
+
+def test_scan_check_exits_one_when_the_scan_breaks(monkeypatch, capsys):
+    monkeypatch.setattr(
+        races,
+        "scan_arm_outcomes",
+        lambda cases: {c.name: races.SILENT for c in cases},
+    )
+    assert races.main(["--scan-check"]) == 1
+    err = capsys.readouterr().err
+    assert "below the written target" in err
+    assert "does not beat" in err
