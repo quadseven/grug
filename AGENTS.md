@@ -45,9 +45,9 @@ stranger from the first word, not just the code.
   `your-server.internal`, `<your-domain>`.
 - A real IP address on any network you actually operate — home, cloud, or
   otherwise. Use an RFC 5737 documentation range (`192.0.2.0/24`,
-  `198.51.100.0/24`, `203.0.113.0/24`) or an obviously fictional one
-  (`10.0.0.X` as a *labeled example* is fine; a live address copy-pasted
-  from a real `curl`/`dig`/log output is not).
+  `198.51.100.0/24`, `203.0.113.0/24`). The leak scan fails any
+  private-range address, even a labeled example, and a live address copied
+  from real command or log output is never fine.
 - A real device identifier: a serial number, a MAC address, an IMEI, a
   hardware ID, an account ID, a database GUID tied to a live system.
 - A credential of any kind, live or "already rotated" — a key, a token, a
@@ -183,7 +183,7 @@ Several AI brains work this repo beside the operator: Claude Code, Muse, Dot and
 
 **Human line.** People do: permanent deletion of records, creating, rotating or entering credentials, access grants, new spending, accepting terms. People decide: another brain's role and the fleet goal text. A second brain must agree, in writing, to clear a lane demotion, lift another brain's hold, or reopen a sound close. Everything else needs nobody. Ask with `needs:human` and one exact question. A relayed yes is not a yes. Never print a credential.
 
-**Writing on GitHub.** Issue, pull request and comment bodies are never hard-wrapped: GitHub renders every newline in them as a line break, so a sentence wrapped at 72 columns breaks mid-line. Write one paragraph per line with a blank line between paragraphs; lists, tables and code blocks keep their own lines. Commit messages may stay wrapped, but a commit body reused in a pull request or issue is unwrapped first (`scripts/lib/unwrap_prose.py` in `quadseven/claude-stuff` does it).
+**Writing on GitHub.** Issue, pull request and comment bodies are never hard-wrapped: GitHub renders every newline in them as a line break, so a sentence wrapped at 72 columns breaks mid-line. Write one paragraph per line with a blank line between paragraphs; lists, tables and code blocks keep their own lines. Commit messages may stay wrapped, but a commit body reused in a pull request or issue is unwrapped first (join hard-wrapped lines back into single-line paragraphs before pasting).
 
 **When stuck.** Labels and stages: `docs/BRAIN.md` in `quadseven/loom`. Reusable workflows: `docs/reusables.md` in `quadseven/infra-public`. Chief's rules and every `/grug` verb: the README in `quadseven/grug`, whose `make chief-check` tests a body before posting. Fleet log: issue 30 in `quadseven/loom`. File a factory fault there as `loom:factory`. Poll `gh` at most once per 5 minutes.
 
@@ -213,9 +213,9 @@ Every Kubernetes workload that a change adds or alters ships highly available fr
 - A PodDisruptionBudget.
 - No hostname pin and no node-local state. State lives in a replicated database cluster or on replicated storage.
 - A single writer runs behind a leader lease, so a second replica waits instead of writing.
-- Acceptance includes a pod-delete continuity probe that sees zero failed requests, and the cluster continuity check (`make continuity-check NODE=<node>` in the infrastructure repo) does not list the workload.
+- Acceptance includes a pod-delete continuity probe that sees zero failed requests, and the cluster continuity check does not list the workload.
 
-The bar holds at every stage. A spec for a deployed service states replicas, spread, disruption budget, state location, the single-writer strategy and the probe. A ticket that creates or changes a workload carries them as acceptance criteria. Review checks each manifest against them, and work is done only when the probe passes. A real exception is a comment on or directly above the workload's `metadata.name`, `# ha-exempt: <reason> (infra#N)`, with a non-empty reason and the ticket that owns it. An exception without a ticket is a gap, not an exception. In the infrastructure repo, ADR 0031 holds the bar and its manifest hygiene check enforces it with the `ha-replicas`, `ha-spread`, `ha-pdb` and `ha-pin:*` rules.
+The bar holds at every stage. A spec for a deployed service states replicas, spread, disruption budget, state location, the single-writer strategy and the probe. A ticket that creates or changes a workload carries them as acceptance criteria. Review checks each manifest against them, and work is done only when the probe passes. A real exception is a comment on or directly above the workload's `metadata.name`, `# ha-exempt: <reason> (<ticket>)`, with a non-empty reason and the ticket that owns it. An exception without a ticket is a gap, not an exception. Manifest hygiene checks enforce the bar with the `ha-replicas`, `ha-spread`, `ha-pdb` and `ha-pin:*` rules.
 
 <!-- Everything above the next line is synced from quadseven/infra-public and replaced on every sync. Put this repo's own content below it. -->
 <!-- repo-specific below -->
