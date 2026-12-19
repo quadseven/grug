@@ -92,7 +92,7 @@ from personas.review_publish import (
     verdict_event,
 )
 from personas.code_reviewer.dedup import (
-    finding_key, parse_rule,
+    finding_key,
 )
 from personas.code_reviewer.diff_parser import (
     REVIEW_LEDGER_PATH,
