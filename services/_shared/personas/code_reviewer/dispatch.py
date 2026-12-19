@@ -132,9 +132,11 @@ from personas.code_reviewer.repo_config import (
     CONFIG_PATH as _REPO_CONFIG_PATH,
     RepoConfig,
     config_note as _repo_config_note,
+    is_corpus_path,
     parse_repo_config,
     skip_pr_rule,
     skip_summary,
+    split_corpus_hunks,
     split_ignored_hunks,
     with_instructions,
 )
@@ -925,15 +927,67 @@ def _publish_config_skip(
 def _apply_repo_config(
     hunks: tuple[DiffHunk, ...], pr: dict[str, Any], installation_id: int,
     owner: str, repo_name: str, config: RepoConfig | None = None,
+    *, corpus_paths: tuple[str, ...] | None = None,
 ) -> tuple[tuple[DiffHunk, ...], RepoConfig, str, tuple[str, ...]]:
     """Load `.grug.yaml` from the PR base and drop `ignore`d hunks.
 
     Returns (kept hunks, config, summary note, ignored paths). `config`, when given, is
-    the one already loaded for this pass, so the file is fetched once."""
+    the one already loaded for this pass, so the file is fetched once.
+    Declared `corpus` hunks (#2263) leave the model's plate here too, but
+    their paths count as reviewed, so they are named as corpus data in the
+    note instead of landing in the ignored (unreviewed) list. Corpus wins
+    over `ignore` for a path matching both: the split runs corpus first,
+    so the path is named once, as corpus, matching `_unreviewed_paths`.
+    `corpus_paths`, when given, is the full set of changed corpus paths
+    for the summary note (it can include paths the data filter excluded
+    before this split), so the note is built exactly once."""
     if config is None:
         config = _load_pr_repo_config(pr, installation_id, owner, repo_name)
-    kept, ignored = split_ignored_hunks(hunks, config)
-    return kept, config, _repo_config_note(config, ignored), ignored
+    kept, corpus = split_corpus_hunks(hunks, config)
+    kept, ignored = split_ignored_hunks(kept, config)
+    named = corpus if corpus_paths is None else corpus_paths
+    return kept, config, _repo_config_note(config, ignored, named), ignored
+
+
+def _drop_corpus_findings(
+    evaluation: CodeReviewEvaluation, config: RepoConfig,
+) -> CodeReviewEvaluation:
+    """Drop every finding anchored on a declared corpus path (#2263).
+
+    The final corpus pass in `_assess_review`: deterministic analyzers
+    (lane work, deferred ruff, complexity, documented claims) merge their
+    findings after `filter_findings` has run, on the unfiltered parsed
+    hunks, so a corpus finding from one of them would otherwise survive
+    into the review and block approval. No corpus declared, or nothing
+    anchored on one, returns the evaluation untouched."""
+    if not config.corpus:
+        return evaluation
+    kept = tuple(
+        f for f in evaluation.findings if not is_corpus_path(f.file, config)
+    )
+    if len(kept) == len(evaluation.findings):
+        return evaluation
+    return with_findings(evaluation, kept)
+
+
+def _corpus_only_evaluation(
+    evaluation: CodeReviewEvaluation, *, corpus_paths: tuple[str, ...],
+    unreviewed_paths: tuple[str, ...],
+) -> CodeReviewEvaluation:
+    """Clear a `no_diff` degradation for a corpus-only change (#2263).
+
+    Corpus hunks are stripped before the model pass, so a pull request
+    that changes only declared corpus paths reaches the verdict as
+    `no_diff` (neutral, COMMENT) even though every changed path counts
+    as reviewed. When the change is corpus-only, nothing is unreviewed
+    and no finding stands, the degradation clears and the conclusion is
+    `success`, so `verdict_event` can APPROVE like the deletion-only
+    path. Any other shape returns the evaluation untouched."""
+    if evaluation.degraded_reason != "no_diff":
+        return evaluation
+    if not corpus_paths or unreviewed_paths or evaluation.findings:
+        return evaluation
+    return replace(evaluation, degraded_reason=None, conclusion="success")
 
 
 def _list_dir_contents(
@@ -2085,14 +2139,19 @@ _UNREVIEWED_NAMED = 20
 
 def _unreviewed_paths(
     *, excluded: tuple[str, ...], oversized: tuple[str, ...], ignored: tuple[str, ...],
+    corpus: tuple[str, ...] = (),
 ) -> tuple[str, ...]:
     """Changed paths no model read on this head (#1781): data, generated or
     vendored files, hunks too big for any cohort, and `.grug.yaml` ignores.
     Lock files are left to the lock check (`lock_check.unreviewed`). Proven
     copies and moves are not here: their content is byte-identical to code
-    already at head. Deduped, in order."""
+    already at head. Declared defect-corpus paths (#2263) are not here
+    either: the repo declared them as data, so they count as reviewed.
+    Deduped, in order."""
+    declared = frozenset(corpus)
     return tuple(dict.fromkeys(
-        p for p in (*excluded, *oversized, *ignored) if not is_lock_file_path(p)
+        p for p in (*excluded, *oversized, *ignored)
+        if not is_lock_file_path(p) and p not in declared
     ))
 
 
@@ -2723,13 +2782,14 @@ class _PreparedDiff:
     move_paths: tuple[tuple[str, str], ...]
     lock_only: bool
     living: _LivingRange
+    corpus_paths: tuple[str, ...] = ()
 
     @property
     def unreviewed_paths(self) -> tuple[str, ...]:
         """Changed paths no model read on this head (#1781)."""
         return _unreviewed_paths(
             excluded=self.excluded_paths, oversized=self.oversized_paths,
-            ignored=self.ignored_paths,
+            ignored=self.ignored_paths, corpus=self.corpus_paths,
         )
 
 
@@ -3422,12 +3482,23 @@ def _prepare_review_diff(
                 "count": len(excluded_paths),
             },
         )
+    # #2263: every changed path the base config declares as defect corpus
+    # counts as reviewed, including one the data filter excluded before
+    # the config applied (a `.jsonl` corpus file). Computed before the
+    # config split so `_apply_repo_config` builds the summary note once,
+    # naming every corpus path (no duplicated config problems, no second
+    # corpus sentence for excluded paths).
+    corpus_paths = tuple(dict.fromkeys(
+        p for p in (*(h.file_path for h in parsed_hunks), *excluded_paths)
+        if is_corpus_path(p, base_repo_config)
+    ))
     # `.grug.yaml` from the BASE ref: `ignore` globs are dropped here,
     # before anything below (full-file fetch, prompt, judge) can see them.
     hunks, repo_config, config_note, ignored_paths = _apply_repo_config(
         hunks, run.pr, run.installation_id, run.owner, run.repo_name,
-        config=base_repo_config,
+        config=base_repo_config, corpus_paths=corpus_paths,
     )
+    run.pr_context["corpus_globs"] = repo_config.corpus
     if fallback_note:
         config_note += fallback_note
     if living.metadata_range:
@@ -3493,7 +3564,7 @@ def _prepare_review_diff(
         config_note=config_note, excluded_paths=excluded_paths, oversized_paths=oversized_paths,
         ignored_paths=ignored_paths,
         duplicate_paths=duplicate_paths, move_paths=move_paths, lock_only=lock_only_review,
-        living=living,
+        living=living, corpus_paths=corpus_paths,
     )
 
 
@@ -4155,6 +4226,15 @@ def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) 
             correctness_only=correctness_only,
             action=run.action, skipped=analyzer_skips, deadline=deadline,
         )
+    # #2263 final corpus pass: the deterministic merges above ran on the
+    # unfiltered parsed hunks, after the funnel's own corpus drop, so drop
+    # anything they anchored on a declared corpus path, then clear a
+    # corpus-only `no_diff` so the verdict can APPROVE.
+    evaluation = _drop_corpus_findings(evaluation, diff.repo_config)
+    evaluation = _corpus_only_evaluation(
+        evaluation, corpus_paths=diff.corpus_paths,
+        unreviewed_paths=diff.unreviewed_paths,
+    )
     evaluation, review_threads = _filter_resolved_findings(run, evaluation)
     return _ReviewAssessment(
         inputs=inputs, model_response=model_response, funnel=funnel,
