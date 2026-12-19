@@ -7,7 +7,7 @@ Routes GitHub events to active personas. Handles:
     through the uniform `dispatch_pull_request(ctx)` seam
   - issue_comment: the `/grug recheck` slash command, and the other
     `/grug` commands (`accept-removal` takes a stricter trust gate, #1405)
-  - check_run / check_suite (`rerequested` only, grug#948): GitHub's own
+  - check_run / check_suite (`rerequested` and selected completions, grug#948): GitHub's own
     "Re-run" button - re-dispatches a synthetic pull_request event,
     scoped to just the rerequested persona for check_run, everyone
     enabled for check_suite
@@ -1410,6 +1410,31 @@ def _refuse_persona_disabled(
         )
 
 
+def _autofix_refusal(
+    *, install_id: int, repo_id: int | None, owner: str, repo_name: str,
+    pr_number: int, sender: dict, comment_id: int | None,
+) -> str:
+    """An empty refusal means a human requested autofix in an opted-in repo."""
+    if sender.get("type") != "User" or not comment_id or not sender.get("login"):
+        return "autofix requires a human comment"
+    if repo_id is not None and get_repo_config(install_id, repo_id).get("autofix_enabled"):
+        return ""
+
+    from github_app_auth import with_install_token_retry
+    from interactive import _reply
+
+    try:
+        _reply(
+            lambda fn: with_install_token_retry(install_id, fn),
+            owner, repo_name, pr_number,
+            "Grug refused `/grug autofix`: it is turned off for this repo. "
+            "Enable Autofix in the repository settings, then comment `/grug autofix` again.",
+        )
+    except Exception as exc:  # noqa: BLE001 - refusal remains a no-op if reply fails
+        log.warning("autofix_disabled_reply_failed", extra={"kind": type(exc).__name__})
+    return "autofix disabled for this repo"
+
+
 def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
     action = payload.get("action", "")
     if action != "created":
@@ -1469,6 +1494,12 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
                 repo_name=repo_name, pr_number=int(pr_number), verb=cmd.verb,
             )
         return {"status": "no_op", "reason": f"{persona} disabled for this repo"}
+
+    if cmd.verb == "autofix" and (refusal := _autofix_refusal(
+        install_id=int(installation_id), repo_id=repo_id, owner=owner, repo_name=repo_name,
+        pr_number=int(pr_number), sender=sender, comment_id=comment_id,
+    )):
+        return {"status": "no_op", "reason": refusal}
 
     # grug#1405: accepting a deleted guard clears a blocking finding, so it
     # takes a stricter gate than a re-run. The comment's author must be a
@@ -1550,7 +1581,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
             else:
                 has_write = _actor_has_write(
                     int(installation_id), owner, repo_name, sender_login,
-                    allow_author=(cmd.verb != "learnings"),
+                    allow_author=(cmd.verb not in {"learnings", "autofix"}),
                     pr_author_login=pr_author_login,
                 )
     except httpx.RequestError as e:
@@ -2081,6 +2112,8 @@ def _handle_check_suite(payload: dict[str, Any]) -> dict[str, Any]:
     this dispatches with an EMPTY skip_personas (every enabled persona
     runs), the same as an ordinary fresh `pull_request` webhook."""
     action = payload.get("action", "")
+    if action == "completed":
+        return _record_autofix_verification(payload)
     if action != "rerequested":
         return {"status": "no_op", "reason": f"check_suite action={action} not gated"}
 
@@ -2098,6 +2131,31 @@ def _handle_check_suite(payload: dict[str, Any]) -> dict[str, Any]:
         for pr_ref in pull_requests
     ]
     return {"status": "dispatched", "trigger": "check_suite_rerequested", "results": results}
+
+
+def _record_autofix_verification(payload: dict[str, Any]) -> dict[str, Any]:
+    """Update a stacked PR when a repository check suite completes."""
+    suite = payload.get("check_suite") or {}
+    repo = payload.get("repository") or {}
+    installation_id = (payload.get("installation") or {}).get("id")
+    full_name = str(repo.get("full_name") or "")
+    if not str(suite.get("head_branch") or "").startswith("grug/autofix/pr-"):
+        return {"status": "no_op", "reason": "not an autofix branch"}
+    if not installation_id or "/" not in full_name:
+        return {"status": "skip", "reason": "incomplete_check_suite_payload"}
+    if not is_install_allowlisted(int(installation_id)):
+        return {"status": "no_op", "reason": "installer not allowlisted"}
+
+    from github_app_auth import with_install_token_retry  # type: ignore
+    from autofix_stack import update_autofix_verification  # type: ignore
+
+    owner, repo_name = full_name.split("/", 1)
+    return update_autofix_verification(
+        owner=owner, repo=repo_name,
+        head_branch=str(suite.get("head_branch") or ""),
+        head_sha=str(suite.get("head_sha") or ""),
+        token_fn=lambda fn: with_install_token_retry(int(installation_id), fn),
+    )
 
 
 def _propose_rules_from_decline(

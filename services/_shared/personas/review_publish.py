@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Literal
@@ -33,8 +34,8 @@ import httpx
 from github_app_auth import with_install_token_retry
 from github_checks_client import CheckConclusion
 from github_reviews_client import ReviewEvent
-from personas.code_reviewer.dedup import prior_keys_from_comments
-from personas.code_reviewer.persona import CodeReviewEvaluation
+from personas.code_reviewer.dedup import parse_rule, prior_keys_from_comments
+from personas.code_reviewer.persona import CodeReviewEvaluation, Finding
 
 __all__ = [
     "BENIGN_DEGRADATIONS",
@@ -58,6 +59,7 @@ __all__ = [
     "is_real_degradation",
     "neutral_check_title",
     "neutral_reason",
+    "pair_review_comments",
     "plan_publish",
     "prior_finding_keys",
     "verdict_event",
@@ -971,3 +973,26 @@ def append_neutral_reason(summary: str, reason: str) -> str:
 def neutral_check_title(title: str, reason: str) -> str:
     """Make a neutral check's title say so, instead of reading like a pass."""
     return f"Neutral because {reason} - {title}"
+
+
+def pair_review_comments(
+    comments: list[dict], findings: tuple[Finding, ...],
+) -> list[tuple[int, Finding]]:
+    """Match each posted inline comment to the Finding that produced it, by
+    its path and rule marker. Pair multiple occurrences in publication order
+    so line shifts reported by GitHub do not change the match."""
+    queues: dict[tuple[str, str], deque[Finding]] = {}
+    for f in findings:
+        queues.setdefault((f.file, f.rule_name), deque()).append(f)
+    pairs: list[tuple[int, Finding]] = []
+    for c in comments:
+        cid, path = c.get("id"), c.get("path")
+        if cid is None or path is None:
+            continue
+        rule = parse_rule(c.get("body", ""))
+        if rule is None:
+            continue
+        queue = queues.get((path, rule))
+        if queue:
+            pairs.append((int(cid), queue.popleft()))
+    return pairs

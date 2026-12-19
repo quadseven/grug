@@ -36,8 +36,16 @@ handle belongs to an unrelated account.
 | `/grug accept-removal <path> <sha>` | `/grug accept_removal` | Elder | Repo admin or SSM-listed trusted operator (human `User` only) | Accepts a flagged deletion of a guarded path (`removed-guarded-path`) on the exact 40-character head SHA and queues an Elder re-review. Reacts with eyes when accepted. |
 | `/grug walkthrough` | — | Teller | PR author or write+ collaborator | Adds the `grug:walkthrough` opt-in label and queues a Teller walkthrough immediately on the current head (and on later pushes while the label remains). |
 | `/grug fix` | — | Elder | PR author or write+ collaborator | Applies all unresolved committable review suggestions as one bot commit on the PR branch. Refuses fork PRs. Adds an eyes reaction on receipt and settles it to +1 (completed or no-op) or -1 (skipped or failed). |
+| `/grug autofix` | — | Elder | Human write+ collaborator | Off by default. Enable Autofix in the repository settings. Queues a file-scoped pass for open Elder and Guard findings and opens a draft against the source PR branch. Reports skipped findings and GitHub Actions verification on the stacked PR. |
 | `/grug docstrings` | — | Elder | PR author or write+ collaborator | Generates docstrings for changed public functions in `.py` files only as one bot commit on the PR branch. Refuses fork PRs. Adds an eyes reaction on receipt and settles it to +1 (completed or no-op) or -1 (skipped or failed). |
 | `/grug tests` | — | Elder | PR author or write+ collaborator | Generates unit tests for uncovered changed Python paths as one bot commit on the PR branch. Refuses fork PRs. Adds an eyes reaction on receipt and settles it to +1 (completed or no-op) or -1 (skipped or failed). |
+
+Autofix reads the source PR's Hunt Board findings and open Guard threads from
+earlier reviews. Rerun Guard to include findings that appeared only in an
+earlier check summary.
+The stacked PR reports the GitHub Actions checks the repository runs for its
+head. Repositories that filter out the stacked branch or skip drafts can
+leave verification pending.
 
 ## Persona toggles
 
@@ -51,7 +59,7 @@ the command.
 - **Chief** gates `/grug recheck`.
 - **Elder** gates `/grug improve`, `/grug ask`, `/grug test-gaps`,
   `/grug resume`, `/grug review`, `/grug learnings`, `/grug accept-removal`,
-  `/grug fix`, `/grug docstrings`, and `/grug tests`. Note that `/grug test-gaps`
+  `/grug fix`, `/grug autofix`, `/grug docstrings`, and `/grug tests`. Note that `/grug test-gaps`
   checks the repository's **Elder** toggle first before dispatching **Smasher**,
   and Smasher also enforces deployment-wide fail-closed gates
   (`get_smasher_enabled()` and `get_smasher_network_policy_enforced()`): when

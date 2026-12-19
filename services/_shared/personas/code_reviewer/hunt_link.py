@@ -60,10 +60,11 @@ def observe(
     findings: Iterable[Finding],
     file_contents: Mapping[str, str],
     comment_ids: CommentIds,
+    *, persona: str = PERSONA,
 ) -> tuple[rs.ObservedFinding, ...]:
     return tuple(
         rs.ObservedFinding(
-            persona=PERSONA,
+            persona=persona,
             path=f.file,
             line=f.line,
             rule=f.rule_name,
@@ -73,10 +74,13 @@ def observe(
             severity=f.severity,
             confidence=None,
             message=f.message,
-            evidence=evidence_line(file_contents, f.file, f.line),
+            evidence=(
+                "" if f.rule_name == "exposed-secret"
+                else evidence_line(file_contents, f.file, f.line)
+            ),
             source=_SOURCE,
             inline_comment_id=comment_ids.get((f.file, f.rule_name, f.line)),
-            suggestion=f.suggestion,
+            suggestion=f.suggestion if persona == PERSONA else None,
         )
         for f in findings
     )
@@ -110,11 +114,12 @@ def anchors_for(
     file_contents: Mapping[str, str],
     diff_paths: frozenset[str],
     delta: bool,
+    *, persona: str = PERSONA,
 ) -> dict[str, rs.AnchorStatus]:
     return {
         rec.finding_id: _anchor(rec, file_contents, diff_paths, delta)
         for rec in prior
-        if rec.persona == PERSONA and rec.state == "open"
+        if rec.persona == persona and rec.state == "open"
     }
 
 

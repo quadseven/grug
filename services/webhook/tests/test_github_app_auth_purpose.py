@@ -336,6 +336,7 @@ def test_branch_writes_and_thread_resolution_mint_a_commit_token():
     }
     assert commits == {
         "webhook/autofix.py",
+        "webhook/autofix_stack.py",
         "_shared/personas/code_reviewer/thread_resolver.py",
     }
 
@@ -359,6 +360,34 @@ def test_fix_and_docstrings_commit_through_the_commit_token(monkeypatch):
 
     apply = autofix.commit_apply(7)
     assert apply(review_token_fn, "o", "r", "sha", {"a.py": "x"}, "msg", 1) == "new-head"
+    assert purposes == ["commit"]
+
+
+def test_stacked_branch_and_pull_request_use_the_commit_purpose(monkeypatch):
+    import autofix_stack
+    import github_app_auth as gh
+
+    purposes: list[str] = []
+
+    def with_token(iid, fn, purpose=gh.TokenPurpose.REVIEW):
+        purposes.append(gh.TokenPurpose(purpose).value)
+        return fn("commit-token")
+
+    monkeypatch.setattr(gh, "with_install_token_retry", with_token)
+    monkeypatch.setattr(
+        autofix_stack, "_default_create_stacked_pr",
+        lambda token_fn, *_args: token_fn(lambda token: token),
+    )
+
+    def review_token_fn(_fn):
+        raise AssertionError("stacked branch writes must not use the review token")
+
+    monkeypatch.setattr(autofix_stack, "_default_find_stacked_pr", lambda *_: None)
+    create = autofix_stack.stacked_pr_apply(7)
+    assert create(
+        review_token_fn, "example-owner", "sample-repo", 12, "a" * 40,
+        "feature", "grug/autofix/pr-12-aaaaaaaa-91", {"src/a.py": "x"}, "body",
+    ) == "commit-token"
     assert purposes == ["commit"]
 
 
