@@ -26,6 +26,8 @@ def test_improve_pr_read_403_reports_permission_failure(monkeypatch, caplog):
     monkeypatch.setattr(interactive, "_react", MagicMock())
     monkeypatch.setattr(github_app_auth, "get_install_token", lambda *args, **kwargs: "token")
     monkeypatch.setattr(rerun.httpx, "get", read_pr)
+    # #2268: this test pins the consumer path, so the pre-enqueue read is stubbed out.
+    monkeypatch.setattr(rerun, "already_reviewed_before_enqueue", lambda **kwargs: None)
     monkeypatch.setattr(rerun, "post_check_run", post_check)
     monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
     monkeypatch.setattr(rerun, "_settle_command_reaction", settle_reaction)
