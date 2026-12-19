@@ -33,6 +33,9 @@ and the offline corpus runner call exactly the same code:
 - HA bar: a Kubernetes workload the diff adds or changes without replicas,
   spread, a PodDisruptionBudget or node-free state, and no ticketed
   `ha-exempt` comment. Advisory, and only for repos in `ha_bar.HA_OWNERS`.
+- state and concurrency race (#2150): a read of shared state, an await or a
+  yield, then a write that depends on the read. Medium and advisory, in
+  TypeScript, Rust, Swift and Kotlin only (`state_race`).
 
 Pure: diff text, parsed hunks, file contents and PR text in; findings out.
 """
@@ -58,6 +61,7 @@ from personas.code_reviewer.measurement_only import scan_measurement_only
 from personas.code_reviewer.partial_delivery import CriteriaJudge, scan_partial_delivery
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.sanitizer_review import scan_sanitizers
+from personas.code_reviewer.state_race import scan_state_races
 from personas.code_reviewer.unbacked_claim import MESSAGE_MARK as UNBACKED_MARK
 from personas.code_reviewer.unbacked_claim import MESSAGE_PREFIX as UNBACKED_PREFIX
 from personas.code_reviewer.unbacked_claim import RULE as UNBACKED_RULE
@@ -67,6 +71,8 @@ from personas.code_reviewer.wrong_target import scan_wrong_target
 from personas.tpm.ticket_compliance import closes_refs
 
 log = logging.getLogger(__name__)
+
+STATE_RACE = "state-concurrency-race"
 
 # The footer a Loom lane writes on every pull request it opens.
 _LANE_FOOTER_RE = re.compile(r"^Loom ticket \S+, lane \S+", re.MULTILINE)
@@ -252,6 +258,7 @@ def lane_work_findings(
     run("sanitizers", lambda: scan_sanitizers(changes, hunks))
     run("fabricated-results", lambda: scan_fabricated_results(changes, hunks))
     run("ha-bar", lambda: scan_ha_bar(hunks, file_contents, repo=repo))
+    run(STATE_RACE, lambda: scan_state_races(hunks, file_contents))
     run(UNBACKED_CLAIMS, lambda: scan_unbacked_claims(
         pr_body, criteria=criteria, hunks=hunks,
     ))

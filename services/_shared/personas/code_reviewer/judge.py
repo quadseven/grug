@@ -48,6 +48,8 @@ from personas.code_reviewer.intent_filter import INTENT_MISMATCH
 from personas.code_reviewer.persona import CodeReviewEvaluation, Finding
 from personas.code_reviewer.quarantine import quarantined_evidence, switch_on
 from personas.code_reviewer.sast import EXPOSED_SECRET
+from personas.code_reviewer.state_race import RULE as STATE_RACE_RULE
+from personas.code_reviewer.state_race import refutation_names_guard
 from personas.code_reviewer.verify_only import should_demote_inline
 from ledger import VERIFIER_REVIEWER
 from redact import redact_secrets
@@ -647,6 +649,20 @@ class VerifierCost:
     estimated_prompt_tokens: int
 
 
+def keep_unguarded_race_refutation(
+    rule_name: str, verdict: FindingJudgement,
+) -> FindingJudgement:
+    """A race finding is refuted only by code that shows its guard (grug#2150).
+
+    "No test shows the race" is not a counter-argument. Such a refutation
+    drops to zero confidence, so the refute floor keeps the finding."""
+    if rule_name != STATE_RACE_RULE or verdict.is_real_bug:
+        return verdict
+    if refutation_names_guard(verdict.reasoning):
+        return verdict
+    return replace(verdict, confidence=0.0)
+
+
 def _falsify_one(
     item: tuple[int, Finding],
     *,
@@ -677,6 +693,7 @@ def _falsify_one(
     if not answered or answered[0].finding_index != 0:
         return None, index, 1, item_chars
     verdict = replace(answered[0], finding_index=index)
+    verdict = keep_unguarded_race_refutation(finding.rule_name, verdict)
     if not verdict.is_real_bug and not verdict.reasoning.strip():
         # A refutation must name its counter-argument.
         verdict = replace(verdict, confidence=0.0)
