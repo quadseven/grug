@@ -183,3 +183,75 @@ def test_a_race_finding_survives_a_no_test_refutation_at_the_refute_floor():
     )
     assert kept == (finding,)
     assert refuted == ()
+
+
+def _scan_source(path: str, source: str) -> tuple[Finding, ...]:
+    count = len(source.splitlines())
+    hunk = DiffHunk(
+        file_path=path,
+        new_start=1,
+        new_lines=frozenset(range(1, count + 1)),
+        body=f"@@ -0,0 +1,{count} @@\n" + "\n".join("+" + ln for ln in source.splitlines()),
+    )
+    return scan_state_races((hunk,), {path: source})
+
+
+_RUST_DEBIT = """\
+pub async fn debit(wallet: Arc<Mutex<Wallet>>, fees: &FeeClient, amount: i64) -> Result<i64, String> {
+    let mut w = wallet.lock().unwrap();
+    let balance = w.balance;
+    __RELEASE__
+    let fee = fees.quote(amount).await.map_err(|e| e.to_string())?;
+    w.balance = balance - amount - fee;
+    Ok(balance)
+}
+"""
+
+
+def test_a_guard_bound_from_lock_holds_the_lock_to_the_write():
+    """The guard lives to the end of its block, so no other caller interleaves."""
+    source = _RUST_DEBIT.replace("__RELEASE__\n    ", "")
+    assert _scan_source("src/wallet.rs", source) == ()
+
+
+def test_a_guard_dropped_before_the_yield_no_longer_protects_the_write():
+    """The read ran under a guard, but the guard is gone by the write: a race."""
+    source = _RUST_DEBIT.replace(
+        "__RELEASE__",
+        "drop(w);",
+    ).replace(
+        "    w.balance = balance - amount - fee;",
+        "    let mut w = wallet.lock().unwrap();\n    w.balance = balance - amount - fee;",
+    )
+    findings = _scan_source("src/wallet.rs", source)
+    assert [f.line for f in findings] == [7]
+
+
+def test_a_guard_scope_ends_with_its_block_or_its_drop():
+    lines = [
+        "fn f() {",
+        "    {",
+        "        let g = m.lock().unwrap();",
+        "        use_it(g);",
+        "    }",
+        "    let h = m.lock().unwrap();",
+        "    drop(h);",
+        "    later();",
+        "}",
+    ]
+    assert state_race._guard_scopes(lines, 1, 9) == [range(3, 6), range(6, 7)]
+
+
+def test_the_message_names_the_shared_store_the_write_names_first():
+    """Two shared tables: the finding names the one the write line names first,
+    never the alphabetically smallest, and the choice does not vary per run."""
+    source = """\
+export async function settle(db: Db, id: string, api: Api) {
+  const row = await db.one("SELECT n FROM accounts WHERE id = ? AND n > (SELECT max(n) FROM jobs)", id);
+  const fee = await api.quote(row.n);
+  await db.exec("UPDATE jobs SET n = ? WHERE id = ?; DELETE FROM accounts WHERE id = ?", row.n - fee, id, id);
+}
+"""
+    findings = _scan_source("src/settle.ts", source)
+    assert len(findings) == 1
+    assert "Race on `jobs`" in findings[0].message

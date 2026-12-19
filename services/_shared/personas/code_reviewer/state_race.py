@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from personas.code_reviewer.diff_parser import DiffHunk, added_lines
 from personas.code_reviewer.persona import Finding
@@ -153,13 +153,44 @@ def _units(lines: list[str]) -> Iterator[tuple[int, int, str, bool]]:
         yield n, end, name, "suspend fun" in text
 
 
+def _scope_end(lines: list[str], start: int, hi: int) -> int:
+    """Last line of the block that holds line `start`, capped at `hi`."""
+    depth = 0
+    for n in range(start, hi + 1):
+        depth += lines[n - 1].count("{") - lines[n - 1].count("}")
+        if depth < 0:
+            return n
+    return hi
+
+
+def _guard_scope(lines: list[str], n: int, hi: int) -> range | None:
+    """Lines a lock guard bound on line `n` is held: to the end of its block, or
+    to a `drop(guard)` that releases it first. None when `n` binds no guard."""
+    bind = _BINDING_RE.match(lines[n - 1])
+    if not bind or not _GUARD_BINDING_RE.search(lines[n - 1]):
+        return None
+    end = _scope_end(lines, n, hi)
+    drop = re.compile(rf"\bdrop\(\s*{re.escape(bind.group(1))}\s*\)")
+    for k in range(n + 1, end + 1):
+        if drop.search(lines[k - 1]):
+            return range(n, k)
+    return range(n, end + 1)
+
+
 def _locked_lines(lines: list[str], lo: int, hi: int) -> set[int]:
+    """Lines inside a `withLock` or `synchronized` block."""
     locked: set[int] = set()
     for n in range(lo, hi + 1):
-        if _LOCK_OPEN_RE.search(lines[n - 1]):
+        if not _is_comment(lines[n - 1]) and _LOCK_OPEN_RE.search(lines[n - 1]):
             end = _block_end(lines, n) or n
             locked.update(range(n, end + 1))
     return locked
+
+
+def _guard_scopes(lines: list[str], lo: int, hi: int) -> list[range]:
+    """The span each lock guard bound from `.lock().unwrap()` is held."""
+    scopes = (_guard_scope(lines, n, hi) for n in range(lo, hi + 1))
+    return [r for r in scopes if r]
 
 
 def _args(lines: list[str], n: int, open_at: int) -> str:
@@ -186,62 +217,118 @@ def _names(text: str) -> frozenset[str]:
     return frozenset(w for w in _IDENT_RE.findall(text) if w not in _KEYWORDS)
 
 
+@dataclass(slots=True)
+class _Facts:
+    """What one function or handler body reads, writes and yields on."""
+
+    aliases: dict[str, str] = field(default_factory=dict)
+    bindings: list[tuple[int, str, frozenset[str]]] = field(default_factory=list)
+    reads: list[_Read] = field(default_factory=list)
+    cond_reads: list[tuple[int, frozenset[str]]] = field(default_factory=list)
+    writes: list[_Write] = field(default_factory=list)
+    assigned: set[str] = field(default_factory=set)
+    suspends: list[int] = field(default_factory=list)
+
+
+def _collect_reads(facts: _Facts, lines: list[str], n: int, bound: str | None) -> bool:
+    """Record the reads on line `n`; True when it holds any."""
+    text = lines[n - 1]
+    found = False
+    for m in _READ_CALL_RE.finditer(text):
+        args = _args(lines, n, m.end() - 1)
+        tables = frozenset(_SQL_READ_RE.findall(args))
+        subjects = tables or frozenset({m.group(1)})
+        facts.reads.append(_Read(n, subjects, _names(args), bound))
+        found = True
+    for m in _LOCK_READ_RE.finditer(text):
+        facts.reads.append(_Read(n, frozenset({m.group(1)}), frozenset(), bound))
+        found = True
+    return found
+
+
+def _collect_writes(facts: _Facts, lines: list[str], n: int, is_binding: bool) -> None:
+    """Record the writes on line `n`: store calls, SQL writes, assignments."""
+    text = lines[n - 1]
+    sql_tables = frozenset(_SQL_WRITE_RE.findall(text))
+    for m in _WRITE_CALL_RE.finditer(text):
+        subject = facts.aliases.get(m.group(1), m.group(1))
+        call = _args(lines, n, m.end() - 1)
+        facts.writes.append(_Write(
+            n, sql_tables or frozenset({subject}), _names(text) | _names(call),
+        ))
+    if sql_tables and not _WRITE_CALL_RE.search(text):
+        facts.writes.append(_Write(n, sql_tables, _names(text)))
+    assign = None if is_binding else _ASSIGN_RE.match(text)
+    if assign:
+        target = facts.aliases.get(assign.group(1), assign.group(1))
+        facts.assigned.add(target)
+        facts.writes.append(_Write(n, frozenset({target}), _names(text)))
+
+
+def _collect_line(facts: _Facts, lines: list[str], n: int, suspend_fn: bool) -> None:
+    text = lines[n - 1]
+    bind = _BINDING_RE.match(text)
+    if bind:
+        facts.bindings.append((n, bind.group(1), _names(bind.group(2))))
+        guard = _GUARD_BINDING_RE.search(text)
+        if guard:
+            facts.aliases[bind.group(1)] = guard.group(1)
+    read_here = _collect_reads(facts, lines, n, bind.group(1) if bind else None)
+    if _CONDITION_RE.match(text) and not read_here:
+        facts.cond_reads.append((n, _names(text)))
+    _collect_writes(facts, lines, n, bind is not None)
+    if _SUSPEND_RE.search(text) or (suspend_fn and _CALL_RE.search(text)):
+        facts.suspends.append(n)
+
+
 def _unit_races(
     path: str, lines: list[str], lo: int, hi: int, fn: str, suspend_fn: bool,
 ) -> Iterator[Finding]:
     locked = _locked_lines(lines, lo, hi)
-    aliases: dict[str, str] = {}
-    bindings: list[tuple[int, str, frozenset[str]]] = []
-    reads: list[_Read] = []
-    cond_reads: list[tuple[int, frozenset[str]]] = []
-    writes: list[_Write] = []
-    assigned: set[str] = set()
-    suspends: list[int] = []
+    guards = _guard_scopes(lines, lo, hi)
+    facts = _Facts()
     for n in range(lo, hi + 1):
-        text = lines[n - 1]
-        if _is_comment(text):
-            continue
-        bind = _BINDING_RE.match(text)
-        bound = bind.group(1) if bind else None
-        if bind:
-            bindings.append((n, bind.group(1), _names(bind.group(2))))
-            guard = _GUARD_BINDING_RE.search(text)
-            if guard:
-                aliases[bind.group(1)] = guard.group(1)
-        read_here = False
-        for m in _READ_CALL_RE.finditer(text):
-            args = _args(lines, n, m.end() - 1)
-            tables = frozenset(_SQL_READ_RE.findall(args))
-            subjects = tables or frozenset({m.group(1)})
-            reads.append(_Read(n, subjects, _names(args), bound))
-            read_here = True
-        for m in _LOCK_READ_RE.finditer(text):
-            reads.append(_Read(n, frozenset({m.group(1)}), frozenset(), bound))
-            read_here = True
-        if _CONDITION_RE.match(text) and not read_here:
-            cond_reads.append((n, _names(text)))
-        sql_tables = frozenset(_SQL_WRITE_RE.findall(text))
-        for m in _WRITE_CALL_RE.finditer(text):
-            subject = aliases.get(m.group(1), m.group(1))
-            call = _args(lines, n, m.end() - 1)
-            writes.append(_Write(
-                n, sql_tables or frozenset({subject}), _names(text) | _names(call),
-            ))
-        if sql_tables and not _WRITE_CALL_RE.search(text):
-            writes.append(_Write(n, sql_tables, _names(text)))
-        if not bind:
-            assign = _ASSIGN_RE.match(text)
-            if assign:
-                target = aliases.get(assign.group(1), assign.group(1))
-                assigned.add(target)
-                writes.append(_Write(n, frozenset({target}), _names(text)))
-        if _SUSPEND_RE.search(text) or (suspend_fn and _CALL_RE.search(text)):
-            suspends.append(n)
-    for n, names in cond_reads:
-        hit = names & assigned
+        if not _is_comment(lines[n - 1]):
+            _collect_line(facts, lines, n, suspend_fn)
+    for n, names in facts.cond_reads:
+        hit = names & facts.assigned
         if hit:
-            reads.append(_Read(n, frozenset(hit), names, None))
-    yield from _races(path, lines, fn, reads, writes, bindings, suspends, locked)
+            facts.reads.append(_Read(n, frozenset(hit), names, None))
+    yield from _races(
+        path, lines, fn, facts.reads, facts.writes, facts.bindings, facts.suspends,
+        locked, guards,
+    )
+
+
+def _state_name(lines: list[str], subjects: frozenset[str], write_line: int) -> str:
+    """The shared subject the write names first, so the message points at the
+    store the write acts on; ties break by name, so the output never varies."""
+    text = lines[write_line - 1]
+    return min(subjects, key=lambda s: (text.find(s) if s in text else len(text), s))
+
+
+def _first_write(r: _Read, writes: list[_Write], guards: list[range]) -> _Write | None:
+    """The first write to the read's state after it, unless one lock guard is
+    held from the read to that write."""
+    later = [w for w in writes if w.line > r.line and w.subjects & r.subjects]
+    if not later:
+        return None
+    first = min(later, key=lambda w: w.line)
+    if any(r.line in g and first.line in g for g in guards):
+        return None
+    return first
+
+
+def _depends_on_read(
+    r: _Read, first: _Write, bindings: list[tuple[int, str, frozenset[str]]],
+) -> bool:
+    """True when the write names the read's value, a name derived from it, or a
+    key the read was keyed by."""
+    tainted = set(r.keys) | ({r.bound} if r.bound else set())
+    for bn, name, rhs in bindings:
+        if r.line < bn < first.line and rhs & tainted:
+            tainted.add(name)
+    return bool(first.names & tainted)
 
 
 def _races(
@@ -253,28 +340,19 @@ def _races(
     bindings: list[tuple[int, str, frozenset[str]]],
     suspends: list[int],
     locked: set[int],
+    guards: list[range],
 ) -> Iterator[Finding]:
     for r in sorted(reads, key=lambda x: x.line):
         if r.line in locked or not r.subjects:
             continue
-        later = sorted(
-            (w for w in writes if w.line > r.line and w.subjects & r.subjects),
-            key=lambda w: w.line,
-        )
-        if not later:
+        first = _first_write(r, writes, guards)
+        if first is None:
             continue
-        first = later[0]
         points = [p for p in suspends if r.line < p <= first.line]
-        if not points:
-            continue
-        tainted = set(r.keys) | ({r.bound} if r.bound else set())
-        for bn, name, rhs in bindings:
-            if r.line < bn < first.line and rhs & tainted:
-                tainted.add(name)
-        if not first.names & tainted:
+        if not points or not _depends_on_read(r, first, bindings):
             continue
         point = points[0]
-        state = min(r.subjects & first.subjects)
+        state = _state_name(lines, r.subjects & first.subjects, first.line)
         call = lines[point - 1].strip().replace("`", "'")[:80]
         yield Finding(
             file=path,
