@@ -19,13 +19,18 @@ The pure core (cases, `flagged`, `summarize`, `expectation_failures`,
 `check`) runs in CI. The live replay makes backend calls and runs only on
 demand:
 
-    python -m elder_eval.races            # print the per-case result
-    python -m elder_eval.races --record   # also record races_baseline.json
-    python -m elder_eval.races --check    # exit 1 when a case regresses
+    python -m elder_eval.races              # print the per-case result
+    python -m elder_eval.races --record     # also record races_baseline.json
+    python -m elder_eval.races --check      # exit 1 when a case regresses
+    python -m elder_eval.races --scan-check # score the shipped scan arm:
+                                            # no backend, no network
 
-`races_baseline.json` has the `backends` shape `change_gate` reads, so
-`python -m elder_eval.change_gate --base OLD --head NEW` reports a later
-run's precision, recall and false-positive rate against it.
+`TARGETS` is the written bar (#2150): a run counts only with recall and
+precision at or above both and strictly above every recorded baseline
+entry. Both `--check` (live) and `--scan-check` (deterministic) fail a
+run below it. `races_baseline.json` has the `backends` shape `change_gate`
+reads, so `python -m elder_eval.change_gate --base OLD --head NEW` reports
+a later run's precision, recall and false-positive rate against it.
 """
 
 from __future__ import annotations
@@ -38,14 +43,18 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Protocol
 
 import httpx
 from llm_client import Hunk, _build_messages, _parse_review
+from personas.code_reviewer.diff_parser import DiffHunk
+from personas.code_reviewer.state_race import scan_state_races
 from review_evidence import ElderEvidence, assemble_evidence
 from sast_benchmark.backends import BenchBackend, configured_backends
 from sast_benchmark.runner import _post
 
+from .change_gate import replay_rates
 from .gate import compute_prompt_sha
 from .missed_classes import PROMPT_RULE, MissedClassFixture, caught, split_hunks
 from .runner import _served_model
@@ -88,6 +97,14 @@ SIGNAL_TERMS = (
 
 FLAG = "flag"
 SILENT = "silent"
+
+# The written bar for the race class (#2150): a run counts only with recall
+# and precision at or above both, and strictly above every recorded baseline
+# entry, so "better than what Elder did before the class shipped" stays part
+# of the claim. The shipped scan arm holds 1.0 on these fixtures today; the
+# recorded LLM arm (recall 0.89, precision 0.8) is the bar to beat. Precision
+# is 1 - noise_rate, the change gate's convention.
+TARGETS = {"recall": 0.9, "precision": 0.9}
 
 
 class _FindingLike(Protocol):
@@ -390,6 +407,65 @@ def check(
     return reasons
 
 
+def _run_rates(cases: Iterable[RaceCase], outcomes: Mapping[str, str]) -> dict:
+    """The run's precision, recall and FPR through the change gate's rates."""
+    return replay_rates(summarize(cases, outcomes))
+
+
+def target_failures(
+    cases: Iterable[RaceCase], outcomes: Mapping[str, str]
+) -> list[str]:
+    """Why a run misses the written `TARGETS` (#2150); empty means it meets
+    them: recall and precision at or above both."""
+    got = _run_rates(cases, outcomes)
+    return [
+        f"{metric} {got[metric]:.2f} is below the written target "
+        f"{TARGETS[metric]:.2f}"
+        for metric in sorted(TARGETS)
+        if got[metric] < TARGETS[metric]
+    ]
+
+
+def baseline_failures(
+    cases: Iterable[RaceCase], outcomes: Mapping[str, str], baseline: Mapping
+) -> list[str]:
+    """Why a run fails to beat the recorded baseline (#2150); empty means it
+    sits strictly above every recorded backend entry on both rates."""
+    got = _run_rates(cases, outcomes)
+    reasons: list[str] = []
+    for name, entry in baseline.get("backends", {}).items():
+        recorded = replay_rates(entry)
+        for metric in ("recall", "precision"):
+            if got[metric] <= recorded[metric]:
+                reasons.append(
+                    f"{metric} {got[metric]:.2f} does not beat {name}'s recorded "
+                    f"{recorded[metric]:.2f}"
+                )
+    return reasons
+
+
+def scan_arm_outcomes(cases: Iterable[RaceCase]) -> dict[str, str]:
+    """The shipped deterministic scan arm: Elder's `state-concurrency-race`
+    scan over each case's fixture, scored through the same `outcome` as a
+    live replay. No backend and no network, so the same check runs in CI."""
+    outcomes: dict[str, str] = {}
+    for case in cases:
+        head = head_content(case)
+        count = len(head.splitlines())
+        hunk = DiffHunk(
+            file_path=case.path,
+            new_start=1,
+            new_lines=frozenset(range(1, count + 1)),
+            body=(FIXTURE_DIR / case.diff).read_text(),
+        )
+        findings = [
+            SimpleNamespace(path=f.file, line=f.line, message=f.message)
+            for f in scan_state_races((hunk,), {case.path: head})
+        ]
+        outcomes[case.name] = outcome(case, findings)
+    return outcomes
+
+
 @dataclass(frozen=True)
 class Replay:
     """One case's live review. `errored` means the call or the parse failed,
@@ -512,6 +588,35 @@ def _print_run(name: str, cases: Iterable[RaceCase], run: Run) -> None:
             print(f"    finding {f['path']}:{f['line']} {f['message'][:120]}")
 
 
+def _scan_check(cases: Iterable[RaceCase]) -> int:
+    """Score the shipped scan arm and exit 1 when a case misses its expected
+    outcome, a rate misses the written targets, or the run fails to beat the
+    recorded baseline."""
+    baseline = load_baseline()
+    outcomes = scan_arm_outcomes(cases)
+    rates = _run_rates(cases, outcomes)
+    print(
+        f"\n=== backend: scan (deterministic, no model) === recall "
+        f"{rates['recall']:.2f} precision {rates['precision']:.2f}"
+    )
+    for case in cases:
+        verdict = "pass" if outcomes[case.name] == case.expected else "FAIL"
+        print(
+            f"  {case.name:36s} expected {case.expected:6s} "
+            f"got {outcomes[case.name]:6s} {verdict}"
+        )
+    reasons = [
+        f"{case.name}: expected {case.expected}, got {outcomes[case.name]}"
+        for case in cases
+        if outcomes[case.name] != case.expected
+    ]
+    reasons += target_failures(cases, outcomes)
+    reasons += baseline_failures(cases, outcomes, baseline)
+    for reason in reasons:
+        print(f"!! scan: {reason}", file=sys.stderr)
+    return 1 if reasons else 0
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -520,7 +625,9 @@ def main(
 ) -> int:
     """Replay every case per backend. Exit 2 when no backend is configured
     or a case errored (nothing is recorded then), 1 when `--check` finds a
-    regression against the recorded entry, else 0."""
+    regression against the recorded entry, a rate below `TARGETS`, or no
+    beat of the recorded baseline, else 0. `--scan-check` scores the
+    deterministic arm instead and needs no backend."""
     parser = argparse.ArgumentParser(prog="elder_eval.races")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -529,9 +636,19 @@ def main(
     mode.add_argument(
         "--check", action="store_true", help="exit 1 on a regression vs the baseline"
     )
+    mode.add_argument(
+        "--scan-check",
+        action="store_true",
+        help="score the deterministic scan arm against the targets and the "
+        "recorded baseline; exit 1 on a miss",
+    )
     parser.add_argument("--backend", help="run only this configured backend")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+    cases = load_cases()
+    if args.scan_check:
+        return _scan_check(cases)
 
     chosen = configured_backends() if backends is None else backends
     if args.backend:
@@ -539,7 +656,6 @@ def main(
     if not chosen:
         print("No backends configured (see sast_benchmark.backends).", file=sys.stderr)
         return 2
-    cases = load_cases()
     status = 0
     for backend in chosen:
         run = run_cases(backend, cases, post=post)
@@ -564,6 +680,8 @@ def main(
                 status = max(status, 1)
                 continue
             reasons = check(cases, run.outcomes, recorded)
+            reasons += target_failures(cases, run.outcomes)
+            reasons += baseline_failures(cases, run.outcomes, load_baseline())
             for reason in reasons:
                 print(f"!! {backend.name}: {reason}", file=sys.stderr)
             if reasons:
