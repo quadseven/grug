@@ -212,8 +212,14 @@ def test_update_repo_config_walkthrough_enabled_reaches_set_repo_config():
     assert mock_set.call_args.kwargs["walkthrough_enabled"] is False
 
 
-def test_update_repo_config_autofix_enabled_reaches_set_repo_config():
-    payload = inst.RepoConfigPayload(tpm_enabled=True, autofix_enabled=True)
+@pytest.mark.parametrize(("patch_fields", "expected_update"), [
+    ({"autofix_enabled": True}, True),
+    ({"autofix_enabled": False}, False),
+    ({}, None),
+])
+def test_update_repo_config_forwards_autofix_opt_in(patch_fields, expected_update):
+    """Issue #1500 requires a per-repo opt-in and an omitted flag leaves it alone."""
+    payload = inst.RepoConfigPayload(tpm_enabled=True, **patch_fields)
     install = {"installed_by_user_id": "100"}
 
     def _retry(install_id, fn, **_):
@@ -228,13 +234,13 @@ def test_update_repo_config_autofix_enabled_reaches_set_repo_config():
                 client.get.return_value = fake_resp
                 with patch("installations.get_repo_config", return_value={}), \
                      patch("installations.set_repo_config") as mock_set:
-                    mock_set.return_value = {"autofix_enabled": True}
+                    mock_set.return_value = {}
                     inst.update_repo_config(
                         install_id=1, repo_id=42,
                         body=payload, user=_user(user_id="100"),
                     )
 
-    assert mock_set.call_args.kwargs["autofix_enabled"] is True
+    assert mock_set.call_args.kwargs["autofix_enabled"] is expected_update
 
 
 def test_update_repo_config_complexity_caps_reach_set_repo_config():

@@ -213,3 +213,22 @@ def test_old_guard_review_threads_recover_only_open_bot_findings(monkeypatch):
     assert len(findings) == 1 and not skipped
     assert findings[0].inline_comment_ids == (3000000001,)
     assert findings[0].evidence == "    return 'unsafe'"
+
+
+
+def test_legacy_guard_lookup_failure_reaches_worker_failure_reply(monkeypatch, installation):
+    def unavailable(*_args, **_kwargs):
+        raise httpx.ConnectError("temporary connection failure")
+
+    failures = []
+    monkeypatch.setattr(agent_autofix, "_default_get_session", lambda *_: None)
+    monkeypatch.setattr(agent_autofix, "_fetch_threads", unavailable)
+    monkeypatch.setattr(action_job, "_post_error_reply", lambda *args: failures.append(args))
+    status = action_job.run_action_job({
+        "verb": "autofix", "comment_id": 91, "install_id": 7, "repo": _REPO,
+        "pr_number": 12, "head_sha": _HEAD,
+    })
+
+    assert status == "autofix_failed"
+    assert failures == [(7, "example-owner", "sample-project", 12, "autofix")]
+    assert not installation

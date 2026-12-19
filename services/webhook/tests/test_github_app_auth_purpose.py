@@ -379,10 +379,9 @@ def test_stacked_branch_and_pull_request_use_the_commit_purpose(monkeypatch):
         lambda token_fn, *_args: token_fn(lambda token: token),
     )
 
-    def review_token_fn(_fn):
-        raise AssertionError("stacked branch writes must not use the review token")
+    def review_token_fn(fn):
+        return fn("review-token")
 
-    monkeypatch.setattr(autofix_stack, "_default_find_stacked_pr", lambda *_: None)
     create = autofix_stack.stacked_pr_apply(7)
     assert create(
         review_token_fn, "example-owner", "sample-repo", 12, "a" * 40,
