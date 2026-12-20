@@ -489,6 +489,10 @@ _REVIEW_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
 # answer (Poolside's 45s chain timeout) plus parsing. Replaces the
 # worst-case ladder walk as the scheduler's reserve.
 _MIN_DEADLINE_COHORT_SECONDS = 60.0
+# Keep call limits separate from the job deadline used to pace later cohorts.
+_COHORT_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "grug_cohort_deadline", default=None,
+)
 # The time every rung but the subscription lane must finish by in this cohort.
 # The lane answers a chunk in about 30s and may queue for a slot; this much of
 # each cohort's share stays its own, so slow rungs ahead of it cannot starve it.
@@ -572,7 +576,9 @@ _CAVE_JOB_HEADERS: dict[str, Callable[[], str | None]] = {
 
 
 @contextlib.contextmanager
-def _cohort_share(index: int, count: int) -> Iterator[None]:
+def _cohort_share(
+    index: int, count: int, *, retry_deadline: float | None = None,
+) -> Iterator[None]:
     """Run one cohort under its fair share of the time left, less any lane reserve.
 
     Time a fast cohort leaves unspent rolls on to the rest. When the
@@ -583,25 +589,28 @@ def _cohort_share(index: int, count: int) -> Iterator[None]:
         yield
         return
     now = time.monotonic()
-    share = (deadline - now) / (count - index)
+    end = deadline if index == count - 1 else now + (deadline - now) / (count - index)
+    if retry_deadline is not None:
+        end = min(end, retry_deadline)
+    share = end - now
     lane_reserve = (
         _SUBSCRIPTION_RESERVE_SECONDS if _subscription_lane_can_answer() else 0.0
     )
     rungs_get = max(share - lane_reserve, _MIN_RUNG_SECONDS)
-    token = _RUNG_DEADLINE.set(min(now + rungs_get, deadline))
+    cohort_token = _COHORT_DEADLINE.set(end)
+    token = _RUNG_DEADLINE.set(min(now + rungs_get, end))
     try:
         yield
     finally:
         _RUNG_DEADLINE.reset(token)
+        _COHORT_DEADLINE.reset(cohort_token)
 
 
 def _call_deadline(backend: "Backend") -> float | None:
-    """The deadline one model call runs under. The lane has only the review's."""
-    deadline = _REVIEW_DEADLINE.get()
-    rung = _RUNG_DEADLINE.get()
-    if rung is None or backend == Backend.SUBSCRIPTION:
-        return deadline
-    return rung if deadline is None else min(rung, deadline)
+    """All calls share the cohort cap, even after releasing the lane reserve."""
+    limits = (_REVIEW_DEADLINE.get(), _COHORT_DEADLINE.get(),
+              None if backend == Backend.SUBSCRIPTION else _RUNG_DEADLINE.get())
+    return min((limit for limit in limits if limit is not None), default=None)
 
 
 def _rung_deadline_spent() -> bool:
@@ -614,7 +623,7 @@ def _rung_deadline_spent() -> bool:
 
 @contextlib.contextmanager
 def _lane_reserve_released() -> Iterator[None]:
-    """Run the block under the review's deadline alone, for a lane that refused."""
+    """Release only the reserve, keeping the cohort and review limits."""
     token = _RUNG_DEADLINE.set(None)
     try:
         yield
@@ -5045,6 +5054,9 @@ class _Tier1Review:
             self.spark_times,
         )
 
+        # A retry belongs to the same cohort and cannot buy another share.
+        deadlines: dict[int, float | None] = {}
+
         def run_in_share(index: int) -> LlmReviewResponse:
             routed: list[ChunkAttempt] = []
 
@@ -5053,7 +5065,8 @@ class _Tier1Review:
                 return run_chunk(index, chunk)
 
             started = time.monotonic()
-            with _cohort_share(index, len(cohorts)):
+            with _cohort_share(index, len(cohorts), retry_deadline=deadlines.get(index)):
+                deadlines[index] = _COHORT_DEADLINE.get()
                 response = ladder.run(index, call)
             if routed:
                 pace.note(routed[-1], time.monotonic() - started)
