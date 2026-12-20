@@ -64,7 +64,7 @@ from personas.code_reviewer.dispatch import (
 from github_reviews_client import list_reviews
 from personas.code_reviewer.thread_resolver import is_grug
 from personas.code_reviewer.degraded_gate import (
-    RERUN_SCHEDULED_MARKER,
+    DEEP_TIMEOUT_MARKER, RERUN_SCHEDULED_MARKER,
     alert_operator_could_not_review,
     could_not_review_sentence,
     could_not_review_title,
@@ -510,8 +510,8 @@ def _settled_elder_check(
 def _rerun_scheduled_elder_check(
     runs: list[dict[str, Any]], *, owner: str, repo_name: str,
     pr_number: int, head_sha: str, since: float,
-) -> bool:
-    """#2120: this job's own pending check says a queue re-run is owed.
+) -> str | None:
+    """#2120: Return this job's pending re-run summary, if any.
 
     Only Elder's own marked `grug-cr:` run counts, so another app or an
     ordinary pending placeholder cannot make a replay review twice."""
@@ -529,8 +529,8 @@ def _rerun_scheduled_elder_check(
         started_at = _parse_github_time(run.get("started_at"))
         if RERUN_SCHEDULED_MARKER in summary and started_at is not None \
                 and started_at >= since:
-            return True
-    return False
+            return summary
+    return None
 
 
 def _posted_elder_review(
@@ -586,6 +586,7 @@ def _replayed_review_status(
     head_sha: str,
     receive_count: int,
     first_received_at: float,
+    retry_context: dict[str, bool] | None = None,
 ) -> str | None:
     """grug#1275: make replaying an interrupted Elder review idempotent.
 
@@ -613,10 +614,15 @@ def _replayed_review_status(
         install_id,
         lambda token: list_check_runs_for_ref(token, owner, repo_name, head_sha),
     )
-    if _rerun_scheduled_elder_check(
+    pending = _rerun_scheduled_elder_check(
         runs, owner=owner, repo_name=repo_name, pr_number=pr_number,
         head_sha=head_sha, since=first_received_at,
-    ):
+    )
+    if pending:
+        # A delivery count alone cannot distinguish a slow reasoner from a
+        # deferred job or a Tier-1 failure. Reuse the authenticated check.
+        if retry_context is not None and DEEP_TIMEOUT_MARKER in pending:
+            retry_context["prior_deep_timeout"] = True
         return None
     settled = _settled_elder_check(
         runs, owner=owner, repo_name=repo_name, pr_number=pr_number,
@@ -1296,10 +1302,12 @@ def _run_one(
             return queued
         # grug#1275: a redelivery of a re-run whose earlier delivery already
         # published on this head settles from what it published.
+        retry_context: dict[str, bool] = {}
         replayed = _replayed_review_status(
             install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, head_sha=head_sha,
             receive_count=receive_count, first_received_at=first_received_at,
+            retry_context=retry_context,
         )
         if replayed:
             _settle_command_reaction(
@@ -1310,7 +1318,7 @@ def _run_one(
         started_at = _now()
         # Elder re-run: the `grug:reviewing` label rides it (grug#1270).
         result = _dispatch_elder_rerun(
-            payload, install_id=install_id, owner=owner, repo_name=repo_name,
+            {**payload, **retry_context}, install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, pr=pr, cfg=cfg,
             receive_count=receive_count,
         )
@@ -2813,10 +2821,12 @@ def _run_hot_review(
         # grug#1275: an earlier delivery of this message may have published
         # before its consumer died, leaving the claim released by the
         # shutdown sweep. Settle from what it published; never post twice.
+        retry_context: dict[str, bool] = {}
         replayed = _replayed_review_status(
             install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, head_sha=head_sha,
             receive_count=receive_count, first_received_at=first_received_at,
+            retry_context=retry_context,
         )
         if replayed:
             lease.settle(Transition.COMPLETE, "after replayed review")
@@ -2870,6 +2880,7 @@ def _run_hot_review(
                                 pr_number=pr_number,
                                 pr=after,
                             ),
+                            **retry_context,
                             # grug#2119: every delivery after the first follows
                             # a pass that did not settle; a deferred review
                             # spent receive 1 on its planned hold.

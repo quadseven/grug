@@ -311,6 +311,7 @@ def _run_escalated_review(
     rerun_pending: bool = False,
     dispatch_out: list | None = None,
     fail_pending_post: bool = False,
+    payload: dict | None = None,
 ) -> list[dict]:
     """Drive one escalated tiered review (clean Tier-1, `deep` from the
     reasoner) in blocking mode (unless told otherwise) and return every
@@ -363,7 +364,7 @@ def _run_escalated_review(
          patch("adapters.install_store.get_elder_last_reviewed", return_value=None), \
          patch("httpx.get", return_value=_diff_response(diff)):
         out = cr_dispatch.dispatch_code_review(
-            _payload(), blocking=blocking, rerun_pending=rerun_pending,
+            payload or _payload(), blocking=blocking, rerun_pending=rerun_pending,
         )
         if dispatch_out is not None:
             dispatch_out.append(out)
@@ -1006,3 +1007,38 @@ def test_deep_append_never_approves_over_an_unreviewed_path(monkeypatch, blockin
     assert deep and "`docs/guide.md`" in deep[-1]["summary"]
 
 
+@pytest.mark.parametrize(("error", "repeat", "marked"), [
+    ("cave-reasoner: ReadTimeout", False, True),
+    ("cave-reasoner: ReadTimeout; cave-reasoner: ConnectError", False, True),
+    ("cave-reasoner: ReviewDeadlineReached", True, True),
+    ("cave-reasoner: ReviewDeadlineReached", False, False),
+    ("cave-reasoner: ConnectError", False, False),
+    ("deep_budget_exhausted", False, False),
+])
+def test_deep_timeout_marks_pending_retry(monkeypatch, error, repeat, marked):
+    posted = _run_escalated_review(
+        monkeypatch, deep=LlmReviewResponse(kind="all_failed", error=error),
+        rerun_pending=True, payload={**_payload(), "prior_deep_timeout": repeat},
+    )
+    assert posted[-1]["status"] == "in_progress"
+    assert ("<!-- grug:deep-read-timeout -->" in posted[-1]["summary"]) is marked
+    assert error not in posted[-1]["summary"]
+
+
+@pytest.mark.parametrize(("repeat", "outer", "expected"), [
+    (False, 400, 400), (True, 400, 165), (True, 90, 90),
+])
+def test_deep_retry_deadline(monkeypatch, repeat, outer, expected):
+    # A first deep pass needed 283 seconds. A separate delivery on a timed-out
+    # head must never wait another 330 seconds for the same read.
+    monkeypatch.setenv("GRUG_REVIEW_LLM_TIMEOUT_S", "330")
+    monkeypatch.setattr(cr_dispatch.time, "monotonic", lambda: 1000.0)
+    deadlines = []
+    with cr_dispatch._review_deadline(1000 + outer):
+        posted = _run_escalated_review(
+            monkeypatch, deep=LlmReviewResponse(kind="all_failed", error="cave-reasoner: ReadTimeout"),
+            payload={**_payload(), "prior_degraded_passes": 1, "prior_deep_timeout": repeat},
+            on_reasoner=lambda: deadlines.append(cr_dispatch._REVIEW_DEADLINE.get()),
+        )
+    assert deadlines == [1000 + expected]
+    assert _deep_checks(posted)[-1]["conclusion"] == "failure"

@@ -46,6 +46,7 @@ DegradedConclusion = Literal["failure", "neutral"]
 # (#2120). The redelivery reads it so a review Tier-1 posted before the
 # deep arm failed is never mistaken for the finished review.
 RERUN_SCHEDULED_MARKER = "<!-- grug:elder-rerun-scheduled -->"
+DEEP_TIMEOUT_MARKER = "<!-- grug:deep-read-timeout -->"
 
 
 def degraded_conclusion(blocking: bool | None) -> DegradedConclusion:
