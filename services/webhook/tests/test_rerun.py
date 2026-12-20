@@ -3687,11 +3687,11 @@ def test_a_first_delivery_command_still_waits_behind_a_scheduled_rerun(monkeypat
 def test_a_redelivered_command_waits_behind_a_scheduled_rerun_older_than_itself(monkeypatch):
     """A pending re-run check posted before this message was first received
     belongs to another job, which still owes that re-run."""
-    dispatch, requeue, _ = _command_fixture(monkeypatch, run=_scheduled_rerun_check(1_200))
+    dispatch, requeue, _ = _command_fixture(monkeypatch, run=_scheduled_rerun_check(600))
 
     status = rerun._run_one(
         _command_job(), message_id="m-22", receive_count=2,
-        first_received_at=1_100.0 - 900,
+        first_received_at=1_100.0 - 300,
     )
 
     assert status == "rerun_held_behind_review"
