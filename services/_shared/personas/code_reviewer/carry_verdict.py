@@ -390,6 +390,41 @@ def store_record(req: CarryRequest, *, ids: DiffIds) -> None:
     )
 
 
+_DIFF_PATH_RE = re.compile(r"^\+\+\+ b/(.+?)\s*$", re.MULTILINE)
+
+
+def _reverified(
+    req: CarryRequest, selected: tuple[carry_forward.CarriedFinding, ...],
+    fetch_pr_diff: Callable[[], str],
+) -> tuple[carry_forward.CarriedFinding, ...]:
+    """The carried findings with each blocking one checked again against this
+    head (grug#2179): a finding naming code that resolves nowhere in the PR's
+    changed files or its own anchored file carries as a note, so a phantom
+    thread posted before the unresolved-symbol guard stops holding a carried
+    head at failure. Reads nothing unless a blocking finding is carried; a
+    failed read keeps the finding blocking."""
+    if not any(c.blocking for c in selected):
+        return selected
+    head: dict[str, str] = {}
+    try:
+        from personas import review_publish
+
+        changed = tuple(dict.fromkeys(_DIFF_PATH_RE.findall(fetch_pr_diff())))
+        head = with_install_token_retry(
+            req.installation_id,
+            lambda token: review_publish.fetch_file_contents(
+                token, req.owner, req.repo_name, changed, req.head_sha,
+            ),
+        )
+    except Exception as e:  # noqa: BLE001 - less evidence only keeps findings blocking
+        log.warning("elder_carry_reverify_read_failed", extra={"pr": req.pr, "kind": type(e).__name__})
+    head = carry_forward.head_with_anchors(
+        selected, head, installation_id=req.installation_id, owner=req.owner,
+        repo=req.repo_name, head_sha=req.head_sha,
+    )
+    return carry_forward.reverify_carried(selected, head, None, None)
+
+
 def _same_head_answer(req: CarryRequest, carried: _Carried) -> dict[str, Any] | None:
     """The structured already-reviewed answer for an unchanged head, or None
     so the review runs (#2268).
@@ -448,7 +483,7 @@ def carry_if_unchanged(
     )
     if threads is None:
         return None
-    selected = carry_forward.select_carried(threads, ())
+    selected = _reverified(req, carry_forward.select_carried(threads, ()), fetch_pr_diff)
     timing.advance("post")
     conclusion, title, summary = carry_forward.apply_to_check(
         selected,

@@ -995,3 +995,37 @@ def test_head_with_anchors_returns_what_it_has_when_the_fetch_fails(monkeypatch)
     )
 
     assert head == {"o.py": "x"}
+
+
+def test_a_re_review_carries_a_phantom_blocking_thread_as_a_note(monkeypatch):
+    from personas.code_reviewer.persona import CodeReviewEvaluation
+
+    monkeypatch.setattr(cf, "with_install_token_retry", lambda i, fn: fn("tok"))
+    monkeypatch.setattr(
+        review_publish, "fetch_file_contents",
+        lambda tok, o, r, paths, ref, **k: {p: _ANCHORED for p in paths},
+    )
+    threads = [_thread(message=_PHANTOM, path="svc/run.py")]
+    evaluation = CodeReviewEvaluation(findings=(), conclusion="success")
+
+    def fold(threads_in, head_files=None):
+        return cr_dispatch._carry_into_check(
+            action="review", evaluation=evaluation, mode="blocking",
+            installation_id=1, owner="o", repo_name="r", pull_number=5,
+            head_sha="h1", conclusion="success", title="Elder clear - x",
+            summary="s", threads=threads_in, head_files=head_files,
+        )
+
+    conclusion, title, summary, _listed, carried = fold(threads)
+
+    assert conclusion == "success"
+    assert not any(c.blocking for c in carried)
+    assert "0 high/critical" in title
+    assert "`_claim_once`" in summary
+
+    real = [_thread(message=_PHANTOM, path="svc/run.py")]
+    conclusion, *_rest, carried = fold(
+        real, {"svc/run.py": _ANCHORED + "def _claim_once(): ...\n"},
+    )
+    assert conclusion == "failure"
+    assert any(c.blocking for c in carried)

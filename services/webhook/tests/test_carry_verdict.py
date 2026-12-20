@@ -742,3 +742,69 @@ def test_preenqueue_refuses_a_head_sha_that_is_not_full_hex(world, sha):
     payload["pull_request"]["head"]["sha"] = sha
     assert cr_dispatch.already_reviewed_before_enqueue(payload, blocking=True) is None
     assert world["model_calls"] == 0
+
+
+# --- a carried phantom thread (grug#2179) -----------------------------------
+
+_PHANTOM = (
+    "The private helper `_claim_once` reads the shared flag without the lock, "
+    "so a second worker can claim the job once it is done."
+)
+
+
+def _phantom_thread():
+    from personas.code_reviewer.dedup import rule_marker
+
+    body = (
+        "🔥 high | _correctness_ | `race-condition`\n\n**What Elder sees**\n\n"
+        f"{_PHANTOM}\n\n**Why it matters**\n\nwhy\n\n" + rule_marker("race-condition")
+    )
+    node = {
+        "id": "C1", "databaseId": 1, "isMinimized": False, "url": "https://example.test/t",
+        "author": {"login": "grug-tribe"}, "path": "src/x.py", "line": 11,
+        "originalLine": 11, "originalCommit": {"oid": "c0ffee"}, "body": body,
+    }
+    return {
+        "id": "T1", "isResolved": False, "isOutdated": False,
+        "comments": {"totalCount": 1, "nodes": [node]},
+    }
+
+
+@pytest.mark.parametrize("helper_exists,result", [(False, "pass"), (True, "fail")])
+def test_a_carried_phantom_blocking_thread_does_not_fail_the_carried_head(
+    world, monkeypatch, helper_exists, result,
+):
+    from personas import review_publish
+
+    world["record"] = _record()
+    world["threads"] = [_phantom_thread()]
+    text = "def f():\n    done = 1\n" + ("def _claim_once(): ...\n" if helper_exists else "")
+    monkeypatch.setattr(
+        review_publish, "fetch_file_contents",
+        lambda tok, o, r, paths, ref, **k: {p: text for p in paths},
+    )
+    monkeypatch.setattr(cv.carry_forward, "with_install_token_retry", lambda i, fn: fn("tok"))
+
+    out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+
+    assert out["result"] == result
+    assert world["model_calls"] == 0
+    check = world["posted"][0][0][3]
+    assert check.conclusion == ("success" if result == "pass" else "failure")
+
+
+def test_a_carried_phantom_thread_stays_blocking_when_the_head_cannot_be_read(world, monkeypatch):
+    from personas import review_publish
+
+    world["record"] = _record()
+    world["threads"] = [_phantom_thread()]
+
+    def boom(*a, **k):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(review_publish, "fetch_file_contents", boom)
+    monkeypatch.setattr(cv.carry_forward, "with_install_token_retry", lambda i, fn: fn("tok"))
+
+    out = cr_dispatch.dispatch_code_review(_payload(), blocking=True)
+
+    assert out["result"] == "fail"
