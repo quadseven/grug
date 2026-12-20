@@ -33,16 +33,18 @@ def test_consumer_rollout_surges_and_never_dips_below_full_capacity():
     assert spec["strategy"]["rollingUpdate"] == {"maxSurge": 1, "maxUnavailable": 0}
 
 
-def test_consumer_runs_three_rerun_workers_per_pod_for_six_slots():
-    """The 6-slot budget from the #701 split (3 per pod x 2 replicas). #2232
-    tried 4 per pod and was reverted after two review-deadline restarts on
-    the added worker. The Postgres pool must stay above the per-pod worker
+def test_consumer_runs_four_rerun_workers_per_pod_for_eight_slots():
+    """#2232: 8 slots (4 per pod x 2 replicas), up from the 6-slot budget of
+    the #701 split, because Elder reviews waited ~24 min for a slot while the
+    workers sat idle on the network. The first try (#2236) was reverted after
+    two review-deadline restarts; the GitHub retry backoff now ends when a
+    review is cancelled. The Postgres pool must stay above the per-pod worker
     count, because each worker's claim heartbeat also holds a connection."""
     doc = _consumer()
     env = _env(doc["spec"]["template"]["spec"]["containers"][0])
     workers = int(env["GRUG_RERUN_WORKERS"])
-    assert workers == 3
-    assert workers * doc["spec"]["replicas"] == 6
+    assert workers == 4
+    assert workers * doc["spec"]["replicas"] == 8
     assert int(env["GRUG_PG_POOL_MAX"]) > workers
 
 
