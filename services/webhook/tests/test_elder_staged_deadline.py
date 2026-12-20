@@ -573,3 +573,53 @@ def test_cancellable_post_raises_deadline_reached_and_stops_abandoned_retries(
 
 
 
+
+
+def test_fallback_stays_inside_cohort_share(monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(lc.time, "monotonic", clock)
+    monkeypatch.setattr(lc, "_subscription_lane_can_answer", lambda: True)
+    outer = clock.now + 600
+    with lc._review_deadline(outer):
+        with lc._cohort_share(0, 6):
+            assert lc._call_deadline(Backend.SUBSCRIPTION) == clock.now + 100
+        clock.now += 50
+        with lc._cohort_share(1, 6):
+            assert lc._call_deadline(Backend.SUBSCRIPTION) == clock.now + 110
+        assert lc._call_deadline(Backend.SUBSCRIPTION) == outer
+
+
+def test_releasing_reserve_preserves_cohort_deadline(monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(lc.time, "monotonic", clock)
+    monkeypatch.setattr(lc, "_subscription_lane_can_answer", lambda: True)
+    with lc._review_deadline(clock.now + 120):
+        with lc._cohort_share(0, 6), lc._post_lane_rung_context(True):
+            assert lc._call_deadline(Backend.CAVE) == clock.now + 20
+        assert lc._call_deadline(Backend.CAVE) == clock.now + 120
+
+
+def test_slow_fallback_reports_partial_review(monkeypatch):
+    monkeypatch.setenv("GRUG_SUBSCRIPTION_FALLBACK", "true")
+    monkeypatch.setattr(availability, "_subscription_daily_calls", {})
+    clock = _Clock()
+    started = clock.now
+    monkeypatch.setattr(lc.time, "monotonic", clock)
+    hunks = [_big_hunk(f"src/m{i}.py", f"C{i}C") for i in range(6)]
+    fallback_limits = []
+
+    def respond(url, **kwargs):
+        if "C0C" not in kwargs["json"]["messages"][1]["content"]:
+            return _completion(json.dumps({"findings": []}))
+        if "/subscription/" in url:
+            fallback_limits.append(clock.now + kwargs["timeout"] - started)
+        clock.now += kwargs["timeout"]
+        raise httpx.ReadTimeout("slow")
+
+    with lc._review_deadline(started + 700), patch.object(httpx, "post", side_effect=respond):
+        out = review_diff(assemble_evidence(hunks), installation_id=2)
+
+    assert fallback_limits and max(fallback_limits) <= 700 / 6 + 0.01
+    assert out.coverage.completed_cohorts == 5
+    assert out.error.startswith("partial review:")
+    assert clock.now - started <= 700
