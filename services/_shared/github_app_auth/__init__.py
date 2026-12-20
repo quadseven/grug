@@ -11,6 +11,7 @@ import os
 import random
 import threading
 import time
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 
@@ -547,6 +548,25 @@ def core_rate_limit(token: str) -> tuple[int, int, int] | None:
         return None
 
 
+# grug#2232: the consumer binds this to a durable review's deadline event.
+# The retry backoff below can wait up to 4 x 30s, longer than the watchdog's
+# 20s grace after a review's deadline, and an uncancellable wait there
+# restarts the whole pod. While an event is bound, the backoff waits on it,
+# and a fired event ends the retries at once.
+retry_abort: ContextVar[threading.Event | None] = ContextVar(
+    "github_retry_abort", default=None,
+)
+
+
+def _retry_wait(seconds: float) -> bool:
+    """Back off for `seconds`. False when the bound abort event fired."""
+    abort = retry_abort.get()
+    if abort is None:
+        time.sleep(seconds)
+        return True
+    return not abort.wait(seconds)
+
+
 def with_install_token_retry(
     installation_id: int, fn, *, purpose: TokenPurpose = TokenPurpose.REVIEW,
 ):
@@ -617,8 +637,16 @@ def with_install_token_retry(
                         "sleep_seconds": round(sleep_seconds, 2),
                     },
                 )
-                time.sleep(sleep_seconds)
-                continue
+                if _retry_wait(sleep_seconds):
+                    continue
+                log.warning(
+                    "github_api_retry_abandoned",
+                    extra={
+                        "installation_id": installation_id,
+                        "status": status,
+                        "attempt": attempt,
+                    },
+                )
             _log_if_primary_rate_limit(installation_id, e.response)
             _emit_github_api_result(False)
             raise
