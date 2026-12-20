@@ -114,3 +114,56 @@ def test_invalid_path_list_fails_before_emitting_rows(tmp_path, capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "files must be an array of strings" in captured.err
+
+
+def _unlinked_snapshot():
+    data = _snapshot()
+    data["pulls"][1]["body"] = "The parser crashed on empty input."
+    return data
+
+
+def test_adjudicated_origin_emits_an_adjudicated_row(tmp_path, capsys):
+    """An unlinked correction emits a row only once an adjudicator names its origin (#1568)."""
+    data = _unlinked_snapshot()
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text(json.dumps(data), encoding="utf-8")
+    assert main([str(snapshot)]) == 0
+    assert capsys.readouterr().out == ""
+
+    data["adjudicated_origins"] = {"20": {"origin": 10, "reason": "10 added the crash"}}
+    snapshot.write_text(json.dumps(data), encoding="utf-8")
+    assert main([str(snapshot)]) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert (row["pr"], row["finding"]) == (10, "not-reviewed")
+    assert row["evidence"] == "correcting_pr=20 link=adjudicated"
+
+
+@pytest.mark.parametrize("adjudicated", [
+    {"20": {"origin": 10}},
+    {"20": {"origin": 10, "reason": ""}},
+    {"20": {"origin": True, "reason": "a boolean is not a PR number"}},
+    {"20": {"origin": 20, "reason": "a PR cannot be its own origin"}},
+    {"x": {"origin": 10, "reason": "key must be a PR number"}},
+    [20, 10],
+])
+def test_invalid_adjudication_fails_before_emitting_rows(tmp_path, capsys, adjudicated):
+    data = _unlinked_snapshot()
+    data["adjudicated_origins"] = adjudicated
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        main([str(snapshot)])
+    assert exc.value.code == 2
+    assert capsys.readouterr().out == ""
+
+
+def test_adjudication_cannot_override_an_explicit_link(tmp_path, capsys):
+    data = _snapshot()
+    data["pulls"].insert(0, {"number": 5, "merged_at": "2026-09-01T00:00:00Z", "files": ["src/task.py"]})
+    data["adjudicated_origins"] = {"20": {"origin": 5, "reason": "disagrees with the body link"}}
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        main([str(snapshot)])
+    assert exc.value.code == 2
+    assert capsys.readouterr().out == ""

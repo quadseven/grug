@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from escape_classifier import ReviewRecord, ReviewSource
-from escape_ledger import CorrectingPull, sweep_escape_rows
+from escape_ledger import CorrectingPull, parse_adjudicated_origins, sweep_escape_rows
 from escape_trace import FindingRef, PullRef, TraceSources
 
 
@@ -46,6 +46,7 @@ def _plan(snapshot: dict, ledger: list[dict]) -> tuple[list[dict], list[int]]:
         for number, paths in defect_paths.items()
     ):
         raise ValueError("defect paths need correction PR numbers and path arrays")
+    adjudicated = parse_adjudicated_origins(snapshot.get("adjudicated_origins", {}))
     pulls, corrections = {}, []
     for entry in snapshot["pulls"]:
         number = entry["number"]
@@ -58,6 +59,11 @@ def _plan(snapshot: dict, ledger: list[dict]) -> tuple[list[dict], list[int]]:
         )
         if str(number) not in excluded:
             corrections.append(CorrectingPull(number, _time(entry["merged_at"])))
+    if any(
+        correction not in pulls or origin not in pulls
+        for correction, origin in adjudicated.items()
+    ):
+        raise ValueError("adjudicated origins must name pulls in the snapshot")
     findings, reviews = {}, {}
     for key, evidence in snapshot["review_evidence"].items():
         number = int(key)
@@ -76,6 +82,7 @@ def _plan(snapshot: dict, ledger: list[dict]) -> tuple[list[dict], list[int]]:
     return sweep_escape_rows(
         repo, corrections, sources, reviews, ledger, now=_time(snapshot["as_of"]),
         defect_paths={int(number): paths for number, paths in defect_paths.items()},
+        adjudicated_origins=adjudicated,
     )
 
 

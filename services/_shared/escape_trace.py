@@ -21,6 +21,11 @@ earlier PR in the same repo wins:
   resolved to a PR through `pull_for_commit`.
 - `regression-trailer`: a commit message trailer "Regression-of: #N".
 
+A correction with none of these links may still name its origin through an
+adjudication: a person or agent read both diffs and recorded the origin with
+a reason. That link is `adjudicated`. It applies only when no explicit link
+resolves, so an adjudication can never override what the PR itself says.
+
 A revert of a revert is followed: the escaped PR is the one directly
 reverted, `chain` lists every PR walked, and `reverts_root` says whether the
 net effect removes the root change or re-applies it.
@@ -39,7 +44,8 @@ REVERT_BODY = "revert-body"
 REGRESSION_BODY = "regression-body"
 REVERT_TRAILER = "revert-trailer"
 REGRESSION_TRAILER = "regression-trailer"
-LINK_KINDS = (REVERT_BODY, REGRESSION_BODY, REVERT_TRAILER, REGRESSION_TRAILER)
+ADJUDICATED = "adjudicated"
+LINK_KINDS = (REVERT_BODY, REGRESSION_BODY, REVERT_TRAILER, REGRESSION_TRAILER, ADJUDICATED)
 _REVERT_KINDS = frozenset({REVERT_BODY, REVERT_TRAILER})
 
 # A pull reference: "#12", a repo-qualified number or a pull request URL.
@@ -168,15 +174,33 @@ def _resolve(
 
 def trace_escape(
     correcting: PullRef, repo: str, sources: TraceSources,
-    *, max_depth: int = MAX_CHAIN_DEPTH,
+    *, max_depth: int = MAX_CHAIN_DEPTH, adjudicated_origin: int | None = None,
 ) -> EscapeTrace:
     """Trace one correcting PR to the earlier PR it corrects.
 
     `repo` is "owner/name"; references to any other repo are ignored.
+    `adjudicated_origin` names the origin an adjudicator found for a
+    correction with no explicit link. It raises ValueError when the
+    correction does have one, or names itself.
     """
     if not correcting.merged:
         return EscapeTrace(correcting.number, None, None, reason="correcting PR is not merged")
     first = _resolve(correcting, repo, sources)
+    if adjudicated_origin is not None:
+        if first is not None:
+            raise ValueError(
+                f"correction {correcting.number} already links to "
+                f"#{first[1].number}; adjudicate only unlinked corrections"
+            )
+        if adjudicated_origin == correcting.number:
+            raise ValueError(f"correction {correcting.number} cannot be its own origin")
+        target = sources.get_pull(adjudicated_origin)
+        if target is None or not target.merged:
+            return EscapeTrace(
+                correcting.number, None, None,
+                reason="adjudicated origin is not a merged pull request",
+            )
+        first = (ADJUDICATED, target)
     if first is None:
         return EscapeTrace(
             correcting.number, None, None, reason="no link to an earlier merged PR",

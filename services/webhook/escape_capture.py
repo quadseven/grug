@@ -15,7 +15,8 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from escape_trace import PullRef, TraceSources, _candidates, trace_escape
+from escape_ledger import parse_adjudicated_origins
+from escape_trace import ADJUDICATED, PullRef, TraceSources, _candidates, trace_escape
 
 _CORRECTION = re.compile(
     r"\b(?:fix(?:es|ed)?|revert(?:s|ed)?|hotfix|regression)\b",
@@ -134,7 +135,7 @@ def _origin_links(repo: str, pulls: dict[int, dict], api: Api) -> tuple[set[int]
 
 def _trace_candidates(
     repo: str, pulls: dict[int, dict], candidates: list[dict],
-    commit_pulls: dict[str, int],
+    commit_pulls: dict[str, int], adjudicated: dict[int, int],
 ) -> dict:
     """Trace candidates from the captured pull details without more I/O."""
     refs = {
@@ -147,7 +148,9 @@ def _trace_candidates(
     }
     sources = TraceSources(refs.get, commit_pulls.get, lambda _number: ())
     return {
-        number: trace_escape(refs[number], repo, sources)
+        number: trace_escape(
+            refs[number], repo, sources, adjudicated_origin=adjudicated.get(number),
+        )
         for number in (row["number"] for row in candidates)
     }
 
@@ -186,6 +189,7 @@ def capture(
     *, review_evidence: dict[str, dict] | None = None,
     excluded_corrections: dict[str, str] | None = None,
     defect_paths: dict[str, list[str]] | None = None,
+    adjudicated_origins: dict[str, dict] | None = None,
 ) -> tuple[dict, dict]:
     """Return a sweep snapshot and counts of evidence not yet supplied."""
     if not _REPO.fullmatch(repo):
@@ -200,6 +204,10 @@ def capture(
     ]
     pulls = {row["number"]: _pull(repo, row, api) for row in candidates}
     origins, commit_pulls = _origin_links(repo, pulls, api)
+    adjudicated = parse_adjudicated_origins(adjudicated_origins or {})
+    if any(number not in pulls for number in adjudicated):
+        raise ValueError("adjudicated origins must name captured correction candidates")
+    origins |= set(adjudicated.values())
     missing_origins = []
     for number in sorted(origins - pulls.keys()):
         row = api(f"repos/{repo}/pulls/{number}")
@@ -207,7 +215,9 @@ def capture(
             pulls[number] = _pull(repo, row, api)
         else:
             missing_origins.append(number)
-    traced = _trace_candidates(repo, pulls, candidates, commit_pulls)
+    if set(adjudicated.values()) & set(missing_origins):
+        raise ValueError("adjudicated origins must be merged pull requests")
+    traced = _trace_candidates(repo, pulls, candidates, commit_pulls, adjudicated)
     evidence, excluded, defects = _annotations(
         pulls, traced, review_evidence, excluded_corrections, defect_paths,
     )
@@ -231,6 +241,12 @@ def capture(
         "review_evidence": {str(number): value for number, value in evidence.items()},
         "excluded_corrections": excluded,
         "defect_paths": defects,
+        "adjudicated_origins": {
+            str(int(key)): value
+            for key, value in sorted(
+                (adjudicated_origins or {}).items(), key=lambda item: int(item[0]),
+            )
+        },
     }
     report = {
         "merged_90d": len(merged),
@@ -239,7 +255,15 @@ def capture(
         "traced_corrections": sum(trace.traced for trace in traced.values()),
         "excluded_corrections": len(excluded),
         "candidates_without_explicit_origin_link": sorted(
-            number for number, trace in traced.items() if not trace.traced
+            number for number, trace in traced.items()
+            if trace.link in (None, ADJUDICATED)
+        ),
+        "adjudicated_corrections": len(adjudicated),
+        # The work left before the 90-day window is fully classified: no
+        # explicit link, no adjudicated origin and no recorded exclusion.
+        "unadjudicated_candidates": sorted(
+            number for number, trace in traced.items()
+            if not trace.traced and str(number) not in excluded
         ),
         "missing_origin_prs": missing_origins,
         "origins_without_review_evidence": unknown,
@@ -254,6 +278,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--review-evidence", type=Path)
     parser.add_argument("--excluded-corrections", type=Path)
     parser.add_argument("--defect-paths", type=Path)
+    parser.add_argument(
+        "--adjudicated-origins", type=Path,
+        help="JSON object: correcting PR -> {origin, reason} for unlinked candidates",
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
@@ -275,9 +303,16 @@ def main(argv: list[str] | None = None) -> int:
         )
         if not isinstance(defects, dict):
             raise TypeError("defect paths must be a JSON object")
+        adjudicated = (
+            json.loads(args.adjudicated_origins.read_text(encoding="utf-8"))
+            if args.adjudicated_origins else {}
+        )
+        if not isinstance(adjudicated, dict):
+            raise TypeError("adjudicated origins must be a JSON object")
         snapshot, report = capture(
             args.repo, _date(args.as_of), review_evidence=evidence,
             excluded_corrections=excluded, defect_paths=defects,
+            adjudicated_origins=adjudicated,
         )
     except (OSError, subprocess.SubprocessError, TypeError, ValueError) as exc:
         parser.error(f"capture failed: {exc}")
