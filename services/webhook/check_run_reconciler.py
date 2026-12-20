@@ -61,6 +61,7 @@ from urllib.parse import quote
 
 import github_rest
 import httpx
+from review_timing import ELDER_STUCK_MINUTES
 
 from adapters.install_store import (
     claim_stale_neutral_requeue,
@@ -86,11 +87,7 @@ _TIMEOUT = 10
 # this codebase (delivery_replay._MAX_PAGES, rerun._MAX_PAGES).
 _MAX_PR_PAGES = 10
 
-# grug#887: Elder sat in_progress for 90+ minutes after a mid-review 503.
-# 60 minutes gives every real review (including a slow deep-arm pass) room
-# to finish before the sweeper would touch it - generous by design, since
-# closing a run that is still genuinely working would be the false-positive
-# version of this same defect.
+# Other personas retain the general sweep threshold.
 _STUCK_IN_PROGRESS_MAX_AGE_MINUTES = int(
     os.getenv("GRUG_CHECK_RUN_STUCK_MAX_AGE_MINUTES", "60")
 )
@@ -192,6 +189,10 @@ _DURABLE_REQUEUE_PERSONAS: dict[str, str] = {
 }
 
 
+def _stuck_minutes(name: str) -> int:
+    return ELDER_STUCK_MINUTES if name == _ELDER_CHECK_RUN_NAME else _STUCK_IN_PROGRESS_MAX_AGE_MINUTES
+
+
 def _split_missing_present_stuck(
     runs: list[dict[str, Any]], expected: list[persona_registry.PersonaSpec],
 ) -> tuple[list[persona_registry.PersonaSpec], frozenset[str], list[dict[str, Any]]]:
@@ -222,9 +223,7 @@ def _split_missing_present_stuck(
         spec.key for spec in expected if spec.check_run_name in by_name
     )
 
-    cutoff = datetime.now(timezone.utc) - timedelta(
-        minutes=_STUCK_IN_PROGRESS_MAX_AGE_MINUTES
-    )
+    now = datetime.now(timezone.utc)
     stuck: list[dict[str, Any]] = []
     for name, run in by_name.items():
         if name not in _ALL_CHECK_RUN_NAMES:
@@ -238,7 +237,7 @@ def _split_missing_present_stuck(
             started = datetime.fromisoformat(str(started_at).replace("Z", "+00:00"))
         except ValueError:
             continue
-        if started < cutoff:
+        if now - started > timedelta(minutes=_stuck_minutes(name)):
             stuck.append(run)
     return missing, present_keys, stuck
 
@@ -264,7 +263,7 @@ def _close_stuck_run(
         title="Grug lost track of this review",
         summary=(
             f"This check sat `in_progress` for over "
-            f"{_STUCK_IN_PROGRESS_MAX_AGE_MINUTES} minutes with no "
+            f"{_stuck_minutes(str(run.get('name') or ''))} minutes with no "
             "conclusion - almost certainly a GitHub or grug outage mid-"
             "review, or a consumer restart, not a real finding. The "
             "reconciler (grug#947) closed it rather than leave it hanging "

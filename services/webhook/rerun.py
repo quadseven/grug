@@ -46,7 +46,7 @@ from github_app_auth import (
     with_install_token_retry,
 )
 from github_budget import count_review_calls
-from check_run_reconciler import _STUCK_IN_PROGRESS_MAX_AGE_MINUTES
+from review_timing import ELDER_STUCK_MINUTES
 from github_checks_client import (
     CheckRunResult,
     list_check_runs_for_ref,
@@ -1487,10 +1487,10 @@ def _command_fields(job: dict[str, Any]) -> dict[str, Any]:
 # same head, polled this often.
 _COMMAND_HOLD_POLL_SECONDS = 60
 # grug#1447: an Elder run in progress longer than the check-run sweeper's
-# stuck-run cutoff (grug#947, GRUG_CHECK_RUN_STUCK_MAX_AGE_MINUTES) has no
+# stuck-run cutoff (grug#947) has no
 # worker left; a command does not wait on it. The hold is bounded by the
 # same cutoff, so one orphaned run always ends by that rule before the cap.
-_ELDER_RUN_ABANDONED_SECONDS = _STUCK_IN_PROGRESS_MAX_AGE_MINUTES * 60
+_ELDER_RUN_ABANDONED_SECONDS = ELDER_STUCK_MINUTES * 60
 _COMMAND_HOLD_MAX_SECONDS = _ELDER_RUN_ABANDONED_SECONDS
 
 
@@ -1559,7 +1559,7 @@ def _supersede_abandoned_run(
         title="Elder review abandoned",
         summary=(
             f"This Elder run was in progress for {minutes} minutes with no "
-            f"conclusion, past the {_STUCK_IN_PROGRESS_MAX_AGE_MINUTES}-minute "
+            f"conclusion, past the {ELDER_STUCK_MINUTES}-minute "
             "cutoff, so its worker is gone. It is not a real finding. A "
             "queued `/grug` command superseded it with a fresh review of "
             "this commit, whose check replaces this one."

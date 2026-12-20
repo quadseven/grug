@@ -49,6 +49,7 @@ from personas.code_reviewer.elder_review import (
     ReviewJobCancellation,
     review_job_cancellation,
 )
+from review_timing import MAX_REVIEW_JOB_TIMEOUT_S as _MAX_REVIEW_JOB_TIMEOUT_S
 from rerun_personas import CODE_REVIEWER
 from rerun_queue import (
     KIND_RERUN,
@@ -98,7 +99,6 @@ _REVIEW_VISIBILITY_TIMEOUT_S = 600
 _REVIEW_VISIBILITY_HEARTBEAT_S = 120.0
 _DEFAULT_REVIEW_JOB_TIMEOUT_S = 720.0
 _MIN_REVIEW_JOB_TIMEOUT_S = 60.0
-_MAX_REVIEW_JOB_TIMEOUT_S = 840.0
 _REVIEW_CANCEL_GRACE_S = 20.0
 _REVIEW_TIMEOUT_PUBLISH_BUDGET_S = 20.0
 _REVIEW_PUBLISH_RESERVE_S = 40.0

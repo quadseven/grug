@@ -1156,3 +1156,32 @@ def test_403_without_retry_header_distinguishes_permission_from_throttling(messa
     error = _status_error(403, message)
     assert error.response.json()["message"] == message
     assert reconciler._installation_blocked(error) is blocked
+
+
+def _pending_check(spec, age_s):
+    return {"id": 42, "name": spec.check_run_name, "status": "in_progress",
+            "started_at": _iso(age_s / 60)}
+
+
+@pytest.mark.parametrize("age_s", [724, 800, 840, 880])
+def test_elder_keeps_review_budget(age_s):
+    _, _, stuck = reconciler._split_missing_present_stuck([_pending_check(_ELDER, age_s)], [])
+    assert not stuck
+
+
+def test_overdue_elder_recovery():
+    # A missed cutoff must cost at most one more 15-minute poll.
+    run = _pending_check(_ELDER, 901)
+    _, _, stuck = reconciler._split_missing_present_stuck([run], [_ELDER])
+    assert stuck == [run]
+    with patch("check_run_reconciler.patch_check_run") as publish:
+        reconciler._close_stuck_run("tok", "o", "r", run)
+    result = publish.call_args.args[4]
+    assert result.conclusion == "failure"
+    assert "15 minutes" in result.summary
+
+
+def test_sweep_preserves_other_personas():
+    runs = [_pending_check(_CHIEF, 901), _pending_check(_ELDER, 1799)]
+    _, _, stuck = reconciler._split_missing_present_stuck(runs, [_CHIEF, _ELDER])
+    assert stuck == [runs[1]]

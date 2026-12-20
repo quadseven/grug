@@ -3783,9 +3783,9 @@ def test_the_hold_cap_is_the_stuck_run_cutoff():
     as abandoned, so one orphaned run always ends by the staleness rule
     before the cap - the cap comes from the existing sweeper config, not a
     second number."""
-    import check_run_reconciler
+    import review_timing
 
-    cutoff = check_run_reconciler._STUCK_IN_PROGRESS_MAX_AGE_MINUTES * 60
+    cutoff = review_timing.ELDER_STUCK_MINUTES * 60
     assert rerun._ELDER_RUN_ABANDONED_SECONDS == cutoff
     assert rerun._COMMAND_HOLD_MAX_SECONDS == cutoff
 
