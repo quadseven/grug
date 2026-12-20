@@ -147,6 +147,13 @@ _BEFORE = {
     "pr_ff2909e4": 68303,
 }
 
+# The v2 system prompt grew after the snapshot was taken: this is the first
+# Elder rule added since grug#2229 measured it, and its rendered text grows
+# every fixture's base by the same 1279 chars (35697 vs 34418, #1420). The
+# comparisons subtract it, so the property under test stays "the windows
+# shrink long-file prompts", not "the prompt never grows".
+_PROMPT_GROWTH_SINCE_SNAPSHOT = 1279
+
 
 def test_every_real_fixture_prompt_is_smaller_unless_all_its_files_are_short():
     from review_latency.fixtures import real_fixtures
@@ -159,6 +166,6 @@ def test_every_real_fixture_prompt_is_smaller_unless_all_its_files_are_short():
             for text in f.file_contents.values()
         )
         if long_file:
-            assert f.prompt_chars < _BEFORE[name], name
+            assert f.prompt_chars < _BEFORE[name] + _PROMPT_GROWTH_SINCE_SNAPSHOT, name
         else:
-            assert f.prompt_chars == _BEFORE[name], name
+            assert f.prompt_chars == _BEFORE[name] + _PROMPT_GROWTH_SINCE_SNAPSHOT, name

@@ -692,6 +692,35 @@ RULES: tuple[ReviewRule, ...] = (
         severity="medium",
     ),
     ReviewRule(
+        name="insufficient-assertion",
+        bug_class="test fidelity",
+        description="A test, attester, or guard whose assertion is weaker "
+        "than what it claims to prove: it verifies the SHAPE of the claim "
+        "(a keyword, a name, a count, a constant) where the VALUE or "
+        "behavior it purports to pin is what matters, so an input that "
+        "defeats the guarded behavior still passes. For a new or changed "
+        "test, attester, or guard, ask what a passing input actually "
+        "proves against what the check claims, and emit a finding only "
+        "when you can write one; the finding MUST name one concrete input "
+        "that passes the assertion while breaking the claim (e.g. "
+        "`set_repo_config(sentinel_enabled=body.guard_enabled)` passing a "
+        "check that records only keyword names). If you cannot name a "
+        "concrete input that passes the assertion while breaking the "
+        "claim, do not emit the finding.",
+        bad_example='def _set_repo_config_kwargs(tree):\n'
+        '    # records keyword NAMES only\n'
+        '    return {k.arg for k in call.keywords if k.arg}\n'
+        '# set_repo_config(sentinel_enabled=body.guard_enabled) passes CI\n'
+        '# while the flag stays unsettable',
+        good_example='out[k.arg] = (\n'
+        '    v.attr if isinstance(v, ast.Attribute) and v.value.id == "body"\n'
+        '    else None\n'
+        ')\n'
+        '# elif forwarded[flag] != flag: fail(\n'
+        '#     f"{flag} forwarded from body.<src>, not body.{flag}")',
+        severity="high",
+    ),
+    ReviewRule(
         name="diff-gate-scans-hunk-header",
         bug_class="correctness",
         description="A scanner, linter or policy gate whose input is a "
