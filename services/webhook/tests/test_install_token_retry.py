@@ -395,3 +395,84 @@ def test_core_rate_limit_is_none_when_it_cannot_be_read(monkeypatch):
 
     monkeypatch.setattr(gh_auth.httpx, "get", _get)
     assert gh_auth.core_rate_limit("tok") is None
+
+
+def _always_503(client, calls: list[str]):
+    def fn(token: str) -> None:
+        calls.append(token)
+        resp = client.get("https://api.github.com/repos")
+        resp.raise_for_status()
+
+    return fn
+
+
+def test_fired_retry_abort_stops_the_ladder_and_reraises(
+    _stub_token, mock_transport_client, caplog,
+):
+    """grug#2232: a cancelled review must not sit in the GitHub backoff past
+    the watchdog's grace. A fired abort event ends the retries after the
+    attempt in hand and re-raises that attempt's error."""
+    import threading
+
+    client = mock_transport_client(status_codes=[503] * 10, json_bodies=[{}] * 10)
+    calls: list[str] = []
+    abort = threading.Event()
+    abort.set()
+    token = gh_auth.retry_abort.set(abort)
+    try:
+        with pytest.raises(httpx.HTTPStatusError) as ei:
+            gh_auth.with_install_token_retry(123, _always_503(client, calls))
+    finally:
+        gh_auth.retry_abort.reset(token)
+    assert ei.value.response.status_code == 503
+    assert len(calls) == 1, "a fired abort must not start another attempt"
+    assert "github_api_retry_abandoned" in caplog.text
+
+
+def test_retry_abort_waits_on_the_event_instead_of_sleeping(
+    _stub_token, mock_transport_client, monkeypatch,
+):
+    """While an unfired event is bound, the backoff waits on that event (so
+    it can be cut short) and the ladder retries as before."""
+    import threading
+
+    waits: list[float] = []
+
+    class _Event(threading.Event):
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            return False
+
+    def _no_sleep(_seconds):
+        raise AssertionError("a bound abort event replaces time.sleep")
+
+    monkeypatch.setattr(gh_auth.time, "sleep", _no_sleep)
+    client = mock_transport_client(status_codes=[503, 503, 200], json_bodies=[{}, {}, {"ok": True}])
+    calls: list[str] = []
+
+    def fn(token: str) -> bool:
+        calls.append(token)
+        resp = client.get("https://api.github.com/repos")
+        resp.raise_for_status()
+        return resp.json()["ok"]
+
+    token = gh_auth.retry_abort.set(_Event())
+    try:
+        assert gh_auth.with_install_token_retry(123, fn) is True
+    finally:
+        gh_auth.retry_abort.reset(token)
+    assert len(calls) == 3
+    assert len(waits) == 2 and all(0 < w <= gh_auth._RETRY_MAX_SLEEP_SECONDS for w in waits)
+
+
+def test_no_bound_retry_abort_keeps_the_plain_sleep(_stub_token, mock_transport_client, monkeypatch):
+    """Callers outside a durable review (the webhook, sweeps) keep sleeping."""
+    slept: list[float] = []
+    monkeypatch.setattr(gh_auth.time, "sleep", slept.append)
+    assert gh_auth.retry_abort.get() is None
+    client = mock_transport_client(status_codes=[503] * 10, json_bodies=[{}] * 10)
+    calls: list[str] = []
+    with pytest.raises(httpx.HTTPStatusError):
+        gh_auth.with_install_token_retry(123, _always_503(client, calls))
+    assert len(calls) == gh_auth._RETRY_MAX_ATTEMPTS
+    assert len(slept) == gh_auth._RETRY_MAX_ATTEMPTS - 1

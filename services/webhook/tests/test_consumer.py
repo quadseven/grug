@@ -2184,6 +2184,64 @@ def test_poll_once_tracks_watchdog_heartbeat_and_cancellation_for_elder_rerun(
         assert "r-elder-rerun" not in consumer._ACTIVE_REVIEW_JOBS
 
 
+def test_poll_once_binds_the_github_retry_abort_to_the_review_deadline(
+    monkeypatch,
+):
+    """grug#2232: the GitHub retry backoff inside a durable review waits on
+    the delivery's deadline event, so the watchdog's cancel cuts it short.
+    The binding is cleared once the poll ends."""
+    import github_app_auth
+
+    elder_rerun = {
+        **_MSG,
+        "ReceiptHandle": "r-elder-abort",
+        "Body": rerun_queue.encode_rerun(
+            install_id=11, repo="a/b", pr_number=7, persona="elder",
+        ).body,
+    }
+    monkeypatch.setattr(
+        consumer, "_start_review_visibility_heartbeat", lambda *a, **kw: None,
+    )
+    monkeypatch.setattr(consumer, "_stop_review_visibility_heartbeat", lambda hb: None)
+    observed = {}
+
+    def handler(_event):
+        observed["abort"] = github_app_auth.retry_abort.get()
+        observed["cancellation"] = consumer.review_job_cancellation.get()
+
+    with (
+        patch.object(
+            consumer._sqs, "receive_message", return_value={"Messages": [elder_rerun]},
+        ),
+        patch.object(consumer._sqs, "delete_message"),
+    ):
+        consumer._poll_once(
+            _spec(False, handler, kind="rerun-jobs"), "https://q", "arn",
+        )
+
+    assert observed["abort"] is not None
+    assert observed["abort"] is observed["cancellation"].deadline
+    assert github_app_auth.retry_abort.get() is None
+
+
+def test_poll_once_binds_no_github_retry_abort_outside_a_durable_review():
+    """A non-review queue (a plain handler) keeps the plain retry sleep."""
+    import github_app_auth
+
+    observed = {}
+
+    def handler(_event):
+        observed["abort"] = github_app_auth.retry_abort.get()
+
+    with (
+        patch.object(consumer._sqs, "receive_message", return_value={"Messages": [_MSG]}),
+        patch.object(consumer._sqs, "delete_message"),
+    ):
+        consumer._poll_once(_spec(False, handler), "https://q", "arn")
+
+    assert "abort" in observed and observed["abort"] is None
+
+
 def test_announce_terminal_failure_closes_check_for_elder_rerun_without_head_sha(
     monkeypatch,
 ):
