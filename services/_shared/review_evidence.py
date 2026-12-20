@@ -550,6 +550,10 @@ class ElderEvidence:
     ci_context: str | None = None
     repo_docs_context: str | None = None
     pr_context: Optional[PrContext] = None
+    # Changed paths withheld from `hunks` (excluded, oversized, ignored). Not
+    # rendered: the prompt names them through `repo_docs_context`. Graders
+    # read it to drop a claim that rests on a withheld path's missing hunk.
+    unreviewed_paths: tuple[str, ...] = ()
 
     def scoped_to(
         self, paths: Iterable[str], hunks: Sequence[Hunk] | None = None,
@@ -668,6 +672,7 @@ def assemble_evidence(
     runtime_context: str | None = None,
     ci_context: str | None = None,
     repo_docs_context: str | None = None,
+    unreviewed_paths: Iterable[str] = (),
 ) -> ElderEvidence:
     """Assemble and bound the evidence for one review. Absent signals
     normalize to empty; an empty or over-budget cross-file snippet is
@@ -684,4 +689,5 @@ def assemble_evidence(
         ci_context=ci_context,
         repo_docs_context=repo_docs_context,
         pr_context=pr_context,
+        unreviewed_paths=tuple(unreviewed_paths),
     )

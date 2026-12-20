@@ -1661,6 +1661,8 @@ def _verify_withheld(finding, *, unreviewed=(_WITHHELD,)):
     f"Nothing in the diff changes `{_WITHHELD}`, which the description claims.",
     f"The description cites {_WITHHELD}, which is not in the diff.",
     f"No change to `{_WITHHELD}` appears in the diff.",
+    # Live shape (#2059): the finding named the bare file name.
+    "The PR body describes a change to `pr_903581e4.json` but the diff has no hunk for it.",
 ])
 def test_a_missing_hunk_claim_about_a_withheld_path_is_killed(message):
     kept, killed = _verify_withheld(_withheld_claim(message))

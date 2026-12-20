@@ -3666,6 +3666,7 @@ def _assemble_review_evidence(run: _ReviewRun, diff: _PreparedDiff) -> _ReviewEv
         runtime_context=runtime_context,
         ci_context=ci_context,
         repo_docs_context=repo_docs_context,
+        unreviewed_paths=diff.unreviewed_paths,
     )
     return _ReviewEvidence(evidence, file_contents, base_file_contents, head_check_runs)
 
@@ -3893,7 +3894,7 @@ def _review_and_adjudicate_tier1(
         verified, killed = verify_findings(
             current.findings, file_contents,
             checks=_check_evidence(inputs.head_check_runs), head_sha=run.head_sha,
-            hunks=diff.hunks,
+            hunks=diff.hunks, unreviewed_paths=diff.unreviewed_paths,
         )
         if killed:
             current = with_findings(current, verified)
@@ -6020,6 +6021,7 @@ def _grade_deep_response(
             ),
             head_sha=head_sha,
             hunks=hunks,
+            unreviewed_paths=evidence.unreviewed_paths,
         )
         if killed:
             current = with_findings(current, verified)

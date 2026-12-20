@@ -891,3 +891,45 @@ def test_fix_commit_that_adds_a_new_defect_is_caught_on_the_second_pass(monkeypa
     assert [r.event for r in posted] == ["REQUEST_CHANGES"]
     assert len(posted[0].comments) == 1
     assert "eval(request_body)" in prompts[0]
+
+
+def _missing_hunk_claim(path: str) -> LlmReviewResponse:
+    return LlmReviewResponse(
+        kind="reviewed",
+        findings=(LlmFinding(
+            path="src/x.py", line=2, rule="unsupported-claim", severity="medium",
+            message=(
+                f"The PR body says `{path}` was updated, but the diff has no "
+                "hunk for that file."
+            ),
+        ),),
+        backend_used=Backend.POOLSIDE,
+    )
+
+
+def test_missing_hunk_claim_about_an_oversized_json_path_is_not_published(monkeypatch):
+    """#2061 / #2059: one reviewable file plus an oversized single-line JSON
+    edit the body describes. Even when the model reports the missing hunk
+    anyway, the finding is dropped and the head stays unapproved."""
+    path = "pr_903581e4.json"
+    diff = _with_file(path, '+{"records":"' + "x" * 3000 + '"}\n')
+    monkeypatch.setattr(cr_dispatch, "review_cohort_char_budget", lambda: 2000)
+    checks: list = []
+    posted, _ = _run(
+        monkeypatch, _missing_hunk_claim(path), blocking=True, diff=diff,
+        checks=checks, pr_body=f"This change updates generated records in `{path}`.",
+    )
+
+    assert all(r.comments == () for r in posted)
+    assert "APPROVE" not in [r.event for r in posted]
+    assert "Elder does not approve this head" in checks[-1].summary
+
+
+def test_missing_hunk_claim_about_a_read_path_is_still_published(monkeypatch):
+    """The control: the same claim about a path Elder did read is a real gap."""
+    path = "docs/guide.md"
+    posted, _ = _run(
+        monkeypatch, _missing_hunk_claim(path), blocking=True,
+        diff=_with_file(path, "+words\n"),
+    )
+    assert sum(len(r.comments) for r in posted) == 1
