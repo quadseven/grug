@@ -26,6 +26,10 @@ thread resolver already needs, and folds them into the check verdict:
     unbacked claim) is not carried when this review ran that rule cleanly
     over the full PR diff (#2156): it judges the PR, not the anchored
     line, so not raising it again means it no longer stands;
+  - a carried high/critical finding is checked again against the current head
+    (`reverify_carried`, grug#2179): one whose named identifiers resolve
+    nowhere is carried as a non-blocking note, so a phantom finding posted
+    before the unresolved-symbol guard stops holding the review;
   - severity comes from the first line of the inline comment body, which
     `dispatch._inline_comment_body` renders as `<chip> | <category> | ...`
     (read from the original body when living review has annotated it).
@@ -69,6 +73,11 @@ class CarriedFinding:
     rule: str
     severity: str
     url: str
+    # The finding's own prose from the thread, for re-verification.
+    message: str = ""
+    # Identifiers the head no longer resolves: set when re-verification
+    # demoted this finding to a note (grug#2179).
+    reverified: tuple[str, ...] = ()
 
     @property
     def blocking(self) -> bool:
@@ -94,6 +103,21 @@ def _standing_severity(body: str) -> str | None:
     if living_review.parse_state(body) == living_review.DISMISSED:
         return None
     return parse_severity(living_review.original_body(body))
+
+
+_PROSE_RE = re.compile(
+    r"\*\*What Elder sees\*\*\s*\n\n(.*?)(?:\n\n\*\*(?:Evidence:|Why it matters)|\n\n</details>|\Z)",
+    re.DOTALL,
+)
+
+
+def finding_message(body: str) -> str:
+    """The "What Elder sees" prose of a posted finding, else "".
+
+    The suggested fix and the footer sit outside it, so a name that only the
+    fix proposes is never read as a claim about the code."""
+    m = _PROSE_RE.search(living_review.original_body(body))
+    return m.group(1).strip() if m else ""
 
 
 def _thread_is_resolved(thread: dict) -> bool:
@@ -165,8 +189,87 @@ def select_carried(
             for f in findings
         ):
             continue
-        out.append(CarriedFinding(path, line, rule, severity, first.get("url") or ""))
+        out.append(CarriedFinding(
+            path, line, rule, severity, first.get("url") or "",
+            message=finding_message(body),
+        ))
     out.sort(key=lambda c: (_RANK[c.severity], c.path, c.line))
+    return tuple(out)
+
+
+def head_with_anchors(
+    carried: tuple[CarriedFinding, ...], head: dict[str, str] | None, *,
+    installation_id: int, owner: str, repo: str, head_sha: str,
+) -> dict[str, str]:
+    """`head` plus the head text of each carried blocking finding's anchored
+    file the review did not already read. A failed read leaves those files
+    out, and a finding whose file is unread stays blocking. Never raises."""
+    known = dict(head or {})
+    missing = tuple(dict.fromkeys(
+        c.path for c in carried if c.blocking and c.message and c.path not in known
+    ))
+    if not missing:
+        return known
+    try:
+        from personas import review_publish
+
+        known.update(with_install_token_retry(
+            installation_id,
+            lambda tok: review_publish.fetch_file_contents(
+                tok, owner, repo, missing, head_sha,
+            ),
+        ))
+    except Exception as e:  # noqa: BLE001 - no evidence keeps the finding blocking
+        log.warning(
+            "elder_carry_reverify_fetch_failed",
+            extra={"pr": f"{owner}/{repo}", "kind": type(e).__name__},
+        )
+    return known
+
+
+def reverify_carried(
+    carried: tuple[CarriedFinding, ...], head: dict[str, str],
+    base: dict[str, str] | None, cross: dict[str, str] | None,
+) -> tuple[CarriedFinding, ...]:
+    """Check each carried high/critical finding against the current head
+    (grug#2179).
+
+    A thread posted before the unresolved-symbol guard can name code that
+    exists nowhere in the head, and carry-forward kept it blocking for as
+    long as the thread stayed open. The same downgrade a fresh finding gets
+    (`verify.downgrade_unresolved_symbols`) now judges the carried one: when
+    a name it claims exists resolves in no head, base or cross-file text and
+    none of its names is in its anchored file, it is carried as a low
+    severity note naming those identifiers. Anything else, including an
+    anchored file the head text lacks, is carried unchanged. The thread
+    itself is not touched. Never raises."""
+    from personas.code_reviewer.verify import downgrade_unresolved_symbols
+
+    candidates = {
+        i: c for i, c in enumerate(carried) if c.blocking and c.message
+    }
+    if not candidates:
+        return carried
+    out = list(carried)
+    for i, c in candidates.items():
+        try:
+            probe = Finding(
+                file=c.path, line=max(c.line, 1), severity=c.severity,  # type: ignore[arg-type]
+                rule_name=c.rule, message=c.message, suggestion=None,
+            )
+            _, downgraded = downgrade_unresolved_symbols(
+                (probe,), head or {}, base or {}, cross or {},
+            )
+        except Exception as e:  # noqa: BLE001 - re-verification never aborts a review
+            log.warning("elder_carry_reverify_failed", extra={"kind": type(e).__name__})
+            continue
+        if downgraded:
+            log.info(
+                "elder_carry_reverified_unresolved",
+                extra={"path": c.path, "line": c.line, "rule": c.rule,
+                       "names": list(downgraded[0].names)},
+            )
+            out[i] = replace(c, severity="low", reverified=downgraded[0].names)
     return tuple(out)
 
 
@@ -438,6 +541,16 @@ def filter_findings_against_resolved_threads(
     return tuple(out)
 
 
+def _reverified_note(c: CarriedFinding) -> str:
+    if not c.reverified:
+        return ""
+    names = ", ".join(f"`{n.replace('`', '')}`" for n in c.reverified)
+    return (
+        f" (was blocking; re-checked against this head: {names} appear nowhere "
+        "in it, so it no longer blocks)"
+    )
+
+
 def _summary_block(carried: tuple[CarriedFinding, ...]) -> str:
     high = sum(1 for c in carried if c.blocking)
     lines = [
@@ -451,7 +564,7 @@ def _summary_block(carried: tuple[CarriedFinding, ...]) -> str:
     for c in carried[:MAX_LISTED]:
         where = f"`{c.path.replace('`', '')}:{c.line}`"
         link = f" [thread]({c.url})" if c.url else ""
-        lines.append(f"- {where} `{c.rule}` {c.severity}{link}")
+        lines.append(f"- {where} `{c.rule}` {c.severity}{link}{_reverified_note(c)}")
     if len(carried) > MAX_LISTED:
         lines.append(f"- ... and {len(carried) - MAX_LISTED} more")
     return "\n".join(lines)

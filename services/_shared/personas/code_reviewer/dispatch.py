@@ -1141,6 +1141,9 @@ def _carry_into_check(
     head_sha: str, conclusion: CheckConclusion, title: str, summary: str,
     threads: list[dict] | None = None,
     remeasured: frozenset[str] = frozenset(),
+    head_files: dict[str, str] | None = None,
+    base_files: dict[str, str] | None = None,
+    cross_files: dict[str, str] | None = None,
 ) -> tuple[CheckConclusion, str, str, list[dict] | None, tuple[carry_forward.CarriedFinding, ...]]:
     """Fold Elder's earlier findings into the check verdict: still-open ones
     via carry-forward, and ones this push addressed as a title note (#1187),
@@ -1152,6 +1155,10 @@ def _carry_into_check(
     stands, in either mode, for the review verdict (#1758), and the review
     body names it (#2156). `remeasured`: the whole-PR lane-work rules this
     pass ran cleanly, whose earlier threads are not carried (#2156).
+    A carried high/critical finding is checked again against the head, base
+    and cross-file text the review read (`head_files`, `base_files`,
+    `cross_files`; grug#2179): one naming code that resolves nowhere is
+    carried as a note and no longer blocks.
     Never raises.
     """
     if action not in _RE_REVIEW_ACTIONS or evaluation.degraded_reason:
@@ -1165,6 +1172,15 @@ def _carry_into_check(
     carried = carry_forward.select_carried(
         threads, evaluation.findings, remeasured=remeasured,
     )
+    if any(c.blocking for c in carried):
+        carried = carry_forward.reverify_carried(
+            carried,
+            carry_forward.head_with_anchors(
+                carried, head_files, installation_id=installation_id,
+                owner=owner, repo=repo_name, head_sha=head_sha,
+            ),
+            base_files, cross_files,
+        )
     new_conclusion, title, summary = carry_forward.apply_to_check(
         carried, conclusion=conclusion, title=title, summary=summary,
         blocking_mode=mode == "blocking",
@@ -4383,6 +4399,9 @@ def _plan_tier1_publication(
         title=title, summary=summary,
         threads=assessment.review_threads,
         remeasured=run.pr_context.get("lane_work_measured", frozenset()),
+        head_files=assessment.inputs.file_contents,
+        base_files=assessment.inputs.base_file_contents,
+        cross_files=assessment.inputs.evidence.cross_file_contents,
     )
     carried_blocking = any(c.blocking for c in carried) and not fast
     # #1758: the review state is the verdict, whatever the mode. A clean
