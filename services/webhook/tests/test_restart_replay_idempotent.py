@@ -561,3 +561,36 @@ def test_rollout_mid_review_still_concludes_elder_with_no_manual_command(world, 
 
     assert reconcile_pass() == (0, 0)
     assert world.queue.messages == []
+
+
+@pytest.mark.parametrize("command", [False, True])
+@pytest.mark.parametrize("source", ["timeout", "unmarked", "other_app", "other_pr", "stale"])
+def test_redelivery_carries_deep_timeout(world, monkeypatch, command, source):
+    dispatch, calls = _publishing_dispatch(world.gh)
+    monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
+    if command:
+        rerun.enqueue_rerun(
+            install_id=11, repo=f"{OWNER}/{REPO}", pr_number=PR, persona="elder",
+        )
+        message = world.queue.messages[-1]
+    else:
+        message = _enqueue_review(world)
+    message.update(receives=1, first_received_ms=int(world.clock.now.timestamp() * 1000))
+    summary = rerun.RERUN_SCHEDULED_MARKER
+    if source != "unmarked":
+        summary += "\n<!-- grug:deep-read-timeout -->"
+    run = world.gh.post_check_run(
+        "tok", OWNER, REPO,
+        rerun.CheckRunResult(name=ELDER, head_sha=HEAD, status="in_progress",
+                             conclusion=None, title="Retry pending", summary=summary),
+        external_id=f"grug-cr:{OWNER}/{REPO}#{PR}:{HEAD}",
+    )
+    if source == "other_app":
+        run["app"]["slug"] = "another-app"
+    elif source == "other_pr":
+        run["external_id"] = f"grug-cr:{OWNER}/{REPO}#{PR + 1}:{HEAD}"
+    elif source == "stale":
+        run["started_at"] = _iso(world.clock.now - timedelta(minutes=5))
+    world.queue.deliver(message)
+    assert len(calls) == 1
+    assert calls[0].get("prior_deep_timeout", False) is (source == "timeout")

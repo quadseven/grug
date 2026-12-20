@@ -72,6 +72,7 @@ from llm_client import (
     _MIN_DEADLINE_COHORT_SECONDS,
     _REVIEW_DEADLINE,
     _review_deadline,
+    _review_llm_timeout_s,
     _staged_review_budget_s,
     decide_deep_escalation,
     review_cohort_char_budget,
@@ -216,7 +217,7 @@ from personas.code_reviewer.outage_advisory import (
     observe as _observe_outage,
 )
 from personas.code_reviewer.degraded_gate import (
-    RERUN_SCHEDULED_MARKER, alert_operator_could_not_review,
+    DEEP_TIMEOUT_MARKER, RERUN_SCHEDULED_MARKER, alert_operator_could_not_review,
     could_not_review_sentence,
     could_not_review_title, degraded_conclusion, gate_sentence,
     lead_with_degraded_line,
@@ -3117,6 +3118,8 @@ def _start_review_run(
     prior_passes = payload.get("prior_degraded_passes")
     if isinstance(prior_passes, int) and prior_passes > 0:
         pr_context["prior_degraded_passes"] = prior_passes
+    if payload.get("prior_deep_timeout") is True:
+        pr_context["prior_deep_timeout"] = True
     return _ReviewRun(
         pr=pr, repo=repo, installation_id=installation_id, owner=owner, repo_name=repo_name,
         pull_number=pull_number, head_sha=head_sha, base_sha=base_sha, snapshot_id=snapshot_id,
@@ -7106,12 +7109,18 @@ def _run_deep_arm(
         deep_llm = LlmReviewResponse(kind="all_failed", error="deep_budget_exhausted")
     else:
         with _review_deadline(deadline):
-            deep_llm = review_reasoner_diff(
-                evidence,
-                installation_id=installation_id,
-                voice=voice,
-                cancel_event=cancel_event,
-            )
+            # Preserve long first reads. A retry after a timed-out deep pass
+            # gets half a call budget, without taking time from grading.
+            read_by = deadline
+            if pr_context.get("prior_deep_timeout"):
+                read_by = time.monotonic() + _review_llm_timeout_s() / 2
+            with _review_deadline(read_by):
+                deep_llm = review_reasoner_diff(
+                    evidence,
+                    installation_id=installation_id,
+                    voice=voice,
+                    cancel_event=cancel_event,
+                )
             if deep_llm.kind == "reviewed":
                 deep_eval, deep_graded, deep_verdicts, deep_suppressed_count = (
                     _grade_deep_response(
@@ -7404,6 +7413,7 @@ def _async_deep_append_if_needed(
     ) and _post_rerun_pending(
         installation_id, owner, repo_name, pull_number, head_sha,
         deep_llm.kind, blocking=blocking, deep=True,
+        deep_timeout=_deep_read_timed_out(deep_llm, pr_context),
     ):
         return _rerun_scheduled_result(deep_llm.kind)
     deep_check_id: int | None = None
@@ -7516,6 +7526,18 @@ def _alert_if_no_review(evaluation: CodeReviewEvaluation, pr: str) -> None:
         )
 
 
+def _deep_read_timed_out(response: LlmReviewResponse, context: PrContext) -> bool:
+    # The transport labels a timeout cut by our shorter deadline as
+    # ReviewDeadlineReached. Carry that bound through another redelivery.
+    if response.kind != "all_failed":
+        return False
+    # Staged failures join the individual arm errors with "; ".
+    suffixes = (": ReadTimeout",)
+    if context.get("prior_deep_timeout"):
+        suffixes += (": ReviewDeadlineReached",)
+    return any(error.endswith(suffixes) for error in response.error.split("; "))
+
+
 def _hold_deep_for_rerun(
     *, rerun_pending: bool, arm_ran: bool, kind: str,
     evaluation: CodeReviewEvaluation, advisory: bool,
@@ -7582,8 +7604,12 @@ def _rerun_scheduled_result(reason: str) -> dict[str, str]:
 def _post_rerun_pending(
     installation_id: int, owner: str, repo_name: str, pull_number: int,
     head_sha: str, reason: str, *, blocking: bool, deep: bool = False,
+    deep_timeout: bool = False,
 ) -> bool:
     """Post the pending re-run check; True only when it landed."""
+    summary = _rerun_pending_summary(reason, blocking=blocking, deep=deep)
+    if deep_timeout:
+        summary += f"\n{DEEP_TIMEOUT_MARKER}"
     try:
         with_install_token_retry(
             installation_id,
@@ -7593,7 +7619,7 @@ def _post_rerun_pending(
                     name=_CHECK_NAME, head_sha=head_sha, status="in_progress",
                     conclusion=None,
                     title=_rerun_pending_title(reason, deep=deep),
-                    summary=_rerun_pending_summary(reason, blocking=blocking, deep=deep),
+                    summary=summary,
                 ),
                 external_id=(
                     f"grug-cr:{owner}/{repo_name}#{pull_number}:{head_sha}"

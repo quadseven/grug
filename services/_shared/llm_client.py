@@ -319,6 +319,7 @@ class PrContext(TypedDict, total=False):
     # How many earlier passes of this review message did not settle, from the
     # queue's delivery count (grug#2119). Unset or 0 is a first pass.
     prior_degraded_passes: int
+    prior_deep_timeout: bool
 
 
 def _elapsed_ms(start_ns: int) -> int:
