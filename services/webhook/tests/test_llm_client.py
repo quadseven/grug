@@ -6603,11 +6603,51 @@ def test_windowed_recheck_keeps_the_low_confidence_chunk_when_a_window_is_untrus
 ) -> None:
     out, window_sizes = _run_windowed_recheck(monkeypatch, window_model="unlisted-coder")
 
-    assert window_sizes
+    # #2292: an untrusted first answer makes every later window redundant.
+    assert len(window_sizes) == 1
     assert out.kind == "reviewed"
     assert out.error.startswith("low confidence:")
     assert out.findings == ()
     assert evaluate_diff((), out).degraded_reason == "low_confidence_review"
+
+
+@pytest.mark.parametrize("recovers", [False, True])
+def test_window_retry_only_stops_siblings_after_a_final_failure(monkeypatch, recovers) -> None:
+    """#2292: a window gets its retry. Other parents keep their own coverage."""
+    monkeypatch.setenv("GRUG_REVIEW_COHORT_CHARS", "32000")
+    first = _big_new_file_hunk()
+    second = replace(first, path="src/other.py")
+    windows = {first.path: [], second.path: []}
+    finding = Finding(second.path, 300, "logic-error", "medium", "Row 300 is wrong")
+
+    reviewed = LlmReviewResponse(kind="reviewed", backend_used=Backend.CAVE, model_name="fixture-coder")
+
+    def dispatch(evidence, *args, **kwargs):
+        hunk, = evidence.hunks
+        if hunk.body == first.body:
+            return replace(reviewed, error="low confidence: short empty")
+        calls = windows[hunk.path]
+        calls.append(hunk.body)
+        if hunk.path == first.path and (len(calls) == 1 or not recovers):
+            return LlmReviewResponse(kind="parse_failed", error="unreadable")
+        found = hunk.path == second.path and "+row 0300 " in hunk.body
+        return replace(reviewed, findings=(finding,) if found else ())
+
+    monkeypatch.setattr(lc, "_review_diff_dispatch", dispatch)
+    out = review_diff(assemble_evidence([first, second]), installation_id=1)
+
+    attempts = windows[first.path]
+    assert attempts[0] == attempts[1]
+    assert len(windows[second.path]) >= 3
+    assert any("+row 0400 " in body for body in windows[second.path])
+    assert [(f.path, f.line) for f in out.findings] == [(second.path, 300)]
+    if recovers:
+        assert any("+row 0400 " in body for body in attempts)
+        assert out.error == ""
+        assert out.coverage is not None and out.coverage.complete
+    else:
+        assert len(attempts) == 2
+        assert evaluate_diff((), out).degraded_reason == "low_confidence_review"
 
 
 def test_recheck_windows_stay_under_the_short_empty_floor_and_cover_every_line() -> None:

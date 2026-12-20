@@ -327,3 +327,4 @@ One line per trap that cost an agent a retry or a wrong turn: the trap, the symp
 - A new function whose only callers are tests: Elder raises `dead-code` (14 findings on 4 PRs, #1952, #1967, #2063); call it from the shipped path in the same PR, or name its entry point in the PR body.
 - A deleted test or assertion with no named replacement: Elder raises `weakened-test` (5 findings on 5 PRs, #1948, #2029, #2056); name in the PR body the test that now covers the behavior, or the ticket line that removes it.
 - A text sanitizer with no test that ordinary text survives: Elder raises `sanitizer-missing-negative-test` (5 findings on 4 PRs, #1973, #2069, #2158); add a case asserting plain text comes back unchanged.
+- A fully qualified issue reference alone passes Chief's link check but leaves the epic and box checks unevaluated. Include a plain `Refs #N` line for a same-repository ticket and verify that Chief reports its boxes.
