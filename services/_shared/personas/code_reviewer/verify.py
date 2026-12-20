@@ -94,6 +94,12 @@ evidence contradicts:
   word. The whole test is read, not the anchored line, because the live
   markings were anchored five lines above the assertion they quoted.
 
+- ``unreviewed_path_claim`` (#2061): an ``unsupported-claim`` marking whose
+  basis is a missing hunk or diff for a changed path Elder withheld
+  (excluded, oversized or ignored), naming no path Elder did read. The
+  hunk is in the PR; Elder never saw it. Live instance (#2059): the body
+  described an edit to a single-line JSON file withheld as oversized.
+
 Inconclusive is NOT a kill: a missing file, an unparseable module, a
 module-level line, or a suggestion with no code tokens all keep the
 finding. The bias is asymmetric on purpose - a false kill silently
@@ -129,7 +135,7 @@ class KilledFinding:
     # "fix_block_present" | "mitigation_present" | "collection_lockstep" |
     # "return_value_used" | "callee_not_async" | "redaction_artifact" |
     # "covered_by_passing_check" | "quoted_code_absent" |
-    # "asserted_text_added"
+    # "asserted_text_added" | "unreviewed_path_claim"
     reason: str
     # Free-text evidence for the kill; for covered_by_passing_check, the
     # name of the covering check run (#763). Empty for the other reasons.
@@ -897,6 +903,60 @@ def _kills_as_asserted_text_added(
     return all(any(p.search(text) for text in added) for p in patterns)
 
 
+# A message resting on a missing hunk or diff: "no hunk for X", "X is not in
+# the diff", "nothing in the diff changes X", "no change to X appears".
+_MISSING_HUNK_RE = re.compile(
+    r"\bno\s+(?:matching\s+|corresponding\s+|visible\s+)?"
+    r"(?:hunks?|diff|changes?|modifications?|edits?)\b"
+    r"|\b(?:not|never)\s+(?:present\s+|shown\s+|visible\s+|found\s+)?"
+    r"(?:in|within|from)\s+(?:the\s+|this\s+)?(?:diff|patch|changes|changeset)\b"
+    r"|\bnothing\s+in\s+(?:the\s+|this\s+)?(?:diff|patch)\b"
+    r"|\b(?:absent|missing)\s+from\s+(?:the\s+|this\s+)?(?:diff|patch)\b"
+    r"|\bdiff\s+(?:does\s+not|doesn't|never)\s+(?:show|touch|change|include|contain)\b",
+    re.IGNORECASE,
+)
+
+
+def _names_path(message: str, path: str) -> bool:
+    """True when `message` names `path`, by its full path or by its file name.
+
+    A match must stand alone: not glued to more path or word characters, so
+    ``x.json.bak`` and ``other_x.json`` are not ``x.json``."""
+    lowered = message.lower()
+    full = path.lower()
+    for needle in {full, full.rsplit("/", 1)[-1]}:
+        if not needle:
+            continue
+        pattern = r"(?<![\w./-])" + re.escape(needle) + r"(?![\w-]|\.\w|/)"
+        if re.search(pattern, lowered):
+            return True
+    return False
+
+
+def _kills_as_unreviewed_path_claim(
+    finding: "Finding", hunks: tuple["DiffHunk", ...], unreviewed_paths: tuple[str, ...],
+) -> str | None:
+    """The withheld path a missing-hunk claim is about (#2061), or None.
+
+    Elder never read a withheld path, so "no hunk for it" says nothing about
+    the PR. Fires only when the rule is `unsupported-claim`, the message
+    states a missing hunk or diff, and it is about a withheld path: it names
+    one, or the finding is anchored in one. A message that also names a path
+    Elder did read keeps the finding, since the claim may be about that path.
+    """
+    if finding.rule_name != "unsupported-claim" or not unreviewed_paths:
+        return None
+    if not _MISSING_HUNK_RE.search(finding.message):
+        return None
+    reviewed = {h.file_path for h in hunks} - set(unreviewed_paths)
+    if any(_names_path(finding.message, p) for p in reviewed):
+        return None
+    for path in unreviewed_paths:
+        if finding.file == path or _names_path(finding.message, path):
+            return path
+    return None
+
+
 def _is_prose_file(path: str) -> bool:
     return path.lower().endswith(_PROSE_SUFFIXES)
 
@@ -1071,8 +1131,14 @@ def _kills_as_mitigation_present(finding: "Finding", source: str) -> bool:
 def _verify_one(
     finding: "Finding", contents: dict[str, str],
     hunks: tuple["DiffHunk", ...] = (),
+    unreviewed_paths: tuple[str, ...] = (),
 ) -> str | None:
     """Return a kill reason, or None to keep."""
+    # Withheld-path kill (#2061). Needs no file source: the claim is about a
+    # path Elder never read, and the evidence is the coverage list itself.
+    if _kills_as_unreviewed_path_claim(finding, hunks, unreviewed_paths):
+        return "unreviewed_path_claim"
+
     source = contents.get(finding.file)
 
     # Prose kill. Docs-class rules (claim drift, typos, stale comments) are
@@ -1158,12 +1224,15 @@ def verify_findings(
     findings: tuple["Finding", ...], file_contents: dict[str, str],
     *, checks: tuple[CheckEvidence, ...] = (), head_sha: str = "",
     hunks: tuple["DiffHunk", ...] = (),
+    unreviewed_paths: tuple[str, ...] = (),
 ) -> tuple[tuple["Finding", ...], tuple[KilledFinding, ...]]:
     """Partition findings into (kept, killed-with-reasons). Order-preserving.
 
     `checks` are the PR's check runs and `head_sha` the reviewed head; with
     either empty the covered_by_passing_check kill never fires. `hunks` is
     the reviewed diff; without it the asserted_text_added kill never fires.
+    `unreviewed_paths` are the changed paths withheld from review; without
+    them the unreviewed_path_claim kill never fires.
 
     Never raises on malformed inputs: any per-finding verification error
     keeps the finding (inconclusive-keeps bias, documented above).
@@ -1173,7 +1242,9 @@ def verify_findings(
     for f in findings:
         detail = ""
         try:
-            reason = _verify_one(f, file_contents, hunks)
+            reason = _verify_one(f, file_contents, hunks, unreviewed_paths)
+            if reason == "unreviewed_path_claim":
+                detail = _kills_as_unreviewed_path_claim(f, hunks, unreviewed_paths) or ""
             if reason is None:
                 covering = _covering_check(f, checks, head_sha)
                 if covering is not None:

@@ -117,6 +117,7 @@ def test_assemble_review_evidence_runs_stages_concurrently(monkeypatch):
         text="diff --git a/app.py b/app.py\n",
         hunks=(hunk,),
         repo_config=RepoConfig(),
+        unreviewed_paths=(),
     )
 
     result = dispatch._assemble_review_evidence(run, diff)

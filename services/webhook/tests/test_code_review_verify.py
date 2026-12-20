@@ -1623,3 +1623,87 @@ def test_plain_words_and_stdlib_names_alone_are_still_not_judged():
     kept, downgraded = downgrade_unresolved_symbols((f,), {_ECHO_PATH: _ECHO_HEAD})
     assert kept == (f,)
     assert downgraded == ()
+
+
+# --- unreviewed_path_claim (#2061): a missing hunk for a withheld path ------
+#
+# Live instance (#2059): the body described an edit to a single-line JSON
+# file Elder withheld as oversized, and Elder reported an unsupported-claim
+# saying the diff had no hunk for it. The hunk existed; Elder never read it.
+
+_WITHHELD = "tests/fixtures/pr_903581e4.json"
+_READ_PATH = "services/api/parser.py"
+_NO_HUNK_CLAIM = (
+    f"The PR body says `{_WITHHELD}` was updated, but the diff has no hunk "
+    "for that file, so the claim is unsupported."
+)
+
+
+def _withheld_claim(message: str = _NO_HUNK_CLAIM, **kw) -> Finding:
+    base = dict(
+        file=_READ_PATH, line=3, severity="medium",
+        rule_name="unsupported-claim", message=message,
+    )
+    base.update(kw)
+    return _finding(**base)
+
+
+def _verify_withheld(finding, *, unreviewed=(_WITHHELD,)):
+    hunks = (_added_hunk(_READ_PATH, "a = 1", "b = 2", "c = 3"),)
+    return verify_findings(
+        (finding,), {_READ_PATH: "a = 1\nb = 2\nc = 3\n"}, hunks=hunks,
+        unreviewed_paths=tuple(unreviewed),
+    )
+
+
+@pytest.mark.parametrize("message", [
+    _NO_HUNK_CLAIM,
+    f"Nothing in the diff changes `{_WITHHELD}`, which the description claims.",
+    f"The description cites {_WITHHELD}, which is not in the diff.",
+    f"No change to `{_WITHHELD}` appears in the diff.",
+    # Live shape (#2059): the finding named the bare file name.
+    "The PR body describes a change to `pr_903581e4.json` but the diff has no hunk for it.",
+])
+def test_a_missing_hunk_claim_about_a_withheld_path_is_killed(message):
+    kept, killed = _verify_withheld(_withheld_claim(message))
+    assert kept == ()
+    assert [k.reason for k in killed] == ["unreviewed_path_claim"]
+    assert killed[0].detail == _WITHHELD
+
+
+def test_a_claim_anchored_in_a_withheld_file_is_killed():
+    f = _withheld_claim("This file has no matching hunk in the diff.", file=_WITHHELD)
+    kept, killed = _verify_withheld(f)
+    assert kept == ()
+    assert [k.reason for k in killed] == ["unreviewed_path_claim"]
+
+
+@pytest.mark.parametrize("finding,unreviewed", [
+    # Another rule is never touched.
+    (_withheld_claim(rule_name="doc-claim-drift"), (_WITHHELD,)),
+    # The path was read, so a missing hunk would be a real gap.
+    (_withheld_claim(), ()),
+    (_withheld_claim(), ("other/file.json",)),
+    # Missing-hunk wording must be present.
+    (_withheld_claim(f"`{_WITHHELD}` is described as sorted, but the value is not."),
+     (_WITHHELD,)),
+    # A reviewed path named too: the claim may be about that one.
+    (_withheld_claim(
+        f"The body claims `{_WITHHELD}` and `{_READ_PATH}` changed, but the "
+        "diff has no hunk for either."), (_WITHHELD,)),
+    # A reviewed path is the anchor and no withheld path is named.
+    (_withheld_claim("The body claims a retry but the diff has no hunk for it."),
+     (_WITHHELD,)),
+    # A path that only shares a prefix is not the withheld path.
+    (_withheld_claim(f"The diff has no hunk for `{_WITHHELD}.bak`."), (_WITHHELD,)),
+])
+def test_near_misses_keep_the_claim(finding, unreviewed):
+    kept, killed = _verify_withheld(finding, unreviewed=unreviewed)
+    assert kept == (finding,)
+    assert killed == ()
+
+
+def test_without_unreviewed_paths_the_kill_never_fires():
+    f = _withheld_claim()
+    kept, killed = verify_findings((f,), {}, hunks=())
+    assert kept == (f,) and killed == ()
