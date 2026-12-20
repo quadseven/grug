@@ -54,6 +54,7 @@ from rerun_personas import CODE_REVIEWER
 from rerun_queue import (
     KIND_RERUN,
     KIND_REVIEW,
+    ElderRetryScheduled,
     InvalidJob,
     JobNotDue,
     QueueJob,
@@ -97,6 +98,9 @@ _RECEIVE_ERROR_BACKOFF_S = 30.0
 # ChangeMessageVisibility yet; normal rerun/ask messages keep that base lease.
 _REVIEW_VISIBILITY_TIMEOUT_S = 600
 _REVIEW_VISIBILITY_HEARTBEAT_S = 120.0
+# Give a degraded backend breathing room without hiding the receipt for
+# the remainder of the long-running review lease.
+_SCHEDULED_REVIEW_RETRY_S = 30
 _DEFAULT_REVIEW_JOB_TIMEOUT_S = 720.0
 _MIN_REVIEW_JOB_TIMEOUT_S = 60.0
 _REVIEW_CANCEL_GRACE_S = 20.0
@@ -840,6 +844,7 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
         )
     delete = True
     requeue = False
+    scheduled_retry = False
     cancellation_token = review_job_cancellation.set(
         active_review.cancellation if active_review is not None else None,
     )
@@ -870,6 +875,7 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
         delete = spec.delete_on_error and not requeue
         receive_count = _receive_count(message)
         final_attempt = _is_final_attempt(queue_url, receive_count)
+        scheduled_retry = isinstance(e, ElderRetryScheduled) and not final_attempt and not delete
         log.warning(
             "consumer_handler_raised",
             extra={
@@ -898,6 +904,8 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
             if requeue:
                 # The review has already unwound and released its claim.
                 _release_review_lease(active_review)
+            elif scheduled_retry:
+                _release_review_lease(active_review, visibility_timeout=_SCHEDULED_REVIEW_RETRY_S)
             _unregister_active_review_job(active_review.receipt)
     if delete and receipt:
         try:
