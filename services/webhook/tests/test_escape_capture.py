@@ -168,3 +168,21 @@ def test_capture_refuses_an_invalid_adjudication(adjudicated):
             "example/project", datetime(2026, 11, 15, tzinfo=UTC),
             endpoints.__getitem__, adjudicated_origins=adjudicated,
         )
+
+
+def test_adjudication_reason_is_kept_verbatim():
+    """`.strip()` only tests a reason for emptiness; the adjudicator's text,
+    spacing, pipes and backticks included, reaches the snapshot unchanged and
+    never enters the ledger row's evidence (runbook: keep the snapshot with
+    the source evidence)."""
+    reason = "  #10 | added `parse()` without the empty-input guard  "
+    endpoints = _unlinked_endpoints()
+    snapshot, _ = capture(
+        "example/project", datetime(2026, 11, 15, tzinfo=UTC),
+        endpoints.__getitem__,
+        adjudicated_origins={"20": {"origin": 10, "reason": reason}},
+        review_evidence={"10": {"reviews": [], "findings": []}},
+    )
+    assert snapshot["adjudicated_origins"]["20"]["reason"] == reason
+    rows, _ = _plan(snapshot, [])
+    assert "correcting_pr=20 link=adjudicated" in [row["evidence"] for row in rows]
