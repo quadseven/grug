@@ -761,6 +761,17 @@ Some reverts are planned rollbacks rather than escaped defects. Record those
 as a JSON object mapping correcting PR numbers to concrete reasons and pass
 `--excluded-corrections exclusions.json`; they remain visible in the snapshot
 but the sweep does not create escape rows for them.
+A candidate with no explicit origin link needs adjudication: read the
+correction and the earlier diffs, then either exclude it with a reason (above)
+or name its origin. Record origins as a JSON object keyed by correcting PR
+number, each value `{"origin": <pull number>, "reason": "<why this PR
+introduced the defect>"}`, and pass `--adjudicated-origins adjudicated.json`.
+The capture fetches each named origin, even one older than 90 days, and the
+sweep traces it with link `adjudicated`, which the ledger row's evidence
+records. An adjudication on a correction that already has an explicit link,
+one without a reason, or one naming an unmerged PR is refused. The capture
+report's `unadjudicated_candidates` lists what is left; the 90-day
+classification is complete when that list is empty.
 Keep the snapshot and preview with the source evidence. The sweep reads local
 files and writes new ledger rows to stdout.
 

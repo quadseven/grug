@@ -51,6 +51,32 @@ def escape_row(
     }
 
 
+def parse_adjudicated_origins(value: object) -> dict[int, int]:
+    """Validate an adjudication map and return correcting PR -> origin PR.
+
+    The input maps a correcting pull number (a decimal string, as JSON keys
+    are) to ``{"origin": <pull number>, "reason": <nonempty text>}``. The
+    reason is required so every adjudicated row can be checked later.
+    """
+    if not isinstance(value, dict):
+        raise TypeError("adjudicated origins must be a JSON object")
+    out: dict[int, int] = {}
+    for key, entry in value.items():
+        if not str(key).isascii() or not str(key).isdecimal() or int(key) <= 0:
+            raise ValueError("adjudicated origins must be keyed by correcting PR number")
+        if not isinstance(entry, dict):
+            raise TypeError(f"adjudication for {key} must be an object")
+        origin, reason = entry.get("origin"), entry.get("reason")
+        if type(origin) is not int or origin <= 0:
+            raise ValueError(f"adjudication for {key} needs an origin PR number")
+        if origin == int(key):
+            raise ValueError(f"correction {key} cannot be its own origin")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(f"adjudication for {key} needs a reason")
+        out[int(key)] = origin
+    return out
+
+
 def recorded_correcting_prs(rows: Iterable[dict]) -> frozenset[int]:
     """Correcting PR numbers already stored as escape rows."""
     done: set[int] = set()
@@ -88,6 +114,7 @@ def sweep_escape_rows(
     *,
     now: datetime,
     defect_paths: Mapping[int, Sequence[str]] | None = None,
+    adjudicated_origins: Mapping[int, int] | None = None,
 ) -> tuple[list[dict], list[int]]:
     """Return new rows and correcting PR numbers awaiting review evidence."""
     done = recorded_correcting_prs(row for row in existing_rows if row.get("repo") == repo)
@@ -97,7 +124,10 @@ def sweep_escape_rows(
         pull = sources.get_pull(correction.number)
         if pull is None:
             continue
-        trace = trace_escape(pull, repo, sources)
+        trace = trace_escape(
+            pull, repo, sources,
+            adjudicated_origin=(adjudicated_origins or {}).get(correction.number),
+        )
         if defect_paths and correction.number in defect_paths:
             paths = set(defect_paths[correction.number])
             if not paths or not paths <= set(trace.shared_files):
