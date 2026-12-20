@@ -43,6 +43,7 @@ from typing import Any, Callable
 import boto3
 from botocore.config import Config as _BotoConfig
 
+import github_app_auth
 import llm_client
 from personas.code_reviewer.elder_review import (
     ReviewJobCancellation,
@@ -842,6 +843,12 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
     cancellation_token = review_job_cancellation.set(
         active_review.cancellation if active_review is not None else None,
     )
+    # grug#2232: a GitHub retry backoff (up to 4 x 30s) must end when the
+    # watchdog cancels this review, or it outlasts the 20s grace and the
+    # whole pod restarts.
+    retry_abort_token = github_app_auth.retry_abort.set(
+        active_review.cancellation.deadline if active_review is not None else None,
+    )
     deadline_ctx = (
         llm_client._review_deadline(
             active_review.deadline_at - _REVIEW_PUBLISH_RESERVE_S,
@@ -885,6 +892,7 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
             _announce_terminal_failure(spec, message, e)
     finally:
         review_job_cancellation.reset(cancellation_token)
+        github_app_auth.retry_abort.reset(retry_abort_token)
         _stop_review_visibility_heartbeat(heartbeat)
         if active_review is not None:
             if requeue:
