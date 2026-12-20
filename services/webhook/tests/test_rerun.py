@@ -3687,11 +3687,11 @@ def test_a_first_delivery_command_still_waits_behind_a_scheduled_rerun(monkeypat
 def test_a_redelivered_command_waits_behind_a_scheduled_rerun_older_than_itself(monkeypatch):
     """A pending re-run check posted before this message was first received
     belongs to another job, which still owes that re-run."""
-    dispatch, requeue, _ = _command_fixture(monkeypatch, run=_scheduled_rerun_check(1_200))
+    dispatch, requeue, _ = _command_fixture(monkeypatch, run=_scheduled_rerun_check(600))
 
     status = rerun._run_one(
         _command_job(), message_id="m-22", receive_count=2,
-        first_received_at=1_100.0 - 900,
+        first_received_at=1_100.0 - 300,
     )
 
     assert status == "rerun_held_behind_review"
@@ -3783,9 +3783,9 @@ def test_the_hold_cap_is_the_stuck_run_cutoff():
     as abandoned, so one orphaned run always ends by the staleness rule
     before the cap - the cap comes from the existing sweeper config, not a
     second number."""
-    import check_run_reconciler
+    import review_timing
 
-    cutoff = check_run_reconciler._STUCK_IN_PROGRESS_MAX_AGE_MINUTES * 60
+    cutoff = review_timing.ELDER_STUCK_MINUTES * 60
     assert rerun._ELDER_RUN_ABANDONED_SECONDS == cutoff
     assert rerun._COMMAND_HOLD_MAX_SECONDS == cutoff
 
