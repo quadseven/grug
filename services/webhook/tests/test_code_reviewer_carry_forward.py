@@ -30,13 +30,14 @@ _DIFF = """diff --git a/src/x.py b/src/x.py
 
 
 def _comment(*, severity="🔥 high", rule="null-deref", path="a.py", line=10,
-             author="grug-tribe", minimized=False, url="https://example.test/t1"):
+             author="grug-tribe", minimized=False, url="https://example.test/t1",
+             message="x"):
     return {
         "id": "C1", "databaseId": 1, "isMinimized": minimized, "url": url,
         "author": {"login": author}, "path": path, "line": line,
         "originalLine": line, "originalCommit": {"oid": "c0ffee"},
-        "body": f"{severity} | _correctness_ | `{rule}`\n\n**What Elder sees**\n\nx\n\n"
-                + rule_marker(rule),
+        "body": f"{severity} | _correctness_ | `{rule}`\n\n**What Elder sees**\n\n{message}\n\n"
+                f"**Why it matters**\n\nwhy\n\n" + rule_marker(rule),
     }
 
 
@@ -881,3 +882,116 @@ def test_a_carried_high_names_itself_in_the_request_changes_body(monkeypatch):
     # The note sits above the machine-read tags.
     assert review.body.index("Changes requested for") < review.body.index(
         "<!-- grug:review persona=")
+
+
+# --- re-verification of a carried blocking finding (grug#2179) -------------
+
+_PHANTOM = (
+    "The private helper `_claim_once` reads the shared flag without the lock, "
+    "so a second worker can claim the job once it is done."
+)
+_ANCHORED = "def run(job):\n    done = job.claim()\n    return done\n"
+
+
+def _phantom_carried(message=_PHANTOM, severity="🔥 high"):
+    return cf.select_carried(
+        [_thread(severity=severity, message=message, path="svc/run.py")], (),
+    )
+
+
+def test_a_carried_finding_keeps_the_finding_text():
+    (c,) = _phantom_carried()
+    assert c.message == _PHANTOM
+
+
+def test_a_carried_blocking_finding_naming_an_absent_helper_becomes_a_note():
+    carried = _phantom_carried()
+
+    (out,) = cf.reverify_carried(carried, {"svc/run.py": _ANCHORED}, {}, {})
+
+    assert (out.severity, out.blocking) == ("low", False)
+    assert out.reverified == ("_claim_once",)
+    conclusion, _title, summary = cf.apply_to_check(
+        (out,), conclusion="success", title="Elder clear - x", summary="s",
+        blocking_mode=True,
+    )
+    assert conclusion == "success"
+    assert "`_claim_once`" in summary
+
+
+def test_a_carried_finding_naming_a_helper_that_resolves_stays_blocking():
+    carried = _phantom_carried()
+    head = {"svc/run.py": _ANCHORED, "svc/other.py": "def _claim_once(): ...\n"}
+
+    assert cf.reverify_carried(carried, head, {}, {}) == carried
+
+
+def test_a_carried_finding_naming_a_symbol_in_its_anchored_file_stays_blocking():
+    carried = _phantom_carried()
+    head = {"svc/run.py": _ANCHORED + "def _claim_once(): ...\n"}
+
+    assert cf.reverify_carried(carried, head, {}, {}) == carried
+
+
+def test_a_carried_finding_with_an_unread_anchored_file_stays_blocking():
+    carried = _phantom_carried()
+
+    assert cf.reverify_carried(carried, {}, {}, {}) == carried
+
+
+def test_a_carried_name_found_in_base_or_cross_file_text_stays_blocking():
+    carried = _phantom_carried()
+    head = {"svc/run.py": _ANCHORED}
+
+    assert cf.reverify_carried(carried, head, {"x.py": "_claim_once = 1"}, {}) == carried
+    assert cf.reverify_carried(carried, head, {}, {"y.py": "_claim_once = 1"}) == carried
+
+
+def test_a_carried_finding_that_says_the_helper_is_missing_stays_blocking():
+    carried = _phantom_carried(
+        "The helper `_claim_once` is missing, so the second worker can claim the job.",
+    )
+
+    assert cf.reverify_carried(carried, {"svc/run.py": _ANCHORED}, {}, {}) == carried
+
+
+def test_a_carried_non_blocking_finding_is_not_judged():
+    carried = _phantom_carried(severity="🟠 medium")
+
+    assert cf.reverify_carried(carried, {"svc/run.py": _ANCHORED}, {}, {}) == carried
+
+
+def test_head_with_anchors_reads_only_the_anchored_files_the_review_lacks(monkeypatch):
+    carried = _phantom_carried()
+    asked = []
+    monkeypatch.setattr(
+        cf, "with_install_token_retry", lambda i, fn: fn("tok"),
+    )
+    monkeypatch.setattr(
+        review_publish, "fetch_file_contents",
+        lambda tok, o, r, paths, ref, **k: asked.append((paths, ref)) or {p: _ANCHORED for p in paths},
+    )
+
+    head = cf.head_with_anchors(
+        carried, {"other.py": "x"}, installation_id=1, owner="o", repo="r", head_sha="h1",
+    )
+
+    assert asked == [(("svc/run.py",), "h1")]
+    assert head == {"other.py": "x", "svc/run.py": _ANCHORED}
+    asked.clear()
+    cf.head_with_anchors(carried, head, installation_id=1, owner="o", repo="r", head_sha="h1")
+    assert asked == []
+
+
+def test_head_with_anchors_returns_what_it_has_when_the_fetch_fails(monkeypatch):
+    def boom(*a, **k):
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(cf, "with_install_token_retry", lambda i, fn: fn("tok"))
+    monkeypatch.setattr(review_publish, "fetch_file_contents", boom)
+
+    head = cf.head_with_anchors(
+        _phantom_carried(), {"o.py": "x"}, installation_id=1, owner="o", repo="r", head_sha="h",
+    )
+
+    assert head == {"o.py": "x"}
