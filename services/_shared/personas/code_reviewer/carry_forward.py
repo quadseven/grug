@@ -47,13 +47,14 @@ from dataclasses import dataclass, replace
 from github_app_auth import with_install_token_retry
 from personas.code_reviewer import deferred_ruff, living_review
 from personas.code_reviewer.lane_work import remeasured_by
-from personas.code_reviewer.dedup import parse_rule
+from personas.code_reviewer.dedup import lines_of_thread, parse_rule
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.thread_resolver import (
     _NEARBY_LINES,
     _fetch_threads,
     _owned_rule_and_line,
     is_grug,
+    raised_again,
 )
 
 log = logging.getLogger(
@@ -183,11 +184,7 @@ def select_carried(
         if remeasured_by(rule, living_review.original_body(body)) in remeasured:
             continue
         line = int(first.get("line") or original_line)
-        if any(
-            f.rule_name == rule and f.file == path
-            and abs(f.line - line) <= _NEARBY_LINES
-            for f in findings
-        ):
+        if raised_again(rule, path, lines_of_thread(first, line), findings):
             continue
         out.append(CarriedFinding(
             path, line, rule, severity, first.get("url") or "",
@@ -388,8 +385,11 @@ def _thread_is_dismissed(thread: dict) -> bool:
 
 
 
-def _elder_thread_rule_and_line(thread: dict) -> tuple[str, str, int] | None:
-    """`(rule, path, line)` of an Elder-initiated thread, regardless of human replies."""
+def _elder_thread_rule_and_lines(
+    thread: dict,
+) -> tuple[str, str, tuple[int, ...]] | None:
+    """`(rule, path, lines)` of an Elder-initiated thread, regardless of human
+    replies: the anchor and every line a grouped thread lists (#2307)."""
     comments = thread.get("comments") or {}
     nodes = comments.get("nodes") or []
     if not nodes:
@@ -402,7 +402,7 @@ def _elder_thread_rule_and_line(thread: dict) -> tuple[str, str, int] | None:
     line = first.get("line") or first.get("originalLine")
     if not rule or not path or not line:
         return None
-    return rule, path, int(line)
+    return rule, path, lines_of_thread(first, int(line))
 
 
 def _earlier_answer(thread: dict) -> str | None:
@@ -451,22 +451,23 @@ def _partition_threads(threads: list[dict], pr_author: str) -> _ThreadBuckets:
     resolved_outdated: list[tuple[str, str, int, str | None]] = []
 
     for t in threads:
-        owned = _elder_thread_rule_and_line(t)
+        owned = _elder_thread_rule_and_lines(t)
         if owned is None:
             continue
-        rule, path, line = owned
+        rule, path, lines = owned
 
         if _thread_is_dismissed(t):
-            dismissed.append((rule, path, line))
+            dismissed.extend((rule, path, n) for n in lines)
             continue
 
         if not _thread_resolver_counts(t, pr_author=pr_author):
             continue
 
         if t.get("isOutdated"):
-            resolved_outdated.append((rule, path, line, _earlier_answer(t)))
+            answer = _earlier_answer(t)
+            resolved_outdated.extend((rule, path, n, answer) for n in lines)
         else:
-            resolved_unchanged.append((rule, path, line))
+            resolved_unchanged.extend((rule, path, n) for n in lines)
 
     return _ThreadBuckets(dismissed, resolved_unchanged, resolved_outdated)
 
@@ -511,7 +512,8 @@ def filter_findings_against_resolved_threads(
     """Remove findings that match resolved or dismissed Elder threads.
 
     A finding matches a thread when they share the same rule, file, and
-    the finding's line is within `_NEARBY_LINES` of the thread's anchor line.
+    the finding's line is within `_NEARBY_LINES` of the thread's anchor line
+    or of a line a grouped thread lists (#2307).
     This prevents re-raising findings that a human maintainer has already
     addressed, unless the code it points at changed (`thread.isOutdated`): then
     the finding is re-raised and its message explains what changed since the

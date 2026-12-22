@@ -6751,6 +6751,8 @@ def _capture_review_comments(
 
     Returns the inline comment id each posted finding got, keyed (file, rule,
     line), for the Hunt Board to link its records to; {} when the fetch failed.
+    A grouped thread's id is under every line it was reported on, never under
+    a line it only sits on: another finding's comment may own that (#2307).
     """
     try:
         comments = with_install_token_retry(
@@ -6783,8 +6785,9 @@ def _capture_review_comments(
                 },
             )
         return {
-            (f.file, f.rule_name, f.line): cid
+            (f.file, f.rule_name, line): cid
             for cid, f in _pair_comments(comments, findings)
+            for line in f.reported_lines or (f.line,)
         }
     except Exception as error:  # noqa: BLE001 - capture is best-effort
         log.warning(

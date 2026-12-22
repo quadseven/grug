@@ -161,6 +161,10 @@ class Finding:
     # when the finding came from a deterministic check (ruff, opengrep).
     check_output: str | None = field(default=None, compare=False)
     evidence_ref: EvidenceReference | None = None
+    # Every line one grouped thread speaks for (#2307), set only by
+    # `finding_groups.group_findings`. `line` is where the thread sits, which
+    # may be a line outside this tuple. Empty for an ungrouped finding.
+    reported_lines: tuple[int, ...] = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
         assert self.line >= 1, (

@@ -40,7 +40,7 @@ from github_app_auth import TokenPurpose, with_install_token_retry
 
 from personas import board, board_client
 from personas.code_reviewer import deferred_ruff
-from personas.code_reviewer.dedup import parse_rule
+from personas.code_reviewer.dedup import lines_of_thread, parse_rule
 from personas.code_reviewer.persona import Finding
 
 log = logging.getLogger(
@@ -232,6 +232,18 @@ def _is_remeasured(thread: dict) -> bool:
     return bool(nodes) and parse_rule(nodes[0].get("body") or "") == deferred_ruff.RULE
 
 
+def raised_again(
+    rule: str, path: str, lines: tuple[int, ...], findings: tuple[Finding, ...],
+) -> bool:
+    """True when a finding of `rule` in `path` sits near one of a thread's
+    `lines` (`dedup.lines_of_thread`)."""
+    return any(
+        f.rule_name == rule and f.file == path
+        and any(abs(f.line - n) <= _NEARBY_LINES for n in lines)
+        for f in findings
+    )
+
+
 def select_fixed_threads(
     threads: list[dict], findings: tuple[Finding, ...],
     *, head_sha: str, pr_author: str | None = None,
@@ -262,11 +274,7 @@ def select_fixed_threads(
             continue
         rule, path, line = owned
         line = int(nodes[0].get("line") or line)
-        if any(
-            f.rule_name == rule and f.file == path
-            and abs(f.line - line) <= _NEARBY_LINES
-            for f in findings
-        ):
+        if raised_again(rule, path, lines_of_thread(nodes[0], line), findings):
             skipped_reraised += 1
             continue
         picked.append(t["id"])

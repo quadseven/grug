@@ -52,13 +52,13 @@ from adapters.install_store import (  # type: ignore
     update_comment_record_resolution,
 )
 from github_app_auth import with_install_token_retry
-from personas.code_reviewer.dedup import parse_rule
+from personas.code_reviewer.dedup import lines_of_thread, parse_rule
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.reactions import ledger_label, record_ledger_learning
 from personas.code_reviewer.thread_resolver import (
-    _NEARBY_LINES,
     _fetch_threads,
     is_grug,
+    raised_again,
 )
 
 log = logging.getLogger(
@@ -168,13 +168,10 @@ def _addressed(
 ) -> bool:
     if review is None or not thread.get("isOutdated"):
         return False
-    rule = parse_rule(root.get("body") or "")
     line = int(root.get("originalLine") or root.get("line") or 0)
-    path = root.get("path")
-    return not any(
-        f.rule_name == rule and f.file == path
-        and abs(f.line - line) <= _NEARBY_LINES
-        for f in review.findings
+    return not raised_again(
+        parse_rule(root.get("body") or "") or "", str(root.get("path") or ""),
+        lines_of_thread(root, line), review.findings,
     )
 
 
