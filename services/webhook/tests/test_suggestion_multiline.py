@@ -221,7 +221,7 @@ def test_rewrite_that_breaks_parsing_falls_back():
 
 
 def test_replacement_longer_than_the_limit_falls_back():
-    seven = "\n".join(f"    x{i} = {i}" for i in range(7))
+    seven = "\n".join(["    if options is None:", *(f"        x{i} = {i}" for i in range(6))])
     assert _span(_finding(4, seven)) is None
     assert _span(_finding(4, "\n".join(seven.split("\n")[:6]))) is not None
 

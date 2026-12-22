@@ -39,6 +39,19 @@ shares (`_not_a_rewrite_of`) and start with the line's own first token
 cannot take a comment's, and a statement cannot begin where the line it
 replaces does not.
 
+Words are not code (#709). The parser and the first-token test both miss an
+instruction that sits where any words are legal, so these are refused in every
+file, one line or several:
+
+  * a line inside a triple-quoted string, a comment line or a document line
+    that keeps under half of the words it replaces (`_rewrites_the_text`),
+    since a sentence parses there whatever it says;
+  * a comment of four or more words that the replaced lines do not have
+    (`_adds_a_note`): "replace with the value from the ticket" beside a line
+    of code speaks to the author, and no check can tell it from a remark;
+  * a run of plain words in a file with no parser (`_holds_an_instruction`),
+    and a string that is only `...` (`_stands_in`).
+
 Multi-line spans (#1759). `checked_span_suggestion` extends the gate to a
 bounded local rewrite: the finding's suggestion holds two to six lines and
 replaces the Python statement that contains the anchored line. GitHub anchors
@@ -47,7 +60,9 @@ between them must be visible in ONE diff hunk with no deleted line between two
 of them, so the span is checked against the PR diff (`diff_right_side`). A
 span that leaves the hunk, crosses a deleted line, is longer than six lines or
 sits in a file the gate cannot parse gets no block: the finding renders as
-prose, never as a malformed suggestion.
+prose, never as a malformed suggestion. One line of the replacement must also
+start where the span starts, and it must not repeat the line next to the span,
+or the block is code for some other lines.
 
 Pure: no I/O, no logging. A None answer means "render the fix as prose",
 which is what every finding did before this module existed.
@@ -87,6 +102,7 @@ _CALL_HEAD = re.compile(r"^([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\(")
 # The first whitespace-delimited token of a line: `-`, `#`, `MAX_PER_DAY=24`,
 # `await`, `data`.
 _FIRST_TOKEN = re.compile(r"^\s*(\S+)")
+_FIRST_WORD = re.compile(r"^(?:\w+|\W)")
 _NO_SPACE = re.compile(r"\s+")
 
 # Prose detection for files the gate cannot parse-check (mod-overseer PR
@@ -144,18 +160,25 @@ def checked_suggestion(
         # a block, in any file: a shebang file is Python for the parse check
         # and still has prose in its comments.
         return None
-    if _is_python(finding.file, lines[0]):
-        if not (
-            _same_python_anchor(original, candidate)
-            and _still_parses(lines, anchored_line, candidate)
-        ):
-            return None
-    elif (
-        _not_a_rewrite_of(original, candidate, finding.file)
-        or not _replaces_the_line(original, candidate)
-    ):
-        return None
-    return candidate
+    return candidate if _is_code_for_the_line(finding.file, lines, anchored_line, candidate) else None
+
+
+def _is_code_for_the_line(path: str, lines: list[str], number: int, candidate: str) -> bool:
+    """The rewrite tests for one line: Python by its parser, any other file by
+    where the line starts and what it keeps."""
+    original = lines[number - 1]
+    python = _is_python(path, lines[0])
+    if _speaks_to_the_author([original], [candidate], path, python=python):
+        return False
+    if not python:
+        return not _not_a_rewrite_of(original, candidate, path) and _replaces_the_line(
+            original, candidate,
+        )
+    if not (_same_python_anchor(original, candidate) and _still_parses(lines, number, candidate)):
+        return False
+    return number not in _string_text_lines(lines) or (
+        _replaces_the_line(original, candidate) and _rewrites_the_text(original, candidate)
+    )
 
 
 def _is_python(path: str, first_line: str) -> bool:
@@ -220,16 +243,128 @@ def _not_a_rewrite_of(original: str, candidate: str, path: str) -> bool:
     """True when a candidate for a file the gate cannot parse cannot be a
     one-line rewrite of `original`: the anchored line is blank (the block
     would insert, not replace), the candidate elides code with `...` outside
-    a string (code files only; an ellipsis is prose in a document), or the
-    line has identifiers and the candidate shares none of them."""
+    a string or opens or closes other brackets than the line does (code files
+    only; both are prose in a document), or the line has identifiers and the
+    candidate shares none of them."""
     if not original.strip():
         return True
-    if not path.lower().endswith(_DOC_SUFFIXES) and _PLACEHOLDER.search(
-        _STRING_LITERAL.sub('""', candidate)
+    if not path.lower().endswith(_DOC_SUFFIXES) and (
+        _PLACEHOLDER.search(_STRING_LITERAL.sub('""', candidate))
+        or _net_brackets(original) != _net_brackets(candidate)
     ):
         return True
     before = set(_IDENTIFIER.findall(original))
     return bool(before) and not before & set(_IDENTIFIER.findall(candidate))
+
+
+# What opens a comment, at the start of the line or after a space, so a URL, a
+# shell `${name#prefix}` and `#` in a color do not. `//` divides in Python.
+_COMMENT = re.compile(r"(?:^|(?<=\s))(?://|/\*|<!--|#(?!!))")
+_PYTHON_COMMENT = re.compile(r"#(?!!)")
+_COMMENT_LINE = re.compile(r"^\s*(?://|/\*|<!--|#(?!!))")
+# A comment a tool reads. It belongs to the code, reason included.
+_DIRECTIVE = re.compile(
+    r"^\W*(?:noqa|nosec|type:|pragma|pylint|pyright|mypy|ruff|fmt:|isort|"
+    r"eslint|prettier|ts-|shellcheck|yamllint|nolint|nosemgrep|codespell)",
+    re.IGNORECASE,
+)
+_WORD = re.compile(r"[a-z][a-z0-9_]*")
+_NOTE_MIN_WORDS = 4
+# Four or more plain words in a row, one of them a word code does not use.
+# `and`, `of` and `to` are left out: SQL and `for (const x of y)` use them.
+_WORD_RUN = re.compile(r"(?<![\w.$-])[A-Za-z][A-Za-z']*(?: +[A-Za-z][A-Za-z']*){3,}")
+_INSTRUCTION_WORDS = frozenset({
+    "the", "an", "that", "so", "instead", "should", "must", "which", "your",
+})
+_STAND_IN = re.compile(r"""(["'`])\s*(?:\.\.\.|\u2026)\s*\1""")
+
+
+def _speaks_to_the_author(
+    original: Sequence[str], candidate: Sequence[str], path: str, *, python: bool,
+) -> bool:
+    """True when the candidate holds words for a reader, not a replacement
+    for the original lines (see "Words are not code" in the module docstring)."""
+    if path.lower().endswith(_DOC_SUFFIXES):
+        return not _rewrites_the_text(" ".join(original), " ".join(candidate))
+    if len(original) == len(candidate) == 1 and _COMMENT_LINE.match(original[0]):
+        return not _rewrites_the_text(original[0], candidate[0])
+    return (
+        _adds_a_note(original, candidate, _PYTHON_COMMENT if python else _COMMENT)
+        or _stands_in(original, candidate)
+        or (
+            not python and any(map(_holds_an_instruction, candidate))
+            and not any(map(_holds_an_instruction, original))
+        )
+    )
+
+
+def _words(text: str) -> set[str]:
+    return set(_WORD.findall(text.lower()))
+
+
+def _rewrites_the_text(original: str, candidate: str) -> bool:
+    """True when free text keeps at least half of the words it replaces."""
+    before = _words(original)
+    return 2 * len(before & _words(candidate)) >= len(before)
+
+
+def _code_and_comment(line: str, opener: re.Pattern[str]) -> tuple[str, str]:
+    """`line` with its strings emptied, split where its comment opens."""
+    bare = _STRING_LITERAL.sub('""', line)
+    match = opener.search(bare)
+    return (bare[:match.start()], bare[match.start():]) if match else (bare, "")
+
+
+def _adds_a_note(
+    original: Sequence[str], candidate: Sequence[str], opener: re.Pattern[str],
+) -> bool:
+    """True when a comment of four or more words is not a rewrite of one the
+    original lines carry. A directive such as `noqa` is never a note."""
+    before = [_code_and_comment(line, opener)[1] for line in original]
+    return any(
+        len(_words(note)) >= _NOTE_MIN_WORDS
+        and not _DIRECTIVE.match(note)
+        and not any(_words(old) and _rewrites_the_text(old, note) for old in before)
+        for note in (_code_and_comment(line, opener)[1] for line in candidate)
+    )
+
+
+def _stands_in(original: Sequence[str], candidate: Sequence[str]) -> bool:
+    """True when a string that is only `...` takes the place of a real one."""
+    return any(map(_STAND_IN.search, candidate)) and not any(map(_STAND_IN.search, original))
+
+
+def _holds_an_instruction(line: str) -> bool:
+    """True when English runs through the code of `line`, outside its strings
+    and comments: `exit once the lock is free`."""
+    code, _ = _code_and_comment(line, _COMMENT)
+    return any(
+        _INSTRUCTION_WORDS & set(run.lower().split()) for run in _WORD_RUN.findall(code)
+    )
+
+
+def _string_text_lines(lines: list[str]) -> set[int]:
+    """The lines of a Python file that a triple-quoted string covers."""
+    covered: set[int] = set()
+    opened: list[int] = []
+    try:
+        for token in tokenize.generate_tokens(io.StringIO("\n".join(lines)).readline):
+            if token.type == tokenize.STRING and token.string.endswith(('"""', "'''")):
+                covered.update(range(token.start[0], token.end[0] + 1))
+            elif token.type == tokenize.FSTRING_START:
+                opened.append(token.start[0] if token.string.endswith(('"""', "'''")) else 0)
+            elif token.type == tokenize.FSTRING_END and (first := opened.pop()):
+                covered.update(range(first, token.end[0] + 1))
+    except (tokenize.TokenError, SyntaxError, ValueError):
+        # The caller parsed this file, so this is a tokenizer limit. What was
+        # read up to it still counts.
+        return covered
+    return covered
+
+
+def _net_brackets(line: str) -> tuple[int, ...]:
+    code, _ = _code_and_comment(line, _COMMENT)
+    return tuple(code.count(a) - code.count(b) for a, b in ("()", "[]", "{}"))
 
 
 def _reads_as_prose(candidate: str, path: str) -> bool:
@@ -338,14 +473,16 @@ def _line_anchor(stripped_line: str) -> str | None:
 def _same_python_anchor(original: str, candidate: str) -> bool:
     """Keep a recognizable statement or call anchor, and keep code as code.
 
-    Fragments such as dictionary entries still rely on source evidence and
-    parsing. The gate does not guess a statement anchor for those fragments.
+    A fragment with no such anchor, such as a dictionary entry or a decorator,
+    keeps its first word or symbol: `none` does not replace `@cache`.
     """
     original, candidate = original.strip(), candidate.strip()
-    return (
-        bool(original) and original.startswith("#") == candidate.startswith("#")
-        and _python_anchor(original) == _python_anchor(candidate)
-    )
+    if not original or not candidate or original.startswith("#") != candidate.startswith("#"):
+        return False
+    anchor = _python_anchor(original)
+    if anchor is None and _FIRST_WORD.findall(original) != _FIRST_WORD.findall(candidate):
+        return False
+    return anchor == _python_anchor(candidate)
 
 
 def _python_anchor(line: str) -> tuple[str, str] | None:
@@ -506,21 +643,66 @@ def checked_span_suggestion(
     if not any(view.matches(start, original) for view in hunks):
         return None
     replacement = _indented_like(replacement, original[0])
-    if [r.rstrip() for r in replacement] == [o.rstrip() for o in original]:
+    if not (
+        _replaces_the_span(lines, start, end, replacement)
+        and _span_is_code(finding.file, lines, start, end, replacement)
+        and _span_still_parses(lines, start, end, replacement)
+    ):
         return None
+    return SpanSuggestion(start, end, "\n".join(replacement))
+
+
+def _span_is_code(
+    path: str, lines: list[str], start: int, end: int, replacement: list[str],
+) -> bool:
+    """False when the replacement holds words for the author, by the same
+    rules as one line."""
+    original = lines[start - 1:end]
+    if _SIGN_OFF in "\n".join(replacement).lower():
+        return False
+    if _speaks_to_the_author(original, replacement, path, python=True):
+        return False
+    return not {start, end} <= _string_text_lines(lines) or _rewrites_the_text(
+        " ".join(original), " ".join(replacement),
+    )
+
+
+def _span_still_parses(
+    lines: list[str], start: int, end: int, replacement: list[str],
+) -> bool:
+    """`_still_parses` for a span: no join with the line after it, and a file
+    that parses as it stands and with the span replaced."""
+    original = lines[start - 1:end]
     if original[-1].rstrip().endswith("\\"):
-        return None
-    text = "\n".join(replacement)
-    if _leaves_open(text) and not _leaves_open("\n".join(original)):
-        return None
-    if _SIGN_OFF in text.lower():
-        return None
+        return False
+    if _leaves_open("\n".join(replacement)) and not _leaves_open("\n".join(original)):
+        return False
     try:
         ast.parse("\n".join(lines))
         ast.parse("\n".join(lines[: start - 1] + replacement + lines[end:]))
     except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return None
-    return SpanSuggestion(start, end, text)
+        return False
+    return True
+
+
+def _replaces_the_span(
+    lines: list[str], start: int, end: int, replacement: list[str],
+) -> bool:
+    """True when the replacement is code for lines `start`..`end`: one of its
+    lines starts where the span starts, as it is or inside a new `if` or `try`,
+    and neither end repeats the line next to the span, which would then stand
+    in the file twice. An unchanged span is no replacement."""
+    if [r.rstrip() for r in replacement] == [o.rstrip() for o in lines[start - 1:end]]:
+        return False
+    if not any(_replaces_the_line(lines[start - 1], row) for row in replacement):
+        return False
+    first, last = replacement[0].strip(), replacement[-1].strip()
+    above = lines[start - 2].strip() if start > 1 else ""
+    below = lines[end].strip() if end < len(lines) else ""
+    return not (
+        first == above != lines[start - 1].strip()
+        or last == below != lines[end - 1].strip()
+    )
 
 
 def _lines_of(suggestion: str) -> list[str] | None:
