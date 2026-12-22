@@ -112,15 +112,12 @@ def lines_of_thread(comment: Mapping[str, Any], anchor: int) -> tuple[int, ...]:
     return (anchor, *listed_lines(comment.get("body") or "", shift=shift))
 
 
-def finding_lines(finding: Finding) -> tuple[int, ...]:
-    """The line a finding's thread sits on, then each line it stands for."""
-    return tuple(dict.fromkeys((finding.line, *finding.reported_lines)))
-
-
 def finding_keys(finding: Finding) -> tuple[str, ...]:
-    """The `finding_key` of every line in `finding_lines`."""
+    """The `finding_key` of the line a finding's thread sits on, then of each
+    line a grouped thread stands for."""
     return tuple(
-        finding_key(finding.file, n, finding.rule_name) for n in finding_lines(finding)
+        finding_key(finding.file, n, finding.rule_name)
+        for n in dict.fromkeys((finding.line, *finding.reported_lines))
     )
 
 

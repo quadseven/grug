@@ -271,14 +271,16 @@ def test_the_thread_carries_the_highest_severity_and_the_review_counts_every_fin
              _finding(228, severity="medium")]
     result, _ = _review(found, event="REQUEST_CHANGES", posts_verdict=True)
     [comment] = result.comments
+    # The thread moved off all three lines; the count must not lose them.
+    assert comment.line == CALL_LINE
     assert carry_forward.parse_severity(comment.body) == "high"
     assert "3 finding(s)" in result.body
     assert "does not post inline again" not in result.body
 
 
-def test_every_grouped_line_maps_to_the_one_comment(monkeypatch):
-    """The Hunt Board links each finding to its thread by its own line."""
-    result, posted = _review(_repeated())
+def _captured_ids(monkeypatch, result, posted) -> tuple[dict, list]:
+    """(comment id per finding line, stored records); ids count up from 900
+    in posting order."""
     records = []
     monkeypatch.setattr(cr_dispatch, "with_install_token_retry", lambda i, fn: fn("t"))
     monkeypatch.setattr(cr_dispatch, "put_comment_record", lambda **kw: records.append(kw))
@@ -291,8 +293,25 @@ def test_every_grouped_line_maps_to_the_one_comment(monkeypatch):
         findings=posted, review_span_context=None, head_sha="abc123",
         author_login="author", failure_log="failed",
     )
+    return ids, records
+
+
+def test_every_grouped_line_maps_to_the_one_comment(monkeypatch):
+    """The Hunt Board links each finding to its thread by its own line."""
+    ids, records = _captured_ids(monkeypatch, *_review(_repeated()))
     assert len(records) == 1
     assert {n: ids.get((PATH, RULE, n)) for n in REPORTED} == dict.fromkeys(REPORTED, 900)
+
+
+def test_a_thread_moved_onto_a_line_does_not_take_that_lines_own_comment(monkeypatch):
+    """A different finding of the same rule on line 60 is posted first, as
+    comment 900; the group's thread, comment 901, also sits on line 60."""
+    own = _finding(CALL_LINE, message="The response is never closed.")
+    result, posted = _review([own, *_repeated()])
+    assert [c.line for c in result.comments] == [CALL_LINE, CALL_LINE]
+    ids, _ = _captured_ids(monkeypatch, result, posted)
+    assert ids[(PATH, RULE, CALL_LINE)] == 900
+    assert ids[(PATH, RULE, REPORTED[0])] == 901
 
 
 def test_a_queued_publication_keeps_the_grouped_lines():
