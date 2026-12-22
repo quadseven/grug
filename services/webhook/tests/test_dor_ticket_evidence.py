@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from personas.tpm.dor_checks import (
     IssueFacts,
+    check_linked_issue_completeness,
     check_ticket_evidence,
     run_all,
     ticket_evidence_quotes,
@@ -245,6 +246,60 @@ def test_two_closing_links_name_only_the_undelivered_ticket():
     assert not r.passed
     assert "#8: The report lists retries (only a Proof line)" in r.detail and "`Refs #8`" in r.detail
     assert "#7" not in r.detail
+
+
+# --- the ticket's own boxes (#2302): evidence in the body delivers them ---------
+
+
+def test_completeness_accepts_open_boxes_all_quoted_with_evidence():
+    r = check_linked_issue_completeness(pr(DELIVERED, links="Closes #7"), fetch_issue=fetch({7: TICKET}))
+    assert r.passed and not r.skipped
+    assert "#7: 2 quoted with evidence" in r.detail
+
+
+def test_completeness_blocks_a_box_on_a_proof_line():
+    r = check_linked_issue_completeness(pr(FULL, links="Closes #7"), fetch_issue=fetch({7: TICKET}))
+    assert not r.passed
+    assert "#7: The guard runs on the deployed runner" in r.detail
+    assert "The parser keeps a box split" not in r.detail
+
+
+def test_completeness_blocks_a_box_missing_from_the_evidence():
+    section = "#7\n- [x] The parser keeps a box split\n  Evidence: test_split passed\n"
+    r = check_linked_issue_completeness(pr(section, links="Closes #7"), fetch_issue=fetch({7: TICKET}))
+    assert not r.passed
+    assert "#7: The guard runs on the deployed runner" in r.detail
+
+
+def test_completeness_blocks_a_ticked_quote_with_no_evidence_line():
+    section = DELIVERED.replace("  Evidence: run 12 passed\n", "")
+    r = check_linked_issue_completeness(pr(section, links="Closes #7"), fetch_issue=fetch({7: TICKET}))
+    assert not r.passed and "The guard runs on the deployed runner" in r.detail
+
+
+def test_completeness_does_not_take_one_tickets_evidence_for_another():
+    tickets = {7: TICKET, 8: TICKET}
+    body = pr(DELIVERED, links="Closes #7\n\nCloses #8")
+    r = check_linked_issue_completeness(body, fetch_issue=fetch(tickets))
+    assert not r.passed
+    assert "#8: The parser keeps a box split" in r.detail and "#7:" not in r.detail
+
+
+def test_completeness_does_not_guess_which_of_two_tickets_loose_quotes_belong_to():
+    body = pr(DELIVERED.replace("#7\n", ""), links="Closes #7\n\nRefs #8")
+    r = check_linked_issue_completeness(body, fetch_issue=fetch({7: TICKET, 8: TICKET}))
+    assert not r.passed and "#7: The parser keeps a box split" in r.detail
+
+
+def test_both_blocking_rules_pass_a_whole_delivery_and_fail_a_partial_one():
+    rules = ("linked-issue-completeness", "ticket-evidence")
+
+    def verdicts(section):
+        results = run_all(pr(section, links="Closes #7"), fetch_issue=fetch({7: TICKET}))
+        return [r.passed for r in results if r.name in rules]
+
+    assert verdicts(DELIVERED) == [True, True]
+    assert verdicts(FULL) == [False, False]
 
 
 def test_run_all_includes_the_rule():

@@ -235,7 +235,7 @@ Grug reviews its own repo, so fill in the Hunt Plan from the
 | `acceptance` | `## Acceptance criteria` (or `## Test plan`) has 3+ non-empty bullets | yes |
 | `estimate` | The body says `Size: XS`, `S`, `M` or `L` (XL must be split) | yes |
 | `scope-fence` | `## Out of scope` is not empty | yes |
-| `linked-issue-completeness` | Every ticket closed by a closing keyword has its boxes ticked | yes |
+| `linked-issue-completeness` | Every box of each closing-keyword ticket is ticked, met by a merged PR on that ticket, or quoted `- [x]` with an `Evidence:` line under `## Ticket evidence` | yes |
 | `linked-issue-epic` | Every ticket the body names is an epic or belongs to one | yes |
 | `ticket-evidence` | Every unticked box of each `Refs` or closing-keyword ticket is quoted under `## Ticket evidence` with an `Evidence:` or `Proof:` line; behind a closing keyword, only `Evidence:` counts | yes |
 | `operator-hold` | Every step under `## Operator steps before merge` is checked and no unchecked box says to hold the merge | yes |

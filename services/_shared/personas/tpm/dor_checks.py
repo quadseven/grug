@@ -13,7 +13,7 @@ example bullets live in comments the rendered PR never shows.
   scope-fence  - ## Out of scope present
   issue-link   - Refs #N / Refs owner/name#N / Part of #N / closes #N ... (advisory)
   loom-footer  - a Loom-ticket PR carries the Loom audit footer (advisory)
-  linked-issue-completeness - linked issue(s) have all non-exempt checkboxes ticked
+  linked-issue-completeness - linked issue(s) have all non-exempt checkboxes ticked or evidenced
   linked-issue-epic - every ticket the PR names is an epic or belongs to one (grug#1034)
   in-scope     - all changed files trace to the linked issue's scope (advisory)
   operator-hold - no unticked `## Operator steps before merge` step or do-not-merge box
@@ -444,8 +444,9 @@ def check_linked_issue_completeness(
     fetch_siblings: SiblingFetcher | None = None,
 ) -> CheckResult:
     """Check that linked issues (via Closes/Fixes/Resolves #N) have all
-    non-exempt acceptance/test checkboxes ticked, or the box's criterion
-    delivered by a merged PR on the same ticket (`sibling_evidence`).
+    non-exempt acceptance/test checkboxes ticked, or delivered: quoted ticked
+    with an `Evidence:` line in this body's `## Ticket evidence` (#2302), or
+    its criterion met by a merged PR on the same ticket (`sibling_evidence`).
 
     This is the only check that needs IO (fetching the issue body). The fetcher
     is injected as a keyword arg so the parsing/scan logic stays unit-testable
@@ -488,6 +489,8 @@ def check_linked_issue_completeness(
     fetch_failures: list[int] = []
     no_criteria: list[int] = []
     delivered: list[str] = []
+    evidenced: list[str] = []
+    quotes = _quotes_by_ticket(body)
     for num in issue_numbers:
         try:
             issue_body = fetch_issue(num)
@@ -499,7 +502,11 @@ def check_linked_issue_completeness(
             )
             fetch_failures.append(num)
             continue
-        open_items, total_items = _scan_checklist(issue_body, max_chars=None)
+        unticked, total_items = _scan_checklist(issue_body, max_chars=None)
+        mine = quotes.get(num, {})
+        open_items = [i for i in unticked if mine.get(_norm_box(i)) != "evidence"]
+        if len(open_items) < len(unticked):
+            evidenced.append(f"#{num}: {len(unticked) - len(open_items)} quoted with evidence")
         met = _met_by_siblings(num, open_items, issue_body, fetch_siblings)
         if met:
             prs = sorted(set(met.values()))
@@ -519,9 +526,9 @@ def check_linked_issue_completeness(
         detail = "linked issue(s) have unchecked items: " + "; ".join(failures)
         return CheckResult("linked-issue-completeness", False, detail)
 
-    sibling_note = (
+    delivery_note = (
         f"; criteria met by merged PRs ({'; '.join(delivered)})" if delivered else ""
-    )
+    ) + (f"; open boxes delivered by this PR ({'; '.join(evidenced)})" if evidenced else "")
 
     # No failures found. An issue with NO checkbox criteria was not evaluated
     # either: nothing was unchecked because nothing was there to check, and
@@ -540,7 +547,7 @@ def check_linked_issue_completeness(
         if fetch_failures:
             detail += f"; fetch failed for #{fetch_failures} (fail-open)"
         return CheckResult(
-            "linked-issue-completeness", True, detail + sibling_note, skipped=True,
+            "linked-issue-completeness", True, detail + delivery_note, skipped=True,
         )
 
     # If any fetches failed, we fail open (pass) but
@@ -550,13 +557,13 @@ def check_linked_issue_completeness(
         return CheckResult(
             "linked-issue-completeness", True,
             f"linked issues #{issue_numbers} checked; "
-            f"fetch failed for #{fetch_failures} (fail-open){sibling_note}",
+            f"fetch failed for #{fetch_failures} (fail-open){delivery_note}",
             skipped=True,
         )
 
     return CheckResult(
         "linked-issue-completeness", True,
-        f"linked issue(s) #{issue_numbers} all checkboxes ticked{sibling_note}",
+        f"linked issue(s) #{issue_numbers} all checkboxes ticked{delivery_note}",
     )
 
 
@@ -966,6 +973,15 @@ def ticket_evidence_quotes(body: str) -> dict[int | None, dict[str, str]]:
     return out
 
 
+def _quotes_by_ticket(body: str) -> dict[int, dict[str, str]]:
+    """The quotes that count for each `Refs` or closing-keyword ticket, by
+    ascending number. Quotes above any `#N` line belong to a lone ticket."""
+    numbers = sorted({int(n) for n in _EVIDENCE_LINK_PAT.findall(strip_code_spans(body or ""))})
+    quotes = ticket_evidence_quotes(body)
+    loose = quotes.get(None, {}) if len(numbers) == 1 else {}
+    return {num: {**loose, **quotes.get(num, {})} for num in numbers}
+
+
 def _closing_links(clean: str) -> tuple[set[int], list[str]]:
     """This repository's tickets a closing keyword names, and the cross-repo
     ones as written. The fetchers read one repository, so the second list is
@@ -1025,9 +1041,9 @@ def check_ticket_evidence(
     fetcher, as `ticket done` does (#782). Same-repo `#N` links only: a closing
     link to another repository is named as not read, and is `skipped` too.
     """
-    clean = strip_code_spans(body or "")
-    numbers = sorted({int(n) for n in _EVIDENCE_LINK_PAT.findall(clean)})
-    closing, elsewhere = _closing_links(clean)
+    quotes = _quotes_by_ticket(body)
+    numbers = list(quotes)
+    closing, elsewhere = _closing_links(strip_code_spans(body or ""))
     unread = f"{', '.join(elsewhere)} not read (another repository)" if elsewhere else ""
     if not numbers:
         return CheckResult(
@@ -1039,8 +1055,6 @@ def check_ticket_evidence(
             TICKET_EVIDENCE, True,
             f"tickets #{numbers} but no fetcher provided (fail-open)", skipped=True,
         )
-    quotes = ticket_evidence_quotes(body)
-    loose = quotes.get(None, {})
     missing: list[str] = []
     undelivered: dict[int, list[str]] = {}
     fetch_failures: list[int] = []
@@ -1060,8 +1074,7 @@ def check_ticket_evidence(
             continue
         checked.append(num)
         open_items, _ = _scan_checklist(issue_body, max_chars=None)
-        mine = {**(loose if len(numbers) == 1 else {}), **quotes.get(num, {})}
-        boxes = _unproven_boxes(open_items, mine, closing=num in closing)
+        boxes = _unproven_boxes(open_items, quotes[num], closing=num in closing)
         if boxes and num in closing:
             undelivered[num] = boxes
         else:

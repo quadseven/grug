@@ -47,7 +47,7 @@ graph is navigable. Never a closing keyword: the PR that mirrors this
 ticket links it with `Refs #N`, and the ticket is closed by hand once
 its acceptance boxes are ticked from evidence. A closing keyword closes
 it at merge, and Chief's blocking completeness check fails a PR that
-closes a ticket with an open box.
+closes a ticket with an open box its body gives no evidence for.
 
 EPIC LINK REQUIRED, no exceptions. Every work item belongs to an epic.
 Write `Part of #N` naming a live (open) epic, AND set the native
