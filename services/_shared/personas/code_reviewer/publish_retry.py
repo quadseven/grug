@@ -163,7 +163,10 @@ def _finding_from_record(raw: dict[str, Any]) -> Finding:
         )
         for origin in raw.get("origins") or ()
     )
-    return Finding(**{**raw, "origins": origins})
+    return Finding(**{
+        **raw, "origins": origins,
+        "reported_lines": tuple(raw.get("reported_lines") or ()),
+    })
 
 
 def queue_publication(pending: PendingPublication) -> bool:

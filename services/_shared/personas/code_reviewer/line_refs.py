@@ -102,6 +102,20 @@ def align_line_refs(
     return _PATH_REF_RE.sub(path_ref, _LINE_WORD_REF_RE.sub(word_ref, message))
 
 
+def without_line_numbers(message: str, path: str) -> str:
+    """`message` with its line numbers removed, whitespace collapsed.
+
+    Two reports of one finding differ only in the line each names (#2307).
+    A number goes only when it is written as a line ("line 12", "lines 3 and
+    4") or as `path:N` for the finding's own file, so a port, a limit or a
+    line of another file still tells two findings apart."""
+    def path_ref(m: re.Match[str]) -> str:
+        return m.group("path") if _same_file(m.group("path"), path) else m.group(0)
+
+    out = _PATH_REF_RE.sub(path_ref, _LINE_WORD_REF_RE.sub("line", message))
+    return " ".join(out.split())
+
+
 # A model-written location label: "Where:", "**Where:**", "**Where**:".
 _WHERE_LABEL_RE = re.compile(r"\*{0,2}Where\*{0,2}:\*{0,2}\s*")
 # The reference right after the label: "`path:N`", "path:N", or "line N".

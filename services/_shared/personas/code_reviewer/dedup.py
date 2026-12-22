@@ -16,7 +16,10 @@ The dedup key is (file, line, rule_name) — exactly the AC's
     line; only the exact (line, rule) pair dedups.
 
 Prior Grug findings are identified by a hidden HTML-comment marker
-appended to each inline-comment body (`rule_marker`). The marker is
+appended to each inline-comment body (`rule_marker`). A thread that stands
+for one finding reported on several lines (#2307) also carries those lines
+in a second marker (`lines_marker`), and every listed line counts as
+commented. The marker is
 invisible in GitHub's rendered web view (so it doesn't clutter the
 developer's PR) AND preserved verbatim in the REST `body` field — which
 is the surface dedup actually reads (`_fetch_pr_review_comments`).
@@ -42,6 +45,8 @@ Known limitations (accepted for v1):
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
+from typing import Any
 
 from personas.code_reviewer.persona import Finding
 
@@ -51,6 +56,9 @@ _MARKER_RE = re.compile(r"<!--\s*grug-rule:([A-Za-z0-9_-]+)\s*-->")
 _COMPLEXITY_FUNCTION_RE = re.compile(
     r"<!--\s*grug-complexity-function:([A-Za-z0-9_-]+)\s*-->"
 )
+# The lines a grouped thread stands for (#2307). Read only as the body's very
+# last marker, so a message that quotes one cannot list lines.
+_LINES_RE = re.compile(r"<!-- grug-lines:(\d+(?:,\d+)*) -->\s*\Z")
 # Threads posted before the marker above existed carry only the scanner's
 # fixed message. Without this fallback the first push after deploy re-flags
 # every function those threads already named (the duplicate this dedup was
@@ -77,6 +85,43 @@ def parse_rule(body: str) -> str | None:
     flagging a prior comment), the trailing real marker still wins."""
     matches = _MARKER_RE.findall(body or "")
     return matches[-1] if matches else None
+
+
+def lines_marker(lines: tuple[int, ...]) -> str:
+    """The hidden marker naming every line a grouped thread stands for."""
+    return f"<!-- grug-lines:{','.join(str(n) for n in lines)} -->"
+
+
+def listed_lines(body: str, *, shift: int = 0) -> tuple[int, ...]:
+    """The lines a grouped thread's body lists, each moved by `shift`, or ()
+    for a thread that stands for its own line only."""
+    match = _LINES_RE.search(body or "")
+    if match is None:
+        return ()
+    return tuple(int(n) + shift for n in match.group(1).split(","))
+
+
+def lines_of_thread(comment: Mapping[str, Any], anchor: int) -> tuple[int, ...]:
+    """`anchor` plus every line the thread's first comment lists.
+
+    `comment` is a GraphQL review comment. The listed lines are the numbers
+    at the commit the comment was posted on, so when GitHub has moved the
+    anchor since, they move by the same amount."""
+    line, original = comment.get("line"), comment.get("originalLine")
+    shift = int(line) - int(original) if line and original else 0
+    return (anchor, *listed_lines(comment.get("body") or "", shift=shift))
+
+
+def finding_lines(finding: Finding) -> tuple[int, ...]:
+    """The line a finding's thread sits on, then each line it stands for."""
+    return tuple(dict.fromkeys((finding.line, *finding.reported_lines)))
+
+
+def finding_keys(finding: Finding) -> tuple[str, ...]:
+    """The `finding_key` of every line in `finding_lines`."""
+    return tuple(
+        finding_key(finding.file, n, finding.rule_name) for n in finding_lines(finding)
+    )
 
 
 def finding_key(file: str, line: int, rule: str) -> str:
@@ -140,6 +185,14 @@ def prior_keys_from_comments(comments: list[dict]) -> set[str]:
         start = c.get("start_line") or c.get("original_start_line")
         if isinstance(start, int) and 0 < line_int - start < 6:
             keys.update(finding_key(path, n, rule) for n in range(start, line_int))
+        # A grouped thread (#2307) stands for every line it lists. Those are
+        # numbers at the commit it was posted on; they move with the anchor.
+        original = c.get("original_line")
+        shift = line_int - original if isinstance(original, int) else 0
+        keys.update(
+            finding_key(path, n, rule)
+            for n in listed_lines(c.get("body") or "", shift=shift)
+        )
     return keys
 
 

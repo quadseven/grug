@@ -36,8 +36,9 @@ from personas.review_publish import (
     is_partial_coverage, is_real_degradation,
 )
 from personas.code_reviewer.dedup import (
-    dedup_findings, finding_key, rule_marker,
+    dedup_findings, finding_key, finding_keys, lines_marker, rule_marker,
 )
+from personas.code_reviewer.finding_groups import group_findings
 from personas.code_reviewer.precedent import (
     ClassPrecision, finding_is_muted, mute_note,
 )
@@ -856,6 +857,15 @@ def _fenced(text: str) -> str:
     return f"{fence}\n{text}\n{fence}"
 
 
+def _reported_on(f: Finding) -> str:
+    """The sentence naming every line one grouped thread stands for (#2307)."""
+    lines = ", ".join(str(n) for n in f.reported_lines)
+    return (
+        f"The same finding was reported on {len(f.reported_lines)} lines of "
+        f"this file: {lines}."
+    )
+
+
 def _agent_prompt_block(f: Finding) -> str:
     """The copy-paste remediation prompt (#553), assembled DETERMINISTICALLY
     from finding fields - no extra LLM call, so it can never hallucinate
@@ -868,6 +878,7 @@ def _agent_prompt_block(f: Finding) -> str:
         f"In `{f.file}:{f.line}` address this {f.severity} / {cat} finding "
         f"(`{f.rule_name}`):",
         f.message,
+        *([_reported_on(f)] if f.reported_lines else []),
         f"Why it matters: {_why_it_matters(f.rule_name)}",
         "Fix focus: change only what the finding names; keep the fix "
         "minimal and line-exact; do not refactor beyond it.",
@@ -990,6 +1001,9 @@ def _inline_comment_body(
     finding for dedup (#189) — see dedup.parse_rule. The marker stays
     LAST (dedup.parse_rule reads the last marker in the body).
 
+    A grouped finding (#2307) names every line it was reported on under the
+    fold, and in a hidden `grug-lines` marker that ends the body.
+
     `committable=False` renders any suggestion as fenced prose: dispatch
     passes it when `checked_suggestion` (#1149) could not verify the fix.
 
@@ -1051,6 +1065,8 @@ def _inline_comment_body(
         )
     else:
         body = f"{head}\n\n{fold}"
+    if f.reported_lines:
+        body += f"\n\n{_reported_on(f)}"
     provenance = _provenance_block(f)
     if provenance:
         body += f"\n\n{provenance}"
@@ -1060,7 +1076,11 @@ def _inline_comment_body(
         and re.fullmatch(r"[A-Za-z0-9_-]+", f.complexity_function)
         else ""
     )
-    return f"{body}\n\n{_agent_prompt_block(f)}\n\n{rule_marker(f.rule_name)}{function_marker}"
+    grouped_marker = f"\n{lines_marker(f.reported_lines)}" if f.reported_lines else ""
+    return (
+        f"{body}\n\n{_agent_prompt_block(f)}\n\n"
+        f"{rule_marker(f.rule_name)}{function_marker}{grouped_marker}"
+    )
 
 
 # Rows of the findings table carried in the board body. Ten, because the body
@@ -1603,15 +1623,17 @@ def _review_verdict_line(
 
 def _review_findings_table(findings: tuple["Finding", ...]) -> str:
     """The review body's findings table: severity, file:line, finding id,
-    one-line title (grug#2045). Rows cap at `_REVIEW_TABLE_ROWS`, aligned
-    with the board's table."""
+    one-line title (grug#2045). One row per thread: a grouped one adds how
+    many lines it stands for (#2307). Rows cap at `_REVIEW_TABLE_ROWS`,
+    aligned with the board's table."""
     rows = [
         "| Severity | File:Line | Finding | Title |",
         "|---|---|---|---|",
     ]
     rows.extend(
-        f"| {severity_chip(f.severity)} | `{_md_code_span(f.file)}:{f.line}` | "
-        f"`{_md_code_span(f.rule_name)}` | {_md_table_cell(_one_liner(f))} |"
+        f"| {severity_chip(f.severity)} | `{_md_code_span(f.file)}:{f.line}`"
+        + (f" ({len(f.reported_lines)} lines)" if f.reported_lines else "")
+        + f" | `{_md_code_span(f.rule_name)}` | {_md_table_cell(_one_liner(f))} |"
         for f in findings[:_REVIEW_TABLE_ROWS]
     )
     if len(findings) > _REVIEW_TABLE_ROWS:
@@ -1694,7 +1716,7 @@ def _blocking_reasons(
     requested · 0 finding(s)" and named nothing. A PR-level gate (the
     reviewability policy) has no line to sit on at all. `count` is the
     blocking findings listed, for the verdict line."""
-    shown = {finding_key(f.file, f.line, f.rule_name) for f in posted}
+    shown = {key for f in posted for key in finding_keys(f)}
     standing = tuple(
         f for f in evaluation.findings
         if f.severity in _BLOCKING_SEVERITIES
@@ -1728,6 +1750,12 @@ def _blocking_reasons(
             "check summary's reviewability assessment suggests."
         )
     return "\n".join(lines), len(standing)
+
+
+def _precedent_note(f: Finding, notes: dict[str, str]) -> str:
+    """The precedent note of the first of the finding's lines that has one:
+    a grouped thread can sit on a line no finding was reported on."""
+    return next((notes[key] for key in finding_keys(f) if key in notes), "")
 
 
 def build_review_result(
@@ -1768,8 +1796,12 @@ def build_review_result(
     REVIEW; the check-run summary/conclusion still reflect ALL current
     findings (the bugs are still there).
 
+    Findings of one review with the same file, rule and message share one
+    thread that names every line (#2307, `group_findings`), after every filter
+    and before the comment cap. The verdict line still counts each finding.
+
     The second return value is `new_findings` itself, in the exact order
-    used to build `comments` below - one `InlineComment` per finding, same
+    used to build `comments` below - one `InlineComment` per thread, same
     order. Callers MUST thread it into `_capture_review_comments` as
     `findings=`: that function pairs GitHub's freshly-fetched comments with
     this tuple by POSITION (grug#967), so an order mismatch here would
@@ -1820,7 +1852,8 @@ def build_review_result(
             f for f in new_findings
             if finding_key(f.file, f.line, f.rule_name) not in held_back
         )
-    new_findings = _cap_inline_findings(new_findings)
+    ungrouped = new_findings
+    new_findings = _cap_inline_findings(group_findings(ungrouped, diff_text))
     if not posts_verdict:
         withheld = ""
     blocks = (
@@ -1838,17 +1871,18 @@ def build_review_result(
     right_side = diff_right_side(diff_text)
     comments = tuple(
         _checked_inline_comment(
-            f, texts.get(f.file, ""),
-            notes.get(finding_key(f.file, f.line, f.rule_name), ""),
+            f, texts.get(f.file, ""), _precedent_note(f, notes),
             right_side.get(f.file, ()),
         )
         for f in new_findings
     )
-    verdict_line = _review_verdict_line(head_sha, event, len(comments) + blocks[1])
+    posted_keys = {key for f in new_findings for key in finding_keys(f)}
+    posted_count = sum(
+        finding_key(f.file, f.line, f.rule_name) in posted_keys for f in ungrouped
+    )
+    verdict_line = _review_verdict_line(head_sha, event, posted_count + blocks[1])
     folds = "\n\n".join(
-        _finding_fold(
-            f, notes.get(finding_key(f.file, f.line, f.rule_name), ""),
-        )
+        _finding_fold(f, _precedent_note(f, notes))
         for f in new_findings[:_REVIEW_TABLE_ROWS]
     )
     return ReviewResult(

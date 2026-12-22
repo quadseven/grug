@@ -1,6 +1,8 @@
 """Blocking comment budget and the drip-feed rule (grug#1570)."""
 from __future__ import annotations
 
+from dataclasses import replace
+
 from llm_client import Backend, FindingOrigin
 from ledger import format_metrics, parse_row, tier_rates
 from personas.code_reviewer import dispatch as cr_dispatch
@@ -143,7 +145,9 @@ def test_drip_feed_spares_deterministic_findings():
 
 
 def test_build_review_result_posts_only_the_inline_share():
-    evaluation = CodeReviewEvaluation(findings=_blocking(3), conclusion="failure")
+    # Three different findings: repeats of one message share a thread (#2307).
+    findings = tuple(replace(f, message=f"defect {f.line}") for f in _blocking(3))
+    evaluation = CodeReviewEvaluation(findings=findings, conclusion="failure")
     held = frozenset({finding_key("a.py", 3, "r")})
 
     result, posted = cr_dispatch.build_review_result(
