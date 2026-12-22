@@ -202,7 +202,8 @@ def _unedited_merged_prs(
     import httpx  # type: ignore
 
     fields = "".join(
-        f"pr{int(n)}: pullRequest(number: {int(n)}) {{ number mergedAt lastEditedAt body }} "
+        f"pr{int(n)}: pullRequest(number: {int(n)}) {{ "
+        "number mergedAt lastEditedAt body mergeCommit { oid } } "
         for n in numbers
     )
     r = httpx.post(
@@ -229,7 +230,10 @@ def _unedited_merged_prs(
         if edited and _instant(edited) > _instant(merged):
             log.info("sibling_body_edited_after_merge", extra={"pr": pr.get("number")})
             continue
-        found.append(SiblingPr(int(pr["number"]), pr.get("body") or ""))
+        found.append(SiblingPr(
+            int(pr["number"]), pr.get("body") or "",
+            str((pr.get("mergeCommit") or {}).get("oid") or ""),
+        ))
     return tuple(sorted(found, key=lambda p: p.number))
 
 
