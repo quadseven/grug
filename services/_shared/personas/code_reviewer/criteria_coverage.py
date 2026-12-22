@@ -1015,13 +1015,6 @@ def _exempt_by_sibling(
     return exempt
 
 
-_ALREADY_DELIVERED_RE = re.compile(r"Done:\s*(?:#\d+|[0-9a-f]{7,})", re.I)
-
-
-def _already_delivered_by_other_pr(text: str) -> bool:
-    return bool(_ALREADY_DELIVERED_RE.search(text or ""))
-
-
 # A fixture can specify its own output, and running a suite can be the
 # deliverable (#2240). Require a whole verification instruction with short
 # noun phrases. A bare mention of a fixture or suite is insufficient.
@@ -1090,7 +1083,6 @@ def _state_criteria(
         if (_is_runtime_criterion(c.text) or _is_live_criterion(c.text))
         and not _met_by_rename(c.text, renamed)
         and not is_future_post_merge_observation(c.text)
-        and not _already_delivered_by_other_pr(c.text)
         and not _cited_by_doc_hunk(c.text, hunks)
     ]
     exempt = _exempt_by_sibling(criteria, state)

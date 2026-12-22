@@ -41,7 +41,9 @@ from personas.code_reviewer.weakened_verification import (
     RULE_CATEGORIES as _WEAKENED_RULE_CATEGORIES,
 )
 from personas.tpm.dor_checks import section_text
-from personas.tpm.sibling_evidence import SiblingFetcher, delivered_criteria
+from personas.tpm.sibling_evidence import (
+    SiblingFetcher, cited_sibling, delivered_criteria, has_done_mark,
+)
 from personas.tpm.ticket_compliance import closes_refs, strip_code_spans
 
 log = logging.getLogger(
@@ -288,11 +290,13 @@ def _with_delivered(
     number: int, criteria: list[Criterion], issue_body: str,
     fetch_siblings: SiblingFetcher | None,
 ) -> list[Criterion]:
-    """`criteria` with the open ones a merged PR on the ticket delivered
-    marked so (grug#1530). No open criterion means no read; a failed read
-    leaves them open."""
+    """`criteria` with those a merged PR on the ticket delivered marked so:
+    an open one that PR's report shows (#1530), and a ticked one whose
+    `Done:` mark cites that PR (#2016). Nothing to prove means no read; a
+    failed read leaves every criterion as it was."""
     open_texts = [text for state, text in criteria if state == "open"]
-    if fetch_siblings is None or not open_texts:
+    marked = [text for state, text in criteria if state == "ticked" and has_done_mark(text)]
+    if fetch_siblings is None or not (open_texts or marked):
         return criteria
     try:
         siblings = fetch_siblings(number)
@@ -302,15 +306,19 @@ def _with_delivered(
             extra={"issue_number": number, "kind": type(e).__name__},
         )
         return criteria
-    met = delivered_criteria(open_texts, siblings, issue_body)
+    met = {("open", t): n for t, n in delivered_criteria(open_texts, siblings, issue_body).items()}
+    for text in marked:
+        cited = cited_sibling(text, siblings)
+        if cited is not None:
+            met["ticked", text] = cited
     if met:
         log.info(
             "linked_issue_criteria_delivered",
             extra={"issue_number": number, "criteria": len(met)},
         )
     return [
-        (f"delivered by merged #{met[text]}", text)
-        if state == "open" and text in met else (state, text)
+        (f"delivered by merged #{met[state, text]}", text)
+        if (state, text) in met else (state, text)
         for state, text in criteria
     ]
 

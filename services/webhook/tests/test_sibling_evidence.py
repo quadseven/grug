@@ -15,7 +15,7 @@ from personas.code_reviewer.linked_issue import (
 from personas.code_reviewer.persona import Finding
 from personas.tpm import issue_fetcher, ticket_compliance_run
 from personas.tpm.dor_checks import check_linked_issue_completeness
-from personas.tpm.sibling_evidence import SiblingPr, delivered_criteria
+from personas.tpm.sibling_evidence import SiblingPr, cited_sibling, delivered_criteria
 
 _MEASURED = "Count and document the private names reached through `ctx.server` in apiv2"
 _ALL = "Repeat the move for all remaining GET endpoints"
@@ -184,6 +184,26 @@ def test_merged_siblings_keeps_only_merged_prs_that_link_the_ticket(monkeypatch)
     assert [pr.number for pr in found] == [1, 11]
     assert len(queries) == 1
     assert "pr2:" not in queries[0] and "pr4:" not in queries[0] and "pr7:" not in queries[0]
+
+
+def test_a_done_mark_is_proven_by_the_merged_pr_read(monkeypatch) -> None:
+    """#2016: the mark cites a PR this read returned, by its number or its
+    merge commit. The PR under review, an open one, one of another repository
+    and one edited after its merge are never returned, so they prove nothing."""
+    events = [
+        _event(1), _event(2, merged=False), _event(4, repo="repos/owner/other"),
+        _event(5), _event(7),
+    ]
+    queries = _github(monkeypatch, events, {
+        1: {**_pr(), "mergeCommit": {"oid": "abc1234def5678900000000000000000000000ff"}},
+        5: _pr(edited="2026-01-01T00:00:01Z"),
+    })
+    found = issue_fetcher.merged_siblings("t", "owner", "name", 9, pr_number=7)
+    assert "mergeCommit { oid }" in queries[0]
+    assert cited_sibling("The guard runs. Done: #1", found) == 1
+    assert cited_sibling("The guard runs. Done: abc1234de", found) == 1
+    for number in (2, 4, 5, 7):
+        assert cited_sibling(f"The guard runs. Done: #{number}", found) is None
 
 
 def test_a_body_edited_after_the_merge_is_no_evidence(monkeypatch) -> None:

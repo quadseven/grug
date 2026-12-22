@@ -19,6 +19,10 @@ Some criteria no report can show, so they stay open until a person ticks them:
 one about the whole ticket ("all remaining routes"), a negative ("no handler
 reads ..."), and a `Live:` one, which a running system proves.
 
+A ticked criterion counts too when its own `Done:` mark cites one of those
+merged PRs (#2016): the tick and the mark are the author's claim, and the
+read of the cited PR is what proves it.
+
 Deterministic and pure: no model call, no IO. `issue_fetcher` does the read.
 """
 
@@ -36,10 +40,12 @@ MIN_SHARE = 0.6
 
 @dataclass(frozen=True, slots=True)
 class SiblingPr:
-    """A merged pull request that links the ticket, with its body as merged."""
+    """A merged pull request that links the ticket, with its body as merged
+    and the commit the merge made."""
 
     number: int
     body: str
+    merge_sha: str = ""
 
 
 SiblingFetcher = Callable[[int], tuple[SiblingPr, ...]]
@@ -105,6 +111,36 @@ def _report(pr: SiblingPr, ticket_lines: frozenset[str]) -> str:
             continue
         kept.append(line)
     return "\n".join(kept)
+
+
+# "Done: #12" or "Done: abc1234de": the merged PR a ticked box says met it.
+# Both groups are empty for a mark that cites neither.
+_DONE_MARK_RE = re.compile(
+    r"\bdone:(?:\s*(?:#(\d+)|([0-9a-f]{7,40}))\b)?", re.IGNORECASE,
+)
+
+
+def has_done_mark(criterion: str) -> bool:
+    """Whether a `Done:` mark cites a PR number or a commit to look up."""
+    return any(number or sha for number, sha in _DONE_MARK_RE.findall(criterion))
+
+
+def cited_sibling(criterion: str, siblings: Iterable[SiblingPr]) -> int | None:
+    """The merged PR a ticked criterion's `Done:` mark cites (#2016), or
+    None. The mark is text anyone who edits the ticket can type, so it counts
+    only when it names one of `siblings`, by number or merge commit, and every
+    mark must: one that names nothing merged leaves part of the criterion
+    undelivered."""
+    siblings = tuple(siblings)
+    cited = [
+        next((
+            pr.number for pr in siblings
+            if (number and pr.number == int(number))
+            or (sha and pr.merge_sha.startswith(sha.lower()))
+        ), None)
+        for number, sha in _DONE_MARK_RE.findall(criterion)
+    ]
+    return cited[0] if cited and None not in cited else None
 
 
 def delivered_criteria(
