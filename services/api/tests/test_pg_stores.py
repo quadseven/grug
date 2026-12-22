@@ -321,6 +321,68 @@ def test_claim_delivery_win_once_and_expired_takeover(pg):
     assert store.claim_delivery(did) is True
 
 
+def _bad_answer(now: float) -> tuple[int, bool]:
+    """One unusable answer under the shipped rule (three over three hours)."""
+    from adapters import install_store as store
+
+    row = store.note_backend_failure_streak(
+        "openrouter", now=now, min_answers=3, min_seconds=3 * 3600,
+    )
+    return row["count"], row["alerted"]
+
+
+def test_backend_failure_streak_alerts_on_count_and_time(pg):
+    """grug#2301: three unusable answers over three hours, with no good answer
+    between them, make an alert."""
+    from adapters import install_store as store
+
+    start, hour = time.time(), 3600
+    assert [_bad_answer(start + h * hour) for h in (0, 1, 2)] == [
+        (1, False), (2, False), (3, False),
+    ]
+    assert store.backend_streak_is_over("openrouter") is False
+    # A good answer before the three hours: the next streak starts at one,
+    # and its three hours run from its own first answer.
+    assert store.end_backend_failure_streak("openrouter") is False
+    assert store.backend_streak_is_over("openrouter") is True
+    assert [_bad_answer(start + h * hour) for h in (4, 5, 6.9, 7)] == [
+        (1, False), (2, False), (3, False), (4, True),
+    ]
+
+
+def test_a_backend_alert_stays_recorded_until_its_issue_is_closed(pg):
+    """grug#2301: a close that has not finished must not lose the alert, and
+    must not drop a streak that began meanwhile."""
+    from adapters import install_store as store
+
+    start, hour = time.time(), 3600
+    assert store.end_backend_failure_streak("openrouter") is False  # no row yet
+    for h in (0, 1, 3):
+        _bad_answer(start + h * hour)
+    assert store.end_backend_failure_streak("openrouter") is True
+    assert _bad_answer(start + 4 * hour) == (1, True)
+    store.clear_backend_alert("openrouter")
+    assert _bad_answer(start + 5 * hour) == (2, True)
+
+    assert store.end_backend_failure_streak("openrouter") is True
+    store.clear_backend_alert("openrouter")
+    assert store.end_backend_failure_streak("openrouter") is False
+    assert _bad_answer(start + 6 * hour) == (1, False)
+
+
+def test_a_backend_alert_outlives_the_purge(pg):
+    """A backend that is seldom called can recover months after its alert.
+    Its row must still be there, or its issue would stay open for good."""
+    from adapters import install_store as store
+
+    long_ago = time.time() - 200 * 86400
+    for h in (0, 1, 3):
+        _bad_answer(long_ago + h * 3600)
+    with pg.get_pool().connection() as conn:
+        conn.execute("DELETE FROM grug_kv WHERE ttl <= EXTRACT(EPOCH FROM now())")
+    assert store.end_backend_failure_streak("openrouter") is True
+
+
 def test_claim_review_per_head_sha_win_once_and_distinct_sha(pg):
     """The historical head_sha argument is an opaque review-input identity.
 
