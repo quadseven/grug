@@ -395,6 +395,10 @@ def decode_job(body: str | bytes) -> QueueJob:
     )
 
 
+class ElderRetryScheduled(RuntimeError):
+    """Dispatch left Elder pending for another bounded, degraded pass."""
+
+
 class JobNotDue(Exception):
     """A queued job carries a `not_before` time still in the future.
 
