@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from personas.tpm.dor_checks import (
     IssueFacts,
+    check_linked_issue_completeness,
     check_ticket_evidence,
     run_all,
     ticket_evidence_quotes,
@@ -124,6 +125,181 @@ def test_quotes_parse_ticket_lines_and_fields():
     q = ticket_evidence_quotes(pr(FULL + "\n### #8\n- [x] Other\n  Evidence: e\n"))
     assert q[7] == {"the parser keeps a box split": "evidence", "the guard runs on the deployed runner": "proof"}
     assert q[8] == {"other": "evidence"}
+
+
+# --- closing links (#2302): a closing keyword claims the whole ticket ---------
+
+DELIVERED = (
+    "#7\n"
+    "- [x] The parser keeps a box split\n"
+    "  Evidence: test_split passed (`1 passed`)\n"
+    "- [x] The guard runs on the deployed runner\n"
+    "  Evidence: run 12 passed\n"
+)
+
+
+def test_a_closing_link_with_a_box_on_a_proof_line_fails_and_says_switch_to_refs():
+    r = check_ticket_evidence(pr(FULL, links="Closes #7"), fetch_issue=fetch({7: TICKET}))
+    assert not r.passed
+    assert "#7: The guard runs on the deployed runner (only a Proof line)" in r.detail
+    assert "The parser keeps a box split" not in r.detail
+    assert "`Refs #7`" in r.detail
+
+
+def test_the_same_body_with_refs_passes():
+    assert check_ticket_evidence(pr(FULL, links="Refs #7"), fetch_issue=fetch({7: TICKET})).passed
+
+
+def test_a_closing_link_with_an_unticked_box_names_it_and_says_switch_to_refs():
+    section = FULL.replace("  Proof: `gh run list --workflow guard.yml --limit 1`\n", "")
+    r = check_ticket_evidence(pr(section, links="Fixes #7"), fetch_issue=fetch({7: TICKET}))
+    assert not r.passed
+    assert "#7: The guard runs on the deployed runner (unticked with no Proof line)" in r.detail
+    assert "`Refs #7`" in r.detail
+
+
+def test_a_closing_link_with_an_unquoted_box_names_it_and_says_switch_to_refs():
+    section = "#7\n- [x] The parser keeps a box split\n  Evidence: test_split passed\n"
+    r = check_ticket_evidence(pr(section, links="Resolves #7"), fetch_issue=fetch({7: TICKET}))
+    assert not r.passed
+    assert "#7: The guard runs on the deployed runner (not quoted)" in r.detail
+    assert "`Refs #7`" in r.detail
+
+
+def test_a_closing_link_with_evidence_for_every_box_passes():
+    r = check_ticket_evidence(pr(DELIVERED, links="Closes #7"), fetch_issue=fetch({7: TICKET}))
+    assert r.passed and not r.skipped
+
+
+def test_a_ticket_named_by_both_refs_and_a_closing_link_is_read_as_closing():
+    r = check_ticket_evidence(pr(FULL, links="Refs #7\n\nCloses #7"), fetch_issue=fetch({7: TICKET}))
+    assert not r.passed and "(only a Proof line)" in r.detail
+
+
+def test_a_refs_failure_does_not_mention_switching_links():
+    r = check_ticket_evidence(pr("#7\n"), fetch_issue=fetch({7: TICKET}))
+    assert not r.passed and "`Refs #7`" not in r.detail
+
+
+def test_a_closing_link_to_a_ticket_with_no_boxes_passes():
+    r = check_ticket_evidence(pr("", links="Closes #7"), fetch_issue=fetch({7: "Prose only.\n"}))
+    assert r.passed
+
+
+def test_a_closing_link_folds_whitespace_in_the_quoted_box():
+    spaced = "The  guard runs\ton the   deployed runner"
+    delivered = DELIVERED.replace("The guard runs on the deployed runner", spaced)
+    assert check_ticket_evidence(pr(delivered, links="Closes #7"), fetch_issue=fetch({7: TICKET})).passed
+    on_proof = FULL.replace("The guard runs on the deployed runner", spaced)
+    r = check_ticket_evidence(pr(on_proof, links="Closes #7"), fetch_issue=fetch({7: TICKET}))
+    assert not r.passed
+    assert "#7: The guard runs on the deployed runner (only a Proof line)" in r.detail
+
+
+def test_a_closing_link_to_another_repository_is_named_as_unread_and_does_not_block():
+    asked = []
+
+    def fetch_local(num):
+        asked.append(num)
+        return TICKET
+
+    link = "octo/widgets#7"  # leak-guard-allow: made-up cross-repo link, the input the check parses
+    r = check_ticket_evidence(pr(FULL, links=f"Closes {link}"), fetch_issue=fetch_local)
+    assert r.passed and r.skipped
+    assert link in r.detail and "not read" in r.detail
+    assert asked == [], "this repository's ticket of the same number is a different ticket"
+
+
+def test_an_unread_cross_repository_link_does_not_hide_a_local_failure():
+    link = "octo/widgets#9"  # leak-guard-allow: made-up cross-repo link, the input the check parses
+    r = check_ticket_evidence(
+        pr(FULL, links=f"Closes {link}\n\nCloses #7"), fetch_issue=fetch({7: TICKET}),
+    )
+    assert not r.passed and "#7: The guard runs on the deployed runner" in r.detail
+
+
+def test_an_unread_cross_repository_link_beside_a_proven_ticket_is_still_named():
+    link = "octo/widgets#9"  # leak-guard-allow: made-up cross-repo link, the input the check parses
+    r = check_ticket_evidence(
+        pr(DELIVERED, links=f"Closes {link}\n\nCloses #7"), fetch_issue=fetch({7: TICKET}),
+    )
+    assert r.passed and r.skipped and link in r.detail
+
+
+def test_a_refs_link_to_another_repository_still_needs_nothing():
+    link = "octo/widgets#7"  # leak-guard-allow: made-up cross-repo link, the input the check parses
+    r = check_ticket_evidence(pr("", links=f"Refs {link}"), fetch_issue=fetch({7: TICKET}))
+    assert r.passed and not r.skipped and r.detail.startswith("no ticket delivered")
+
+
+def test_a_closing_link_to_an_unreadable_ticket_says_so_and_does_not_block():
+    r = check_ticket_evidence(pr(FULL, links="Closes #7"), fetch_issue=fetch({}))
+    assert r.passed and r.skipped and "fetch failed for #[7]" in r.detail
+
+
+def test_two_closing_links_name_only_the_undelivered_ticket():
+    second = "#8\n- [ ] The report lists retries\n  Proof: read the report after deploy\n"
+    tickets = {7: TICKET, 8: "- [ ] The report lists retries\n"}
+    r = check_ticket_evidence(
+        pr(DELIVERED + "\n" + second, links="Closes #7\n\nCloses #8"), fetch_issue=fetch(tickets),
+    )
+    assert not r.passed
+    assert "#8: The report lists retries (only a Proof line)" in r.detail and "`Refs #8`" in r.detail
+    assert "#7" not in r.detail
+
+
+# --- the ticket's own boxes (#2302): evidence in the body delivers them ---------
+
+
+def test_completeness_accepts_open_boxes_all_quoted_with_evidence():
+    r = check_linked_issue_completeness(pr(DELIVERED, links="Closes #7"), fetch_issue=fetch({7: TICKET}))
+    assert r.passed and not r.skipped
+    assert "#7: 2 quoted with evidence" in r.detail
+
+
+def test_completeness_blocks_a_box_on_a_proof_line():
+    r = check_linked_issue_completeness(pr(FULL, links="Closes #7"), fetch_issue=fetch({7: TICKET}))
+    assert not r.passed
+    assert "#7: The guard runs on the deployed runner" in r.detail
+    assert "The parser keeps a box split" not in r.detail
+
+
+def test_completeness_blocks_a_box_missing_from_the_evidence():
+    section = "#7\n- [x] The parser keeps a box split\n  Evidence: test_split passed\n"
+    r = check_linked_issue_completeness(pr(section, links="Closes #7"), fetch_issue=fetch({7: TICKET}))
+    assert not r.passed
+    assert "#7: The guard runs on the deployed runner" in r.detail
+
+
+def test_completeness_blocks_a_ticked_quote_with_no_evidence_line():
+    section = DELIVERED.replace("  Evidence: run 12 passed\n", "")
+    r = check_linked_issue_completeness(pr(section, links="Closes #7"), fetch_issue=fetch({7: TICKET}))
+    assert not r.passed and "The guard runs on the deployed runner" in r.detail
+
+
+def test_completeness_does_not_take_one_tickets_evidence_for_another():
+    tickets = {7: TICKET, 8: TICKET}
+    body = pr(DELIVERED, links="Closes #7\n\nCloses #8")
+    r = check_linked_issue_completeness(body, fetch_issue=fetch(tickets))
+    assert not r.passed
+    assert "#8: The parser keeps a box split" in r.detail and "#7:" not in r.detail
+
+
+def test_completeness_does_not_guess_which_of_two_tickets_loose_quotes_belong_to():
+    body = pr(DELIVERED.replace("#7\n", ""), links="Closes #7\n\nRefs #8")
+    r = check_linked_issue_completeness(body, fetch_issue=fetch({7: TICKET, 8: TICKET}))
+    assert not r.passed and "#7: The parser keeps a box split" in r.detail
+
+
+def test_both_blocking_rules_pass_a_whole_delivery_and_fail_a_partial_one():
+    rules = ("linked-issue-completeness", "ticket-evidence")
+
+    def verdicts(section):
+        results = run_all(pr(section, links="Closes #7"), fetch_issue=fetch({7: TICKET}))
+        return [r.passed for r in results if r.name in rules]
+
+    assert verdicts(DELIVERED) == [True, True]
+    assert verdicts(FULL) == [False, False]
 
 
 def test_run_all_includes_the_rule():

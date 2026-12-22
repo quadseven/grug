@@ -13,7 +13,7 @@ example bullets live in comments the rendered PR never shows.
   scope-fence  - ## Out of scope present
   issue-link   - Refs #N / Refs owner/name#N / Part of #N / closes #N ... (advisory)
   loom-footer  - a Loom-ticket PR carries the Loom audit footer (advisory)
-  linked-issue-completeness - linked issue(s) have all non-exempt checkboxes ticked
+  linked-issue-completeness - linked issue(s) have all non-exempt checkboxes ticked or evidenced
   linked-issue-epic - every ticket the PR names is an epic or belongs to one (grug#1034)
   in-scope     - all changed files trace to the linked issue's scope (advisory)
   operator-hold - no unticked `## Operator steps before merge` step or do-not-merge box
@@ -444,8 +444,9 @@ def check_linked_issue_completeness(
     fetch_siblings: SiblingFetcher | None = None,
 ) -> CheckResult:
     """Check that linked issues (via Closes/Fixes/Resolves #N) have all
-    non-exempt acceptance/test checkboxes ticked, or the box's criterion
-    delivered by a merged PR on the same ticket (`sibling_evidence`).
+    non-exempt acceptance/test checkboxes ticked, or delivered: quoted ticked
+    with an `Evidence:` line in this body's `## Ticket evidence` (#2302), or
+    its criterion met by a merged PR on the same ticket (`sibling_evidence`).
 
     This is the only check that needs IO (fetching the issue body). The fetcher
     is injected as a keyword arg so the parsing/scan logic stays unit-testable
@@ -488,6 +489,8 @@ def check_linked_issue_completeness(
     fetch_failures: list[int] = []
     no_criteria: list[int] = []
     delivered: list[str] = []
+    evidenced: list[str] = []
+    quotes = _quotes_by_ticket(body)
     for num in issue_numbers:
         try:
             issue_body = fetch_issue(num)
@@ -499,7 +502,11 @@ def check_linked_issue_completeness(
             )
             fetch_failures.append(num)
             continue
-        open_items, total_items = _scan_checklist(issue_body, max_chars=None)
+        unticked, total_items = _scan_checklist(issue_body, max_chars=None)
+        mine = quotes.get(num, {})
+        open_items = [i for i in unticked if mine.get(_norm_box(i)) != "evidence"]
+        if len(open_items) < len(unticked):
+            evidenced.append(f"#{num}: {len(unticked) - len(open_items)} quoted with evidence")
         met = _met_by_siblings(num, open_items, issue_body, fetch_siblings)
         if met:
             prs = sorted(set(met.values()))
@@ -519,9 +526,9 @@ def check_linked_issue_completeness(
         detail = "linked issue(s) have unchecked items: " + "; ".join(failures)
         return CheckResult("linked-issue-completeness", False, detail)
 
-    sibling_note = (
+    delivery_note = (
         f"; criteria met by merged PRs ({'; '.join(delivered)})" if delivered else ""
-    )
+    ) + (f"; open boxes delivered by this PR ({'; '.join(evidenced)})" if evidenced else "")
 
     # No failures found. An issue with NO checkbox criteria was not evaluated
     # either: nothing was unchecked because nothing was there to check, and
@@ -540,7 +547,7 @@ def check_linked_issue_completeness(
         if fetch_failures:
             detail += f"; fetch failed for #{fetch_failures} (fail-open)"
         return CheckResult(
-            "linked-issue-completeness", True, detail + sibling_note, skipped=True,
+            "linked-issue-completeness", True, detail + delivery_note, skipped=True,
         )
 
     # If any fetches failed, we fail open (pass) but
@@ -550,13 +557,13 @@ def check_linked_issue_completeness(
         return CheckResult(
             "linked-issue-completeness", True,
             f"linked issues #{issue_numbers} checked; "
-            f"fetch failed for #{fetch_failures} (fail-open){sibling_note}",
+            f"fetch failed for #{fetch_failures} (fail-open){delivery_note}",
             skipped=True,
         )
 
     return CheckResult(
         "linked-issue-completeness", True,
-        f"linked issue(s) #{issue_numbers} all checkboxes ticked{sibling_note}",
+        f"linked issue(s) #{issue_numbers} all checkboxes ticked{delivery_note}",
     )
 
 
@@ -898,10 +905,19 @@ def check_operator_hold(body: str) -> CheckResult:
 # tickets open; this rule makes the PR name one before it merges. `Part of`
 # links are slices: they may quote the boxes they prove and are not required
 # to. Epics are skipped: they close when their children do.
+#
+# A closing keyword claims the whole ticket, so its boxes all need evidence: a
+# box still waiting on a `Proof:` line makes the link `Refs` (#2302).
 
 TICKET_EVIDENCE = "ticket-evidence"
 _EVIDENCE_LINK_PAT = re.compile(
     r"\b(?:close(?:s|d)?|fix(?:es|ed)?|resolve(?:s|d)?|refs?)\s*:?\s+#(\d+)",
+    re.IGNORECASE,
+)
+# The closing half of the links above. Group 1 is the repository of a
+# cross-repo link, empty for this repository's own `#N`.
+_EVIDENCE_CLOSING_PAT = re.compile(
+    r"\b(?:close(?:s|d)?|fix(?:es|ed)?|resolve(?:s|d)?)\s*:?\s+([\w.-]+/[\w.-]+)?#(\d+)",
     re.IGNORECASE,
 )
 _EVIDENCE_TICKET_LINE_PAT = re.compile(r"^(?:#{3,6}\s+)?(?:ticket\s+)?#(\d+)\b[^\[]*$", re.IGNORECASE)
@@ -957,6 +973,59 @@ def ticket_evidence_quotes(body: str) -> dict[int | None, dict[str, str]]:
     return out
 
 
+def _quotes_by_ticket(body: str) -> dict[int, dict[str, str]]:
+    """The quotes that count for each `Refs` or closing-keyword ticket, by
+    ascending number. Quotes above any `#N` line belong to a lone ticket."""
+    numbers = sorted({int(n) for n in _EVIDENCE_LINK_PAT.findall(strip_code_spans(body or ""))})
+    quotes = ticket_evidence_quotes(body)
+    loose = quotes.get(None, {}) if len(numbers) == 1 else {}
+    return {num: {**loose, **quotes.get(num, {})} for num in numbers}
+
+
+def _closing_links(clean: str) -> tuple[set[int], list[str]]:
+    """This repository's tickets a closing keyword names, and the cross-repo
+    ones as written. The fetchers read one repository, so the second list is
+    reported and never looked up by its bare number."""
+    links = _EVIDENCE_CLOSING_PAT.findall(clean)
+    return (
+        {int(num) for repo, num in links if not repo},
+        sorted({f"{repo}#{num}" for repo, num in links if repo}),
+    )
+
+
+def _unproven_boxes(open_items: list[str], quotes: dict[str, str], *, closing: bool) -> list[str]:
+    """The boxes the quotes leave unproven, each with the reason. A `Proof:`
+    line is enough for a `Refs` ticket and not for a closing one."""
+    out: list[str] = []
+    for item in open_items:
+        verdict = quotes.get(_norm_box(item))
+        if verdict == "evidence" or (verdict == "proof" and not closing):
+            continue
+        why = "only a Proof line" if verdict == "proof" else verdict or "not quoted"
+        out.append(f"{item[:100]} ({why})")
+    return out
+
+
+def _evidence_failure(missing: list[str], undelivered: dict[int, list[str]]) -> str:
+    """The failing row: closing links that claim too much, then the boxes of
+    `Refs` tickets that name no proof."""
+    parts = [
+        f"a closing keyword claims all of #{num}, but ## Ticket evidence leaves "
+        + "; ".join(f"#{num}: {box}" for box in boxes)
+        + f". Switch to `Refs #{num}`, which also takes `- [ ] <box>` with a `Proof:` line, "
+        "or quote each box `- [x] <box>` with an `Evidence:` line"
+        for num, boxes in undelivered.items()
+    ]
+    if missing:
+        parts.append(
+            "ticket box(es) without proof in ## Ticket evidence: " + "; ".join(missing)
+            + ". Quote each box word for word under its `#N` line: `- [x] <box>` with an "
+            "`Evidence:` line (test and pass line, or command and output), or `- [ ] <box>` "
+            "with a `Proof:` line (read-only command run after deploy)"
+        )
+    return ". ".join(parts)
+
+
 def check_ticket_evidence(
     body: str,
     *,
@@ -965,23 +1034,29 @@ def check_ticket_evidence(
 ) -> CheckResult:
     """Every unticked box of a ticket the PR delivers is quoted in
     `## Ticket evidence` with its proof: `[x]` and an `Evidence:` line, or
-    `[ ]` and a `Proof:` line for a live box.
+    `[ ]` and a `Proof:` line for a live box. A ticket behind a closing keyword
+    needs the first form for every box (#2302).
 
     BLOCKING. Fails open, marked `skipped`, on a fetch failure or with no
-    fetcher, as `ticket done` does (#782). Same-repo `#N` links only.
+    fetcher, as `ticket done` does (#782). Same-repo `#N` links only: a closing
+    link to another repository is named as not read, and is `skipped` too.
     """
-    clean = strip_code_spans(body or "")
-    numbers = sorted({int(n) for n in _EVIDENCE_LINK_PAT.findall(clean)})
+    quotes = _quotes_by_ticket(body)
+    numbers = list(quotes)
+    closing, elsewhere = _closing_links(strip_code_spans(body or ""))
+    unread = f"{', '.join(elsewhere)} not read (another repository)" if elsewhere else ""
     if not numbers:
-        return CheckResult(TICKET_EVIDENCE, True, "no ticket delivered (no Refs or closing keyword)")
+        return CheckResult(
+            TICKET_EVIDENCE, True,
+            unread or "no ticket delivered (no Refs or closing keyword)", skipped=bool(unread),
+        )
     if fetch_issue is None and fetch_issue_facts is None:
         return CheckResult(
             TICKET_EVIDENCE, True,
             f"tickets #{numbers} but no fetcher provided (fail-open)", skipped=True,
         )
-    quotes = ticket_evidence_quotes(body)
-    loose = quotes.get(None, {})
     missing: list[str] = []
+    undelivered: dict[int, list[str]] = {}
     fetch_failures: list[int] = []
     checked: list[int] = []
     for num in numbers:
@@ -999,26 +1074,20 @@ def check_ticket_evidence(
             continue
         checked.append(num)
         open_items, _ = _scan_checklist(issue_body, max_chars=None)
-        mine = {**(loose if len(numbers) == 1 else {}), **quotes.get(num, {})}
-        for item in open_items:
-            verdict = mine.get(_norm_box(item))
-            if verdict in ("evidence", "proof"):
-                continue
-            why = verdict or "not quoted"
-            missing.append(f"#{num}: {item[:100]} ({why})")
-    if missing:
-        return CheckResult(
-            TICKET_EVIDENCE, False,
-            "ticket box(es) without proof in ## Ticket evidence: " + "; ".join(missing)
-            + ". Quote each box word for word under its `#N` line: `- [x] <box>` with an "
-            "`Evidence:` line (test and pass line, or command and output), or `- [ ] <box>` "
-            "with a `Proof:` line (read-only command run after deploy)",
-        )
+        boxes = _unproven_boxes(open_items, quotes[num], closing=num in closing)
+        if boxes and num in closing:
+            undelivered[num] = boxes
+        else:
+            missing += [f"#{num}: {box}" for box in boxes]
+    if missing or undelivered:
+        return CheckResult(TICKET_EVIDENCE, False, _evidence_failure(missing, undelivered))
     if fetch_failures:
+        unread = "; ".join(filter(None, (
+            f"fetch failed for #{fetch_failures} (fail-open)", unread,
+        )))
+    if unread:
         return CheckResult(
-            TICKET_EVIDENCE, True,
-            f"tickets #{checked} proven; fetch failed for #{fetch_failures} (fail-open)",
-            skipped=True,
+            TICKET_EVIDENCE, True, f"tickets #{checked} proven; {unread}", skipped=True,
         )
     return CheckResult(TICKET_EVIDENCE, True, f"every open box of #{checked} names its proof")
 

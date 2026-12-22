@@ -15,7 +15,7 @@ Each part of the review is a persona with its own check run, named
 
 | Check | What it looks at | When it fails |
 |---|---|---|
-| `Grug - Chief` | The PR body, read as a Hunt Plan (see Contributing). Runs at once, no LLM. | An operator hold is pending, a required section is missing or empty, the PR is `Size: XL`, a linked ticket has no epic, or a ticket the PR delivers (`Refs #N`) has a box not quoted with its proof under `## Ticket evidence`. |
+| `Grug - Chief` | The PR body, read as a Hunt Plan (see Contributing). Runs at once, no LLM. | An operator hold is pending, a required section is missing or empty, the PR is `Size: XL`, a linked ticket has no epic, a ticket the PR delivers (`Refs #N`) has a box not quoted with its proof under `## Ticket evidence`, or a ticket behind a closing keyword has a box quoted there without an `Evidence:` line. |
 | `Grug - Elder` | The code. An LLM review with whole-file and cross-file context, posted as inline findings plus a findings table in the check summary. | It finds a real problem. A degraded review (model outage, unreadable answer) ends `neutral`, never a block, on a repo where Elder only warns. Where Elder blocks, it fails closed, except that a sustained backend outage (20 minutes by default) publishes a neutral `Elder advisory: review backends down` until the backends return (ADR-0027). |
 | `Grug - Guard` | Security: SAST, secrets on added lines, dependency CVEs, and Terraform, Kubernetes and Dockerfile misconfigs. An LLM judge drops the noise first. | Advisory by default: findings post as `neutral` until the repo turns on Guard blocking. |
 
@@ -235,9 +235,9 @@ Grug reviews its own repo, so fill in the Hunt Plan from the
 | `acceptance` | `## Acceptance criteria` (or `## Test plan`) has 3+ non-empty bullets | yes |
 | `estimate` | The body says `Size: XS`, `S`, `M` or `L` (XL must be split) | yes |
 | `scope-fence` | `## Out of scope` is not empty | yes |
-| `linked-issue-completeness` | Every ticket closed by a closing keyword has its boxes ticked | yes |
+| `linked-issue-completeness` | Every box of each closing-keyword ticket is ticked, met by a merged PR on that ticket, or quoted `- [x]` with an `Evidence:` line under `## Ticket evidence` | yes |
 | `linked-issue-epic` | Every ticket the body names is an epic or belongs to one | yes |
-| `ticket-evidence` | Every unticked box of each `Refs` or closing-keyword ticket is quoted under `## Ticket evidence` with an `Evidence:` or `Proof:` line | yes |
+| `ticket-evidence` | Every unticked box of each `Refs` or closing-keyword ticket is quoted under `## Ticket evidence` with an `Evidence:` or `Proof:` line; behind a closing keyword, only `Evidence:` counts | yes |
 | `operator-hold` | Every step under `## Operator steps before merge` is checked and no unchecked box says to hold the merge | yes |
 | `issue-link` | The body links a ticket, e.g. `Refs #N` or `Part of #N` | advisory |
 | `loom-footer` | A PR naming a Loom ticket carries the Loom audit footer | advisory |
