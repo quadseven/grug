@@ -109,8 +109,8 @@ def test_the_reviewability_planner_gives_one_answer_per_diff():
     """Run it twice on the same input: same cohorts, same concerns, same
     decision. Nineteen files over the path cap split one area into parts,
     the shape that raised `cross-cohort-proof` on the incident's head."""
-    files = {f"production/fleet/bin/alpha_{i}.py": 40 for i in range(10)}
-    files |= {f"production/fleet/tests/test_beta_{i}.py": 30 for i in range(9)}
+    files = {f"ops/fleet/bin/alpha_{i}.py": 40 for i in range(10)}
+    files |= {f"ops/fleet/tests/test_beta_{i}.py": 30 for i in range(9)}
     hunks = parse_diff(_diff(files))
 
     def once():

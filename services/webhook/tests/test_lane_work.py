@@ -58,7 +58,7 @@ _NEW_README = [
     "",
     "Run the verification:",
     "",
-    "    python3 production/scripts/verify-php-fix.py",
+    "    python3 ops/scripts/verify-php-fix.py",
 ] + [f"Ticket write-up line {n}" for n in range(1, 83)]
 
 
@@ -97,7 +97,7 @@ def _findings(diff: str, *, boxes=_HOST_BOXES, body=_BODY, title=_TITLE, base=No
 
 def _recorded_diff() -> str:
     return _replaced_file("README.md", _OLD_README, _NEW_README) + _added_file(
-        "production/scripts/verify-php-fix.py", _SCRIPT,
+        "ops/scripts/verify-php-fix.py", _SCRIPT,
     )
 
 
@@ -113,7 +113,7 @@ def test_recorded_lane_pr_gets_a_high_mismatch_and_a_destructive_edit():
     assert _rules(findings) == ["destructive-edit", "intent-mismatch"], findings
     assert all(f.severity == "high" for f in findings)
     mismatch = next(f for f in findings if f.rule_name == "intent-mismatch")
-    assert mismatch.file == "production/scripts/verify-php-fix.py"
+    assert mismatch.file == "ops/scripts/verify-php-fix.py"
     for issue, number, _state, text in _HOST_BOXES:
         assert f"#{issue} criterion {number}" in mismatch.message
         assert text in mismatch.message
@@ -126,7 +126,7 @@ def test_recorded_lane_pr_gets_a_high_mismatch_and_a_destructive_edit():
 def test_the_same_criteria_met_by_config_draw_no_mismatch():
     # The fix lands where the state is managed: a firewall rule file.
     diff = _recorded_diff() + _replaced_file(
-        "production/firewall/storage-hosts.rules", ["allow 80", "allow 443"],
+        "ops/firewall/storage-hosts.rules", ["allow 80", "allow 443"],
         ["deny from vlan150 port 80", "deny from vlan150 port 443"],
     )
     assert "intent-mismatch" not in _rules(_findings(diff))
@@ -134,8 +134,8 @@ def test_the_same_criteria_met_by_config_draw_no_mismatch():
 
 def test_a_tested_script_with_criteria_about_what_it_does_is_not_a_mismatch():
     boxes = ((83, 1, "open", "The verifier prints each host's PHP version"),)
-    test = ["from production.scripts import verify_php_fix", "", "def test_parse():", "    pass"]
-    diff = _added_file("production/scripts/verify_php_fix.py", _SCRIPT) + _added_file(
+    test = ["from ops.scripts import verify_php_fix", "", "def test_parse():", "    pass"]
+    diff = _added_file("ops/scripts/verify_php_fix.py", _SCRIPT) + _added_file(
         "tests/test_verify_php_fix.py", test,
     )
     # Only the dead-on-arrival check (#1366) speaks: nothing but its test
@@ -145,7 +145,7 @@ def test_a_tested_script_with_criteria_about_what_it_does_is_not_a_mismatch():
 
 def test_a_human_pr_that_only_refs_the_ticket_is_not_held_to_it():
     body = "## Why\nFirst slice of the patch work.\n\nRefs #83\n"
-    diff = _added_file("production/scripts/verify-php-fix.py", _SCRIPT)
+    diff = _added_file("ops/scripts/verify-php-fix.py", _SCRIPT)
     # No criterion is in scope; the unloaded script is a medium (#1366).
     assert [(f.rule_name, f.severity) for f in _findings(diff, body=body)] == [("dead-code", "medium")]
 

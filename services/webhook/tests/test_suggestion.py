@@ -390,7 +390,7 @@ def test_prose_fix_on_a_markdown_file_is_still_offered():
 # the anchored line. Each one would commit garbage in one click.
 _YAML_FILE = (
     "volumeMounts:\n"
-    "  - {name: fleet-agents, mountPath: /opt/rex-fleet/agents, readOnly: true}\n"
+    "  - {name: fleet-agents, mountPath: /opt/app/agents, readOnly: true}\n"
     "\n"
     "  privileged: true\n"
 )
@@ -420,7 +420,7 @@ def test_a_placeholder_ellipsis_in_a_code_file_is_refused():
 
 
 def test_a_real_rewrite_on_a_non_python_line_is_still_offered():
-    fixed = "  - {name: fleet-agents, mountPath: /opt/rex-fleet/agents, readOnly: false}"
+    fixed = "  - {name: fleet-agents, mountPath: /opt/app/agents, readOnly: false}"
     assert checked_suggestion(_yaml_finding(fixed, 2), 2, _YAML_FILE) == fixed
 
 

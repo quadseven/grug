@@ -353,7 +353,7 @@ def test_secret_scan_still_flags_key_shaped_literal_in_test_file():
     from personas.code_reviewer.diff_parser import parse_diff
     from personas.code_reviewer.secret_scan import scan_secrets
 
-    path = "production/app/tests/test_setup.py"
+    path = "ops/app/tests/test_setup.py"
     # Assembled at runtime so this file carries no key-shaped literal itself.
     fake_key = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
     diff = (
