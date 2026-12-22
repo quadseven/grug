@@ -1253,6 +1253,35 @@ def test_smasher_flag_flows_through_config(pg):
     assert store.is_persona_enabled(1, 57, "smasher") is True
 
 
+def test_autofix_flag_defaults_off_without_database():
+    from adapters import pg_install_store as store
+
+    assert store.default_repo_config()["autofix_enabled"] is False
+
+
+def test_autofix_opt_in_is_off_by_default_and_repo_scoped(pg):
+    """Issue #1500 requires a repository to opt in explicitly."""
+    from adapters import pg_install_store as store
+
+    assert store.get_repo_config(1, 58)["autofix_enabled"] is False
+    store.set_repo_config(
+        install_id=1, repo_id=58, repo_full_name="o/r", updated_by_user_id="9",
+        tpm_enabled=False,
+    )
+    assert store.get_repo_config(1, 58)["autofix_enabled"] is False
+
+    store.set_repo_config(
+        install_id=1, repo_id=58, repo_full_name="o/r", updated_by_user_id="9",
+        autofix_enabled=True,
+    )
+    store.set_repo_config(
+        install_id=1, repo_id=58, repo_full_name="o/r", updated_by_user_id="9",
+        tpm_enabled=True,
+    )
+    assert store.get_repo_config(1, 58)["autofix_enabled"] is True
+    assert store.get_repo_config(1, 59)["autofix_enabled"] is False
+
+
 def test_list_pulse_enabled_repos_targets_only_enabled(pg):
     """Codex PR #489 r2: Pulse targets CONFIGURED repos from the store -
     no discovery paging, no starvation."""

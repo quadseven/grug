@@ -1,9 +1,10 @@
 """Interactive `/grug` command actions (#528, epic #522).
 
-Executes a parsed GrugCommand after the dispatcher has GATED it (allowlist,
-tpm-enabled, author-or-write-collaborator). All actions are default-safe -
-they re-review, answer, or post; none mutate code. Idempotent per
-comment_id so a re-delivered webhook doesn't double-act.
+Executes a parsed GrugCommand after the dispatcher gates it (allowlist,
+persona and feature settings, author-or-write-collaborator). Most actions
+re-review, answer, or post. `/grug fix`, `/grug docstrings` and `/grug tests`
+write to the source PR branch; `/grug autofix` opens a separate stacked PR.
+Idempotent per comment_id so a re-delivered webhook doesn't double-act.
 
 - improve   -> enqueue an Elder (code_reviewer) re-run via the rerun lane
 - test-gaps -> enqueue a Smasher re-run
@@ -15,6 +16,7 @@ comment_id so a re-delivered webhook doesn't double-act.
 - review    -> enqueue one Elder re-run; an auto-pause stays
 - learnings list  -> list the repo's remembered markings (read-only reply)
 - learnings delete <digest>  -> forget one remembered marking by digest
+- autofix  -> propose file-scoped changes for open Elder and Guard findings in a stacked PR
 - accept-removal <path>  -> record a trusted maintainer accepting one deleted
   guard path on the current head, then re-run Elder (grug#1405)
 
@@ -572,21 +574,6 @@ def _enqueue_mutating_action(
     return {"status": "dispatched", "verb": verb}
 
 
-def _run_autofix(
-    *, install_id: int, owner: str, repo: str, pr_number: int,
-    comment_id: int, token_fn, claim, head_sha: str,
-    enqueue_action=None, acknowledge: bool = True,
-) -> dict[str, str]:
-    """`/grug fix` (#676): enqueue applying open committable suggestions as one
-    bot commit in the rerun consumer."""
-    return _enqueue_mutating_action(
-        "fix", install_id=install_id, owner=owner, repo=repo,
-        pr_number=pr_number, comment_id=comment_id, token_fn=token_fn,
-        enqueue_action=enqueue_action, claim=claim, head_sha=head_sha,
-        acknowledge=acknowledge,
-    )
-
-
 def _run_docstrings(
     *, install_id: int, owner: str, repo: str, pr_number: int,
     comment_id: int, token_fn, claim, head_sha: str,
@@ -625,9 +612,8 @@ def run_command(
     reveal_learning_authors: bool = True,
     acknowledge: bool = True,
 ) -> dict[str, str]:
-    """Execute a gated command. All heavy work is ASYNC via the rerun lane -
-    the webhook only enqueues (fast) so the delivery ACK never blocks on an
-    LLM call (#528 LORE). `enqueue`/`enqueue_ask`/`claim`/`resume`/
+    """Execute a gated command. Heavy work uses the async rerun lane.
+    `enqueue`/`enqueue_ask`/`claim`/`resume`/
     `is_paused` are injectable for tests. Claim happens AFTER a successful
     enqueue, so a claim-then-crash can't silently swallow the command.
 
@@ -671,12 +657,11 @@ def run_command(
             defer_until=defer_until, acknowledge=acknowledge,
         )
 
-    if verb == "fix":
-        return _run_autofix(
-            install_id=install_id, owner=owner, repo=repo, pr_number=pr_number,
-            comment_id=comment_id, token_fn=token_fn, claim=claim,
-            head_sha=head_sha, enqueue_action=enqueue_action,
-            acknowledge=acknowledge,
+    if verb in {"fix", "autofix"}:
+        return _enqueue_mutating_action(
+            verb, install_id=install_id, owner=owner, repo=repo, pr_number=pr_number,
+            comment_id=comment_id, token_fn=token_fn, enqueue_action=enqueue_action,
+            claim=claim, head_sha=head_sha, acknowledge=acknowledge,
         )
 
     if verb == "tests":

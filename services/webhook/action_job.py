@@ -1,5 +1,5 @@
 # WEBHOOK-ONLY (NOT mirrored): mutating slash command jobs the re-run consumer runs.
-"""Mutating slash command jobs (`/grug fix`, `/grug docstrings`, `/grug tests`).
+"""Mutating slash command jobs (`/grug fix`, `/grug docstrings`, `/grug tests`, `/grug autofix`).
 
 The webhook enqueues an action job with `rerun.enqueue_action`; the consumer's
 `rerun._run_one` hands a job of kind `action` to `run_action_job` here. Moving
@@ -33,6 +33,10 @@ _ERROR_REPLIES: dict[str, str] = {
     "fix": (
         "Grug could not apply the suggestions. Nothing was committed. "
         "Comment `/grug fix` again. So speaks Grug."
+    ),
+    "autofix": (
+        "Grug could not finish the agent pass. Check for an existing stacked pull request "
+        "before retrying `/grug autofix`. So speaks Grug."
     ),
     "docstrings": (
         "Grug could not generate docstrings. Nothing was committed. "
@@ -74,7 +78,7 @@ def _post_error_reply(
 
 def _execute_action(
     verb: str, *, install_id: int, owner: str, repo_name: str, pr_number: int,
-    head_sha: str, token_fn,
+    head_sha: str, token_fn, comment_id: int,
 ) -> dict[str, Any]:
     """Dispatch one mutating action to its underlying implementation."""
     if verb == "fix":
@@ -83,6 +87,14 @@ def _execute_action(
         return autofix.run_fix(
             install_id=install_id, owner=owner, repo=repo_name,
             pr_number=pr_number, head_sha=head_sha, token_fn=token_fn,
+        )
+    if verb == "autofix":
+        from agent_autofix import run_agent_autofix
+
+        return run_agent_autofix(
+            install_id=install_id, owner=owner, repo=repo_name,
+            pr_number=pr_number, head_sha=head_sha, token_fn=token_fn,
+            comment_id=comment_id,
         )
     if verb == "docstrings":
         import docstring_action  # noqa: PLC0415 - lazy import keeps consumer cold-start lean
@@ -127,6 +139,7 @@ def run_action(
         result = _execute_action(
             verb, install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, head_sha=head_sha, token_fn=token_fn,
+            comment_id=int(job.get("comment_id") or 0),
         )
     except Exception as exc:  # noqa: BLE001 - terminal failure; do not redrive a potentially committed mutation
         log.error(

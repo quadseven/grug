@@ -723,7 +723,7 @@ def test_duplicate_command_no_second_reaction_no_comment(monkeypatch):
 # --- /grug fix (epic #1311, v1 autofix) -------------------------------------
 
 
-@pytest.mark.parametrize("verb", ["fix", "docstrings", "tests"])
+@pytest.mark.parametrize("verb", ["fix", "docstrings", "tests", "autofix"])
 def test_mutating_command_enqueues_claims_and_reacts_eyes(monkeypatch, verb):
     """Mutating slash commands enqueue on the rerun queue first, claim
     `grugcmd:{comment_id}` after enqueue succeeds, add an `eyes` reaction
@@ -759,7 +759,7 @@ def test_mutating_command_enqueues_claims_and_reacts_eyes(monkeypatch, verb):
     assert reaction_posts[0][2] == {"content": "eyes"}
 
 
-@pytest.mark.parametrize("verb", ["fix", "docstrings", "tests"])
+@pytest.mark.parametrize("verb", ["fix", "docstrings", "tests", "autofix"])
 def test_mutating_command_skips_eyes_when_acknowledge_false(monkeypatch, verb):
     """Label-triggered or non-acknowledged invocations do not post an eyes
     reaction."""
@@ -776,7 +776,7 @@ def test_mutating_command_skips_eyes_when_acknowledge_false(monkeypatch, verb):
     assert fake.calls == []
 
 
-@pytest.mark.parametrize("verb", ["fix", "docstrings", "tests"])
+@pytest.mark.parametrize("verb", ["fix", "docstrings", "tests", "autofix"])
 def test_mutating_command_already_claimed_returns_no_op_without_eyes(monkeypatch, verb):
     """A redelivered mutating command whose claim fails returns no_op and
     does not post a reaction."""
@@ -802,7 +802,7 @@ def test_fix_is_not_an_elder_rerun_verb():
     assert "fix" not in ELDER_RERUN_VERBS
 
 
-@pytest.mark.parametrize("verb", ["fix", "docstrings", "tests"])
+@pytest.mark.parametrize("verb", ["fix", "docstrings", "tests", "autofix"])
 def test_mutating_command_enqueue_failure_unclaimed_and_answers_retry(monkeypatch, verb):
     """When SQS enqueue fails, the webhook leaves `grugcmd:{comment_id}`
     unclaimed, posts the `_answer_enqueue_failed` retry reply, returns skip,
@@ -836,7 +836,7 @@ def test_mutating_command_enqueue_failure_unclaimed_and_answers_retry(monkeypatc
     assert f"/grug {verb}" in replies[0][2]["body"]
 
 
-@pytest.mark.parametrize("verb", ["fix", "docstrings", "tests"])
+@pytest.mark.parametrize("verb", ["fix", "docstrings", "tests", "autofix"])
 def test_mutating_commands_never_execute_inline(monkeypatch, verb):
     """Regression guard: `run_command` must never invoke `autofix.run_fix`,
     `docstring_action.run_docstrings`, or `test_action.run_tests` inline."""
