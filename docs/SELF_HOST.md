@@ -266,7 +266,7 @@ Where the hosted deployment is still named, on purpose:
 
 ### 4. Provision the Postgres store
 
-Grug stores everything in a single Postgres table `grug_kv` (the #354
+Grug keeps its data in one Postgres table, `grug_kv` (the #354
 store swap retired DynamoDB). Create a database on any Postgres you run
 (the hosted instance uses CloudNativePG on Kubernetes), create the
 `grug_kv` table, and put the connection string in SSM:
@@ -277,7 +277,10 @@ aws ssm put-parameter --name /grug/database-url \
 ```
 
 Schema (`pk`, `sk`, `data jsonb`, `gsi1pk`, `gsi1sk`, `ttl`) and the lazy
-pool live in `services/_shared/adapters/pg_base.py`.
+pool live in `services/_shared/adapters/pg_base.py`. The app runs that schema
+on its first connection, so its database user needs `CREATE` on the schema.
+The same step creates `grug_fallback_job`, a job queue table that nothing
+uses yet (#2260).
 
 ### 5. Deploy the AWS infra (Pulumi)
 

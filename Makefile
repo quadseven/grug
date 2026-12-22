@@ -90,7 +90,7 @@ api-test:
 pg-test:
 	@if [ -n "$$CI" ] && [ -z "$$GRUG_TEST_DATABASE_URL" ]; then \
 		echo "FATAL: pg tests would SKIP in CI (GRUG_TEST_DATABASE_URL unset) - a skipped gate is a silent pass (audit H4)"; exit 1; fi
-	cd services/api && uv run --python 3.13 --with pytest --with "psycopg[binary,pool]" --with boto3 --with cryptography pytest tests/test_pg_stores.py -q -rs
+	cd services/api && uv run --python 3.13 --with pytest --with "psycopg[binary,pool]" --with boto3 --with cryptography pytest tests/test_pg_stores.py tests/test_pg_fallback_job_store.py -q -rs
 
 pulumi-preview:
 	cd infra/pulumi && uv sync && pulumi preview --stack dev
