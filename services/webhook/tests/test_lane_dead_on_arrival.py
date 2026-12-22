@@ -372,7 +372,7 @@ def test_recorded_deploy_signal_another_repo_reads_is_not_stray():
     )
     diff = _added(".loom/deploy-signal", [
         "# Deploy outcome signals for the post-merge watch.",
-        "workflow sync.k8s-manifests.yml production/manifests/**",
+        "workflow sync.k8s-manifests.yml ops/manifests/**",
     ])
     assert scan_dead_on_arrival(file_changes(diff), parse_diff(diff), pr_body=body) == ()
 

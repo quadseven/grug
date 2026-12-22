@@ -592,7 +592,7 @@ _TICKET_REF_PAT = re.compile(
 )
 
 # The body forms of epic membership that the hunt collector already reads
-# (infra production/scripts/backlog-emitter/collect_backlog.py): a line reading
+# (`path/to/collect_backlog.py`): a line reading
 # `Part of #N` or `Parent #N`, optionally as a list item, or a `## Parent`
 # heading. A native sub-issue link is the other form and is read separately.
 _BODY_PARENT_PAT = re.compile(
