@@ -4648,7 +4648,7 @@ def test_dispatch_elder_rerun_aborts_claim_and_clears_label_on_redrive_or_cancel
     )
 
     pr = {"head": {"sha": "deadbeef"}, "base": {"sha": "base123"}, "title": "t", "body": "b"}
-    with pytest.raises(RuntimeError, match="needs redrive"):
+    with pytest.raises(rerun_queue.ElderRetryScheduled, match="needs redrive"):
         rerun._dispatch_elder_rerun(
             {"pr_number": 7},
             install_id=11, owner="o", repo_name="r", pr_number=7,

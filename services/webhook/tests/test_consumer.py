@@ -98,6 +98,60 @@ def test_poll_handler_raise_leaves_message_for_redrive():
     mock_delete.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "outcome,final,shorten",
+    [
+        ("scheduled", False, True),
+        ("release_error", False, True),
+        ("scheduled", True, False),
+        ("claim_lost", False, False),
+        ("implicit", False, False),
+        ("publish_failed", False, False),
+        ("exception", False, False),
+    ],
+)
+def test_degraded_retry_visibility(monkeypatch, outcome, final, shorten):
+    """Follow the real durable handler through claim and receipt cleanup."""
+    from tests.test_elder_degraded_rerun import _durable, _job
+
+    _, dispatch_review = _durable(monkeypatch, reason="partial_review", receive_count=1)
+    if outcome == "implicit":
+        dispatch_review.side_effect = None
+        dispatch_review.return_value = {"result": "skipped", "degraded_reason": "partial_review"}
+    elif outcome == "publish_failed":
+        dispatch_review.side_effect = None
+        dispatch_review.return_value = {"result": "publish_failed"}
+    elif outcome == "exception":
+        dispatch_review.side_effect = RuntimeError("re-run scheduled")
+    if outcome == "claim_lost":
+        install_store.release_review_claim.return_value = False
+    message = {**_MSG, "Body": _job()}
+    changes = []
+
+    def visibility(**kwargs):
+        assert kwargs["ReceiptHandle"] == message["ReceiptHandle"]
+        job = consumer._ACTIVE_REVIEW_JOBS[message["ReceiptHandle"]]
+        changes.append((kwargs["VisibilityTimeout"], job.lease_stop.is_set()))
+        if len(changes) > 1 and outcome == "release_error":
+            raise RuntimeError("visibility unavailable")
+
+    with (
+        patch.object(consumer._sqs, "receive_message", return_value={"Messages": [message]}),
+        patch.object(consumer._sqs_cleanup, "change_message_visibility", side_effect=visibility),
+        patch.object(consumer._sqs, "delete_message") as delete,
+        patch.object(consumer, "_max_receive_count", return_value=1 if final else 5),
+        patch.object(consumer, "_announce_terminal_failure") as announce,
+    ):
+        spec = _spec(False, rerun.handle_rerun_jobs, kind="rerun-jobs")
+        assert consumer._poll_once(spec, "https://q", "arn") == 1
+    dispatch_review.assert_called_once()
+    install_store.release_review_claim.assert_called_once()
+    assert changes == [(600, False)] + ([(30, True)] if shorten else [])
+    delete.assert_not_called()
+    assert announce.call_count == int(final)
+    assert message["ReceiptHandle"] not in consumer._ACTIVE_REVIEW_JOBS
+
+
 def test_poll_hot_review_renews_visibility_until_handler_finishes(monkeypatch):
     """Long Elder work owns a renewable SQS lease; other job kinds do not."""
     renewed = threading.Event()

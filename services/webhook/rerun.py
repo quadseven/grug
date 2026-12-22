@@ -111,6 +111,7 @@ from rerun_queue import (
     KIND_ASK,
     KIND_LEARN,
     KIND_REVIEW,
+    ElderRetryScheduled,
     InvalidJob,
     JobNotDue,
     QueueJob,
@@ -1856,6 +1857,20 @@ def _hold_or_requeue_deferred(
     return "rerun_deferred_requeued"
 
 
+def _dispatch_redrive(
+    status: str, result: dict[str, Any], receive_count: int,
+) -> RuntimeError:
+    """Only dispatch can request a short retry. ReviewResult also infers
+    retries for transient failures, which need the ordinary queue backoff."""
+    if (
+        result.get("result") == "skipped"
+        and result.get("rerun_scheduled") in (True, "true")
+        and rerun_pending(receive_count)
+    ):
+        return ElderRetryScheduled(status)
+    return RuntimeError(status)
+
+
 def _dispatch_elder_rerun(
     payload: dict[str, Any], *, install_id: int, owner: str, repo_name: str,
     pr_number: int, pr: dict[str, Any], cfg: dict[str, Any],
@@ -1921,11 +1936,16 @@ def _dispatch_elder_rerun(
             result.get("rerun_scheduled")
             or (result.get("result") == "publish_failed" and rerun_pending(receive_count))
         ):
-            raise RuntimeError(
-                f"Elder rerun needs redrive ({result.get('degraded_reason') or result.get('result')})"
+            raise _dispatch_redrive(
+                f"Elder rerun needs redrive ({result.get('degraded_reason') or result.get('result')})",
+                result, receive_count,
             )
         lease.settle(Transition.RELEASE, "after rerun")
         return result
+    except ElderRetryScheduled:
+        # A failed release must keep the normal backoff as the claim may still be held.
+        lease.settle(Transition.RELEASE, "before scheduled retry")
+        raise
     except Exception:
         lease.abort()
         raise
@@ -2953,7 +2973,9 @@ def _run_hot_review(
                 # publish_failed, a retryable degradation, a scheduled re-run
                 # (grug#1494) or an unexpected result. `review_rejected` (#770)
                 # is not among them: it completes like pass/fail.
-                raise _redrive_review(done, **where)
+                raise _dispatch_redrive(
+                    _review_step(done.step, done.status, **where), result, receive_count,
+                )
             if done.step is NextStep.FAIL_OPEN:
                 # Infra / GH brownout must COMPLETE the required check, never
                 # leave in_progress forever and never redrive forever. No review
@@ -3009,6 +3031,10 @@ def _run_hot_review(
                 lease.settle(Transition.COMPLETE_OR_RELEASE, note)
                 return _review_step(done.step, done.status, **where)
             lease.settle(Transition.COMPLETE, "during review")
+    except ElderRetryScheduled:
+        # A failed release must keep the normal backoff as the claim may still be held.
+        lease.settle(Transition.RELEASE, "before scheduled retry")
+        raise
     except Exception:
         lease.abort()
         raise
