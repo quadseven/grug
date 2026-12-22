@@ -14,6 +14,7 @@ Covers:
 """
 from __future__ import annotations
 
+import gc
 import hashlib
 import hmac
 import json
@@ -344,17 +345,24 @@ def test_webhook_ack_latency_benchmark_before_vs_after(
     raw_body = json.dumps(payload).encode("utf-8")
 
     client = TestClient(webhook_main.app)
-    t0_after = time.perf_counter()
-    resp = client.post(
-        "/webhook/github",
-        content=raw_body,
-        headers={
-            "X-GitHub-Event": "issue_comment",
-            "X-GitHub-Delivery": f"bench-{verb}-1",
-            "X-Hub-Signature-256": _sign(raw_body),
-        },
-    )
-    after_elapsed = time.perf_counter() - t0_after
+    # Time the handler, not Python's collector: with the whole suite loaded, one
+    # full collection takes longer than the budget, and an unrelated new test
+    # module can move an automatic one into this window (#2307).
+    gc.disable()
+    try:
+        t0_after = time.perf_counter()
+        resp = client.post(
+            "/webhook/github",
+            content=raw_body,
+            headers={
+                "X-GitHub-Event": "issue_comment",
+                "X-GitHub-Delivery": f"bench-{verb}-1",
+                "X-Hub-Signature-256": _sign(raw_body),
+            },
+        )
+        after_elapsed = time.perf_counter() - t0_after
+    finally:
+        gc.enable()
 
     assert resp.status_code == 200
     assert resp.json() == {
