@@ -304,12 +304,18 @@ def _token_calls():
             for name in list(names):
                 if name in defs:
                     names |= _called_names(defs[name])
-            yield path, call, names
+            yield path, call, frozenset(names)
 
 
-def test_every_ruleset_caller_mints_a_ruleset_token():
+@pytest.fixture(scope="module")
+def token_calls():
+    """Walk the service tree once for the three caller checks."""
+    return tuple(_token_calls())
+
+
+def test_every_ruleset_caller_mints_a_ruleset_token(token_calls):
     rulesets = [
-        (p, c) for p, c, names in _token_calls() if names & _RULESET_CALLS
+        (p, c) for p, c, names in token_calls if names & _RULESET_CALLS
     ]
     # Dispatcher (3), poller (1), installations API (5).
     assert len(rulesets) >= 9, rulesets
@@ -320,19 +326,19 @@ def test_every_ruleset_caller_mints_a_ruleset_token():
     assert not wrong, f"ruleset calls on a non-ruleset token: {wrong}"
 
 
-def test_only_ruleset_callers_mint_a_ruleset_token():
+def test_only_ruleset_callers_mint_a_ruleset_token(token_calls):
     stray = [
         f"{p.relative_to(_SERVICES)}:{c.lineno}"
-        for p, c, names in _token_calls()
+        for p, c, names in token_calls
         if _purpose(c) == "RULESET" and not names & _RULESET_CALLS
     ]
     assert not stray, stray
 
 
-def test_branch_writes_and_thread_resolution_mint_a_commit_token():
+def test_branch_writes_and_thread_resolution_mint_a_commit_token(token_calls):
     commits = {
         str(p.relative_to(_SERVICES))
-        for p, c, _ in _token_calls() if _purpose(c) == "COMMIT"
+        for p, c, _ in token_calls if _purpose(c) == "COMMIT"
     }
     assert commits == {
         "webhook/autofix.py",
