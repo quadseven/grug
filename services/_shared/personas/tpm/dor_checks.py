@@ -437,6 +437,21 @@ def _met_by_siblings(
     return delivered_criteria(open_items, siblings, issue_body)
 
 
+def _without_evidence(items: list[str], quotes: dict[str, str]) -> list[str]:
+    """The items this body does not quote ticked with an `Evidence:` line."""
+    return [item for item in items if quotes.get(_norm_box(item)) != "evidence"]
+
+
+def _delivery_note(by_siblings: list[str], by_this_pr: list[str]) -> str:
+    """What delivered the boxes the ticket still shows unticked, or nothing."""
+    note = ""
+    if by_siblings:
+        note += f"; criteria met by merged PRs ({'; '.join(by_siblings)})"
+    if by_this_pr:
+        note += f"; open boxes delivered by this PR ({'; '.join(by_this_pr)})"
+    return note
+
+
 def check_linked_issue_completeness(
     body: str,
     *,
@@ -503,8 +518,7 @@ def check_linked_issue_completeness(
             fetch_failures.append(num)
             continue
         unticked, total_items = _scan_checklist(issue_body, max_chars=None)
-        mine = quotes.get(num, {})
-        open_items = [i for i in unticked if mine.get(_norm_box(i)) != "evidence"]
+        open_items = _without_evidence(unticked, quotes.get(num, {}))
         if len(open_items) < len(unticked):
             evidenced.append(f"#{num}: {len(unticked) - len(open_items)} quoted with evidence")
         met = _met_by_siblings(num, open_items, issue_body, fetch_siblings)
@@ -526,9 +540,7 @@ def check_linked_issue_completeness(
         detail = "linked issue(s) have unchecked items: " + "; ".join(failures)
         return CheckResult("linked-issue-completeness", False, detail)
 
-    delivery_note = (
-        f"; criteria met by merged PRs ({'; '.join(delivered)})" if delivered else ""
-    ) + (f"; open boxes delivered by this PR ({'; '.join(evidenced)})" if evidenced else "")
+    delivery_note = _delivery_note(delivered, evidenced)
 
     # No failures found. An issue with NO checkbox criteria was not evaluated
     # either: nothing was unchecked because nothing was there to check, and
@@ -993,8 +1005,10 @@ def _closing_links(clean: str) -> tuple[set[int], list[str]]:
     )
 
 
-def _unproven_boxes(open_items: list[str], quotes: dict[str, str], *, closing: bool) -> list[str]:
-    """The boxes the quotes leave unproven, each with the reason. A `Proof:`
+def _unproven_boxes(
+    num: int, open_items: list[str], quotes: dict[str, str], *, closing: bool,
+) -> list[str]:
+    """Ticket `num`'s boxes the quotes leave unproven, each with the reason. A `Proof:`
     line is enough for a `Refs` ticket and not for a closing one."""
     out: list[str] = []
     for item in open_items:
@@ -1002,8 +1016,18 @@ def _unproven_boxes(open_items: list[str], quotes: dict[str, str], *, closing: b
         if verdict == "evidence" or (verdict == "proof" and not closing):
             continue
         why = "only a Proof line" if verdict == "proof" else verdict or "not quoted"
-        out.append(f"{item[:100]} ({why})")
+        out.append(f"#{num}: {item[:100]} ({why})")
     return out
+
+
+def _unread_note(fetch_failures: list[int], elsewhere: list[str]) -> str:
+    """The tickets the check could not read and why, or nothing."""
+    notes: list[str] = []
+    if fetch_failures:
+        notes.append(f"fetch failed for #{fetch_failures} (fail-open)")
+    if elsewhere:
+        notes.append(f"{', '.join(elsewhere)} not read (another repository)")
+    return "; ".join(notes)
 
 
 def _evidence_failure(missing: list[str], undelivered: dict[int, list[str]]) -> str:
@@ -1011,7 +1035,7 @@ def _evidence_failure(missing: list[str], undelivered: dict[int, list[str]]) -> 
     `Refs` tickets that name no proof."""
     parts = [
         f"a closing keyword claims all of #{num}, but ## Ticket evidence leaves "
-        + "; ".join(f"#{num}: {box}" for box in boxes)
+        + "; ".join(boxes)
         + f". Switch to `Refs #{num}`, which also takes `- [ ] <box>` with a `Proof:` line, "
         "or quote each box `- [x] <box>` with an `Evidence:` line"
         for num, boxes in undelivered.items()
@@ -1044,8 +1068,8 @@ def check_ticket_evidence(
     quotes = _quotes_by_ticket(body)
     numbers = list(quotes)
     closing, elsewhere = _closing_links(strip_code_spans(body or ""))
-    unread = f"{', '.join(elsewhere)} not read (another repository)" if elsewhere else ""
     if not numbers:
+        unread = _unread_note([], elsewhere)
         return CheckResult(
             TICKET_EVIDENCE, True,
             unread or "no ticket delivered (no Refs or closing keyword)", skipped=bool(unread),
@@ -1074,17 +1098,14 @@ def check_ticket_evidence(
             continue
         checked.append(num)
         open_items, _ = _scan_checklist(issue_body, max_chars=None)
-        boxes = _unproven_boxes(open_items, quotes[num], closing=num in closing)
+        boxes = _unproven_boxes(num, open_items, quotes[num], closing=num in closing)
         if boxes and num in closing:
             undelivered[num] = boxes
         else:
-            missing += [f"#{num}: {box}" for box in boxes]
+            missing += boxes
     if missing or undelivered:
         return CheckResult(TICKET_EVIDENCE, False, _evidence_failure(missing, undelivered))
-    if fetch_failures:
-        unread = "; ".join(filter(None, (
-            f"fetch failed for #{fetch_failures} (fail-open)", unread,
-        )))
+    unread = _unread_note(fetch_failures, elsewhere)
     if unread:
         return CheckResult(
             TICKET_EVIDENCE, True, f"tickets #{checked} proven; {unread}", skipped=True,
