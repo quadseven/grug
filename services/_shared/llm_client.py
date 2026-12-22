@@ -4210,6 +4210,7 @@ def _run_staged_cohorts(
     cancel_event: threading.Event | None,
     clock: Callable[[], float] | None = None,
     max_attempts: int = _DEFAULT_COHORT_ATTEMPTS,
+    window_continuations: frozenset[int] = frozenset(),
 ) -> list[LlmReviewResponse]:
     """Run cohorts serially and leave enough time for one complete next call.
 
@@ -4253,6 +4254,14 @@ def _run_staged_cohorts(
                 for _ in range(skipped)
             )
             break
+        # Only windows after the first of the same parent depend on their
+        # predecessor's final result, including any retry. Keep a slot for
+        # each skip so the next parent's responses stay aligned (#2292).
+        if cohort_index in window_continuations and not _complete_window(responses[-1]):
+            responses.append(LlmReviewResponse(
+                kind="all_failed", error=_SKIPPED_COHORT_PREFIX + "earlier window incomplete",
+            ))
+            continue
         response = run_cohort(cohort_index)
         for attempt in range(2, max_attempts + 1):
             if not _is_retryable_cohort_failure(response):
@@ -4759,6 +4768,10 @@ def _empty_recheck_windows(
     return windows, tuple(pieces)
 
 
+def _complete_window(result: LlmReviewResponse) -> bool:
+    return result.kind == "reviewed" and not result.error
+
+
 def _windows_or_parent(
     windows: tuple[ReviewCohort, ...],
     results: Sequence[LlmReviewResponse],
@@ -4769,7 +4782,7 @@ def _windows_or_parent(
     the parent chunk and its low-confidence answer, unchanged, so a window
     that failed or never ran cannot turn a low-confidence chunk into a
     partial one."""
-    if all(result.kind == "reviewed" and not result.error for result in results):
+    if all(_complete_window(result) for result in results):
         return windows, list(results)
     return (parent,), [parent_response]
 
@@ -5053,6 +5066,8 @@ class _Tier1Review:
         cohorts: Sequence[ReviewCohort],
         run_chunk: Callable[[int, ChunkAttempt], LlmReviewResponse],
         budget_seconds: float,
+        *,
+        window_continuations: frozenset[int] = frozenset(),
     ) -> list[LlmReviewResponse]:
         ladder = _ChunkLadder(_RETRY_SLEEP)
         pace = _SparkPace(
@@ -5084,6 +5099,7 @@ class _Tier1Review:
             budget_seconds=budget_seconds,
             reserve_seconds=self.reserve_s(),
             cancel_event=self.cancel_event,
+            window_continuations=window_continuations,
         )
 
     def run_whole_diff(self, plan: ReviewPlan) -> LlmReviewResponse:
@@ -5235,7 +5251,12 @@ class _Tier1Review:
                     "pr_number": ctx.get("pr_number"),
                 },
             )
-        flat = [chunk for files in chunks.values() for chunk in files]
+        flat: list[ReviewCohort] = []
+        continuations: set[int] = set()
+        for parent, group in chunks.items():
+            if parent in windowed:
+                continuations.update(range(len(flat) + 1, len(flat) + len(group)))
+            flat.extend(group)
         review_map = render_review_map(
             ReviewPlan(cohorts=tuple(flat), total_diff_chars=sum(c.diff_chars for c in flat)),
         )
@@ -5256,6 +5277,7 @@ class _Tier1Review:
                 flat[index], index, len(flat), review_map, chunk, hunks=pool,
             ),
             budget,
+            window_continuations=frozenset(continuations),
         )
         if len(sub_responses) != len(flat):
             return plan, responses
