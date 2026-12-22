@@ -1328,8 +1328,9 @@ How far the retries go first:
   `ALL_FAILED_AUTO_RERUN_DELIVERIES` (4), the last-but-one of the review
   queue's `maxReceiveCount` (5), so one delivery is left for a consumer killed
   mid-publish. A test fails if the two numbers drift apart.
-- A billing or key problem on one backend (401/402/403/404) pages on its own
-  as `llm_backend_unusable` (below) and falls through to the next backend; it
+- A billing or key problem on one backend (401/402/403/404) logs
+  `llm_backend_unusable`, pages on its own once it lasts (below), and falls
+  through to the next backend; it
   reaches the author only if every backend failed and every retry did too.
 
 To act: read `reason`, fix the backend or GitHub side, then comment
@@ -1337,9 +1338,11 @@ To act: read `reason`, fix the backend or GitHub side, then comment
 
 ## LLM backend unusable
 
-Grug logs `llm_backend_unusable` and opens a GitHub alert issue on
-`GRUG_OPERATOR_ALERT_REPO` when a review backend answers 401, 402, 403 or 404.
-That is not overload - it is broken.
+Grug logs `llm_backend_unusable` each time a review backend answers 401, 402,
+403 or 404. That is not overload. One such answer can still be a passing fault
+at the provider, so the GitHub alert issue on `GRUG_OPERATOR_ALERT_REPO` waits
+for three of them over at least three hours with no good answer in between
+(see "How an operator hears about it").
 
 One exception does NOT fire it. grug's OpenRouter key runs only on the free
 tier, which refuses sometimes and not others (operator decision 2026-09-23:
@@ -1439,11 +1442,23 @@ and is therefore not alertable.
 Grug opens one issue per backend per UTC day on the repo named by
 `GRUG_OPERATOR_ALERT_REPO` (set in `k8s/`), titled
 `[grug] LLM backend unusable: <backend> (<day>)` and labelled
-`loom:factory` (grug#818). Later events that day refresh the same issue
-with the status and the last-seen time, at most once an hour per pod. The
-issue holds the backend name and status code only; the provider's error
-text stays in the log. A failed write logs `operator_alert_failed`. Unset
-the variable to turn the alert off.
+`loom:factory` (grug#818). It opens the issue only when the backend has given
+at least three unusable answers, the last at least three hours after the
+first, with no 2xx from any of its models in between (grug#2301). The streak
+is one row in Postgres, so every pod adds to it and a rollout does not reset
+it. A 429, a 5xx or a timeout neither adds to the streak nor ends it. A free
+route that answered 404 for over an hour on 2026-12-22 and then recovered is
+why. A dead backend raises about three hours after its first refused call. One
+dead model on a backend whose other models answer does not raise; look for
+`llm_model_benched`.
+
+Later events that day refresh the same issue, at most once an hour per pod.
+The issue holds the backend name, the status code and the streak only; the
+provider's error text stays in the log. The first good answer after an alert
+closes every open alert issue for that backend and logs
+`operator_alert_closed`. A failed write or close logs `operator_alert_failed`
+and is tried again on a later answer. Unset the variable to turn the alert
+off.
 
 ### Triage
 

@@ -2716,6 +2716,86 @@ def release_operator_alert(key: str) -> None:
         )
 
 
+def note_backend_failure_streak(
+    backend: str, *, now: float, min_answers: int, min_seconds: float,
+) -> dict[str, Any]:
+    """Count one unusable answer from `backend` across every pod; returns the
+    streak as `{"since", "count", "alerted"}` (grug#2301).
+
+    `alerted` turns true with the answer that makes the streak long enough
+    (`min_answers` over `min_seconds`) and then stays true through a recovery,
+    until `clear_backend_alert` says the issue is closed. One statement, so
+    two pods counting at once lose nothing. The row has no ttl: there is one
+    per backend, and an expired one would leave its issue open for good."""
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            """
+            INSERT INTO grug_kv (pk, sk, data)
+            VALUES (%(pk)s, %(sk)s,
+                    jsonb_build_object('since', %(now)s::float8, 'count', 1, 'alerted', false))
+            ON CONFLICT (pk, sk) DO UPDATE SET
+                data = CASE
+                    WHEN (grug_kv.data->>'count')::int = 0 THEN
+                        EXCLUDED.data || jsonb_build_object('alerted', grug_kv.data->'alerted')
+                    ELSE jsonb_build_object(
+                        'since', grug_kv.data->'since',
+                        'count', (grug_kv.data->>'count')::int + 1,
+                        'alerted', (grug_kv.data->>'alerted')::boolean OR (
+                            (grug_kv.data->>'count')::int + 1 >= %(min_answers)s
+                            AND %(now)s::float8 - (grug_kv.data->>'since')::float8
+                                >= %(min_seconds)s::float8))
+                    END
+            RETURNING data
+            """,
+            {
+                "pk": "OPALERT", "sk": f"OPSTREAK#{backend}", "now": now,
+                "min_answers": min_answers, "min_seconds": min_seconds,
+            },
+        ).fetchone()
+    return dict(row[0])
+
+
+def end_backend_failure_streak(backend: str) -> bool:
+    """`backend` answered: end its streak. True when the streak had raised an
+    alert whose issue still has to be closed."""
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            """
+            UPDATE grug_kv SET data = data || jsonb_build_object('count', 0)
+            WHERE pk = %s AND sk = %s
+            RETURNING (data->>'alerted')::boolean
+            """,
+            ("OPALERT", f"OPSTREAK#{backend}"),
+        ).fetchone()
+    return bool(row and row[0])
+
+
+def backend_streak_is_over(backend: str) -> bool:
+    """True when `backend` has answered since its last unusable answer: its
+    count is back to zero, or its row is gone because the close finished."""
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            """
+            SELECT (data->>'count')::int FROM grug_kv
+            WHERE pk = %s AND sk = %s
+            """,
+            ("OPALERT", f"OPSTREAK#{backend}"),
+        ).fetchone()
+    return row is None or row[0] == 0
+
+
+def clear_backend_alert(backend: str) -> None:
+    """The alert issue is closed: forget it, unless a new streak has begun."""
+    with get_pool().connection() as conn:
+        conn.execute(
+            """
+            DELETE FROM grug_kv
+            WHERE pk = %s AND sk = %s AND (data->>'count')::int = 0
+            """,
+            ("OPALERT", f"OPSTREAK#{backend}"),
+        )
+
+
 def get_enforcement_checks(install_id: int) -> dict[str, float]:
     """Repo id to the epoch second of its last good enforcement check."""
     item = _get_item(_inst_pk(install_id), "ENFORCEMENTCHECKS") or {}

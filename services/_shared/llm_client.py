@@ -56,7 +56,7 @@ import httpx
 from code_review_prompt import _RULE_NAME_RE, PromptVariant, build_system_prompt
 from direction_claims import DIRECTION_GUIDANCE, is_direction_claim
 from openrouter_free_limiter import is_free_tier_model
-from operator_alert import alert_backend_unusable
+from operator_alert import alert_backend_unusable, note_backend_answered
 from llm_backend import Backend as Backend, BackendConfig as BackendConfig
 from llm_backend import _TIMEOUT_SECONDS
 from model_availability import (
@@ -1930,8 +1930,8 @@ def _log_backend_failure(
                 "failure_class": "config_or_billing",
             },
         )
-        # The log line alone reaches no operator (grug#818): open or refresh
-        # the day's alert issue. Off thread, never raises.
+        # The log line alone reaches no operator (grug#818): count it toward
+        # the backend's alert issue (grug#2301). Off thread, never raises.
         alert_backend_unusable(backend_value, status)
     elif failure_class == "rate_limited":
         log.warning(
@@ -2307,11 +2307,16 @@ def _call_backend(
 ) -> httpx.Response:
     deadline = _call_deadline(config.backend)
     if config.backend == Backend.SUBSCRIPTION:
-        return _call_subscription_riding_flaps(config, messages, cancel_event, deadline)
-    return provider_wire.call(
-        config, messages, cancel_event, deadline=deadline,
-        public=_spark_data_class_header() == "public", sleep=_RETRY_SLEEP,
-    )
+        resp = _call_subscription_riding_flaps(config, messages, cancel_event, deadline)
+    else:
+        resp = provider_wire.call(
+            config, messages, cancel_event, deadline=deadline,
+            public=_spark_data_class_header() == "public", sleep=_RETRY_SLEEP,
+        )
+    if resp.is_success:
+        # Ends the backend's failure streak and closes its alert (grug#2301).
+        note_backend_answered(config.backend.value)
+    return resp
 
 
 # Defined with the Cave schema above, which enforces it too (grug#989).
