@@ -123,7 +123,8 @@ def test_already_addressed_is_idempotent_and_keeps_the_first_sha():
 
 
 def test_resolved_thread_plans_resolved_and_reverts_when_reopened():
-    [t] = lr.plan([_thread(resolved=True)], {}, None)
+    reply = _comment(author="test-reviewer", body="Confirmed the fix.", db_id=2)
+    [t] = lr.plan([_thread(resolved=True, comments=[_comment(), reply])], {}, None)
     assert t.target == lr.FindingState("resolved")
     reopened = _thread(resolved=False, body=t.body)
     [back] = lr.plan([reopened], {}, None)
@@ -173,6 +174,12 @@ class _Gh:
             "pageInfo": {"hasNextPage": False, "endCursor": None},
             "nodes": self.threads}}}}})
 
+    def get(self, url, headers=None, timeout=None, params=None):
+        assert "/compare/" in url
+        return _Resp({"status": "ahead", "files": [
+            {"filename": "a.py", "patch": "@@ -10 +10 @@\n-old\n+new"},
+        ]})
+
     def patch(self, url, json=None, headers=None, timeout=None):
         self.patches.append((url, json["body"]))
         return _Resp({}, self.patch_status)
@@ -216,6 +223,9 @@ def wired(monkeypatch):
     def _wire(gh):
         monkeypatch.setattr(lr.httpx, "post", gh.post)
         monkeypatch.setattr(lr.httpx, "patch", gh.patch)
+        monkeypatch.setattr(lr.httpx, "get", gh.get)
+        from personas.code_reviewer import thread_resolver
+        monkeypatch.setattr(thread_resolver, "with_install_token_retry", lambda _i, fn: fn("tok"))
         monkeypatch.setattr(lr, "with_install_token_retry", lambda iid, fn: fn("tok"))
         monkeypatch.setattr(
             lr, "list_comment_records_for_pr",
@@ -264,10 +274,10 @@ def test_second_pass_on_the_same_sha_edits_nothing(wired):
     assert len(gh.patches) == 1
 
 
-def test_resolved_without_a_reaction_records_state_but_no_ledger_label(wired):
-    """A resolve alone does not say whether the finding was real, so the
-    ledger gets no verdict from it."""
-    gh = _Gh([_thread(resolved=True)])
+def test_resolved_with_reply_without_reaction_records_state_but_no_ledger_label(wired):
+    """A reply and resolve record the state but do not themselves teach the ledger."""
+    reply = _comment(author="test-reviewer", body="Confirmed the fix.", db_id=2)
+    gh = _Gh([_thread(resolved=True, comments=[_comment(), reply])])
     state = wired(gh)
     assert lr.sync_pr(1, "o", "r", 5) == 1
     assert state["ledger"] == []
@@ -396,3 +406,52 @@ def test_fork_push_with_a_maintainer_thumbs_up_is_fixed(wired):
     lr.sync_pr(1, "o", "r", 5, review=_review(trusted_push=False))
     [row] = state["ledger"]
     assert (row["verdict"], row["resolution"]) == ("fixed", "addressed")
+
+
+def test_author_app_resolve_without_reply_is_not_resolved():
+    """#2297: an App resolve with unchanged code and no reply is no evidence."""
+    thread = _thread(resolved=True)
+    thread["resolvedBy"] = {"login": "author-app", "__typename": "Bot"}
+    assert lr.plan([thread], {}, _review()) == []
+
+
+@pytest.mark.parametrize("files", [
+    [{"filename": "other.sql", "patch": "@@ -1 +1 @@\n-old\n+new"}],
+    [{"filename": "probe.sql", "patch": "@@ -1 +1 @@\n-old\n+new"}],
+])
+def test_byte_identical_file_does_not_settle_outdated_thread(monkeypatch, files):
+    """#2297: the later head has the same file bytes as the finding head.
+
+    The incident's Addressed chip implies the old path accepted an outdated
+    flag. Use that signal with equal file bodies to test the missing check.
+    """
+    from personas.code_reviewer import dispatch, thread_resolver
+    from personas.code_reviewer.persona import CodeReviewEvaluation
+
+    content = "\n" * 12 + "SELECT value WHERE enabled = false;\n"
+    root = _comment(body=ORIGINAL.replace("null-deref", "inverted-logic"), line=13)
+    root["path"] = "probe.sql"
+    thread = _thread(outdated=True, comments=[root])
+    monkeypatch.setattr(thread_resolver, "with_install_token_retry", lambda _i, fn: fn("tok"))
+    # The history's compare omitted the byte-identical flagged file; the
+    # second case controls for a change elsewhere in the same file.
+    monkeypatch.setattr(thread_resolver.httpx, "get", lambda *a, **kw: _Resp({
+        "status": "ahead", "files": files,
+    }))
+    evaluation = CodeReviewEvaluation(findings=(), conclusion="success")
+    _, title, _, listed, _ = dispatch._carry_into_check(
+        action="review", evaluation=evaluation, mode="blocking", installation_id=1,
+        owner="o", repo_name="r", pull_number=5, head_sha=HEAD,
+        conclusion="success", title="Elder clear - no markings", summary="s",
+        threads=[thread], head_files={"probe.sql": content},
+    )
+    assert "addressed" not in title
+    assert lr.plan(listed, {}, _review()) == []
+    assert thread_resolver.select_fixed_threads(listed, (), head_sha=HEAD)[0] == []
+
+
+def test_resolved_reply_cannot_hide_a_finding_reported_again():
+    """#1803 and #2297: a fresh finding stands even if its thread was answered."""
+    reply = _comment(author="test-reviewer", body="Fixed in earlier commit", db_id=2)
+    thread = _thread(resolved=True, comments=[_comment(), reply])
+    assert lr.plan([thread], {}, _review(_finding())) == []

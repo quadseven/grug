@@ -16,7 +16,8 @@ thread resolver already needs, and folds them into the check verdict:
     the flag itself is not in the listing. A thread a person resolved
     is left out even when its anchored code did not change; a thread a
     person reopened has neither the flag nor a resolver, so it counts
-    as open again;
+    as open again. A bare author/App resolve is carried and blocks approval
+    even when the finding is advisory (#2297);
   - a finding the new review raises again is not carried (it is already
     counted among the fresh findings);
   - a finding a maintainer dismissed (living review, #1187) is not carried;
@@ -54,9 +55,12 @@ from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.thread_resolver import (
     _NEARBY_LINES,
     _fetch_threads,
+    _is_app_actor,
+    _is_pr_author,
     _owned_rule_and_line,
     is_grug,
     raised_again,
+    unanswered_resolve,
 )
 
 log = logging.getLogger(
@@ -81,10 +85,12 @@ class CarriedFinding:
     # Identifiers the head no longer resolves: set when re-verification
     # demoted this finding to a note (grug#2179).
     reverified: tuple[str, ...] = ()
+    # A bare author/App resolve cannot authorize approval at any severity.
+    unanswered_resolve: bool = False
 
     @property
     def blocking(self) -> bool:
-        return self.severity in _BLOCKING
+        return self.severity in _BLOCKING or self.unanswered_resolve
 
 
 def parse_severity(body: str) -> str | None:
@@ -139,12 +145,14 @@ def _thread_is_resolved(thread: dict) -> bool:
     return bool(resolver)
 
 
-def _carriable(thread: dict) -> tuple[str, str, int] | None:
-    """`(rule, path, original_line)` of an open, unchanged Elder thread whose
-    rule is not measured again on every review, else None."""
-    if _thread_is_resolved(thread) or thread.get("isOutdated"):
+def _carriable(thread: dict, pr_author: str | None = None) -> tuple[str, str, int] | None:
+    """The anchor of a standing unchanged Elder finding, including an
+    unanswered author/App resolve, unless its rule is remeasured."""
+    if thread.get("isOutdated"):
         return None
-    owned = _owned_rule_and_line(thread)
+    if _thread_is_resolved(thread) and not unanswered_resolve(thread, pr_author):
+        return None
+    owned = _owned_rule_and_line(thread, pr_author)
     if owned is None or owned[0] == deferred_ruff.RULE:
         return None
     return owned
@@ -156,7 +164,7 @@ def open_blocking_count(threads: list[dict]) -> int:
     count = 0
     for thread in threads:
         comments = (thread.get("comments") or {}).get("nodes") or []
-        if not comments or _thread_is_resolved(thread):
+        if not comments or (_thread_is_resolved(thread) and not unanswered_resolve(thread)):
             continue
         if _standing_severity(comments[0].get("body") or "") in ("high", "critical"):
             count += 1
@@ -165,16 +173,16 @@ def open_blocking_count(threads: list[dict]) -> int:
 
 def select_carried(
     threads: list[dict], findings: tuple[Finding, ...],
-    *, remeasured: frozenset[str] = frozenset(),
+    *, remeasured: frozenset[str] = frozenset(), pr_author: str | None = None,
 ) -> tuple[CarriedFinding, ...]:
-    """Open, unchanged, Elder-owned threads this review does not re-raise.
+    """Standing unchanged Elder-owned threads, including unanswered author/App resolves.
 
     `remeasured`: the whole-PR lane-work rules this review ran cleanly
     (`lane_work.measured_cleanly`); a thread one of them wrote is not
     carried (#2156). Empty, the default, carries them as before."""
     out: list[CarriedFinding] = []
     for t in threads:
-        owned = _carriable(t)
+        owned = _carriable(t, pr_author)
         if owned is None:
             continue
         rule, path, original_line = owned
@@ -186,11 +194,13 @@ def select_carried(
         if remeasured_by(rule, living_review.original_body(body)) in remeasured:
             continue
         line = int(first.get("line") or original_line)
-        if raised_again(rule, path, lines_of_thread(first, line), findings):
+        unanswered = unanswered_resolve(t, pr_author)
+        if not unanswered and raised_again(rule, path, lines_of_thread(first, line), findings):
             continue
         out.append(CarriedFinding(
             path, line, rule, severity, first.get("url") or "",
             message=finding_message(body),
+            unanswered_resolve=unanswered,
         ))
     out.sort(key=lambda c: (_RANK[c.severity], c.path, c.line))
     return tuple(out)
@@ -280,7 +290,7 @@ def head_with_anchors(
     out, and a finding whose file is unread stays blocking. Never raises."""
     known = dict(head or {})
     missing = tuple(dict.fromkeys(
-        c.path for c in carried if c.blocking and c.message and c.path not in known
+        c.path for c in carried if c.severity in _BLOCKING and c.message and c.path not in known
     ))
     if not missing:
         return known
@@ -320,7 +330,7 @@ def reverify_carried(
     from personas.code_reviewer.verify import downgrade_unresolved_symbols
 
     candidates = {
-        i: c for i, c in enumerate(carried) if c.blocking and c.message
+        i: c for i, c in enumerate(carried) if c.severity in _BLOCKING and c.message
     }
     if not candidates:
         return carried
@@ -402,38 +412,6 @@ def _is_security_or_sast(finding: Finding) -> bool:
     if norm in _KNOWN_SECURITY_RULES or rule in _KNOWN_SECURITY_RULES:
         return True
     return bool("security" in rule or "sast" in rule)
-
-
-def _normalize_login(login: str | None) -> str:
-    """Normalize a GitHub login for comparison by stripping [bot] and lowercasing."""
-    if not login:
-        return ""
-    return str(login).removesuffix("[bot]").strip().lower()
-
-
-def _is_app_actor(actor: dict | str | None) -> bool:
-    """True when the actor is a GitHub App or Bot."""
-    if not actor:
-        return False
-    if isinstance(actor, dict):
-        typename = str(actor.get("__typename") or actor.get("type") or "").strip().lower()
-        if typename == "bot":
-            return True
-        login = str(actor.get("login") or "")
-    else:
-        login = str(actor)
-    login_clean = login.strip().lower()
-    return bool(login_clean.endswith("[bot]") or is_grug(login))
-
-
-def _is_pr_author(actor: dict | str | None, pr_author: str) -> bool:
-    """True when the actor matches the PR author."""
-    if not pr_author or not actor:
-        return False
-    actor_login = actor.get("login") if isinstance(actor, dict) else actor
-    norm_actor = _normalize_login(str(actor_login or ""))
-    norm_author = _normalize_login(pr_author)
-    return bool(norm_actor and norm_actor == norm_author)
 
 
 def _thread_resolver_counts(thread: dict, pr_author: str) -> bool:
@@ -631,27 +609,27 @@ def _reverified_note(c: CarriedFinding) -> str:
 
 
 def _summary_block(carried: tuple[CarriedFinding, ...]) -> str:
-    high = sum(1 for c in carried if c.blocking)
+    high = sum(1 for c in carried if c.severity in _BLOCKING)
     lines = [
         "## Earlier findings still open",
         "",
-        f"{len(carried)} earlier Elder finding(s) sit on code this push did not "
-        f"change ({high} high/critical). The delta review above did not look "
-        "at them again.",
+        f"{len(carried)} earlier Elder finding(s) still require an answer "
+        f"({high} high/critical).",
         "",
     ]
     for c in carried[:MAX_LISTED]:
         where = f"`{c.path.replace('`', '')}:{c.line}`"
         link = f" [thread]({c.url})" if c.url else ""
-        lines.append(f"- {where} `{c.rule}` {c.severity}{link}{_reverified_note(c)}")
+        unanswered = " (resolved without a reply or code change)" if c.unanswered_resolve else ""
+        lines.append(f"- {where} `{c.rule}` {c.severity}{link}{_reverified_note(c)}{unanswered}")
     if len(carried) > MAX_LISTED:
         lines.append(f"- ... and {len(carried) - MAX_LISTED} more")
     return "\n".join(lines)
 
 
 def review_note(carried: tuple[CarriedFinding, ...]) -> str:
-    """The review-body paragraph naming the carried high/critical findings
-    that request changes, or "" (#2156). Without it a body-only review read
+    """The review-body paragraph naming carried findings that request changes,
+    or "" (#2156). Without it a body-only review read
     "changes requested, 0 finding(s)" with no word on what still blocks."""
     blocking = [c for c in carried if c.blocking]
     if not blocking:
@@ -659,15 +637,16 @@ def review_note(carried: tuple[CarriedFinding, ...]) -> str:
     lines = [
         (
             f"Changes requested for {len(blocking)} earlier finding(s) still "
-            "open on code this push did not change. Fix each, or resolve its "
-            "thread if it no longer applies:"
+            "open on code this push did not change. Fix each or answer its "
+            "thread with `Fixed in <sha>`, then run `/grug improve` once:"
         ),
         "",
     ]
     for c in blocking[:MAX_LISTED]:
         where = f"`{c.path.replace('`', '')}:{c.line}`"
         link = f" [thread]({c.url})" if c.url else ""
-        lines.append(f"- {where} `{c.rule}` {c.severity}{link}")
+        unanswered = " (resolved without a reply or code change)" if c.unanswered_resolve else ""
+        lines.append(f"- {where} `{c.rule}` {c.severity}{link}{unanswered}")
     if len(blocking) > MAX_LISTED:
         lines.append(f"- ... and {len(blocking) - MAX_LISTED} more")
     return "\n".join(lines)
@@ -679,19 +658,19 @@ def apply_to_check(
 ) -> tuple[str, str, str]:
     """Fold carried findings into the check's `(conclusion, title, summary)`.
 
-    Only a carried high/critical finding in blocking mode turns a
-    non-failing conclusion into `failure`; advisory mode keeps the
-    conclusion `_publish_shape` chose, and medium/low never change it.
+    A carried high/critical finding or an unanswered author/App resolve
+    in blocking mode turns a non-failing conclusion into `failure`.
+    Advisory mode keeps the conclusion `_publish_shape` chose.
     """
     if not carried:
         return conclusion, title, summary
-    high = sum(1 for c in carried if c.blocking)
+    high = sum(1 for c in carried if c.severity in _BLOCKING)
     note = f"{len(carried)} earlier finding(s) still open ({high} high/critical)"
     if _CLEAR_TITLE_RE.search(title):
         title = _CLEAR_TITLE_RE.sub(f"Elder: {note}", title)
     else:
         title = f"{title}; {note}"
     summary = f"{summary}\n\n{_summary_block(carried)}"
-    if blocking_mode and high and conclusion != "failure":
+    if blocking_mode and any(c.blocking for c in carried) and conclusion != "failure":
         conclusion = "failure"
     return conclusion, title, summary

@@ -89,6 +89,10 @@ class _Gh:
         return _Resp({"data": data})
 
     def get(self, url, headers=None, timeout=None, params=None):
+        if "/compare/" in url:
+            return _Resp({"status": "ahead", "files": [
+                {"filename": "a.py", "patch": "@@ -10 +10 @@\n-old\n+new"},
+            ]})
         if self.board is not None and "/comments" in url:
             return _Resp([{"id": 42, "body": self.board}])
         return _Resp([])
@@ -430,3 +434,75 @@ def test_structured_log_carries_resolution_counts(run, caplog):
     assert extra["skipped_person"] == 2
     assert extra["skipped_reraised"] == 0
     assert extra["candidates"] == 2
+
+
+def test_rewritten_finding_names_reply_that_settles_it():
+    """#2297 requires the resolved chip to identify the reply, not a bare resolve."""
+    from personas.code_reviewer import living_review as lr
+
+    root = _comment()
+    reply = _reply(author="pr-author", db_id=2)
+    thread = _thread(resolved=True, outdated=False, comments=[root, reply])
+    [edit] = lr.plan([thread], {}, None)
+    assert "Resolved" in edit.body
+    assert "reply" in edit.body.lower()
+    assert "comment ID 2" in edit.body.partition(lr.ORIGINAL_MARK)[0]
+
+
+def test_rewritten_finding_names_changed_anchor_that_settles_it():
+    """#2297: the Addressed chip identifies the original changed line and fixing head."""
+    from personas.code_reviewer import living_review as lr
+
+    [edit] = lr.plan([_thread()], {}, lr.ReviewEvidence(HEAD, ()))
+    chip = edit.body.partition(lr.ORIGINAL_MARK)[0]
+    assert f"Addressed in {HEAD[:7]}" in chip
+    assert "`a.py:10`" in chip
+
+
+
+@pytest.mark.parametrize("removed,expected", [({30}, False), ({10}, True), ({10, 20}, True)])
+def test_grouped_outdated_thread_requires_evidence_for_any_line(monkeypatch, removed, expected):
+    """The ticket says any changed flagged line is evidence; lines 10 and 20 are flagged."""
+    from personas.code_reviewer.dedup import lines_marker
+
+    root = _comment()
+    root["body"] += "\n" + lines_marker((10, 20))
+    thread = _thread(comments=[root])
+    monkeypatch.setattr(tr, "with_install_token_retry", lambda _i, fn: fn("tok"))
+    monkeypatch.setattr(tr, "_compare_removed_lines", lambda *args: {"a.py": removed})
+    [listed] = tr.verify_outdated_threads(1, "o", "r", HEAD, [thread])
+    assert listed["isOutdated"] is expected
+
+
+def test_compare_failure_leaves_anchor_unverified(monkeypatch):
+    """#2297: an unread comparison supplies no evidence that code changed."""
+    def failed(*args):
+        raise httpx.ConnectError("unavailable")
+
+    monkeypatch.setattr(tr, "with_install_token_retry", lambda _i, fn: fn("tok"))
+    monkeypatch.setattr(tr, "_compare_removed_lines", failed)
+    [listed] = tr.verify_outdated_threads(1, "o", "r", HEAD, [_thread()])
+    assert not listed["isOutdated"]
+
+
+@pytest.mark.parametrize("old,new,expected", [
+    ("before", "after", True),
+    ("same", "same", False),
+    (None, "after", False),
+])
+def test_diverged_compare_checks_original_and_head_blobs(monkeypatch, old, new, expected):
+    """Ticket #2297: a rebase must change the flagged line; absent history stays open."""
+    monkeypatch.setattr(tr, "with_install_token_retry", lambda _i, fn: fn("tok"))
+    monkeypatch.setattr(tr.httpx, "get", lambda *a, **kw: _Resp({"status": "diverged"}))
+    blobs = {"c0ffee": old, HEAD: new}
+    reads = []
+
+    def fetch(token, owner, repo, paths, ref):
+        reads.append((paths, ref))
+        text = blobs[ref]
+        return {"a.py": "\n".join([f"context {i}" for i in range(9)] + [text])} if text is not None else {}
+
+    monkeypatch.setattr(tr.review_publish, "fetch_file_contents", fetch)
+    [listed] = tr.verify_outdated_threads(1, "o", "r", HEAD, [_thread()])
+    assert listed["isOutdated"] is expected
+    assert reads == [(("a.py",), "c0ffee"), (("a.py",), HEAD)]

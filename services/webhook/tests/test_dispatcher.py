@@ -1743,3 +1743,34 @@ def test_persona_off_refusal_does_not_answer_a_bot():
     assert out["status"] == "no_op"
     assert not run_cmd.called
     assert replies == []
+
+
+def test_allowed_app_recheck_runs_chief_and_reacts(monkeypatch):
+    """#2297: an allowed App's recheck needs a run and acknowledgement."""
+    monkeypatch.setenv("GRUG_ALLOWED_APP_BOT_LOGINS", "author-app[bot]")
+    payload = _slash_payload("/grug recheck", sender_type="Bot")
+    payload["sender"]["login"] = "author-app[bot]"
+    fake_pr = MagicMock()
+    fake_pr.json.return_value = {"head": {"sha": "abc123"}, "body": ""}
+    with patch("dispatcher.is_install_allowlisted", return_value=True), \
+         patch("dispatcher.is_persona_enabled", return_value=True), \
+         patch("dispatcher._actor_has_write") as permission, \
+         patch("dispatcher._defer_if_budget_spent", return_value=None), \
+         patch("github_app_auth.with_install_token_retry", side_effect=lambda _i, fn, **_: fn("tok")), \
+         patch("httpx.get", return_value=fake_pr), \
+         patch("dispatcher.run_chief_recheck", return_value=(MagicMock(passed=True), {"result": "pass"})) as run, \
+         patch("interactive._post_reaction") as reaction:
+        out = dispatch("issue_comment", payload)
+    assert out["status"] == "dispatched"
+    permission.assert_not_called()
+    run.assert_called_once()
+    reaction.assert_called_once_with("tok", "myorg", "myrepo", 77, "+1")
+
+
+def test_allowed_app_recheck_with_chief_disabled_gets_refusal(monkeypatch):
+    """#2297: an allowed App gets a reason if Chief cannot run."""
+    monkeypatch.setenv("GRUG_ALLOWED_APP_BOT_LOGINS", "alice")
+    out, run_cmd, replies = _run_slash("/grug recheck", {"code_reviewer"}, sender_type="Bot")
+    assert out["status"] == "no_op" and "tpm disabled" in out["reason"]
+    run_cmd.assert_not_called()
+    assert len(replies) == 1 and "Chief" in replies[0] and "turned off" in replies[0]

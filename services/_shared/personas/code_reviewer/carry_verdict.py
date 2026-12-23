@@ -51,7 +51,7 @@ from github_checks_client import CheckRunResult, list_check_runs_for_ref, post_c
 from personas.code_reviewer import carry_forward
 from personas.code_reviewer.elder_review import check_review_job_cancelled
 from personas.code_reviewer.review_timing import ReviewTiming
-from personas.code_reviewer.thread_resolver import MAX_LISTED_THREADS
+from personas.code_reviewer.thread_resolver import MAX_LISTED_THREADS, verify_outdated_threads
 from personas.tribe import CHECK_ELDER
 
 log = logging.getLogger(
@@ -439,6 +439,7 @@ def _same_head_answer(req: CarryRequest, carried: _Carried) -> dict[str, Any] | 
     )
     if threads is None or not carried.thread_state:
         return None
+    threads = verify_outdated_threads(req.installation_id, req.owner, req.repo_name, req.head_sha, threads)
     if carry_forward.select_carried(threads, ()) or thread_digest(threads) != carried.thread_state:
         log.info("elder_already_reviewed_threads_changed", extra={"pr": req.pr, "head": req.head_sha[:8]})
         return None
@@ -483,7 +484,11 @@ def carry_if_unchanged(
     )
     if threads is None:
         return None
-    selected = _reverified(req, carry_forward.select_carried(threads, ()), fetch_pr_diff)
+    threads = verify_outdated_threads(req.installation_id, req.owner, req.repo_name, req.head_sha, threads)
+    selected = carry_forward.select_carried(threads, ())
+    if any(finding.unanswered_resolve for finding in selected):
+        return None  # A fresh review must account for the unresolved finding.
+    selected = _reverified(req, selected, fetch_pr_diff)
     timing.advance("post")
     conclusion, title, summary = carry_forward.apply_to_check(
         selected,
