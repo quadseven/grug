@@ -15,7 +15,8 @@ import llm_client as lc
 from llm_client import Backend, Finding as LlmFinding, LlmReviewResponse
 from personas.code_reviewer import dispatch as cr_dispatch
 from personas.code_reviewer.diff_parser import parse_diff
-from personas.code_reviewer.persona import evaluate_diff
+from personas.code_reviewer.markings import _withdrawn_places
+from personas.code_reviewer.persona import evaluate_diff, with_extra_findings, with_findings
 
 
 _DIFF = """diff --git a/src/x.py b/src/x.py
@@ -289,3 +290,66 @@ def test_distinct_invalid_rules_stay_distinct_in_the_merge() -> None:
         ),
     ])
     assert len(merged) == 2
+
+
+# Seven remarks of one round ended in "Omitting." or "Omitting; ..." and still
+# asked for changes. Their endings, with invented code.
+_OMITTING_TEXTS = (
+    "`stop` is set only on one path. `if stop:` is fine with an empty string. Good. Omitting.",
+    "`name = name or kept` may stay empty. Then the else branch runs. Fine. No null deref. Omitting.",
+    "`parts[:-1]` assumes the last part is the name. Not flaggable with certainty. Omitting.",
+    "`last=0.0` lets the first caller pass. That's intended. No defect. Omitting.",
+    "The helper thread may live a little longer. Minor; the process is short-lived. Omitting.",
+    "The broad catch is the fault boundary, not a defect. It is acceptable here. Omitting.",
+)
+_LIVE_OMITTING_TEXTS = (
+    "The first loop is fine. Omitting. But the second loop leaks the handle.",
+    "The token reaches the log. Omitting the token would fix it.",
+    "The second loop leaks the handle. Omitting the first, which is fine.",
+    # One pattern cannot tell this from "Omitting; the rest is fine.".
+    "The constants mirror the code. Omitting; the second leak stands.",
+    "The call fails when the field is missing. Omitting",
+    "The write is guarded backwards. So speaks Grug.",
+)
+
+
+@pytest.mark.parametrize("severity", ["critical", "high", "medium", "low"])
+def test_omitting_as_the_whole_last_sentence_withdraws_the_remark(severity: str) -> None:
+    evaluation = _evaluate(*(
+        _llm(2 + i % 6, text, severity=severity) for i, text in enumerate(_OMITTING_TEXTS)
+    ))
+    assert evaluation.findings == ()
+    assert evaluation.conclusion == "success"
+    assert evaluation.dropped_withdrawn == len(_OMITTING_TEXTS)
+
+
+def test_omitting_about_one_part_keeps_the_remark() -> None:
+    evaluation = _evaluate(*(
+        _llm(2 + i % 6, text) for i, text in enumerate(_LIVE_OMITTING_TEXTS)
+    ))
+    assert [f.message for f in evaluation.findings] == list(_LIVE_OMITTING_TEXTS)
+    assert evaluation.conclusion == "failure"
+    assert evaluation.dropped_withdrawn == 0
+
+
+def test_the_summary_names_the_place_of_every_dropped_remark() -> None:
+    """The last sentence can speak of one half only: here the first half is a
+    real fault. The remark is dropped, so its place has to be readable."""
+    evaluation = _evaluate(
+        _llm(4, "The second loop leaks the handle. The first loop is fine. Omitting.",
+             rule="resource-leak"),
+        _llm(5, "Fine as written.", rule="null-deref", withdrawn=True),
+    )
+    _, summary = cr_dispatch._summary_markdown(evaluation)
+    assert "dropped 2 candidate(s) the reviewer itself withdrew" in summary
+    assert "`resource-leak` at `src/x.py:4`, `null-deref` at `src/x.py:5`." in summary
+
+
+def test_the_places_survive_the_later_steps_and_stay_plain_text() -> None:
+    dropped = _evaluate(_llm(4, "Fine. Omitting."))
+    assert with_findings(dropped, ()).withdrawn_places == dropped.withdrawn_places
+    assert with_extra_findings(dropped, ()).withdrawn_places == dropped.withdrawn_places
+    odd = tuple(("r", "a`b\n## c.py", n) for n in range(12))
+    text = _withdrawn_places(odd)
+    assert "\n" not in text and "`r` at `ab ## c.py:0`" in text
+    assert text.endswith(" and 2 more") and text.count(" at ") == 10

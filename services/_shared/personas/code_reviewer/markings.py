@@ -209,6 +209,19 @@ def _move_note(move_paths: tuple[tuple[str, str], ...]) -> str:
     )
 
 
+def _withdrawn_places(places: tuple[tuple[str, str, int], ...]) -> str:
+    """Where the dropped candidates stood, ten at most. The path is the
+    model's own text, so it is kept to one line of plain code."""
+    if not places:
+        return ""
+    shown = ", ".join(
+        f"`{rule}` at `{' '.join(path.replace('`', '').split())[:200]}:{line}`"
+        for rule, path, line in places[:10]
+    )
+    more = f" and {len(places) - 10} more" if len(places) > 10 else ""
+    return f": {shown}{more}"
+
+
 def _review_transparency(
     evaluation: CodeReviewEvaluation,
     suppressed_count: int,
@@ -227,7 +240,8 @@ def _review_transparency(
         # reviewer's own text ruled them out, so the drop is never silent.
         lines += (
             f"\n\nGrug dropped {evaluation.dropped_withdrawn} candidate(s) "
-            "the reviewer itself withdrew (its own verdict or text ruled them out)."
+            "the reviewer itself withdrew (its own verdict or text ruled them out)"
+            f"{_withdrawn_places(evaluation.withdrawn_places)}."
         )
     coverage = evaluation.coverage
     if coverage is not None:
