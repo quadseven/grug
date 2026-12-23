@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from llm_client import Backend, Finding as LlmFinding, LlmReviewResponse
+from review_pipeline import ReviewCoverage
 from personas.code_reviewer import carry_forward as cf
 from personas import review_publish
 from personas.code_reviewer import dispatch as cr_dispatch
@@ -1073,6 +1074,52 @@ def test_one_improve_after_author_fix_reply_approves(monkeypatch):
     monkeypatch.setattr(thread_resolver, "_update_board_closed_threads", lambda *a: None)
     check, _, _ = _run(monkeypatch, blocking=True, threads=[thread], action="rerun",
                        reviews=reviews, resolver=thread_resolver.resolve_fixed_threads)
+    assert resolved == ["T1"]
+    assert thread["isResolved"]
+    assert check.conclusion == "success"
+    assert reviews[-1].event == "APPROVE"
+
+
+@pytest.mark.parametrize("incomplete", [
+    LlmReviewResponse(kind="reviewed", error="low confidence: incomplete answer"),
+    LlmReviewResponse(kind="reviewed", error="partial review: failed cohort",
+                      coverage=ReviewCoverage(2, 1, (1,), ("first", "second"))),
+    LlmReviewResponse(kind="reviewed", coverage=ReviewCoverage(2, 1, (1,), ("first", "second"))),
+    LlmReviewResponse(kind="reviewed", coverage=ReviewCoverage(1, 1, (), ("first",), capped_cohorts=(0,))),
+    LlmReviewResponse(kind="parse_failed"),
+])
+def test_incomplete_review_carries_author_fix_until_complete_review(monkeypatch, incomplete):
+    """#2297: a reply needs a complete review before it settles the finding."""
+    from personas.code_reviewer import thread_resolver
+
+    reply = _comment(author="alice")
+    reply["body"] = "Fixed in abcd1234"
+    thread = _thread(comments=[_comment(), reply])
+    reviews = []
+    resolved = []
+
+    def resolve(installation_id, thread_id, comment_id, **kwargs):
+        assert not reviews, "The author reply must settle before the verdict is posted"
+        resolved.append(thread_id)
+        return "resolved"
+
+    monkeypatch.setattr(thread_resolver, "_resolve_or_collapse", resolve)
+    monkeypatch.setattr(thread_resolver, "_update_board_closed_threads", lambda *a: None)
+    check, _, _ = _run(monkeypatch, blocking=True, threads=[thread], action="rerun",
+                       llm=incomplete, reviews=reviews,
+                       resolver=thread_resolver.resolve_fixed_threads)
+    # A partial or failed review has no authority to settle the fixture's finding.
+    assert resolved == []
+    assert not thread["isResolved"]
+    assert "`a.py:10` `null-deref` high" in check.summary
+    assert check.conclusion == "failure"
+    assert all(review.event != "APPROVE" for review in reviews)
+
+    reviews.clear()
+    check, _, _ = _run(monkeypatch, blocking=True, threads=[thread], action="rerun",
+                       llm=LlmReviewResponse(kind="reviewed", coverage=ReviewCoverage(1, 1, (), ("first",))),
+                       reviews=reviews, resolver=thread_resolver.resolve_fixed_threads)
+    # A complete clean review may now settle the same reply and approve.
     assert resolved == ["T1"]
     assert thread["isResolved"]
     assert check.conclusion == "success"

@@ -1140,6 +1140,14 @@ def observe_outage(
     )
 
 
+def _complete_review(evaluation: CodeReviewEvaluation) -> bool:
+    """A review without degradation or unfinished staged coverage."""
+    coverage = evaluation.coverage
+    return not evaluation.degraded_reason and (
+        coverage is None or (coverage.complete and not coverage.capped_cohorts)
+    )
+
+
 def _carry_into_check(
     *, action: str, evaluation: CodeReviewEvaluation, mode: ReviewMode,
     installation_id: int, owner: str, repo_name: str, pull_number: int,
@@ -1150,6 +1158,7 @@ def _carry_into_check(
     base_files: dict[str, str] | None = None,
     cross_files: dict[str, str] | None = None,
     pr_author: str | None = None,
+    read_whole_head: bool = True,
 ) -> tuple[CheckConclusion, str, str, list[dict] | None, tuple[carry_forward.CarriedFinding, ...]]:
     """Fold Elder's earlier findings into the check verdict: still-open ones
     via carry-forward, and ones this push addressed as a title note (#1187),
@@ -1167,7 +1176,7 @@ def _carry_into_check(
     carried as a note and no longer blocks.
     Never raises.
     """
-    if action not in _RE_REVIEW_ACTIONS or evaluation.degraded_reason:
+    if action not in _RE_REVIEW_ACTIONS:
         return conclusion, title, summary, None, ()
     if threads is None:
         threads = carry_forward.list_threads(
@@ -1176,18 +1185,20 @@ def _carry_into_check(
     if threads is None:
         return conclusion, title, summary, None, ()
     threads = verify_outdated_threads(installation_id, owner, repo_name, head_sha, threads)
-    # Settle confirmed author replies before folding earlier findings into the
-    # verdict. Reconcile all other threads after the complete review publishes.
-    fixed, _, _ = select_fixed_threads(threads, evaluation.findings, head_sha=head_sha,
-                                       pr_author=pr_author)
-    replied = [t for t in threads if t.get("id") in fixed and settlement_reply(t)]
-    if replied:
-        resolve_fixed_threads(
-            installation_id, owner, repo_name, pull_number, head_sha=head_sha,
-            findings=evaluation.findings, threads=replied, pr_author=pr_author,
-        )
+    complete = read_whole_head and _complete_review(evaluation)
+    # Silence from an incomplete review cannot settle an author reply.
+    if complete:
+        fixed, _, _ = select_fixed_threads(threads, evaluation.findings, head_sha=head_sha,
+                                           pr_author=pr_author)
+        replied = [t for t in threads if t.get("id") in fixed and settlement_reply(t)]
+        if replied:
+            resolve_fixed_threads(
+                installation_id, owner, repo_name, pull_number, head_sha=head_sha,
+                findings=evaluation.findings, threads=replied, pr_author=pr_author,
+            )
     carried = carry_forward.select_carried(
-        threads, evaluation.findings, remeasured=remeasured, pr_author=pr_author,
+        threads, evaluation.findings, remeasured=remeasured if complete else frozenset(),
+        pr_author=pr_author,
     )
     if any(c.blocking for c in carried):
         carried = carry_forward.reverify_carried(
@@ -1200,8 +1211,10 @@ def _carry_into_check(
         )
     new_conclusion, title, summary = carry_forward.apply_to_check(
         carried, conclusion=conclusion, title=title, summary=summary,
-        blocking_mode=mode == "blocking",
+        blocking_mode=mode == "blocking" and not evaluation.degraded_reason,
     )
+    if not complete:
+        return new_conclusion, title, summary, threads, carried
     addressed = living_review.count_addressed(
         threads, living_review.ReviewEvidence(head_sha, evaluation.findings),
     )
@@ -1226,9 +1239,10 @@ def _tidy_fixed_threads(
     """Resolve Elder's own fixed threads after a complete re-review (#1102),
     then edit each Elder finding in place to its current state (#1187).
 
-    Except for confirmed author replies settled before the verdict, only a
-    complete, published re-review may close threads or mark a finding addressed: a degraded or partial review has no findings because
-    it did not look, and its silence must not read as "fixed". Living review
+    Confirmed author replies may settle before the verdict of a complete
+    review. All other threads require a complete, published re-review before
+    closure or an addressed marking. Silence from an incomplete review
+    must not read as "fixed". Living review
     reuses the listing, including verified changed anchors and successful
     resolutions; with no listing it is skipped (the failure is already logged).
     """
@@ -1240,7 +1254,7 @@ def _tidy_fixed_threads(
         action not in _RE_REVIEW_ACTIONS
         or not review_published
         or evaluation is None
-        or evaluation.degraded_reason
+        or not _complete_review(evaluation)
     ):
         return 0
     resolved = 0
@@ -2184,6 +2198,8 @@ def _withheld_reason(
         )
     if assessment.quarantine_gap:
         reasons.append("the security pass on sensitive paths did not finish")
+    if assessment.model_response.error or not _complete_review(assessment.evaluation):
+        reasons.append("the model review did not complete")
     if not threads_listed:
         reasons.append("Elder could not list its earlier findings on this pull request")
     if unanswered_resolve:
@@ -4435,6 +4451,13 @@ def _gate_tier1_approval(
     return ("COMMENT" if red_checks else "APPROVE"), red_checks
 
 
+def _tier1_read_complete(diff: _PreparedDiff, assessment: _ReviewAssessment) -> bool:
+    return not (
+        assessment.lock_check.unreviewed or assessment.quarantine_gap
+        or diff.unreviewed_paths or assessment.model_response.error
+    ) and _complete_review(assessment.evaluation)
+
+
 def _plan_tier1_publication(
     run: _ReviewRun, diff: _PreparedDiff, assessment: _ReviewAssessment,
     comments: _ReviewComments,
@@ -4458,6 +4481,7 @@ def _plan_tier1_publication(
         conclusion=outcome.conclusion, tier1_phase=tier1_phase,
         outage_advisory=outage.advisory,
     )
+    read_whole_head = _tier1_read_complete(diff, assessment)
     conclusion, title, summary, listed_threads, carried = _carry_into_check(
         action=run.action, evaluation=evaluation, mode="advisory" if fast else run.mode,
         installation_id=run.installation_id, owner=run.owner, repo_name=run.repo_name,
@@ -4468,6 +4492,7 @@ def _plan_tier1_publication(
         head_files=assessment.inputs.file_contents,
         base_files=assessment.inputs.base_file_contents,
         cross_files=assessment.inputs.evidence.cross_file_contents, pr_author=run.author_login,
+        read_whole_head=read_whole_head,
     )
     carried_blocking = any(c.blocking for c in carried) and not fast
     # #1758: the review state is the verdict, whatever the mode. A clean
@@ -4475,11 +4500,6 @@ def _plan_tier1_publication(
     # there was nothing earlier to fold), every lock file was read, and the
     # sensitive-path security pass finished.
     threads_listed = run.action not in _RE_REVIEW_ACTIONS or listed_threads is not None
-    read_whole_head = (
-        not assessment.lock_check.unreviewed
-        and not assessment.quarantine_gap
-        and not diff.unreviewed_paths
-    )
     unanswered_resolve = any(c.unanswered_resolve for c in carried)
     vouched = all((read_whole_head, threads_listed, not unanswered_resolve))
     verdict = _own_pr_event(run.author_login, verdict_event(
@@ -5223,9 +5243,10 @@ def _finish_tier1_review(
 
     # Reconcile threads against the complete set of findings, including
     # those re-raised by the deep append (#1102, #1803).
+    complete_publication = not (review.failed or review.rejected) and _tier1_read_complete(diff, assessment)
     resolved_threads = _tidy_fixed_threads(
         action=run.action,
-        review_published=not (review.failed or review.rejected),
+        review_published=complete_publication,
         evaluation=finished_evaluation,
         installation_id=run.installation_id, owner=run.owner, repo_name=run.repo_name,
         pull_number=run.pull_number, head_sha=run.head_sha, threads=plan.listed_threads,
@@ -5233,7 +5254,7 @@ def _finish_tier1_review(
     )
     if resolved_threads:
         _note_resolved_threads(run, markings.review, review, resolved_threads)
-    if not (review.failed or review.rejected or evaluation.degraded_reason):
+    if complete_publication:
         _say_cleared_unjudged(run, plan.listed_threads, evaluation.findings)
 
     # LLM-as-a-judge DD evals (#190) submit AFTER the review + check-run are
