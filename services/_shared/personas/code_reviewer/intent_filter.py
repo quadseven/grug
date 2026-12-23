@@ -30,6 +30,7 @@ from collections.abc import Iterable
 
 from personas.code_reviewer.criteria_coverage import is_future_post_merge_observation
 from personas.code_reviewer.persona import Finding
+from personas.tpm.dor_checks import deferred_box_texts, ticket_box_key
 
 INTENT_MISMATCH = "intent-mismatch"
 
@@ -244,6 +245,7 @@ class _BoxScope:
     pr_body: str
     any_claim: bool
     any_closed: bool
+    deferred: frozenset[tuple[int, str]] = frozenset()
 
     def claims(self, box: LinkedBox) -> bool:
         return box[2] == "open" and _body_claims(box, self.pr_body, self.single_issue)
@@ -256,7 +258,10 @@ def _build_scope(
     issues = {b[0] for b in boxes}
     single_issue = next(iter(issues)) if len(issues) == 1 else None
     body = pr_body or ""
-    scope = _BoxScope(boxes, closed, single_issue, body, False, bool(issues & closed))
+    scope = _BoxScope(
+        boxes, closed, single_issue, body, False, bool(issues & closed),
+        deferred_box_texts(body),
+    )
     any_claim = any(scope.claims(b) for b in boxes if b[0] not in closed)
     return dataclasses.replace(scope, any_claim=any_claim)
 
@@ -276,6 +281,11 @@ def _scoped(finding: Finding, scope: _BoxScope) -> tuple[Finding | None, str]:
         if blocking and not scope.any_closed and not scope.any_claim:
             return _advisory(finding, []), "lowered"
         return finding, "kept"
+    # grug#2145: every box this finding is about was quoted as not delivered
+    # by this PR. Raising intent-mismatch on it deadlocks a test-only slice
+    # with Chief, which required the quote.
+    if all((b[0], ticket_box_key(b[3])) in scope.deferred for b in matched):
+        return None, "dropped"
     # A merged PR on the ticket delivered these, by a heuristic: it stops the
     # block, even on the PR that closes the ticket, but stays visible.
     if all(b[2] == "delivered" for b in matched):
