@@ -6,6 +6,7 @@ import ast
 from dataclasses import dataclass
 
 from personas.code_reviewer.diff_parser import parse_diff
+from source_parse import is_giant
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,9 @@ def find_docstring_targets(
         source = file_contents.get(path)
         if source is None:
             skipped.append((path, "could not read changed Python file"))
+            continue
+        if is_giant(source):
+            skipped.append((path, "Python file is too large to parse"))
             continue
         try:
             tree = ast.parse(source)

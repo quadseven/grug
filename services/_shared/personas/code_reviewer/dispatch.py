@@ -85,6 +85,7 @@ from ledger import SECOND_LINEAGE_REVIEWER
 from redact import redact_secrets
 from voice_pack import VoiceSelection, entitled_voice
 from review_evidence import ElderEvidence, assemble_evidence
+from source_parse import is_giant, too_large
 from personas.review_publish import (
     DIFF_FETCH_TIMEOUT, PARTIAL_COVERAGE, PUBLISHABLE_DEGRADATIONS, PublishOutcome, ReviewMode,
     append_neutral_reason, fetch_file_contents, fetch_pr_diff, fetch_pr_diff_from_files,
@@ -146,6 +147,7 @@ from personas.code_reviewer.deferred_ruff import (
 )
 from personas.code_reviewer.lint import ruff_hits
 from personas.code_reviewer.lane_work import (
+    CRITERIA_COVERAGE,
     criteria_in_scope,
     is_lane_pr,
     lane_work_findings,
@@ -2372,6 +2374,19 @@ def _merge_lane_work(
         repo=str(pr_context.get("repo") or ""),
         stacked=bool(pr_context.get("stacked_base")),
     )
+    # #2232: a giant file was not parsed, so criteria coverage did not judge
+    # it. "Failed" keeps an earlier thread of that rule standing.
+    for path in dict.fromkeys(h.file_path for h in hunks if h.file_path.endswith(".py")):
+        source = file_contents.get(path, "")
+        if is_giant(source):
+            log.info(
+                "code_review_criteria_not_judged",
+                extra={
+                    "pr": f"{pr_context.get('repo')}#{pr_context.get('pr_number')}",
+                    "path": path, "chars": len(source),
+                },
+            )
+            failed.append((CRITERIA_COVERAGE, too_large(path, len(source))))
     if skipped is not None:
         skipped.extend((f"lane-work:{rule}", kind) for rule, kind in failed)
     # grug#2156: carry-forward drops an earlier thread of a whole-PR rule
@@ -4067,6 +4082,7 @@ def _review_additional_lineages(
 def _review_complexity(
     run: _ReviewRun, diff: _PreparedDiff, inputs: _ReviewEvidence,
     evaluation: CodeReviewEvaluation, *, correctness_only: bool,
+    skipped: list[tuple[str, str]],
 ) -> CodeReviewEvaluation:
     # #532: deterministic complexity source. A changed Python function over the
     # cyclomatic/cognitive cap merges as an advisory MEDIUM finding - no LLM, no
@@ -4091,6 +4107,14 @@ def _review_complexity(
             extra={"pr": run.pr_name, "kind": type(e).__name__},
         )
         complexity_scan = ComplexityScan(findings=(), suppressed=())
+    for unmeasured in complexity_scan.unmeasured:
+        # #2232: say it in the log and in the review, so that silence about a
+        # giant file is not read as praise.
+        log.info(
+            "code_review_complexity_not_measured",
+            extra={"pr": run.pr_name, "path": unmeasured.file, "chars": unmeasured.chars},
+        )
+        skipped.append(("complexity", too_large(unmeasured.file, unmeasured.chars)))
     if complexity_scan.findings:
         evaluation = with_extra_findings(evaluation, complexity_scan.findings)
         log.info(
@@ -4165,9 +4189,11 @@ def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) 
     run.timing.advance("analyzers", completed=model_response.kind == "reviewed")
 
     # Deterministic evidence is added after the model finding funnel.
-    evaluation = _review_complexity(run, diff, inputs, evaluation, correctness_only=correctness_only)
-    ruff_policy_dropped: list[int] = []
     analyzer_skips: list[tuple[str, str]] = []
+    evaluation = _review_complexity(
+        run, diff, inputs, evaluation, correctness_only=correctness_only, skipped=analyzer_skips,
+    )
+    ruff_policy_dropped: list[int] = []
     policy_base = str(run.pr_context.get("pr_base_sha") or "")
     ruff_policy = _load_repo_ruff_policy(run.installation_id, run.owner, run.repo_name, policy_base)
     analyzer_engines = configured_engines()
