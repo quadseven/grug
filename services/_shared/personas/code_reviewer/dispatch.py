@@ -2351,7 +2351,8 @@ def _criteria_not_judged(
         )
         paths.append(path)
         notes.append((f"lane-work:{CRITERIA_COVERAGE}", too_large(path, len(source))))
-    pr_context["criteria_not_judged"] = tuple(paths)
+    if paths:
+        pr_context["criteria_not_judged"] = tuple(paths)
     return notes
 
 
