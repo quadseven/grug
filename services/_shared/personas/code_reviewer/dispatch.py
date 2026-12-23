@@ -5504,7 +5504,10 @@ def _execute_quarantined_pass(
     findings: tuple[Finding, ...] | None = None
     model_calls = 0
     try:
-        sensitive_chars = sum(len(h.body) for h in hunks if h.path in set(paths))
+        # DiffHunk names the file `file_path`. Evidence hunks name it `path`.
+        sensitive_chars = sum(
+            len(h.body) for h in hunks if h.file_path in set(paths)
+        )
         schedule = _pass_schedule(sensitive_chars)
         if schedule.security_diff_s is None or schedule.security_grade_s is None:
             # The window cannot hold this pass. It is not started on a zero slice.
