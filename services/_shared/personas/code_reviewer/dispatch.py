@@ -3924,16 +3924,167 @@ def _finding_file_contents(
     return {**file_contents, **extra}
 
 
+# The consumer's job timeout (services/webhook/consumer.py). Copied here so
+# this module does not import the consumer. The ceiling matches
+# services/webhook/review_timing.py MAX_REVIEW_JOB_TIMEOUT_S.
+_DEFAULT_REVIEW_JOB_TIMEOUT_S = 720.0
+_MIN_REVIEW_JOB_TIMEOUT_S = 60.0
+_MAX_REVIEW_JOB_TIMEOUT_S = 840.0
+
+
+def _review_job_timeout_s() -> float:
+    """Seconds a review job may run, from GRUG_REVIEW_JOB_TIMEOUT_S."""
+    raw = os.getenv(
+        "GRUG_REVIEW_JOB_TIMEOUT_S", str(_DEFAULT_REVIEW_JOB_TIMEOUT_S),
+    )
+    try:
+        value = float(raw)
+    except ValueError:
+        log.warning("review_job_timeout_invalid", extra={"value": raw})
+        return _DEFAULT_REVIEW_JOB_TIMEOUT_S
+    if value != value or value == float("inf") or value == float("-inf"):
+        log.warning("review_job_timeout_invalid", extra={"value": raw})
+        return _DEFAULT_REVIEW_JOB_TIMEOUT_S
+    return min(_MAX_REVIEW_JOB_TIMEOUT_S, max(_MIN_REVIEW_JOB_TIMEOUT_S, value))
+
+
+def _security_pass_reserve_s(sensitive_chars: int) -> float:
+    """Seconds held back from the main review for the security pass.
+
+    One call is the floor. A larger sensitive diff holds one more call per
+    cohort of diff text.
+    """
+    floor = _MIN_DEADLINE_COHORT_SECONDS
+    cohort_chars = review_cohort_char_budget()
+    if cohort_chars <= 0:
+        cohorts = 1
+    else:
+        cohorts = max(1, (max(sensitive_chars, 1) + cohort_chars - 1) // cohort_chars)
+    return floor * cohorts
+
+
+def _shared_pass_window_s() -> float:
+    """The later instant either pass may use, measured from the run start.
+
+    The security pass keeps the staged budget. The job timeout cuts that
+    short when the budget is configured past it.
+    """
+    return min(_staged_review_budget_s(), _review_job_timeout_s())
+
+
+def _security_pass_deadline(started: float) -> float:
+    return started + _shared_pass_window_s()
+
+
+@dataclass(frozen=True)
+class _PassSchedule:
+    """Seconds from the run start when each pass must stop.
+
+    None means that pass is dropped. A dropped pass is not given a short
+    deadline: a zero-length slice lets a call start on the deadline and the
+    findings go out unjudged.
+    """
+
+    main_diff_s: float | None
+    main_grade_s: float | None
+    security_diff_s: float | None
+    security_grade_s: float | None
+
+    @property
+    def dropped(self) -> tuple[str, ...]:
+        named = (
+            ("main diff", self.main_diff_s),
+            ("main grade", self.main_grade_s),
+            ("security diff", self.security_diff_s),
+            ("security grade", self.security_grade_s),
+        )
+        return tuple(name for name, offset in named if offset is None)
+
+    @property
+    def complete(self) -> bool:
+        return not self.dropped
+
+
+def _pass_schedule(sensitive_chars: int) -> _PassSchedule:
+    """Time each pass may use. A pair runs only when its grade cohort fits too.
+
+    The main diff and the main grade are one pair. The security diff and the
+    security grade are the other. Extra time goes to the diff of the last
+    pair that fits, and the grade keeps the last cohort of that pair. A pair
+    that does not fit is dropped whole, so neither half is handed zero seconds.
+    """
+    window = _shared_pass_window_s()
+    cohort = _MIN_DEADLINE_COHORT_SECONDS
+    security_review = _security_pass_reserve_s(sensitive_chars)
+    main_pair = cohort + cohort
+    security_pair = security_review + cohort
+    if window >= main_pair + security_pair:
+        security_grade = window
+        security_diff = window - cohort
+        main_grade = security_diff - security_review
+        main_diff = main_grade - cohort
+        return _PassSchedule(main_diff, main_grade, security_diff, security_grade)
+    if window >= main_pair:
+        return _PassSchedule(window - cohort, window, None, None)
+    if window >= cohort:
+        return _PassSchedule(window, None, None, None)
+    return _PassSchedule(None, None, None, None)
+
+
+def _sensitive_schedule(
+    evidence: ElderEvidence, repo_config: RepoConfig,
+) -> _PassSchedule | None:
+    """None when the security pass will not run, so the main review keeps today."""
+    if not quarantined_pass_enabled():
+        return None
+    paths = sensitive_paths(
+        dict.fromkeys(h.path for h in evidence.hunks), repo_config,
+    )
+    if not paths:
+        return None
+    wanted = set(paths)
+    chars = sum(len(h.body) for h in evidence.hunks if h.path in wanted)
+    return _pass_schedule(chars)
+
+
+def _log_incomplete(schedule: _PassSchedule) -> None:
+    """Name every dropped pass. The review does not count as complete."""
+    if schedule.complete:
+        return
+    log.info(
+        "elder_review_incomplete",
+        extra={"dropped": ", ".join(schedule.dropped), "complete": False},
+    )
+
+
 def _review_and_adjudicate_tier1(
     run: _ReviewRun, diff: _PreparedDiff, inputs: _ReviewEvidence, voice: VoiceSelection,
 ) -> tuple[LlmReviewResponse, FunnelResult]:
     evidence = inputs.evidence
-    llm_response: LlmReviewResponse = review_diff(
-        evidence,
-        installation_id=run.installation_id,
-        voice=voice,
-        cancel_event=run.cancel_event,
-    )
+    # Sensitive paths: stop the main diff before its grade, and stop that
+    # grade before the security pass. No sensitive paths: do not wrap this
+    # call, or the deadline would move earlier than it does today.
+    schedule = _sensitive_schedule(evidence, diff.repo_config)
+    if schedule is None:
+        llm_response: LlmReviewResponse = review_diff(
+            evidence,
+            installation_id=run.installation_id,
+            voice=voice,
+            cancel_event=run.cancel_event,
+        )
+    elif schedule.main_diff_s is None:
+        llm_response = LlmReviewResponse(
+            kind="all_failed",
+            error="review is not complete; dropped " + ", ".join(schedule.dropped),
+        )
+    else:
+        with _review_deadline(run.timing.started + schedule.main_diff_s):
+            llm_response = review_diff(
+                evidence,
+                installation_id=run.installation_id,
+                voice=voice,
+                cancel_event=run.cancel_event,
+            )
     check_review_job_cancelled()
     if llm_response.kind != "reviewed":
         # Without this log, a 100% LLM-outage rate looks identical to
@@ -3998,19 +4149,29 @@ def _review_and_adjudicate_tier1(
             repo_name=run.repo_name, pull_number=run.pull_number, arm="tier1",
         )
 
-    # The judge and verifier calls share the review's deadline, as the
-    # quarantined and second-lineage passes already do. Unbounded, a slow
-    # judge call after a full-length review outlived the consumer's job
-    # deadline, and the watchdog restarted the process with every review on
-    # it. A call the deadline refuses leaves its findings unjudged, and those
-    # publish (fail-open).
-    with _review_deadline(run.timing.started + _staged_review_budget_s()):
-        cancel_kw = {"cancel_event": run.cancel_event} if run.cancel_event is not None else {}
+    # The judge stops one cohort after the diff and before the security
+    # slice, so it cannot spend that slice and it does not start on the
+    # diff's deadline. A grade the window cannot hold is not started: a
+    # call with no time left fail-opens and the findings go out unjudged.
+    if schedule is not None and not schedule.complete:
+        _log_incomplete(schedule)
+        if not llm_response.error:
+            llm_response = replace(
+                llm_response,
+                error="review is not complete; dropped " + ", ".join(schedule.dropped),
+            )
+    cancel_kw = {"cancel_event": run.cancel_event} if run.cancel_event is not None else {}
+
+    def _grade_main(current: CodeReviewEvaluation) -> tuple[FindingJudgement, ...]:
+        return grade_findings(
+            current, evidence, run.installation_id, **cancel_kw,
+        )
+
+    grade_dropped = schedule is not None and schedule.main_grade_s is None
+    if grade_dropped:
         funnel = publish_funnel(
             evaluation, file_contents, run.pr_context,
-            grade=lambda current: grade_findings(
-                current, evidence, run.installation_id, **cancel_kw,
-            ),
+            grade=lambda _current: (),
             verify=_verify_tier1,
             falsify=lambda findings, plain, verdicts: _apply_refute_gate(
                 findings, evidence, run.installation_id, owner=run.owner,
@@ -4021,6 +4182,25 @@ def _review_and_adjudicate_tier1(
             installation_id=run.installation_id,
             pr=run.pr_name,
         )
+    else:
+        if schedule is None:
+            funnel_deadline = run.timing.started + _staged_review_budget_s()
+        else:
+            funnel_deadline = run.timing.started + schedule.main_grade_s
+        with _review_deadline(funnel_deadline):
+            funnel = publish_funnel(
+                evaluation, file_contents, run.pr_context,
+                grade=_grade_main,
+                verify=_verify_tier1,
+                falsify=lambda findings, plain, verdicts: _apply_refute_gate(
+                    findings, evidence, run.installation_id, owner=run.owner,
+                    repo_name=run.repo_name, pull_number=run.pull_number, arm="tier1",
+                    plain_findings=plain, plain_verdicts=verdicts,
+                    **cancel_kw,
+                ),
+                installation_id=run.installation_id,
+                pr=run.pr_name,
+            )
     if funnel.suppressed:
         log.info(
             "judge_suppressed_findings",
@@ -5324,11 +5504,20 @@ def _execute_quarantined_pass(
     findings: tuple[Finding, ...] | None = None
     model_calls = 0
     try:
-        with _review_deadline(started + _staged_review_budget_s()):
-            response = review_diff(
-                quarantined, installation_id=installation_id, voice=voice,
-                cancel_event=cancel_event,
+        sensitive_chars = sum(len(h.body) for h in hunks if h.path in set(paths))
+        schedule = _pass_schedule(sensitive_chars)
+        if schedule.security_diff_s is None or schedule.security_grade_s is None:
+            # The window cannot hold this pass. It is not started on a zero slice.
+            return _QuarantinedPassResult(
+                findings=None, outcome="dropped",
+                sensitive_paths=len(paths), model_calls=0,
             )
+        with _review_deadline(started + schedule.security_grade_s):
+            with _review_deadline(started + schedule.security_diff_s):
+                response = review_diff(
+                    quarantined, installation_id=installation_id, voice=voice,
+                    cancel_event=cancel_event,
+                )
             coverage = response.coverage
             model_calls = coverage.total_cohorts if coverage else 1
             if response.kind == "reviewed":
@@ -5523,7 +5712,7 @@ def _execute_second_lineage_pass(
     outcome = "single-lineage"
     model_calls = 0
     try:
-        with _review_deadline(started + _staged_review_budget_s()):
+        with _review_deadline(_security_pass_deadline(started)):
             response = review_second_lineage(
                 fresh, installation_id, primary_models, cancel_event=cancel_event,
             )
