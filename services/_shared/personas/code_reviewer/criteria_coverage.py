@@ -73,7 +73,6 @@ from dataclasses import dataclass
 from personas.code_reviewer.diff_parser import DiffHunk, added_lines, diff_lines
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.test_paths import is_test_file
-from source_parse import is_giant
 
 # How every unmet-criteria `intent-mismatch` this check writes begins.
 # Carry-forward reads it to tell this check's finding from a model's
@@ -315,9 +314,7 @@ def is_production_path(path: str) -> bool:
 
 
 def _parse(source: str | None) -> ast.Module | None:
-    """None when nothing can be said from a tree: no text, no valid Python,
-    or a giant file, which `dispatch` reports as not judged (#2232)."""
-    if source is None or is_giant(source):
+    if source is None:
         return None
     try:
         return ast.parse(source)

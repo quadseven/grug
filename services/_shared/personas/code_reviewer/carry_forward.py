@@ -34,7 +34,7 @@ thread resolver already needs, and folds them into the check verdict:
     `dispatch._inline_comment_body` renders as `<chip> | <category> | ...`
     (read from the original body when living review has annotated it).
 
-Everything here is pure except `say_cleared_unjudged` and `list_threads`, which fails open: a listing
+Everything here is pure except `list_threads`, which fails open: a listing
 error logs `elder_carry_forward_failed` and the check publishes as before.
 """
 from __future__ import annotations
@@ -43,12 +43,10 @@ import logging
 import os
 import re
 from dataclasses import dataclass, replace
-from urllib.parse import quote
 
-import httpx
 from github_app_auth import with_install_token_retry
 from personas.code_reviewer import deferred_ruff, living_review
-from personas.code_reviewer.lane_work import CRITERIA_COVERAGE, remeasured_by
+from personas.code_reviewer.lane_work import remeasured_by
 from personas.code_reviewer.dedup import lines_of_thread, parse_rule
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.thread_resolver import (
@@ -194,81 +192,6 @@ def select_carried(
         ))
     out.sort(key=lambda c: (_RANK[c.severity], c.path, c.line))
     return tuple(out)
-
-
-_UNJUDGED_MARK = "<!-- grug-cleared-unjudged -->"
-
-
-def _cleared_unjudged(
-    threads: list[dict], findings: tuple[Finding, ...], remeasured: frozenset[str],
-) -> list[int]:
-    """The root comment ids of the criteria threads `select_carried` drops
-    because the rule ran, less those that already say they were not judged."""
-    if CRITERIA_COVERAGE not in remeasured:
-        return []
-    out: list[int] = []
-    for t in threads:
-        owned = _carriable(t)
-        nodes = (t.get("comments") or {}).get("nodes") or [{}]
-        body = nodes[0].get("body") or ""
-        if owned is None or _standing_severity(body) is None:
-            continue
-        rule, path, line = owned
-        if (
-            remeasured_by(rule, living_review.original_body(body)) == CRITERIA_COVERAGE
-            and not raised_again(rule, path, lines_of_thread(nodes[0], line), findings)
-            and not any(_UNJUDGED_MARK in (n.get("body") or "") for n in nodes)
-            and nodes[0].get("databaseId")
-        ):
-            out.append(int(nodes[0]["databaseId"]))
-    return out
-
-
-def say_cleared_unjudged(
-    threads: list[dict], findings: tuple[Finding, ...], paths: tuple[str, ...], *,
-    remeasured: frozenset[str], installation_id: int, owner: str, repo: str,
-    pull_number: int,
-) -> None:
-    """Reply once in each criteria thread that no longer holds the review back
-    while `paths` were too large to read (#2232). Unknown is not clean, so a
-    person is told that nobody judged it. Never raises."""
-    named = ", ".join(f"`{p}`" for p in paths)
-    body = (
-        "This no longer holds the review back, but it was cleared WITHOUT "
-        f"JUDGING: {named} changed and is too large for Elder to read whole. "
-        "Please check whether the change meets the criterion before you "
-        f"resolve this thread.\n\n{_UNJUDGED_MARK}"
-    )
-    for comment_id in _cleared_unjudged(threads, findings, remeasured):
-        try:
-            with_install_token_retry(
-                installation_id,
-                lambda tok, cid=comment_id: _post_thread_reply(
-                    tok, owner, repo, pull_number, cid, body,
-                ),
-            )
-        except Exception as e:  # noqa: BLE001 - a missed note never fails a review
-            log.warning(
-                "elder_cleared_unjudged_reply_failed",
-                extra={"pr": f"{owner}/{repo}#{pull_number}", "kind": type(e).__name__},
-            )
-
-
-def _post_thread_reply(
-    token: str, owner: str, repo: str, pull_number: int, comment_id: int, body: str,
-) -> None:
-    resp = httpx.post(
-        f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
-        f"/pulls/{pull_number}/comments/{comment_id}/replies",
-        json={"body": body},
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-        timeout=10.0,
-    )
-    resp.raise_for_status()
 
 
 def head_with_anchors(

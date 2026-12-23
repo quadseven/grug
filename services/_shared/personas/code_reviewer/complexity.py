@@ -23,7 +23,6 @@ from dataclasses import dataclass
 
 from personas.code_reviewer.diff_parser import DiffHunk
 from personas.code_reviewer.persona import Budget, Finding
-from source_parse import ParseNotRun, is_giant, with_parsed
 
 # Defaults chosen from common linter conventions (radon/flake8-cognitive):
 # cyclomatic > 15 is "high", cognitive > 25 is "hard to follow". Env-tunable
@@ -66,19 +65,9 @@ class SuppressedComplexity:
 
 
 @dataclass(frozen=True)
-class UnmeasuredFile:
-    """A changed file too large to parse (#2232). Its complexity is unknown,
-    which is not the same as clean: the caller logs it and says it."""
-
-    file: str
-    chars: int
-
-
-@dataclass(frozen=True)
 class ComplexityScan:
     findings: tuple[Finding, ...]
     suppressed: tuple[SuppressedComplexity, ...]
-    unmeasured: tuple[UnmeasuredFile, ...] = ()
 
 
 def _changed_lines(hunk: DiffHunk) -> set[int]:
@@ -173,16 +162,11 @@ def _func_line_span(func: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[int, 
 def _score_functions(source: str) -> dict[str, tuple[int, int]]:
     """`{function name: (cyclomatic, cognitive)}` for one file, or {} if it
     does not parse. Keyed by NAME, not line span, because the whole point is
-    to compare across two revisions where line numbers have moved.
-    {} is "unknown", never "clean": also for a giant source whose turn to be
-    parsed did not come."""
+    to compare across two revisions where line numbers have moved."""
     try:
-        return with_parsed(source, _scores_in)
-    except (SyntaxError, ValueError, ParseNotRun):
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
         return {}
-
-
-def _scores_in(tree: ast.Module) -> dict[str, tuple[int, int]]:
     out: dict[str, tuple[int, int]] = {}
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -392,38 +376,27 @@ def scan_complexity_full(
     the #707 scoreboard otherwise has no way to measure how many markings
     this gate removes.
 
-    A file whose head or base is over `GIANT_SOURCE_CHARS` is not parsed and
-    comes back as `unmeasured` (#2232).
-
     Pure: no IO.
     """
     cyclo_cap = cyclomatic_cap if cyclomatic_cap is not None else _DEFAULT_CYCLOMATIC_CAP
     cog_cap = cognitive_cap if cognitive_cap is not None else _DEFAULT_COGNITIVE_CAP
-    bases = base_contents or {}
+    base_scores = {
+        path: _score_functions(src) for path, src in (base_contents or {}).items()
+    }
     findings: list[Finding] = []
     suppressed: list[SuppressedComplexity] = []
-    unmeasured: list[UnmeasuredFile] = []
     for path, changed_lines in _changed_by_file(hunks).items():
         source = file_contents.get(path)
         if not path.endswith(".py") or not changed_lines or not source:
             continue
-        base = bases.get(path, "")
-        # Head and base go together: without its base, every old function
-        # over the cap would look new and open a false thread.
-        if is_giant(source) or is_giant(base):
-            unmeasured.append(UnmeasuredFile(path, max(len(source), len(base))))
-            continue
         file_findings, file_suppressed = _scan_one_file(
             path, source, changed_lines,
-            _score_functions(base), bool(bases),
+            base_scores.get(path, {}), bool(base_scores),
             cyclo_cap, cog_cap,
         )
         findings.extend(file_findings)
         suppressed.extend(file_suppressed)
-    return ComplexityScan(
-        findings=tuple(findings), suppressed=tuple(suppressed),
-        unmeasured=tuple(unmeasured),
-    )
+    return ComplexityScan(findings=tuple(findings), suppressed=tuple(suppressed))
 
 
 def scan_complexity(

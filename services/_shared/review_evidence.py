@@ -16,9 +16,8 @@ renderers; this module makes it a construction. It owns:
   redacted, the in-cluster Cave judge gets the raw value);
 - the `reviewer_view` and `judge_view` both prompts render from.
 
-Leaf on purpose: it imports nothing internal but `redact` and
-`source_parse`, leaves themselves, so `llm_client` and the persona layer can
-both depend on it without a cycle.
+Leaf on purpose: it imports nothing internal but `redact`, so `llm_client`
+and the persona layer can both depend on it without a cycle.
 """
 
 from __future__ import annotations
@@ -29,7 +28,6 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Iterable, NamedTuple, Optional, Sequence, cast
 
 from redact import redact_secrets
-from source_parse import ParseNotRun, with_parsed
 
 if TYPE_CHECKING:
     from llm_client import PrContext
@@ -305,21 +303,9 @@ def _signature_lines(node: _ScopeNode, src: list[str], hunk_start: int) -> list[
     return [f"{i}: {src[i - 1]}" for i in range(start, end + 1)]
 
 
-# #2232: said to the model when a giant file's turn to be parsed did not come.
-# Unknown is not clean, and it is not a finding either.
-_SCOPE_UNKNOWN = (
-    "ENCLOSING SCOPE UNKNOWN (the current file is too large to read its scopes "
-    "now; a name used in this hunk may be a parameter of a def above it, so do "
-    "not report it as undefined)\n"
-)
-
-
-def _render_enclosing_signatures(
-    path: str, content: str | None, bodies: Iterable[str],
-) -> dict[str, str]:
-    """For each hunk body, the numbered signature lines of every class/def
-    enclosing it, for the hunks whose file is too large for the full-file
-    block (#1227).
+def _render_enclosing_signature(path: str, content: str | None, body: str) -> str:
+    """Numbered signature lines of every class/def enclosing a Python hunk,
+    for the hunks whose file is too large for the full-file block (#1227).
 
     Live instance 2026-10-17: a method's parameters `now` and `authors`
     were flagged as undefined because the signature sat ~40 lines above the
@@ -327,32 +313,19 @@ def _render_enclosing_signatures(
     Only signatures that start ABOVE the hunk are rendered (one inside the
     hunk is already visible). Anything inconclusive - not Python, no
     content, an unparseable module, a module-level hunk - renders "".
-
-    The file is parsed once for all its hunks, and only text comes back, so
-    the tree is gone when this returns (#2232).
     """
     if not content or not path.endswith((".py", ".pyi")):
-        return {}
-    wanted = tuple(dict.fromkeys(bodies))
-
-    def read(tree: ast.Module) -> dict[str, str]:
-        src = content.splitlines()
-        return {body: _enclosing_signature(tree, src, body) for body in wanted}
-
-    try:
-        return with_parsed(content, read, path=path)
-    except ParseNotRun:
-        return dict.fromkeys(wanted, _SCOPE_UNKNOWN)
-    except (SyntaxError, ValueError):
-        return {}
-
-
-def _enclosing_signature(tree: ast.Module, src: list[str], body: str) -> str:
+        return ""
     line = _first_changed_new_line(body)
     m = _HUNK_NEW_START_RE.match(body)
     if line is None or m is None:
         return ""
     hunk_start = int(m.group(1))
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError):
+        return ""
+    src = content.splitlines()
     above = [n for n in _scope_chain(tree, line) if n.lineno < hunk_start]
     if all(isinstance(n, ast.ClassDef) for n in above):
         return ""  # no def above the hunk; a lone class header binds nothing used
@@ -444,18 +417,17 @@ def _render_file_windows(path: str, content: str, bodies: Sequence[str]) -> str:
 
 def _render_hunk_context(
     path: str, content: str | None, body: str, shown: dict[str, bool],
-    path_bodies: Sequence[str], signatures: dict[str, dict[str, str]],
+    path_bodies: Sequence[str] = (),
 ) -> tuple[str, str]:
     """Per-hunk context prefix and its section. On a path's first hunk: the
     whole file when it is short, else windows around all of the path's
     hunks (grug#2225). A file over the whole-file budget gets the enclosing
-    signature of each hunk instead (#1227), all read in one parse and kept as
-    text in `signatures` for the rest of the review."""
+    signature of each hunk instead (#1227)."""
     if path not in shown:
         if content and _within_file_budget(content) and (
             len(content.splitlines()) > WHOLE_FILE_MAX_LINES
         ):
-            block = _render_file_windows(path, content, path_bodies)
+            block = _render_file_windows(path, content, path_bodies or (body,))
             shown[path] = bool(block)
             if block:
                 return block, "file_window"
@@ -465,13 +437,7 @@ def _render_hunk_context(
             return block, "whole_file"
     if shown[path]:
         return "", "signature"
-    known = signatures.setdefault(path, {})
-    if body not in known:
-        # "Unknown" is kept too, so a review waits for its turn once per file.
-        missing = [b for b in path_bodies if b not in known]
-        found = _render_enclosing_signatures(path, content, missing)
-        known.update({b: found.get(b, "") for b in missing})
-    return known.get(body, ""), "signature"
+    return _render_enclosing_signature(path, content, body), "signature"
 
 
 def _pr_intent_scope(pr_context: PrContext) -> tuple[str, str]:
@@ -588,13 +554,6 @@ class ElderEvidence:
     # rendered: the prompt names them through `repo_docs_context`. Graders
     # read it to drop a claim that rests on a withheld path's missing hunk.
     unreviewed_paths: tuple[str, ...] = ()
-    # {path: {hunk body: signature text}}, filled while rendering. One review
-    # renders its evidence about ten times (every prompt, and its composition
-    # log), and each used to parse a large file once per hunk (#2232). It holds
-    # text, never a tree, and goes with the review's evidence.
-    signatures: dict[str, dict[str, str]] = field(
-        default_factory=dict, repr=False, compare=False,
-    )
 
     def scoped_to(
         self, paths: Iterable[str], hunks: Sequence[Hunk] | None = None,
@@ -625,7 +584,7 @@ class ElderEvidence:
         for h in self.hunks:
             ctx, context_section = _render_hunk_context(
                 h.path, self.file_contents.get(h.path), h.body, shown,
-                [x.body for x in self.hunks if x.path == h.path], self.signatures,
+                [x.body for x in self.hunks if x.path == h.path],
             )
             blocks.append([
                 ("framing", f"### {h.path}\n"), (context_section, ctx),

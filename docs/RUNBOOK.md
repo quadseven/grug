@@ -674,17 +674,6 @@ Repeated failures reach the rerun DLQ.
   runs or was killed. The message is hidden for `hide_s`, until the claim has
   expired (at most 1200 seconds after its last renewal), and spends one
   delivery. Later jobs in the same queue group wait behind it.
-- A Python file over 512 KiB is not parsed for complexity, criteria coverage or
-  the docstring and test offers, and the review names it with the reason. The
-  log has `code_review_complexity_not_measured` and
-  `code_review_criteria_not_judged` with path and size. Its enclosing
-  signatures are read by one parse at a time per pod; after 30 seconds of
-  waiting, `giant_source_parse_not_run` is logged and the prompt says that the
-  scope is unknown.
-- `consumer_memory` comes every five minutes. `blocks` or `c_used_mib` rising
-  at quiet points means the process keeps something; only `c_free_mib` high
-  means the C allocator keeps freed memory. A figure that could not be read is
-  null and named in `failed`.
 - **Elder fallback failed:** the cave fallback is LIVE
   (ADR-0005, #310/#316/#313). A one-cloud failure is visible as a provisional
   partial review and is retried rather than marked complete.

@@ -45,7 +45,6 @@ from botocore.config import Config as _BotoConfig
 
 import github_app_auth
 import llm_client
-import memory_log
 from personas.code_reviewer.elder_review import (
     ReviewJobCancellation,
     review_job_cancellation,
@@ -117,7 +116,6 @@ _MAX_NOT_DUE_HIDE_S = 43200 - 60
 _MAX_RERUN_WORKERS = 16
 
 _stop = threading.Event()
-_job_counts = memory_log.JobCounts()
 
 
 @dataclass(frozen=True, slots=True)
@@ -868,9 +866,7 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
     )
     try:
         with deadline_ctx:
-            _job_counts.run(
-                spec.handler, _esm_event(arn, message), review=active_review is not None,
-            )
+            spec.handler(_esm_event(arn, message))
     except JobNotDue as e:
         # A deferred job arrived early. Hiding it for the remaining delay
         # spends this one receive; it is not a failure unless this is the
@@ -1302,12 +1298,6 @@ def main() -> None:
     # queue is not.
     threading.Thread(
         target=_label_sweep_loop, name="reviewing-label-sweep", daemon=True,
-    ).start()
-    # Memory figures for the log (#2232). Daemon and outside the watchdog list
-    # for the same reason: a missing figure never restarts the pod.
-    threading.Thread(
-        target=memory_log.memory_log_loop, args=(_job_counts, _stop),
-        name="memory-log", daemon=True,
     ).start()
     # Watchdog: there is no HTTP probe on this pod, so a consumer thread
     # that dies (missing env, ARN resolve failure, anything escaping

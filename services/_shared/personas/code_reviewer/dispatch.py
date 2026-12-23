@@ -85,7 +85,6 @@ from ledger import SECOND_LINEAGE_REVIEWER
 from redact import redact_secrets
 from voice_pack import VoiceSelection, entitled_voice
 from review_evidence import ElderEvidence, assemble_evidence
-from source_parse import is_giant, mark_giant_review, too_large
 from personas.review_publish import (
     DIFF_FETCH_TIMEOUT, PARTIAL_COVERAGE, PUBLISHABLE_DEGRADATIONS, PublishOutcome, ReviewMode,
     append_neutral_reason, fetch_file_contents, fetch_pr_diff, fetch_pr_diff_from_files,
@@ -147,7 +146,6 @@ from personas.code_reviewer.deferred_ruff import (
 )
 from personas.code_reviewer.lint import ruff_hits
 from personas.code_reviewer.lane_work import (
-    CRITERIA_COVERAGE,
     criteria_in_scope,
     is_lane_pr,
     lane_work_findings,
@@ -2328,34 +2326,6 @@ def _review_deletion_only(
     return with_extra_findings(base, findings), note
 
 
-def _criteria_not_judged(
-    hunks: tuple[DiffHunk, ...], file_contents: dict[str, str], pr_context: PrContext,
-) -> list[tuple[str, str]]:
-    """The giant Python files criteria coverage did not judge, for the summary
-    (#2232). "Not judged" is no failure of the rule: it counts a changed line
-    in a file without a tree as a real change, as it does for a C++ file. As a
-    failure it would hold an earlier thread against every later head. An
-    earlier thread cleared that way says so (`_say_cleared_unjudged`)."""
-    notes: list[tuple[str, str]] = []
-    paths: list[str] = []
-    for path in dict.fromkeys(h.file_path for h in hunks if h.file_path.endswith(".py")):
-        source = file_contents.get(path, "")
-        if not is_giant(source):
-            continue
-        log.info(
-            "code_review_criteria_not_judged",
-            extra={
-                "pr": f"{pr_context.get('repo')}#{pr_context.get('pr_number')}",
-                "path": path, "chars": len(source),
-            },
-        )
-        paths.append(path)
-        notes.append((f"lane-work:{CRITERIA_COVERAGE}", too_large(path, len(source))))
-    if paths:
-        pr_context["criteria_not_judged"] = tuple(paths)
-    return notes
-
-
 def _merge_lane_work(
     evaluation: CodeReviewEvaluation, hunks: tuple[DiffHunk, ...],
     diff_text: str, file_contents: dict[str, str],
@@ -2402,9 +2372,7 @@ def _merge_lane_work(
         repo=str(pr_context.get("repo") or ""),
         stacked=bool(pr_context.get("stacked_base")),
     )
-    not_judged = _criteria_not_judged(hunks, file_contents, pr_context)
     if skipped is not None:
-        skipped.extend(not_judged)
         skipped.extend((f"lane-work:{rule}", kind) for rule, kind in failed)
     # grug#2156: carry-forward drops an earlier thread of a whole-PR rule
     # only when this pass ran that rule cleanly, on a complete read, with a
@@ -2626,7 +2594,6 @@ def _merge_lane_work_for_pass(
     installation_id = int(pr_context.get("installation_id") or 0)
     # Set again only by a lane-work run that finishes on this pass (#2156).
     pr_context.pop("lane_work_measured", None)
-    pr_context.pop("criteria_not_judged", None)
     inputs_complete = False
     try:
         inputs: _LaneWorkInputs | None = this_pass
@@ -4100,7 +4067,6 @@ def _review_additional_lineages(
 def _review_complexity(
     run: _ReviewRun, diff: _PreparedDiff, inputs: _ReviewEvidence,
     evaluation: CodeReviewEvaluation, *, correctness_only: bool,
-    skipped: list[tuple[str, str]],
 ) -> CodeReviewEvaluation:
     # #532: deterministic complexity source. A changed Python function over the
     # cyclomatic/cognitive cap merges as an advisory MEDIUM finding - no LLM, no
@@ -4125,14 +4091,6 @@ def _review_complexity(
             extra={"pr": run.pr_name, "kind": type(e).__name__},
         )
         complexity_scan = ComplexityScan(findings=(), suppressed=())
-    for unmeasured in complexity_scan.unmeasured:
-        # #2232: say it in the log and in the review, so that silence about a
-        # giant file is not read as praise.
-        log.info(
-            "code_review_complexity_not_measured",
-            extra={"pr": run.pr_name, "path": unmeasured.file, "chars": unmeasured.chars},
-        )
-        skipped.append(("complexity", too_large(unmeasured.file, unmeasured.chars)))
     if complexity_scan.findings:
         evaluation = with_extra_findings(evaluation, complexity_scan.findings)
         log.info(
@@ -4198,8 +4156,6 @@ def _review_documented_claims(
 def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) -> _ReviewAssessment:
     check_review_job_cancelled()
     inputs = _assemble_review_evidence(run, diff)
-    if any(p.endswith(".py") and is_giant(text) for p, text in inputs.file_contents.items()):
-        mark_giant_review()
     run.timing.advance("model")
     model_response, funnel = _review_and_adjudicate_tier1(run, diff, inputs, voice)
     correctness_only = bool(run.pr_context.get("review_scope"))
@@ -4209,11 +4165,9 @@ def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) 
     run.timing.advance("analyzers", completed=model_response.kind == "reviewed")
 
     # Deterministic evidence is added after the model finding funnel.
-    analyzer_skips: list[tuple[str, str]] = []
-    evaluation = _review_complexity(
-        run, diff, inputs, evaluation, correctness_only=correctness_only, skipped=analyzer_skips,
-    )
+    evaluation = _review_complexity(run, diff, inputs, evaluation, correctness_only=correctness_only)
     ruff_policy_dropped: list[int] = []
+    analyzer_skips: list[tuple[str, str]] = []
     policy_base = str(run.pr_context.get("pr_base_sha") or "")
     ruff_policy = _load_repo_ruff_policy(run.installation_id, run.owner, run.repo_name, policy_base)
     analyzer_engines = configured_engines()
@@ -5128,22 +5082,6 @@ def _note_resolved_threads(
         )
 
 
-def _say_cleared_unjudged(
-    run: _ReviewRun, threads: list[dict] | None, findings: tuple[Finding, ...],
-) -> None:
-    """Say in an earlier criteria thread that it no longer holds the review
-    back although nobody judged the giant file that may meet it (#2232)."""
-    paths = run.pr_context.get("criteria_not_judged", ())
-    if not (paths and threads):
-        return
-    carry_forward.say_cleared_unjudged(
-        threads, findings, paths,
-        remeasured=run.pr_context.get("lane_work_measured", frozenset()),
-        installation_id=run.installation_id, owner=run.owner, repo=run.repo_name,
-        pull_number=run.pull_number,
-    )
-
-
 def _finish_tier1_review(
     run: _ReviewRun, diff: _PreparedDiff, assessment: _ReviewAssessment, voice: VoiceSelection,
     comments: _ReviewComments, plan: _Tier1Publication, check: _PostedCheck, review: _PostedReview,
@@ -5215,8 +5153,6 @@ def _finish_tier1_review(
     )
     if resolved_threads:
         _note_resolved_threads(run, markings.review, review, resolved_threads)
-    if not (review.failed or review.rejected or evaluation.degraded_reason):
-        _say_cleared_unjudged(run, plan.listed_threads, evaluation.findings)
 
     # LLM-as-a-judge DD evals (#190) submit AFTER the review + check-run are
     # POSTed, so recording can't delay the developer seeing the review. The
