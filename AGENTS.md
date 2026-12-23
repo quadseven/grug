@@ -310,6 +310,8 @@ The section `How work moves here` above is synced. These lines are where this re
 
 ## Pitfalls
 
+- Settle threads only after complete model coverage, but preserve the separate same-head approval rule for a degraded re-review with no new blocking verdict and no omitted paths (the formal-verdict regression test covers both modes).
+
 - A new thread comparison must use the existing shared listing, preserve the resolver fallback when listing fails, and mock the comparison token in dispatch fixtures; otherwise the listing identity and offline re-review tests fail (#2297).
 
 - A test fake for a compare request can catch the existing review diff ancestry request too. Match the original finding commit in the URL and return the appropriate response for each compare path (#2297).

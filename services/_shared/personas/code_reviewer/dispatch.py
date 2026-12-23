@@ -4451,11 +4451,19 @@ def _gate_tier1_approval(
     return ("COMMENT" if red_checks else "APPROVE"), red_checks
 
 
-def _tier1_read_complete(diff: _PreparedDiff, assessment: _ReviewAssessment) -> bool:
+def _tier1_paths_complete(diff: _PreparedDiff, assessment: _ReviewAssessment) -> bool:
     return not (
         assessment.lock_check.unreviewed or assessment.quarantine_gap
-        or diff.unreviewed_paths or assessment.model_response.error
-    ) and _complete_review(assessment.evaluation)
+        or diff.unreviewed_paths
+    )
+
+
+def _tier1_read_complete(diff: _PreparedDiff, assessment: _ReviewAssessment) -> bool:
+    return (
+        _tier1_paths_complete(diff, assessment)
+        and not assessment.model_response.error
+        and _complete_review(assessment.evaluation)
+    )
 
 
 def _plan_tier1_publication(
@@ -4568,12 +4576,12 @@ def _plan_tier1_publication(
         deep_plan=deep_plan, deferred_approval=deferred_approval, withheld=withheld,
         red_checks=red_checks,
         carried_note=carry_forward.review_note(carried) if event == "REQUEST_CHANGES" else "",
-        # A degraded pass skips the carry-forward fold, so only what it read
-        # can count against the head here.
+        # A degraded pass can report earlier findings, but its lack of model
+        # coverage is not new evidence against an approval of this head.
         keeps_same_head_approval=deferred_approval or (
             bool(evaluation.degraded_reason)
             and evaluation.conclusion != "failure"
-            and read_whole_head
+            and _tier1_paths_complete(diff, assessment)
         ),
     )
 
