@@ -228,7 +228,9 @@ from personas.code_reviewer.publish_retry import (
     DeliveryOutcome, PendingPublication, publication_key, queue_publication,
     review_carrying_key, with_publish_marker,
 )
-from personas.code_reviewer.thread_resolver import is_grug, resolve_fixed_threads, verify_outdated_threads
+from personas.code_reviewer.thread_resolver import (
+    is_grug, resolve_fixed_threads, select_fixed_threads, settlement_reply, verify_outdated_threads,
+)
 from personas.code_reviewer.verify import (
     CheckEvidence,
     check_direction_claims,
@@ -1174,6 +1176,16 @@ def _carry_into_check(
     if threads is None:
         return conclusion, title, summary, None, ()
     threads = verify_outdated_threads(installation_id, owner, repo_name, head_sha, threads)
+    # Settle confirmed author replies before folding earlier findings into the
+    # verdict. Reconcile all other threads after the complete review publishes.
+    fixed, _, _ = select_fixed_threads(threads, evaluation.findings, head_sha=head_sha,
+                                       pr_author=pr_author)
+    replied = [t for t in threads if t.get("id") in fixed and settlement_reply(t)]
+    if replied:
+        resolve_fixed_threads(
+            installation_id, owner, repo_name, pull_number, head_sha=head_sha,
+            findings=evaluation.findings, threads=replied, pr_author=pr_author,
+        )
     carried = carry_forward.select_carried(
         threads, evaluation.findings, remeasured=remeasured, pr_author=pr_author,
     )
@@ -1214,12 +1226,11 @@ def _tidy_fixed_threads(
     """Resolve Elder's own fixed threads after a complete re-review (#1102),
     then edit each Elder finding in place to its current state (#1187).
 
-    Only a complete, published re-review may close threads or mark a
-    finding addressed: a degraded or partial review has no findings because
+    Except for confirmed author replies settled before the verdict, only a
+    complete, published re-review may close threads or mark a finding addressed: a degraded or partial review has no findings because
     it did not look, and its silence must not read as "fixed". Living review
-    reuses the listing taken before the resolver ran, so a thread the
-    resolver just closed still reads as changed, and reads addressed; with
-    no listing it is skipped (the failure is already logged).
+    reuses the listing, including verified changed anchors and successful
+    resolutions; with no listing it is skipped (the failure is already logged).
     """
     # Any re-review of a PR that may already carry Elder threads. Production
     # reviews arrive through the durable queue as action="review"

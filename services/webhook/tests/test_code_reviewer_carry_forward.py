@@ -507,7 +507,7 @@ def _payload(action="synchronize"):
 
 
 def _run(monkeypatch, *, blocking, threads, action="synchronize", llm=None,
-         reviews=None):
+         reviews=None, resolver=None):
     monkeypatch.setattr(
         cr_dispatch, "with_install_token_retry",
         lambda install_id, fn: fn("tok"))
@@ -535,7 +535,7 @@ def _run(monkeypatch, *, blocking, threads, action="synchronize", llm=None,
     monkeypatch.setattr(cr_dispatch.carry_forward, "list_threads", list_threads)
     seen: list = []
     monkeypatch.setattr(cr_dispatch, "resolve_fixed_threads",
-                        lambda *a, **kw: seen.append(kw) or 0)
+                        resolver or (lambda *a, **kw: seen.append(kw) or 0))
 
     def get(url, **kw):
         if "/compare/c0ffee..." in url:
@@ -1051,3 +1051,29 @@ def test_author_app_resolve_without_reply_keeps_dead_code_finding_live(monkeypat
     assert "1 earlier finding(s) still open" in check.title
     assert check.conclusion == "failure"
     assert reviews[-1].event != "APPROVE"
+
+
+
+def test_one_improve_after_author_fix_reply_approves(monkeypatch):
+    """Ticket #2297: a prior-head finding answered by the author settles in one improve."""
+    from personas.code_reviewer import thread_resolver
+
+    reply = _comment(author="alice")
+    reply["body"] = "Fixed in abcd1234"
+    thread = _thread(comments=[_comment(), reply])
+    reviews = []
+    resolved = []
+
+    def resolve(installation_id, thread_id, comment_id, **kwargs):
+        assert not reviews, "The author reply must settle before the verdict is posted"
+        resolved.append(thread_id)
+        return "resolved"
+
+    monkeypatch.setattr(thread_resolver, "_resolve_or_collapse", resolve)
+    monkeypatch.setattr(thread_resolver, "_update_board_closed_threads", lambda *a: None)
+    check, _, _ = _run(monkeypatch, blocking=True, threads=[thread], action="rerun",
+                       reviews=reviews, resolver=thread_resolver.resolve_fixed_threads)
+    assert resolved == ["T1"]
+    assert thread["isResolved"]
+    assert check.conclusion == "success"
+    assert reviews[-1].event == "APPROVE"

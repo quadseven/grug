@@ -460,9 +460,9 @@ def test_rewritten_finding_names_changed_anchor_that_settles_it():
 
 
 
-@pytest.mark.parametrize("removed,expected", [({10}, False), ({10, 20}, True)])
-def test_grouped_outdated_thread_requires_evidence_for_all_lines(monkeypatch, removed, expected):
-    """The grouped finding represents lines 10 and 20; both need evidence."""
+@pytest.mark.parametrize("removed,expected", [({30}, False), ({10}, True), ({10, 20}, True)])
+def test_grouped_outdated_thread_requires_evidence_for_any_line(monkeypatch, removed, expected):
+    """The ticket says any changed flagged line is evidence; lines 10 and 20 are flagged."""
     from personas.code_reviewer.dedup import lines_marker
 
     root = _comment()
@@ -483,3 +483,26 @@ def test_compare_failure_leaves_anchor_unverified(monkeypatch):
     monkeypatch.setattr(tr, "_compare_removed_lines", failed)
     [listed] = tr.verify_outdated_threads(1, "o", "r", HEAD, [_thread()])
     assert not listed["isOutdated"]
+
+
+@pytest.mark.parametrize("old,new,expected", [
+    ("before", "after", True),
+    ("same", "same", False),
+    (None, "after", False),
+])
+def test_diverged_compare_checks_original_and_head_blobs(monkeypatch, old, new, expected):
+    """Ticket #2297: a rebase must change the flagged line; absent history stays open."""
+    monkeypatch.setattr(tr, "with_install_token_retry", lambda _i, fn: fn("tok"))
+    monkeypatch.setattr(tr.httpx, "get", lambda *a, **kw: _Resp({"status": "diverged"}))
+    blobs = {"c0ffee": old, HEAD: new}
+    reads = []
+
+    def fetch(token, owner, repo, paths, ref):
+        reads.append((paths, ref))
+        text = blobs[ref]
+        return {"a.py": "\n".join([f"context {i}" for i in range(9)] + [text])} if text is not None else {}
+
+    monkeypatch.setattr(tr.review_publish, "fetch_file_contents", fetch)
+    [listed] = tr.verify_outdated_threads(1, "o", "r", HEAD, [_thread()])
+    assert listed["isOutdated"] is expected
+    assert reads == [(("a.py",), "c0ffee"), (("a.py",), HEAD)]

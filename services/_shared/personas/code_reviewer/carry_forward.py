@@ -152,7 +152,7 @@ def _carriable(thread: dict, pr_author: str | None = None) -> tuple[str, str, in
         return None
     if _thread_is_resolved(thread) and not unanswered_resolve(thread, pr_author):
         return None
-    owned = _owned_rule_and_line(thread)
+    owned = _owned_rule_and_line(thread, pr_author)
     if owned is None or owned[0] == deferred_ruff.RULE:
         return None
     return owned
@@ -638,7 +638,7 @@ def review_note(carried: tuple[CarriedFinding, ...]) -> str:
         (
             f"Changes requested for {len(blocking)} earlier finding(s) still "
             "open on code this push did not change. Fix each or answer its "
-            "thread before resolving it:"
+            "thread with `Fixed in <sha>`, then run `/grug improve` once:"
         ),
         "",
     ]
