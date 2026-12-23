@@ -70,3 +70,12 @@ def test_consumer_grace_period_is_sized_to_the_review_deadline():
         "no endpoints to drain: a preStop delay would keep the pod taking "
         "new reviews after it was told to stop"
     )
+
+
+def test_consumer_memory_has_room_above_the_measured_use():
+    """#2232: at a 1Gi limit two consumer pods were OOMKilled on 2026-12-22,
+    with a sampled peak of 1022Mi and a mean of 637Mi. The limit is 1.5 times
+    the old one and the request covers the mean."""
+    container = _consumer()["spec"]["template"]["spec"]["containers"][0]
+    assert container["resources"]["limits"]["memory"] == "1536Mi"
+    assert container["resources"]["requests"]["memory"] == "768Mi"

@@ -375,8 +375,11 @@ spec:
             # across the two-replica pair, #2232). Leave room for concurrent
             # prompts and occasional Semgrep reruns without an OOM restart
             # halfway through a leased review.
-            requests: {cpu: 100m, memory: 256Mi}
-            limits: {memory: 1Gi}
+            # Raised from 256Mi and 1Gi (#2232): two consumer pods were OOMKilled at
+            # 1Gi on 2026-12-22 (sampled peak 1022Mi). The request sits above
+            # the sampled mean of 637Mi, so the scheduler counts real use.
+            requests: {cpu: 100m, memory: 768Mi}
+            limits: {memory: 1536Mi}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

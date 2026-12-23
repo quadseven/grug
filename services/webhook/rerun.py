@@ -38,6 +38,7 @@ from adapters.install_store import (
     get_repo_config,
     is_elder_paused,
     is_install_allowlisted,
+    review_claim_remaining_seconds,
 )  # type: ignore
 from github_app_auth import (
     get_app_id,
@@ -115,6 +116,7 @@ from rerun_queue import (
     InvalidJob,
     JobNotDue,
     QueueJob,
+    ReviewClaimBusy,
     decode_job,
     encode_action,
     encode_ask,
@@ -1908,7 +1910,7 @@ def _dispatch_elder_rerun(
                 "claim_status": claim_status,
             },
         )
-        raise RuntimeError("Elder rerun claim is busy")
+        raise _claim_busy(claim_args)
 
     cancellation = review_job_cancellation.get()
     try:
@@ -1931,7 +1933,9 @@ def _dispatch_elder_rerun(
             )
         finally:
             stop_staleness_watch(watch)
-        check_review_job_cancelled()
+        # No deadline check here (#2232): dispatch looks at the deadline right
+        # before it publishes, so a returned result is already on GitHub or
+        # asks for a redrive below. Raising now would post the review twice.
         if isinstance(result, dict) and (
             result.get("rerun_scheduled")
             or (result.get("result") == "publish_failed" and rerun_pending(receive_count))
@@ -2467,6 +2471,19 @@ def _review_step(
     return status
 
 
+# Seconds past the claim's expiry before its message is due again, so the next
+# delivery finds the claim free. It is also the whole wait when the claim went
+# away between the failed acquire and the read.
+_CLAIM_BUSY_SLACK_S = 5
+
+
+def _claim_busy(claim_args: dict[str, Any]) -> ReviewClaimBusy:
+    """The error that hides a review's message until its busy claim expires."""
+    return ReviewClaimBusy(
+        review_claim_remaining_seconds(**claim_args) + _CLAIM_BUSY_SLACK_S,
+    )
+
+
 def _redrive_review(decision: Decision, *, repo_full: str, pr_number: int) -> RuntimeError:
     """The error a REDRIVE decision raises, with its step logged first."""
     _review_step(decision.step, decision.status, repo_full=repo_full, pr_number=pr_number)
@@ -2757,7 +2774,8 @@ def _run_hot_review(
             log.info("elder_review_duplicate_snapshot_skipped", extra=claim_log)
             return _review_step(claimed.step, claimed.status, **where)
         log.info("elder_review_snapshot_claim_busy", extra=claim_log)
-        raise _redrive_review(claimed, **where)
+        _review_step(claimed.step, claimed.status, **where)
+        raise _claim_busy(claim_args)
 
     # The lease registered itself for graceful-shutdown release; close() in
     # the finally runs on every in-process exit (normal, abort, raise), so the

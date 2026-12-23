@@ -50,6 +50,7 @@ from personas.code_reviewer.elder_review import (
     review_job_cancellation,
 )
 from review_timing import MAX_REVIEW_JOB_TIMEOUT_S as _MAX_REVIEW_JOB_TIMEOUT_S
+from review_timing import REVIEW_CANCEL_GRACE_S as _REVIEW_CANCEL_GRACE_S
 from rerun_personas import CODE_REVIEWER
 from rerun_queue import (
     KIND_RERUN,
@@ -103,7 +104,6 @@ _REVIEW_VISIBILITY_HEARTBEAT_S = 120.0
 _SCHEDULED_REVIEW_RETRY_S = 30
 _DEFAULT_REVIEW_JOB_TIMEOUT_S = 720.0
 _MIN_REVIEW_JOB_TIMEOUT_S = 60.0
-_REVIEW_CANCEL_GRACE_S = 20.0
 _REVIEW_TIMEOUT_PUBLISH_BUDGET_S = 20.0
 _REVIEW_PUBLISH_RESERVE_S = 40.0
 _REVIEW_CLEANUP_TIMEOUT_S = 5.0
@@ -333,8 +333,10 @@ def _clear_active_board_notes() -> int:
 
 
 def _release_inflight_reviews() -> tuple[int, int]:
-    """Return SQS work first, then release the claims required to retry it."""
-    leases = _release_active_review_leases()
+    """Release the claims first, then return the SQS work that needs them.
+
+    A message returned first can be redelivered while its claim is still held,
+    and a busy claim hides the message until the claim expires (#2232)."""
     try:
         claims = _release_active_review_claims()
     except Exception as e:  # noqa: BLE001 - termination must survive cleanup failure
@@ -344,6 +346,7 @@ def _release_inflight_reviews() -> tuple[int, int]:
             exc_info=True,
         )
         claims = 0
+    leases = _release_active_review_leases()
     try:
         _clear_active_board_notes()
     except Exception as e:  # termination must survive cleanup failure
@@ -849,8 +852,8 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
         active_review.cancellation if active_review is not None else None,
     )
     # grug#2232: a GitHub retry backoff (up to 4 x 30s) must end when the
-    # watchdog cancels this review, or it outlasts the 20s grace and the
-    # whole pod restarts.
+    # watchdog cancels this review, so it does not use up the grace the
+    # publication needs before the watchdog restarts the whole pod.
     retry_abort_token = github_app_auth.retry_abort.set(
         active_review.cancellation.deadline if active_review is not None else None,
     )
@@ -1348,9 +1351,8 @@ def main() -> None:
     join_deadline = time.monotonic() + 15.0
     for t in threads:
         t.join(timeout=max(0.0, join_deadline - time.monotonic()))
-    # Return every still-active SQS receipt BEFORE releasing its snapshot
-    # claim. A replacement worker can then receive immediately and acquire a
-    # clean claim instead of waiting through two independent orphan leases.
+    # Release every snapshot claim BEFORE returning its SQS receipt, so the
+    # replacement worker that receives the message finds the claim free.
     try:
         leases, claims = _release_inflight_reviews_bounded()
         if leases or claims:

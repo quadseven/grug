@@ -506,6 +506,74 @@ def test_durable_review_claim_expiry_allows_safe_takeover(pg):
     assert store.complete_review_claim(**claim, owner_token="worker-new") is True
 
 
+def _age_review_claim(store, pk: str, seconds: int) -> None:
+    """Let `seconds` pass for one claim: move its expiry that much earlier."""
+    with store.get_pool().connection() as conn:
+        conn.execute(
+            "UPDATE grug_kv SET data = jsonb_set(data, '{lease_expires_at}', "
+            "to_jsonb((data->>'lease_expires_at')::bigint - %s)) WHERE pk = %s",
+            (seconds, pk),
+        )
+
+
+@pytest.mark.parametrize("pod_clock_behind_s", [0, 60])
+def test_a_claim_nobody_renews_outlives_the_longest_review(
+    pg, monkeypatch, pod_clock_behind_s,
+):
+    """#2232: a review lives at most 1115s (840 deadline cap, 180 grace, 95 to
+    exit). When every renewal fails, a second worker still finds the claim busy
+    then, even from a pod whose clock runs 60s behind the database's, and takes
+    it over once the 1200s have passed."""
+    from adapters import pg_install_store as store
+    from personas.code_reviewer.elder_review import _REVIEW_CLAIM_LEASE_SECONDS
+
+    class PodClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(
+                datetime.now(timezone.utc).timestamp() - pod_clock_behind_s, tz,
+            )
+
+    monkeypatch.setattr(store, "datetime", PodClock)
+    claim = dict(
+        install_id=7, repo="quadseven/grug", pr_number=12,
+        persona="code_reviewer", head_sha=f"snapshot-life-{pod_clock_behind_s}",
+    )
+    pk = store._review_pk(*claim.values())
+
+    def acquire(owner: str) -> str:
+        return store.acquire_review_claim(
+            **claim, owner_token=owner, lease_seconds=_REVIEW_CLAIM_LEASE_SECONDS,
+        )
+
+    assert acquire("worker-a") == "acquired"
+    _age_review_claim(store, pk, 1115)
+    assert acquire("worker-b") == "busy"
+    _age_review_claim(store, pk, 86)  # 1201s in all
+    assert acquire("worker-b") == "acquired"
+
+
+def test_review_claim_remaining_seconds_reads_the_database_clock(pg):
+    """#2232: the wait a busy delivery hides for, from the row's own expiry.
+    No row, a completed claim and an expired one all read 0."""
+    from adapters import pg_install_store as store
+
+    claim = dict(
+        install_id=7, repo="quadseven/grug", pr_number=12,
+        persona="code_reviewer", head_sha="snapshot-remaining",
+    )
+    pk = store._review_pk(*claim.values())
+    assert store.review_claim_remaining_seconds(**claim) == 0
+    store.acquire_review_claim(**claim, owner_token="worker-a", lease_seconds=1200)
+    _age_review_claim(store, pk, 700)
+    # 1200 - 700; a few seconds of slack for a slow test machine.
+    assert 490 <= store.review_claim_remaining_seconds(**claim) <= 500
+    _age_review_claim(store, pk, 600)
+    assert store.review_claim_remaining_seconds(**claim) == 0
+    assert store.complete_review_claim(**claim, owner_token="worker-a") is True
+    assert store.review_claim_remaining_seconds(**claim) == 0
+
+
 def _settle_elder_terminal(name: str, claim: dict) -> None:
     """Drive one ticket-named terminal transition over the real store."""
     from personas.code_reviewer.elder_review import (
