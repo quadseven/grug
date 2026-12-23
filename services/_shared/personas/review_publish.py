@@ -940,14 +940,11 @@ def _gate(
     # diff) forces advisory regardless of mode.
     if mode == "advisory" or evaluation.degraded_reason:
         return "neutral", "COMMENT"
+    if evaluation.conclusion == "failure" and evaluation.findings:
+        return "failure", "REQUEST_CHANGES"
     if evaluation.conclusion == "failure":
-        # grug#2144: the check may still fail. Nothing published is
-        # COMMENT, never APPROVE and never REQUEST_CHANGES. A published
-        # finding on a failure stays REQUEST_CHANGES.
-        event: ReviewEvent = (
-            "REQUEST_CHANGES" if evaluation.findings else "COMMENT"
-        )
-        return "failure", event
+        # grug#2144: the check still fails; nothing published is a comment.
+        return "failure", "COMMENT"
     return evaluation.conclusion, "COMMENT"
 
 
