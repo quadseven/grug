@@ -1931,7 +1931,9 @@ def _dispatch_elder_rerun(
             )
         finally:
             stop_staleness_watch(watch)
-        check_review_job_cancelled()
+        # No deadline check here (#2232): dispatch looks at the deadline right
+        # before it publishes, so a returned result is already on GitHub or
+        # asks for a redrive below. Raising now would post the review twice.
         if isinstance(result, dict) and (
             result.get("rerun_scheduled")
             or (result.get("result") == "publish_failed" and rerun_pending(receive_count))

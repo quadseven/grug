@@ -4679,6 +4679,57 @@ def test_dispatch_elder_rerun_aborts_claim_and_clears_label_on_redrive_or_cancel
     assert len(cleared) == 1
 
 
+@pytest.mark.parametrize("result", [
+    {"result": "pass"},
+    {"result": "skipped", "rerun_scheduled": True, "degraded_reason": "timeout"},
+])
+def test_a_command_review_that_returns_after_its_deadline_is_not_posted_twice(
+    monkeypatch, result,
+):
+    """#2232: dispatch checks the deadline right before it publishes, so a
+    result it returns later is already on GitHub. Raising then queued the same
+    review again. A result that asks for a redrive still redrives."""
+    released = []
+    monkeypatch.setattr("adapters.install_store.acquire_review_claim", lambda **kw: "acquired")
+    monkeypatch.setattr("adapters.install_store.renew_review_claim", lambda **kw: True)
+    monkeypatch.setattr(
+        "adapters.install_store.release_review_claim",
+        lambda **kw: released.append(kw["persona"]) or True,
+    )
+    monkeypatch.setattr(rerun, "_mark_reviewing_label", lambda **kw: True)
+    monkeypatch.setattr(rerun, "_clear_reviewing_label", lambda **kw: True)
+    monkeypatch.setattr(
+        rerun, "start_staleness_watch",
+        lambda *a, **kw: types.SimpleNamespace(cancel=threading.Event()),
+    )
+    monkeypatch.setattr(rerun, "stop_staleness_watch", lambda w: None)
+    cancellation = elder_review.ReviewJobCancellation()
+
+    def dispatch(_payload, **_kw):
+        cancellation.request()  # the deadline passes while Elder publishes
+        return result
+
+    monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
+    pr = {"head": {"sha": "deadbeef"}, "base": {"sha": "base123"}, "title": "t", "body": "b"}
+
+    def run():
+        return rerun._dispatch_elder_rerun(
+            {"pr_number": 7}, install_id=11, owner="o", repo_name="r",
+            pr_number=7, pr=pr, cfg={}, receive_count=1,
+        )
+
+    token = elder_review.review_job_cancellation.set(cancellation)
+    try:
+        if result.get("rerun_scheduled"):
+            with pytest.raises(rerun_queue.ElderRetryScheduled):
+                run()
+        else:
+            assert run() == result
+    finally:
+        elder_review.review_job_cancellation.reset(token)
+    assert released == ["code_reviewer_rerun"]
+
+
 @pytest.fixture
 def obsolete(monkeypatch):
     pr = dict(_pr_data(head_sha="current"), state="closed", merged=True)

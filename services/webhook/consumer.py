@@ -50,6 +50,7 @@ from personas.code_reviewer.elder_review import (
     review_job_cancellation,
 )
 from review_timing import MAX_REVIEW_JOB_TIMEOUT_S as _MAX_REVIEW_JOB_TIMEOUT_S
+from review_timing import REVIEW_CANCEL_GRACE_S as _REVIEW_CANCEL_GRACE_S
 from rerun_personas import CODE_REVIEWER
 from rerun_queue import (
     KIND_RERUN,
@@ -103,7 +104,6 @@ _REVIEW_VISIBILITY_HEARTBEAT_S = 120.0
 _SCHEDULED_REVIEW_RETRY_S = 30
 _DEFAULT_REVIEW_JOB_TIMEOUT_S = 720.0
 _MIN_REVIEW_JOB_TIMEOUT_S = 60.0
-_REVIEW_CANCEL_GRACE_S = 20.0
 _REVIEW_TIMEOUT_PUBLISH_BUDGET_S = 20.0
 _REVIEW_PUBLISH_RESERVE_S = 40.0
 _REVIEW_CLEANUP_TIMEOUT_S = 5.0
@@ -849,8 +849,8 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
         active_review.cancellation if active_review is not None else None,
     )
     # grug#2232: a GitHub retry backoff (up to 4 x 30s) must end when the
-    # watchdog cancels this review, or it outlasts the 20s grace and the
-    # whole pod restarts.
+    # watchdog cancels this review, so it does not use up the grace the
+    # publication needs before the watchdog restarts the whole pod.
     retry_abort_token = github_app_auth.retry_abort.set(
         active_review.cancellation.deadline if active_review is not None else None,
     )

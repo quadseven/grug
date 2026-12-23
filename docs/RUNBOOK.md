@@ -662,7 +662,9 @@ Repeated failures reach the rerun DLQ.
   cannot pass unreviewed) and `neutral` only in `WARN` mode. Other 4xx on the
   diff fetch still redrive.
 - `consumer_review_deadline_exceeded` means an Elder worker exceeded
-  `GRUG_REVIEW_JOB_TIMEOUT_S`. Before restarting, the watchdog spends up to
+  `GRUG_REVIEW_JOB_TIMEOUT_S`. The review then has 180 seconds
+  (`REVIEW_CANCEL_GRACE_S`) to stop or to finish publishing; a pod restart
+  follows only if it does neither. Before restarting, the watchdog spends up to
   20 seconds closing pending Elder checks for the expired jobs with a
   `review_timeout` summary. The SQS messages remain eligible for redelivery.
   Look for `elder_review_timeout_publish_failed` or

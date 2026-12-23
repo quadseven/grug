@@ -846,7 +846,8 @@ def test_watchdog_hard_exits_for_an_uncancellable_review(monkeypatch, cleanup_fa
             clock[0] = 160.0
         else:
             calls.append("grace")
-            clock[0] = 200.0
+            # Past the 60s deadline at 160 and the 180s grace (#2232).
+            clock[0] = 345.0
 
     def cleanup():
         calls.append("release")
@@ -874,6 +875,97 @@ def test_watchdog_hard_exits_for_an_uncancellable_review(monkeypatch, cleanup_fa
         unblock.set()
         for worker in workers:
             worker.join(timeout=5)
+
+
+def test_a_review_that_ends_inside_the_grace_does_not_restart_the_pod(monkeypatch):
+    """#2232: a review that finishes 60s after its deadline (it was already
+    publishing, and publication took up to 144s live) keeps the process. Its
+    message is deleted once and the same worker takes the next message."""
+    monkeypatch.setattr(consumer, "_stop", threading.Event())
+    entered = threading.Event()
+    finish = threading.Event()
+    polled_again = threading.Event()
+    clock = [100.0]
+    deleted: list[str] = []
+    signal_handlers: dict = {}
+    messages = iter([_REVIEW_MSG])
+
+    def receive(**_kwargs):
+        message = next(messages, None)
+        if message is not None:
+            return {"Messages": [message]}
+        polled_again.set()
+        consumer._stop.wait(0.01)
+        return {}
+
+    def handler(_event):
+        entered.set()
+        assert finish.wait(5)
+
+    spec = _spec(False, handler, kind="rerun-jobs")
+    workers = consumer._consumer_threads([spec])
+    monkeypatch.setattr(consumer, "_consumer_threads", lambda _: workers)
+    monkeypatch.setattr(consumer, "_specs", lambda: [spec])
+    monkeypatch.setenv(spec.url_env, "https://queue.example.com/reviews")
+    monkeypatch.setenv("GRUG_REVIEW_JOB_TIMEOUT_S", "60")
+    monkeypatch.setattr(consumer, "_queue_arn", lambda _: "arn")
+    monkeypatch.setattr(consumer._sqs, "receive_message", receive)
+    monkeypatch.setattr(
+        consumer._sqs, "delete_message", lambda **kw: deleted.append(kw["ReceiptHandle"]),
+    )
+    monkeypatch.setattr(consumer._sqs_cleanup, "change_message_visibility", MagicMock())
+    monkeypatch.setattr(consumer, "_warm_trace_writer", lambda: None)
+    monkeypatch.setattr(consumer, "_startup_check", lambda: None)
+    monkeypatch.setattr(consumer, "_telemetry_loop", lambda: None)
+    monkeypatch.setattr(consumer, "_label_sweep_loop", lambda: None)
+    monkeypatch.setattr(consumer.signal, "signal", signal_handlers.__setitem__)
+    monkeypatch.setattr(consumer, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(consumer, "_hard_exit", lambda code: pytest.fail(f"restarted ({code})"))
+    wait = consumer._stop.wait
+    monkeypatch.setattr(consumer._stop, "wait", lambda timeout: wait(0 if timeout == 5.0 else timeout))
+
+    def advance_watchdog():
+        if clock[0] < 160.0:
+            assert entered.wait(5)
+            clock[0] = 160.0  # the 60s deadline: the watchdog asks for a cancel
+        elif clock[0] < 220.0:
+            clock[0] = 220.0  # 60s later the review is still publishing
+        else:
+            finish.set()
+            assert polled_again.wait(5)
+            signal_handlers[consumer.signal.SIGTERM](consumer.signal.SIGTERM, None)
+
+    monkeypatch.setattr(consumer, "_flush_traces", advance_watchdog)
+    try:
+        consumer.main()
+    finally:
+        consumer._stop.set()
+        finish.set()
+        for worker in workers:
+            worker.join(timeout=5)
+    assert deleted == [_REVIEW_MSG["ReceiptHandle"]]
+
+
+def test_the_stuck_check_limit_outlasts_the_longest_review():
+    """#2232: the reconciler closes an Elder check and queues a second review
+    once the check is older than its limit, so the limit must cover the
+    deadline cap, the grace and everything the watchdog does before the exit.
+    The grace (180s) is the longest publication seen live, 144s, with room."""
+    import review_timing
+
+    watchdog_ticks = 2 * 5.0  # main() waits 5s between looks; two may pass
+    exit_steps = (
+        watchdog_ticks + consumer._SIBLING_DRAIN_TIMEOUT_S
+        + consumer._REVIEW_TIMEOUT_PUBLISH_BUDGET_S + consumer._REVIEW_CLEANUP_TIMEOUT_S
+    )
+    assert review_timing.REVIEW_EXIT_BUDGET_S >= exit_steps
+    longest = consumer._MAX_REVIEW_JOB_TIMEOUT_S + consumer._REVIEW_CANCEL_GRACE_S + exit_steps
+    pair = (consumer._REVIEW_CANCEL_GRACE_S, review_timing.ELDER_STUCK_MINUTES)
+    assert pair == (180.0, 19), (
+        "the 180s grace (REVIEW_CANCEL_GRACE_S) and the 19-minute check limit "
+        "(ELDER_STUCK_MINUTES) belong together (#2232): change both or neither"
+    )
+    assert review_timing.ELDER_STUCK_MINUTES * 60 >= longest
 
 
 def test_release_active_review_leases_backs_off_only_stuck_jobs():
@@ -993,12 +1085,14 @@ def test_watchdog_drains_healthy_sibling_before_hard_exit(monkeypatch):
     def advance_watchdog():
         if clock[0] < 160.0:
             assert stuck_entered.wait(5)
-            clock[0] = 150.0
-            allow_sibling_receive.set()
-            assert sibling_entered.wait(5)
             clock[0] = 160.0
         else:
-            clock[0] = 185.0
+            # The sibling starts late in the 180s grace (#2232), so it is
+            # inside its own 60s deadline when the grace ends at 340.
+            clock[0] = 330.0
+            allow_sibling_receive.set()
+            assert sibling_entered.wait(5)
+            clock[0] = 345.0
 
     def hard_exit(code: int) -> None:
         assert deleted == ["r-sibling"]
@@ -1094,12 +1188,14 @@ def test_watchdog_caps_sibling_drain_and_hard_exits(monkeypatch):
     def advance_watchdog():
         if clock[0] < 160.0:
             assert stuck_entered.wait(5)
-            clock[0] = 150.0
-            allow_sibling_receive.set()
-            assert sibling_entered.wait(5)
             clock[0] = 160.0
         else:
-            clock[0] = 185.0
+            # The sibling starts late in the 180s grace (#2232), so it is
+            # inside its own 60s deadline when the grace ends at 340.
+            clock[0] = 330.0
+            allow_sibling_receive.set()
+            assert sibling_entered.wait(5)
+            clock[0] = 345.0
 
     def hard_exit(code: int) -> None:
         raise SystemExit(code)
