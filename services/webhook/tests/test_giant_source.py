@@ -131,8 +131,8 @@ def test_the_review_says_which_file_was_not_judged_and_why(small_limit, caplog):
     with caplog.at_level("INFO"):
         note, measured = judge(_padded(_TANGLED, _LIMIT + 1))
     assert "criteria-coverage (`a.py` was not parsed: 3 KiB, over the 3 KiB limit)" in note
-    # Not measured, so an earlier thread of that rule stands (grug#2156).
-    assert "criteria-coverage" not in measured
+    # Not judged is no failure of the rule (test_giant_verdict.py).
+    assert "criteria-coverage" in measured
     logged = [r for r in caplog.records if r.msg == "code_review_criteria_not_judged"]
     assert [(r.path, r.chars) for r in logged] == [("a.py", _LIMIT + 1)]
 

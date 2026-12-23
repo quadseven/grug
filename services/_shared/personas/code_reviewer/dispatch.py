@@ -2328,6 +2328,33 @@ def _review_deletion_only(
     return with_extra_findings(base, findings), note
 
 
+def _criteria_not_judged(
+    hunks: tuple[DiffHunk, ...], file_contents: dict[str, str], pr_context: PrContext,
+) -> list[tuple[str, str]]:
+    """The giant Python files criteria coverage did not judge, for the summary
+    (#2232). "Not judged" is no failure of the rule: it counts a changed line
+    in a file without a tree as a real change, as it does for a C++ file. As a
+    failure it would hold an earlier thread against every later head. An
+    earlier thread cleared that way says so (`_say_cleared_unjudged`)."""
+    notes: list[tuple[str, str]] = []
+    paths: list[str] = []
+    for path in dict.fromkeys(h.file_path for h in hunks if h.file_path.endswith(".py")):
+        source = file_contents.get(path, "")
+        if not is_giant(source):
+            continue
+        log.info(
+            "code_review_criteria_not_judged",
+            extra={
+                "pr": f"{pr_context.get('repo')}#{pr_context.get('pr_number')}",
+                "path": path, "chars": len(source),
+            },
+        )
+        paths.append(path)
+        notes.append((f"lane-work:{CRITERIA_COVERAGE}", too_large(path, len(source))))
+    pr_context["criteria_not_judged"] = tuple(paths)
+    return notes
+
+
 def _merge_lane_work(
     evaluation: CodeReviewEvaluation, hunks: tuple[DiffHunk, ...],
     diff_text: str, file_contents: dict[str, str],
@@ -2374,20 +2401,9 @@ def _merge_lane_work(
         repo=str(pr_context.get("repo") or ""),
         stacked=bool(pr_context.get("stacked_base")),
     )
-    # #2232: a giant file was not parsed, so criteria coverage did not judge
-    # it. "Failed" keeps an earlier thread of that rule standing.
-    for path in dict.fromkeys(h.file_path for h in hunks if h.file_path.endswith(".py")):
-        source = file_contents.get(path, "")
-        if is_giant(source):
-            log.info(
-                "code_review_criteria_not_judged",
-                extra={
-                    "pr": f"{pr_context.get('repo')}#{pr_context.get('pr_number')}",
-                    "path": path, "chars": len(source),
-                },
-            )
-            failed.append((CRITERIA_COVERAGE, too_large(path, len(source))))
+    not_judged = _criteria_not_judged(hunks, file_contents, pr_context)
     if skipped is not None:
+        skipped.extend(not_judged)
         skipped.extend((f"lane-work:{rule}", kind) for rule, kind in failed)
     # grug#2156: carry-forward drops an earlier thread of a whole-PR rule
     # only when this pass ran that rule cleanly, on a complete read, with a
@@ -2609,6 +2625,7 @@ def _merge_lane_work_for_pass(
     installation_id = int(pr_context.get("installation_id") or 0)
     # Set again only by a lane-work run that finishes on this pass (#2156).
     pr_context.pop("lane_work_measured", None)
+    pr_context.pop("criteria_not_judged", None)
     inputs_complete = False
     try:
         inputs: _LaneWorkInputs | None = this_pass
@@ -5110,6 +5127,22 @@ def _note_resolved_threads(
         )
 
 
+def _say_cleared_unjudged(
+    run: _ReviewRun, threads: list[dict] | None, findings: tuple[Finding, ...],
+) -> None:
+    """Say in an earlier criteria thread that it no longer holds the review
+    back although nobody judged the giant file that may meet it (#2232)."""
+    paths = run.pr_context.get("criteria_not_judged", ())
+    if not (paths and threads):
+        return
+    carry_forward.say_cleared_unjudged(
+        threads, findings, paths,
+        remeasured=run.pr_context.get("lane_work_measured", frozenset()),
+        installation_id=run.installation_id, owner=run.owner, repo=run.repo_name,
+        pull_number=run.pull_number,
+    )
+
+
 def _finish_tier1_review(
     run: _ReviewRun, diff: _PreparedDiff, assessment: _ReviewAssessment, voice: VoiceSelection,
     comments: _ReviewComments, plan: _Tier1Publication, check: _PostedCheck, review: _PostedReview,
@@ -5181,6 +5214,8 @@ def _finish_tier1_review(
     )
     if resolved_threads:
         _note_resolved_threads(run, markings.review, review, resolved_threads)
+    if not (review.failed or review.rejected or evaluation.degraded_reason):
+        _say_cleared_unjudged(run, plan.listed_threads, evaluation.findings)
 
     # LLM-as-a-judge DD evals (#190) submit AFTER the review + check-run are
     # POSTed, so recording can't delay the developer seeing the review. The

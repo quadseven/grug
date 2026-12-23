@@ -290,6 +290,8 @@ class PrContext(TypedDict, total=False):
     merge_hold_unchecked: int
     # The whole-PR lane-work rules this pass ran cleanly (grug#2156).
     lane_work_measured: frozenset[str]
+    # Giant Python files criteria coverage did not judge this pass (#2232).
+    criteria_not_judged: tuple[str, ...]
     # The fetched diff is relative to a previous Elder-reviewed head.
     incremental_diff: bool
     review_scope: str
