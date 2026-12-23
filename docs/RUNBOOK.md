@@ -662,18 +662,11 @@ Repeated failures reach the rerun DLQ.
   cannot pass unreviewed) and `neutral` only in `WARN` mode. Other 4xx on the
   diff fetch still redrive.
 - `consumer_review_deadline_exceeded` means an Elder worker exceeded
-  `GRUG_REVIEW_JOB_TIMEOUT_S`. The review then has 180 seconds
-  (`REVIEW_CANCEL_GRACE_S`) to stop or to finish publishing; a pod restart
-  follows only if it does neither. Before restarting, the watchdog spends up to
+  `GRUG_REVIEW_JOB_TIMEOUT_S`. Before restarting, the watchdog spends up to
   20 seconds closing pending Elder checks for the expired jobs with a
   `review_timeout` summary. The SQS messages remain eligible for redelivery.
   Look for `elder_review_timeout_publish_failed` or
   `consumer_review_timeout_publish_budget_exceeded` if a check stays pending.
-- `elder_review_snapshot_claim_busy` or `elder_rerun_claim_busy`, followed by
-  `consumer_job_not_due`, means a delivery met the claim of a review that still
-  runs or was killed. The message is hidden for `hide_s`, until the claim has
-  expired (at most 1200 seconds after its last renewal), and spends one
-  delivery. Later jobs in the same queue group wait behind it.
 - **Elder fallback failed:** the cave fallback is LIVE
   (ADR-0005, #310/#316/#313). A one-cloud failure is visible as a provisional
   partial review and is retried rather than marked complete.

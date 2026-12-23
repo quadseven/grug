@@ -224,14 +224,9 @@ def durable_elder_settle_seconds(pr: dict[str, Any]) -> int:
 # Claim lease (acquire / heartbeat / release / complete)
 # ---------------------------------------------------------------------------
 
-# The lease outlives the longest review (`MAX_REVIEW_LIFE_S` in the webhook's
-# review_timing.py), so no second worker takes a claim whose review still runs,
-# even when every renewal fails. It is renewed on the same cadence as the SQS
-# visibility heartbeat while a review is active.
-# It belongs together with rerun_queue.ReviewClaimBusy (#2232): the claim of a
-# killed review outlives its message's visibility, and only hiding that message
-# until the claim expires keeps the redeliveries from running out.
-_REVIEW_CLAIM_LEASE_SECONDS = 1200
+# The lease matches the queue's fallback visibility timeout and is renewed on
+# the same cadence as the SQS visibility heartbeat while a review is active.
+_REVIEW_CLAIM_LEASE_SECONDS = 900
 _REVIEW_CLAIM_HEARTBEAT_SECONDS = 120.0
 
 

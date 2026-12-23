@@ -410,19 +410,3 @@ class JobNotDue(Exception):
     def __init__(self, delay_seconds: float) -> None:
         super().__init__(f"job not due for {delay_seconds:.0f}s")
         self.delay_seconds = delay_seconds
-
-
-class ReviewClaimBusy(JobNotDue):
-    """Another worker, or one that was killed, holds the review's claim.
-
-    Hiding the message until the claim can have expired spends one delivery.
-    A plain raise spends one per visibility timeout, and a killed review ran
-    out of deliveries that way (#2232). The message itself is hidden, never
-    replaced by a fresh copy: a copy starts the delivery count again, and a
-    review that kills its worker each time would come back for ever."""
-
-    def __init__(self, delay_seconds: float) -> None:
-        super().__init__(delay_seconds)
-        self.args = (
-            f"Elder review claim is busy, next try in {delay_seconds:.0f}s",
-        )

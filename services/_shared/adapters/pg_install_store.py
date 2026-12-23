@@ -3134,33 +3134,6 @@ def acquire_review_claim(
     return "busy"
 
 
-def review_claim_remaining_seconds(
-    *,
-    install_id: int,
-    repo: str,
-    pr_number: int,
-    persona: str,
-    head_sha: str,
-) -> int:
-    """Seconds until a busy claim can be taken over, by the DATABASE's clock,
-    the one ``acquire_review_claim`` compares the expiry with. 0 when the claim
-    is gone, completed or expired."""
-    with get_pool().connection() as conn:
-        row = conn.execute(
-            """
-            SELECT CEIL(
-                COALESCE(NULLIF(data->>'lease_expires_at', '')::bigint, 0)
-                - EXTRACT(EPOCH FROM now())
-            )::bigint
-            FROM grug_kv
-            WHERE pk = %s AND sk = 'META'
-              AND data->>'review_claim_state' = 'in_progress'
-            """,
-            (_review_pk(install_id, repo, pr_number, persona, head_sha),),
-        ).fetchone()
-    return max(0, int(row[0])) if row is not None else 0
-
-
 def complete_review_claim(
     *,
     install_id: int,

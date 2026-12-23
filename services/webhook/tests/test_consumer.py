@@ -246,9 +246,8 @@ def test_review_job_timeout_clamps_and_falls_back(monkeypatch):
         )
 
 
-def test_shutdown_releases_review_claims_before_returning_sqs_leases(monkeypatch):
-    """#2232: a message returned first was redelivered while the dying pod
-    still held its claim, and a busy claim hides the message until it ends."""
+def test_shutdown_returns_sqs_leases_before_releasing_review_claims(monkeypatch):
+    """Redelivery must be runnable before its durable claim is made available."""
     order: list[str] = []
     monkeypatch.setattr(
         consumer, "_release_active_review_leases",
@@ -260,7 +259,7 @@ def test_shutdown_releases_review_claims_before_returning_sqs_leases(monkeypatch
     )
 
     assert consumer._release_inflight_reviews() == (2, 2)
-    assert order == ["claims", "leases"]
+    assert order == ["leases", "claims"]
 
 
 def test_shutdown_cleanup_claim_failure_is_reported_without_raising(
@@ -847,8 +846,7 @@ def test_watchdog_hard_exits_for_an_uncancellable_review(monkeypatch, cleanup_fa
             clock[0] = 160.0
         else:
             calls.append("grace")
-            # Past the 60s deadline at 160 and the 180s grace (#2232).
-            clock[0] = 345.0
+            clock[0] = 200.0
 
     def cleanup():
         calls.append("release")
@@ -876,97 +874,6 @@ def test_watchdog_hard_exits_for_an_uncancellable_review(monkeypatch, cleanup_fa
         unblock.set()
         for worker in workers:
             worker.join(timeout=5)
-
-
-def test_a_review_that_ends_inside_the_grace_does_not_restart_the_pod(monkeypatch):
-    """#2232: a review that finishes 60s after its deadline (it was already
-    publishing, and publication took up to 144s live) keeps the process. Its
-    message is deleted once and the same worker takes the next message."""
-    monkeypatch.setattr(consumer, "_stop", threading.Event())
-    entered = threading.Event()
-    finish = threading.Event()
-    polled_again = threading.Event()
-    clock = [100.0]
-    deleted: list[str] = []
-    signal_handlers: dict = {}
-    messages = iter([_REVIEW_MSG])
-
-    def receive(**_kwargs):
-        message = next(messages, None)
-        if message is not None:
-            return {"Messages": [message]}
-        polled_again.set()
-        consumer._stop.wait(0.01)
-        return {}
-
-    def handler(_event):
-        entered.set()
-        assert finish.wait(5)
-
-    spec = _spec(False, handler, kind="rerun-jobs")
-    workers = consumer._consumer_threads([spec])
-    monkeypatch.setattr(consumer, "_consumer_threads", lambda _: workers)
-    monkeypatch.setattr(consumer, "_specs", lambda: [spec])
-    monkeypatch.setenv(spec.url_env, "https://queue.example.com/reviews")
-    monkeypatch.setenv("GRUG_REVIEW_JOB_TIMEOUT_S", "60")
-    monkeypatch.setattr(consumer, "_queue_arn", lambda _: "arn")
-    monkeypatch.setattr(consumer._sqs, "receive_message", receive)
-    monkeypatch.setattr(
-        consumer._sqs, "delete_message", lambda **kw: deleted.append(kw["ReceiptHandle"]),
-    )
-    monkeypatch.setattr(consumer._sqs_cleanup, "change_message_visibility", MagicMock())
-    monkeypatch.setattr(consumer, "_warm_trace_writer", lambda: None)
-    monkeypatch.setattr(consumer, "_startup_check", lambda: None)
-    monkeypatch.setattr(consumer, "_telemetry_loop", lambda: None)
-    monkeypatch.setattr(consumer, "_label_sweep_loop", lambda: None)
-    monkeypatch.setattr(consumer.signal, "signal", signal_handlers.__setitem__)
-    monkeypatch.setattr(consumer, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
-    monkeypatch.setattr(consumer, "_hard_exit", lambda code: pytest.fail(f"restarted ({code})"))
-    wait = consumer._stop.wait
-    monkeypatch.setattr(consumer._stop, "wait", lambda timeout: wait(0 if timeout == 5.0 else timeout))
-
-    def advance_watchdog():
-        if clock[0] < 160.0:
-            assert entered.wait(5)
-            clock[0] = 160.0  # the 60s deadline: the watchdog asks for a cancel
-        elif clock[0] < 220.0:
-            clock[0] = 220.0  # 60s later the review is still publishing
-        else:
-            finish.set()
-            assert polled_again.wait(5)
-            signal_handlers[consumer.signal.SIGTERM](consumer.signal.SIGTERM, None)
-
-    monkeypatch.setattr(consumer, "_flush_traces", advance_watchdog)
-    try:
-        consumer.main()
-    finally:
-        consumer._stop.set()
-        finish.set()
-        for worker in workers:
-            worker.join(timeout=5)
-    assert deleted == [_REVIEW_MSG["ReceiptHandle"]]
-
-
-def test_the_stuck_check_limit_outlasts_the_longest_review():
-    """#2232: the reconciler closes an Elder check and queues a second review
-    once the check is older than its limit, so the limit must cover the
-    deadline cap, the grace and everything the watchdog does before the exit.
-    The grace (180s) is the longest publication seen live, 144s, with room."""
-    import review_timing
-
-    watchdog_ticks = 2 * 5.0  # main() waits 5s between looks; two may pass
-    exit_steps = (
-        watchdog_ticks + consumer._SIBLING_DRAIN_TIMEOUT_S
-        + consumer._REVIEW_TIMEOUT_PUBLISH_BUDGET_S + consumer._REVIEW_CLEANUP_TIMEOUT_S
-    )
-    assert review_timing.REVIEW_EXIT_BUDGET_S >= exit_steps
-    longest = consumer._MAX_REVIEW_JOB_TIMEOUT_S + consumer._REVIEW_CANCEL_GRACE_S + exit_steps
-    pair = (consumer._REVIEW_CANCEL_GRACE_S, review_timing.ELDER_STUCK_MINUTES)
-    assert pair == (180.0, 19), (
-        "the 180s grace (REVIEW_CANCEL_GRACE_S) and the 19-minute check limit "
-        "(ELDER_STUCK_MINUTES) belong together (#2232): change both or neither"
-    )
-    assert review_timing.ELDER_STUCK_MINUTES * 60 >= longest
 
 
 def test_release_active_review_leases_backs_off_only_stuck_jobs():
@@ -1086,14 +993,12 @@ def test_watchdog_drains_healthy_sibling_before_hard_exit(monkeypatch):
     def advance_watchdog():
         if clock[0] < 160.0:
             assert stuck_entered.wait(5)
-            clock[0] = 160.0
-        else:
-            # The sibling starts late in the 180s grace (#2232), so it is
-            # inside its own 60s deadline when the grace ends at 340.
-            clock[0] = 330.0
+            clock[0] = 150.0
             allow_sibling_receive.set()
             assert sibling_entered.wait(5)
-            clock[0] = 345.0
+            clock[0] = 160.0
+        else:
+            clock[0] = 185.0
 
     def hard_exit(code: int) -> None:
         assert deleted == ["r-sibling"]
@@ -1189,14 +1094,12 @@ def test_watchdog_caps_sibling_drain_and_hard_exits(monkeypatch):
     def advance_watchdog():
         if clock[0] < 160.0:
             assert stuck_entered.wait(5)
-            clock[0] = 160.0
-        else:
-            # The sibling starts late in the 180s grace (#2232), so it is
-            # inside its own 60s deadline when the grace ends at 340.
-            clock[0] = 330.0
+            clock[0] = 150.0
             allow_sibling_receive.set()
             assert sibling_entered.wait(5)
-            clock[0] = 345.0
+            clock[0] = 160.0
+        else:
+            clock[0] = 185.0
 
     def hard_exit(code: int) -> None:
         raise SystemExit(code)
@@ -2093,80 +1996,6 @@ def test_poll_job_not_due_on_final_attempt_announces_terminal_failure(caplog):
         r.msg for r in caplog.records if r.levelname == "WARNING"
     ]
     assert "consumer_job_not_due_final_attempt" in warning_msgs
-
-
-@pytest.mark.parametrize("command", [False, True], ids=["review", "grug-improve"])
-def test_poll_hides_the_message_of_a_busy_claim_until_the_claim_ends(
-    monkeypatch, caplog, command,
-):
-    """#2232: a claim with 500s left hides its message for 505s. It is not a
-    failure: no redrive warning, no announcement, and no fresh copy, which
-    would start the delivery count again."""
-    pr = {
-        "number": 7, "state": "open", "draft": False, "title": "t", "body": "b",
-        "user": {"login": "alice"}, "head": {"sha": "head-7"},
-        "base": {"sha": "base", "repo": {"id": 22}},
-    }
-    if command:
-        body = rerun_queue.encode_rerun(
-            install_id=11, repo="a/b", pr_number=7, persona="elder",
-        ).body
-    else:
-        body = rerun_queue.encode_review(
-            install_id=11, repo="a/b", pr_number=7, requested_head_sha="head-7",
-            requested_snapshot_id="snapshot-7", settle_seconds=0,
-        ).body
-    monkeypatch.setattr(rerun, "_fetch_current_pr", lambda *_: pr)
-    monkeypatch.setattr(rerun, "_fetch_pr_if_changed", lambda *_: (pr, ""))
-    monkeypatch.setattr(rerun, "with_install_token_retry", lambda _iid, _fn: pr)
-    monkeypatch.setattr(rerun, "get_repo_config", lambda *_: {})
-    monkeypatch.setattr(rerun, "_replayed_review_status", lambda **_: "")
-    monkeypatch.setattr(rerun, "dispatch_code_review", lambda *a, **k: pytest.fail("reviewed"))
-    monkeypatch.setattr(rerun, "review_claim_remaining_seconds", lambda **_: 500)
-    monkeypatch.setattr(install_store, "acquire_review_claim", lambda **_: "busy")
-    sent, hidden = MagicMock(), MagicMock()
-    monkeypatch.setattr(rerun, "_sqs", sent)
-    monkeypatch.setattr(consumer._sqs, "change_message_visibility", hidden)
-    monkeypatch.setattr(consumer._sqs, "delete_message", lambda **_: pytest.fail("deleted"))
-    monkeypatch.setattr(consumer, "_announce_terminal_failure", lambda *_: pytest.fail("announced"))
-    monkeypatch.setattr(consumer, "_is_final_attempt", lambda *_: False)
-    monkeypatch.setattr(consumer, "_start_review_visibility_heartbeat", lambda *a, **k: None)
-    monkeypatch.setattr(consumer, "_stop_review_visibility_heartbeat", lambda _hb: None)
-    monkeypatch.setattr(
-        consumer._sqs, "receive_message", lambda **_: {"Messages": [{**_MSG, "Body": body}]},
-    )
-
-    spec = _spec(False, rerun.handle_rerun_jobs, kind="rerun-jobs")
-    assert consumer._poll_once(spec, "https://q", "arn") == 1
-
-    hidden.assert_called_once_with(
-        QueueUrl="https://q", ReceiptHandle="r-1", VisibilityTimeout=505,
-    )
-    sent.send_message.assert_not_called()
-    assert "consumer_handler_raised" not in [r.msg for r in caplog.records]
-
-
-def test_a_busy_claim_on_the_last_delivery_is_announced_by_name(monkeypatch):
-    """#2232: hiding the last delivery would dead-letter it in silence, so the
-    check on the pull request says that the claim was busy."""
-    posted = {}
-    monkeypatch.setattr(consumer, "_is_final_attempt", lambda *_: True)
-    monkeypatch.setattr(consumer, "_hide_until_due", lambda *_: pytest.fail("hidden"))
-    monkeypatch.setattr(consumer._sqs, "delete_message", lambda **_: pytest.fail("deleted"))
-    monkeypatch.setattr(consumer, "_start_review_visibility_heartbeat", lambda *a, **k: None)
-    monkeypatch.setattr(consumer, "_stop_review_visibility_heartbeat", lambda _hb: None)
-    monkeypatch.setattr(rerun, "elder_blocking_for", lambda *_: True)
-    monkeypatch.setattr(rerun, "_fetch_current_pr", lambda *_: {"head": {"sha": "head-7"}})
-    monkeypatch.setattr(
-        rerun, "_complete_elder_check_open", lambda **kw: posted.update(kw) or True,
-    )
-    monkeypatch.setattr(
-        consumer._sqs, "receive_message", lambda **_: {"Messages": [_REVIEW_MSG]},
-    )
-    handler = MagicMock(side_effect=rerun_queue.ReviewClaimBusy(505))
-    consumer._poll_once(_spec(False, handler, kind="rerun-jobs"), "https://q", "arn")
-    assert posted["conclusion"] == "failure"
-    assert "claim is busy" in posted["summary"]
 
 
 # --- grug#584: one decode call and one redrive decision for a malformed job ---

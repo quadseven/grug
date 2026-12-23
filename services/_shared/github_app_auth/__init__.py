@@ -549,9 +549,9 @@ def core_rate_limit(token: str) -> tuple[int, int, int] | None:
 
 
 # grug#2232: the consumer binds this to a durable review's deadline event.
-# The retry backoff below can wait up to 4 x 30s, and an uncancellable wait
-# there uses up most of the watchdog's grace after a review's deadline, past
-# which the whole pod restarts. While an event is bound, the backoff waits on it,
+# The retry backoff below can wait up to 4 x 30s, longer than the watchdog's
+# 20s grace after a review's deadline, and an uncancellable wait there
+# restarts the whole pod. While an event is bound, the backoff waits on it,
 # and a fired event ends the retries at once.
 retry_abort: ContextVar[threading.Event | None] = ContextVar(
     "github_retry_abort", default=None,

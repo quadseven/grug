@@ -1163,25 +1163,22 @@ def _pending_check(spec, age_s):
             "started_at": _iso(age_s / 60)}
 
 
-@pytest.mark.parametrize("age_s", [724, 800, 840, 880, 960, 1110])
+@pytest.mark.parametrize("age_s", [724, 800, 840, 880])
 def test_elder_keeps_review_budget(age_s):
-    """#2232: 1110s is the 840s deadline cap, the 180s grace and 90s to drain,
-    close and exit. A check swept earlier queues a second review beside it."""
     _, _, stuck = reconciler._split_missing_present_stuck([_pending_check(_ELDER, age_s)], [])
     assert not stuck
 
 
 def test_overdue_elder_recovery():
     # A missed cutoff must cost at most one more 15-minute poll.
-    run = _pending_check(_ELDER, 1200)
+    run = _pending_check(_ELDER, 901)
     _, _, stuck = reconciler._split_missing_present_stuck([run], [_ELDER])
     assert stuck == [run]
     with patch("check_run_reconciler.patch_check_run") as publish:
         reconciler._close_stuck_run("tok", "o", "r", run)
     result = publish.call_args.args[4]
     assert result.conclusion == "failure"
-    # #2232: the limit is 19 minutes, so a check 20 minutes old is past it.
-    assert "19 minutes" in result.summary
+    assert "15 minutes" in result.summary
 
 
 def test_sweep_preserves_other_personas():

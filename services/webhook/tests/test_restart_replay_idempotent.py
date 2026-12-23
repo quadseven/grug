@@ -28,7 +28,6 @@ import check_run_reconciler as reconciler
 import dispatcher
 import pytest
 import rerun
-import rerun_queue
 from personas import registry
 from personas.code_reviewer.degraded_gate import lead_with_degraded_line
 from personas.registry import PersonaSpec
@@ -323,57 +322,6 @@ def test_review_killed_after_its_body_concludes_once_on_redelivery(world, monkey
     latest = world.gh.list_check_runs_for_ref("tok", OWNER, REPO, HEAD)
     assert [r["status"] for r in latest if r["name"] == ELDER] == ["completed"]
     assert world.queue.messages == []
-
-
-def test_a_killed_review_runs_again_after_one_busy_delivery(world, monkeypatch):
-    """#2232: a hard kill leaves the claim behind. The next delivery finds it
-    busy and hides until the claim has ended; the third delivery reviews. The
-    review runs once at a time and the head gets one verdict. One pull request
-    lost its verdict when four of five deliveries burnt on busy claims."""
-    publish, published = _publishing_dispatch(world.gh)
-    attempts = []
-
-    def dispatch(payload, **kw):
-        attempts.append(world.clock.now)
-        if len(attempts) == 1:
-            raise ConsumerKilled("OOM kill before anything was published")
-        return publish(payload, **kw)
-
-    monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
-    claim_life = timedelta(seconds=1200)  # the claim life the ticket sets
-    taken_at = {}
-
-    def acquire(**kw):
-        key = world.claims._key(kw)
-        if world.clock.now - taken_at.get(key, world.clock.now) >= claim_life:
-            world.claims.state.pop(key, None)
-        status = FakeClaims.acquire(world.claims, **kw)
-        if status == "acquired":
-            taken_at[key] = world.clock.now
-        return status
-
-    def remaining(**kw):
-        end = taken_at[world.claims._key(kw)] + claim_life
-        return int((end - world.clock.now).total_seconds())
-
-    monkeypatch.setattr("adapters.install_store.acquire_review_claim", acquire)
-    monkeypatch.setattr(rerun, "review_claim_remaining_seconds", remaining)
-    # A killed process releases nothing: drop the releases its unwinding makes.
-    monkeypatch.setattr("adapters.install_store.release_review_claim", lambda **_: False)
-    message = _enqueue_review(world)
-
-    with pytest.raises(ConsumerKilled):
-        world.queue.deliver(message)
-    world.clock.tick(600)  # the visibility timeout returns the message
-    with pytest.raises(rerun_queue.ReviewClaimBusy) as busy:
-        world.queue.deliver(message)
-    assert len(attempts) == 1
-    world.clock.tick(busy.value.delay_seconds)
-    assert world.queue.deliver(message)["dispatched"] == 1
-
-    assert message["receives"] == 3
-    assert len(attempts) == 2 and len(published) == 1
-    assert len(world.gh.elder_conclusions()) == 1
 
 
 def test_review_killed_before_its_claim_settles_is_not_reposted(world, monkeypatch):
