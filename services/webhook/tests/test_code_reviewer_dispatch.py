@@ -4374,7 +4374,7 @@ def test_only_the_size_limit_406_is_terminal(monkeypatch, error):
 
 # --- #1102: resolve Elder's own fixed threads after a synchronize review ---
 
-def _run_with_resolver(monkeypatch, action, resolver, *, llm=None, publish=None):
+def _run_with_resolver(monkeypatch, action, resolver, *, llm=None, publish=None, threads=()):
     llm = llm or LlmReviewResponse(
         kind="reviewed",
         findings=(LlmFinding(
@@ -4387,8 +4387,20 @@ def _run_with_resolver(monkeypatch, action, resolver, *, llm=None, publish=None)
     monkeypatch.setattr(cr_dispatch, "post_check_run", lambda *a, **kw: {})
     monkeypatch.setattr(cr_dispatch, "post_review", publish or (lambda *a, **kw: {}))
     monkeypatch.setattr(cr_dispatch, "resolve_fixed_threads", resolver)
+    monkeypatch.setattr(cr_dispatch.carry_forward, "list_threads",
+                        lambda *a, **kw: None if threads is None else list(threads))
+    from personas.code_reviewer import thread_resolver
+    monkeypatch.setattr(thread_resolver, "with_install_token_retry", lambda _i, fn: fn("tok"))
 
     def get(url, **kw):
+        if "/compare/c0ffee..." in url:
+            response = MagicMock(spec=httpx.Response)
+            response.status_code = 200
+            # The synthetic listing anchors at lines 3 and 40. Both changed.
+            response.json.return_value = {"status": "ahead", "files": [
+                {"filename": "src/x.py", "patch": "@@ -3 +3 @@\n-old\n+new\n@@ -40 +40 @@\n-old\n+new"},
+            ]}
+            return response
         if "/comments" in url:
             r = MagicMock(spec=httpx.Response)
             r.status_code = 200
@@ -4523,15 +4535,11 @@ def _run_living(monkeypatch, *, threads, llm=None):
     synced: list[dict] = []
     recorded: dict = {}
     monkeypatch.setattr(
-        cr_dispatch.carry_forward, "list_threads",
-        lambda *a, **kw: None if threads is None else list(threads),
-    )
-    monkeypatch.setattr(
         living_review, "sync_pr",
         lambda *a, **kw: synced.append({"args": a, **kw}) or 0,
     )
     monkeypatch.setattr(cr_dispatch, "record_check_verdict", lambda **kw: recorded.update(kw))
-    _run_with_resolver(monkeypatch, "synchronize", lambda *a, **kw: 0, llm=llm)
+    _run_with_resolver(monkeypatch, "synchronize", lambda *a, **kw: 0, llm=llm, threads=threads)
     return synced, recorded
 
 

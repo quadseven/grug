@@ -310,6 +310,8 @@ The section `How work moves here` above is synced. These lines are where this re
 
 ## Pitfalls
 
+- A test fake for a compare request can catch the existing review diff ancestry request too. Match the original finding commit in the URL and return the appropriate response for each compare path (#2297).
+
 - A renamed repository returns a redirect on the open pull request list. Resolve the stored ID within the installation and scope retries to one repository so a stale name cannot stop check recovery for its neighbors.
 
 - A test path can contain prose or quoted assertions. Check the added syntax in the head file before exempting verification work (#2240).

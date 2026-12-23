@@ -5,12 +5,12 @@ read exactly like an open one. This module edits Elder's own inline comment
 in place to show what became of it:
 
   - Addressed in <sha>: a later push changed or removed the anchored lines
-    (GitHub's `isOutdated`) and the review of that push did not raise the
+    (the outdated flag corroborated by the original-to-head comparison)
+    and the review of that push did not raise the
     finding again nearby. Only the review lane can say this, because only
     it knows what the new review found.
-  - Resolved: a person (or the #1102 resolver) resolved the thread. Grug
-    never resolves a thread for this; it only annotates. Unresolving the
-    thread puts the finding back to open.
+  - Resolved: the thread was resolved and contains a reply identifying
+    the answer. Unresolving the thread puts the finding back to open.
   - Dismissed: a write-authorized maintainer reacted thumbs-down (the
     reaction poller's `last_verdict`). Withdrawing that verdict to a
     thumbs-up puts the finding back to open.
@@ -52,13 +52,15 @@ from adapters.install_store import (  # type: ignore
     update_comment_record_resolution,
 )
 from github_app_auth import with_install_token_retry
-from personas.code_reviewer.dedup import lines_of_thread, parse_rule
+from personas.code_reviewer.dedup import lines_of_thread, listed_lines, parse_rule
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.reactions import ledger_label, record_ledger_learning
 from personas.code_reviewer.thread_resolver import (
     _fetch_threads,
     is_grug,
     raised_again,
+    settlement_reply,
+    verify_outdated_threads,
 )
 
 log = logging.getLogger(
@@ -128,18 +130,18 @@ def original_body(body: str) -> str:
     return header + nl + rest
 
 
-def _chip(state: FindingState) -> str:
+def _chip(state: FindingState, evidence: str = "") -> str:
     if state.state == "addressed":
         return (
             f"**Addressed in {state.sha}**: a later push changed the flagged "
-            f"lines and the review of {state.sha} did not raise this again."
+            f"lines{evidence} and the review of {state.sha} did not raise this again."
         )
     if state.state == "resolved":
-        return "**Resolved**: this thread was resolved."
+        return f"**Resolved**: {evidence or 'this thread was resolved.'}"
     return "**Dismissed**: a maintainer marked this finding a false positive."
 
 
-def render(original: str, state: Optional[FindingState]) -> str:
+def render(original: str, state: Optional[FindingState], evidence: str = "") -> str:
     """`original` as it should read in `state` (None = open, unchanged)."""
     if state is None:
         return original
@@ -147,7 +149,7 @@ def render(original: str, state: Optional[FindingState]) -> str:
     header, nl, rest = original.partition("\n")
     struck = f"~~{header}~~" if header.strip() else header
     return (
-        f"{marker}\n{_chip(state)} Original finding below.\n\n"
+        f"{marker}\n{_chip(state, evidence)} Original finding below.\n\n"
         f"{ORIGINAL_MARK}\n{struck}{nl}{rest}"
     )
 
@@ -163,13 +165,9 @@ def _elder_root(thread: Mapping[str, Any]) -> Optional[dict]:
     return root
 
 
-def _addressed(
-    thread: Mapping[str, Any], root: dict, review: Optional[ReviewEvidence],
-) -> bool:
-    if review is None or not thread.get("isOutdated"):
-        return False
+def _reraised(root: dict, review: ReviewEvidence) -> bool:
     line = int(root.get("originalLine") or root.get("line") or 0)
-    return not raised_again(
+    return raised_again(
         parse_rule(root.get("body") or "") or "", str(root.get("path") or ""),
         lines_of_thread(root, line), review.findings,
     )
@@ -180,19 +178,39 @@ def target_state(
     review: Optional[ReviewEvidence],
 ) -> Optional[FindingState]:
     """The state this finding should show. Dismissal outranks everything;
-    an earlier addressed state is sticky (its sha names the push that
-    changed the code); a resolved state follows the thread."""
+    an earlier addressed state is sticky while its evidence stands; a
+    resolved state requires a reply on the resolved thread."""
     if verdict == "false_positive":
         return DISMISSED
+    if review is not None and _reraised(root, review):
+        return None
     current = parse_state(root.get("body") or "")
     if current is not None and current.state == "addressed":
-        return current
-    if review is not None and review.head_sha and _addressed(thread, root, review):
+        if review is None or thread.get("isOutdated"):
+            return current
+    if review is not None and review.head_sha and thread.get("isOutdated"):
         return FindingState("addressed", review.head_sha[:7])
-    if thread.get("isResolved"):
+    if thread.get("isResolved") and settlement_reply(dict(thread)) is not None:
         return RESOLVED
     return None
 
+
+def _settlement_text(thread: dict, root: dict, target: Optional[FindingState]) -> str:
+    if target is None:
+        return ""
+    if target.state == "addressed":
+        line = root.get("originalLine") or root.get("line")
+        if root.get("path") and line:
+            path = str(root["path"]).replace("`", "")
+            anchors = sorted({int(line), *listed_lines(root.get("body") or "")})
+            return " at " + ", ".join(f"`{path}:{anchor}`" for anchor in anchors)
+    if target.state == "resolved":
+        reply = settlement_reply(thread)
+        if reply and reply.get("databaseId"):
+            return f"thread reply (comment ID {reply['databaseId']}) recorded the answer."
+        if reply:
+            return "a reply on the finding thread recorded the answer."
+    return ""
 
 def plan(
     threads: list[dict], verdicts: Mapping[int, Optional[str]],
@@ -200,7 +218,8 @@ def plan(
 ) -> list[Transition]:
     """The edits that bring each Elder finding to its current state.
 
-    `verdicts` maps comment id to the stored reaction verdict. A finding
+    For a review, outdated flags in `threads` have been corroborated against
+    the reviewed head. `verdicts` maps comment id to the stored reaction verdict. A finding
     with no verdict keeps a dismissal its body already shows, and an empty
     map never dismisses anything new."""
     out: list[Transition] = []
@@ -214,9 +233,13 @@ def plan(
         if verdict is None and parse_state(body) == DISMISSED:
             verdict = "false_positive"
         target = target_state(t, root, verdict, review)
-        if target == parse_state(body):
+        unchanged_state = target == parse_state(body)
+        evidence = _settlement_text(t, root, target)
+        if unchanged_state and (target != RESOLVED or not evidence):
             continue
-        new_body = render(original_body(body), target)
+        new_body = render(original_body(body), target, evidence)
+        if new_body == body:
+            continue
         if len(new_body) > _MAX_BODY:
             log.info("elder_living_review_body_too_long", extra={"comment_id": cid})
             continue
@@ -325,7 +348,8 @@ def sync_pr(
 ) -> int:
     """Bring every Elder finding on the PR to its current state.
 
-    `threads` reuses a listing the caller already has; None lists here.
+    `threads` reuses the verified listing the caller already has; None lists
+    here and verifies outdated anchors when review evidence is supplied.
     `review` is passed only by the review lane. Returns the number of
     comments edited. Never raises."""
     pr_ref = f"{owner}/{repo}#{pull_number}"
@@ -336,6 +360,8 @@ def sync_pr(
                 lambda tok: _fetch_threads(tok, owner, repo, pull_number),
             ) or []
         )
+        if threads is None and review is not None:
+            listing = verify_outdated_threads(installation_id, owner, repo, review.head_sha, listing)
         records: dict[int, CommentRecord] = {
             int(r["comment_id"]): r
             for r in list_comment_records_for_pr(

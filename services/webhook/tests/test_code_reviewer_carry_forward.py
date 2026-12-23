@@ -517,6 +517,8 @@ def _run(monkeypatch, *, blocking, threads, action="synchronize", llm=None,
     llm = llm or LlmReviewResponse(kind="reviewed", findings=(),
                                    backend_used=Backend.POOLSIDE)
     monkeypatch.setattr(cr_dispatch, "review_diff", lambda *a, **kw: llm)
+    from personas.code_reviewer import thread_resolver
+    monkeypatch.setattr(thread_resolver, "with_install_token_retry", lambda _i, fn: fn("tok"))
     checks: list = []
     monkeypatch.setattr(cr_dispatch, "post_check_run",
                         lambda tok, o, r, res, **kw: checks.append(res) or {})
@@ -536,6 +538,13 @@ def _run(monkeypatch, *, blocking, threads, action="synchronize", llm=None,
                         lambda *a, **kw: seen.append(kw) or 0)
 
     def get(url, **kw):
+        if "/compare/c0ffee..." in url:
+            response = MagicMock(spec=httpx.Response)
+            response.status_code = 200
+            response.json.return_value = {"status": "ahead", "files": [
+                {"filename": "a.py", "patch": "@@ -10 +10 @@\n-old\n+new"},
+            ]}
+            return response
         if "/comments" in url:
             r = MagicMock(spec=httpx.Response)
             r.status_code = 200
@@ -1029,3 +1038,16 @@ def test_a_re_review_carries_a_phantom_blocking_thread_as_a_note(monkeypatch):
     )
     assert conclusion == "failure"
     assert any(c.blocking for c in carried)
+
+
+def test_author_app_resolve_without_reply_keeps_dead_code_finding_live(monkeypatch):
+    """#2297: the author App resolved a low duplicate-branch finding without a reply."""
+    thread = _thread(resolved=True, severity="👁 low", rule="dead-code",
+                     message="The same condition appears twice in a row.")
+    thread["resolvedBy"] = {"login": "author-app", "__typename": "Bot"}
+    reviews = []
+    check, _, _ = _run(monkeypatch, blocking=True, threads=[thread], reviews=reviews)
+    # The ticket requires this unresolved finding to remain live and prevent approval.
+    assert "1 earlier finding(s) still open" in check.title
+    assert check.conclusion == "failure"
+    assert reviews[-1].event != "APPROVE"

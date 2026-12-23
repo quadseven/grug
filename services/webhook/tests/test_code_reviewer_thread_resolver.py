@@ -89,6 +89,10 @@ class _Gh:
         return _Resp({"data": data})
 
     def get(self, url, headers=None, timeout=None, params=None):
+        if "/compare/" in url:
+            return _Resp({"status": "ahead", "files": [
+                {"filename": "a.py", "patch": "@@ -10 +10 @@\n-old\n+new"},
+            ]})
         if self.board is not None and "/comments" in url:
             return _Resp([{"id": 42, "body": self.board}])
         return _Resp([])
@@ -430,3 +434,52 @@ def test_structured_log_carries_resolution_counts(run, caplog):
     assert extra["skipped_person"] == 2
     assert extra["skipped_reraised"] == 0
     assert extra["candidates"] == 2
+
+
+def test_rewritten_finding_names_reply_that_settles_it():
+    """#2297 requires the resolved chip to identify the reply, not a bare resolve."""
+    from personas.code_reviewer import living_review as lr
+
+    root = _comment()
+    reply = _reply(author="pr-author", db_id=2)
+    thread = _thread(resolved=True, outdated=False, comments=[root, reply])
+    [edit] = lr.plan([thread], {}, None)
+    assert "Resolved" in edit.body
+    assert "reply" in edit.body.lower()
+    assert "comment ID 2" in edit.body.partition(lr.ORIGINAL_MARK)[0]
+
+
+def test_rewritten_finding_names_changed_anchor_that_settles_it():
+    """#2297: the Addressed chip identifies the original changed line and fixing head."""
+    from personas.code_reviewer import living_review as lr
+
+    [edit] = lr.plan([_thread()], {}, lr.ReviewEvidence(HEAD, ()))
+    chip = edit.body.partition(lr.ORIGINAL_MARK)[0]
+    assert f"Addressed in {HEAD[:7]}" in chip
+    assert "`a.py:10`" in chip
+
+
+
+@pytest.mark.parametrize("removed,expected", [({10}, False), ({10, 20}, True)])
+def test_grouped_outdated_thread_requires_evidence_for_all_lines(monkeypatch, removed, expected):
+    """The grouped finding represents lines 10 and 20; both need evidence."""
+    from personas.code_reviewer.dedup import lines_marker
+
+    root = _comment()
+    root["body"] += "\n" + lines_marker((10, 20))
+    thread = _thread(comments=[root])
+    monkeypatch.setattr(tr, "with_install_token_retry", lambda _i, fn: fn("tok"))
+    monkeypatch.setattr(tr, "_compare_removed_lines", lambda *args: {"a.py": removed})
+    [listed] = tr.verify_outdated_threads(1, "o", "r", HEAD, [thread])
+    assert listed["isOutdated"] is expected
+
+
+def test_compare_failure_leaves_anchor_unverified(monkeypatch):
+    """#2297: an unread comparison supplies no evidence that code changed."""
+    def failed(*args):
+        raise httpx.ConnectError("unavailable")
+
+    monkeypatch.setattr(tr, "with_install_token_retry", lambda _i, fn: fn("tok"))
+    monkeypatch.setattr(tr, "_compare_removed_lines", failed)
+    [listed] = tr.verify_outdated_threads(1, "o", "r", HEAD, [_thread()])
+    assert not listed["isOutdated"]

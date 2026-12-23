@@ -228,7 +228,7 @@ from personas.code_reviewer.publish_retry import (
     DeliveryOutcome, PendingPublication, publication_key, queue_publication,
     review_carrying_key, with_publish_marker,
 )
-from personas.code_reviewer.thread_resolver import is_grug, resolve_fixed_threads
+from personas.code_reviewer.thread_resolver import is_grug, resolve_fixed_threads, verify_outdated_threads
 from personas.code_reviewer.verify import (
     CheckEvidence,
     check_direction_claims,
@@ -1147,6 +1147,7 @@ def _carry_into_check(
     head_files: dict[str, str] | None = None,
     base_files: dict[str, str] | None = None,
     cross_files: dict[str, str] | None = None,
+    pr_author: str | None = None,
 ) -> tuple[CheckConclusion, str, str, list[dict] | None, tuple[carry_forward.CarriedFinding, ...]]:
     """Fold Elder's earlier findings into the check verdict: still-open ones
     via carry-forward, and ones this push addressed as a title note (#1187),
@@ -1172,8 +1173,9 @@ def _carry_into_check(
         )
     if threads is None:
         return conclusion, title, summary, None, ()
+    threads = verify_outdated_threads(installation_id, owner, repo_name, head_sha, threads)
     carried = carry_forward.select_carried(
-        threads, evaluation.findings, remeasured=remeasured,
+        threads, evaluation.findings, remeasured=remeasured, pr_author=pr_author,
     )
     if any(c.blocking for c in carried):
         carried = carry_forward.reverify_carried(
@@ -1228,6 +1230,7 @@ def _tidy_fixed_threads(
         or not review_published
         or evaluation is None
         or evaluation.degraded_reason
+        or threads is None
     ):
         return 0
     resolved = 0
@@ -2146,6 +2149,7 @@ _DEEP_WITHHELD = (
 
 def _withheld_reason(
     diff: _PreparedDiff, assessment: _ReviewAssessment, *, threads_listed: bool,
+    unanswered_resolve: bool = False,
 ) -> str:
     """Why a head with nothing blocking in what Elder read is not approved:
     the same causes that leave it unvouched, in words the author can act on.
@@ -2172,6 +2176,8 @@ def _withheld_reason(
         reasons.append("the security pass on sensitive paths did not finish")
     if not threads_listed:
         reasons.append("Elder could not list its earlier findings on this pull request")
+    if unanswered_resolve:
+        reasons.append("an earlier finding was resolved without a reply or change to its anchor")
     return "; ".join(reasons)
 
 
@@ -4451,7 +4457,7 @@ def _plan_tier1_publication(
         remeasured=run.pr_context.get("lane_work_measured", frozenset()),
         head_files=assessment.inputs.file_contents,
         base_files=assessment.inputs.base_file_contents,
-        cross_files=assessment.inputs.evidence.cross_file_contents,
+        cross_files=assessment.inputs.evidence.cross_file_contents, pr_author=run.author_login,
     )
     carried_blocking = any(c.blocking for c in carried) and not fast
     # #1758: the review state is the verdict, whatever the mode. A clean
@@ -4464,7 +4470,8 @@ def _plan_tier1_publication(
         and not assessment.quarantine_gap
         and not diff.unreviewed_paths
     )
-    vouched = read_whole_head and threads_listed
+    unanswered_resolve = any(c.unanswered_resolve for c in carried)
+    vouched = all((read_whole_head, threads_listed, not unanswered_resolve))
     verdict = _own_pr_event(run.author_login, verdict_event(
         evaluation, conclusion=conclusion, carried_blocking=carried_blocking,
         vouched=vouched, lane_advisory=fast,
@@ -4472,7 +4479,8 @@ def _plan_tier1_publication(
     # A clean head left unvouched says why it is not approved, in the
     # closure and in a review, so a passing check never reads as a go.
     withheld = (
-        _withheld_reason(diff, assessment, threads_listed=threads_listed)
+        _withheld_reason(diff, assessment, threads_listed=threads_listed,
+                         unanswered_resolve=unanswered_resolve)
         if not vouched and verdict_event(
             evaluation, conclusion=conclusion, carried_blocking=carried_blocking,
             lane_advisory=fast,

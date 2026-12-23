@@ -763,11 +763,10 @@ def test_an_elder_command_whose_pr_fetch_fails_is_answered(
     assert f"/grug {verb}` again" in bodies[0]
 
 
-def test_a_recheck_whose_pr_fetch_fails_keeps_its_own_handling(
+def test_a_recheck_whose_pr_fetch_fails_is_answered(
     _no_install_lookups, monkeypatch,
 ):
-    """Only Elder re-run verbs get the new answer; Chief's recheck is not
-    changed by grug#1430."""
+    """#2297: a failed Chief PR fetch gets the same answer as an Elder rerun."""
     import interactive
 
     payload = _comment_payload(body="/grug recheck", sender_login="alice", pr_author="alice")
@@ -779,7 +778,9 @@ def test_a_recheck_whose_pr_fetch_fails_keeps_its_own_handling(
         out = d.dispatch("issue_comment", payload)
 
     assert out["status"] == "skip"
-    assert http.posts == []
+    assert len(http.posts) == 1
+    assert "could not read this PR" in http.posts[0]["body"]
+    assert "/grug recheck` again" in http.posts[0]["body"]
 
 
 def test_budget_reset_epoch_defers_when_the_budget_is_low(monkeypatch):
@@ -957,12 +958,14 @@ def test_allowed_app_bot_recheck_runs_chief_with_no_collaborator_lookup(
     with patch("github_app_auth.with_install_token_retry", side_effect=lambda _i, fn: fn("tok")), \
          patch("httpx.get", side_effect=_get), \
          patch("personas.tpm.persona.evaluate_pull_request", return_value=_FakeResult()) as ev, \
-         patch("personas.tpm.persona.publish_tpm_evaluation"):
+         patch("personas.tpm.persona.publish_tpm_evaluation"), \
+         patch("interactive._post_reaction") as reaction:
         out = d.dispatch("issue_comment", _recheck_payload(sender_login="loom-brain[bot]"))
 
     assert out["status"] == "dispatched"
     assert out["trigger"] == "recheck"
     ev.assert_called_once()
+    reaction.assert_called_once_with("tok", "myorg", "myrepo", 778, "+1")
     assert not any("/collaborators/" in u for u in urls), urls
 
 

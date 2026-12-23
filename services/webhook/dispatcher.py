@@ -1321,14 +1321,14 @@ def _handle_grug_walkthrough(
 def _answer_pr_fetch_failed(
     cmd, *, installation_id: int, owner: str, repo_name: str, pr_number: int,
 ) -> None:
-    """Answer an Elder re-run command whose PR could not be read (grug#1430).
+    """Answer a review re-run command whose PR could not be read (grug#1430).
 
     Without the PR there is no head to queue against, so the command cannot
     be kept; it is answered instead of vanishing, which is what made people
     fire the same command again. Other verbs keep their own handling."""
-    from grug_commands import ELDER_RERUN_VERBS  # type: ignore
+    from grug_commands import BOT_RERUN_VERBS  # type: ignore
 
-    if cmd.verb not in ELDER_RERUN_VERBS:
+    if cmd.verb not in BOT_RERUN_VERBS:
         return
     from github_app_auth import with_install_token_retry  # type: ignore
     from interactive import _reply  # type: ignore
@@ -1339,6 +1339,31 @@ def _answer_pr_fetch_failed(
         f"Grug could not read this PR from GitHub, so the command was not "
         f"queued. Comment `/grug {cmd.verb}` again.",
     )
+
+
+def _answer_recheck_outcome(*, installation_id: int, owner: str, repo_name: str,
+                            pr_number: int, comment_id: int, failure: str = "") -> None:
+    """Acknowledge an App recheck or explain why its result could not be published."""
+    if not comment_id:
+        return
+    from github_app_auth import with_install_token_retry  # type: ignore
+    from interactive import _react, _reply  # type: ignore
+
+    def token_fn(fn):
+        return with_install_token_retry(installation_id, fn)
+
+    try:
+        if not failure and _react(token_fn, owner, repo_name, comment_id, "+1"):
+            return
+        message = (
+            f"Chief could not complete the recheck: {failure}. Comment `/grug recheck` again."
+            if failure else "Chief completed the recheck. See the check result on this pull request."
+        )
+        if not _reply(token_fn, owner, repo_name, pr_number, message):
+            log.warning("recheck_ack_failed", extra={"pr_number": pr_number})
+    except (RuntimeError, ValueError) as error:
+        # The token may be unavailable even though the review itself completed.
+        log.warning("recheck_ack_failed", extra={"pr_number": pr_number, "kind": type(error).__name__})
 
 
 def _refuse_accept(
@@ -1463,7 +1488,10 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
     if repo_id is not None and not is_persona_enabled(
         int(installation_id), int(repo_id), persona,
     ):
-        if sender_type != "Bot" and not label_trigger:  # bots never answer bots
+        allowed_recheck = cmd.verb == "recheck" and _sender_is_allowed_app_bot(
+            sender_type, sender_login,
+        )
+        if not label_trigger and (sender_type != "Bot" or allowed_recheck):
             _refuse_persona_disabled(
                 persona, installation_id=int(installation_id), owner=owner,
                 repo_name=repo_name, pr_number=int(pr_number), verb=cmd.verb,
@@ -1503,7 +1531,6 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
         primary_rate_limit_reset_epoch,
         with_install_token_retry,
     )
-    from personas.publish_check import PUBLISH_FAILED  # type: ignore
     import httpx  # type: ignore
 
     # URL-encode user-controlled path components. GitHub repo + login
@@ -1690,8 +1717,11 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
         return {"status": "skip", "reason": "pr_fetch_transport_failed"}
 
     head_sha = ((pr.get("head") or {}).get("sha")) or ""
-    pr_body = pr.get("body") or ""
     if not head_sha:
+        _answer_pr_fetch_failed(
+            cmd, installation_id=int(installation_id), owner=owner,
+            repo_name=repo_name, pr_number=int(pr_number),
+        )
         return {"status": "skip", "reason": "pr_has_no_head_sha"}
 
     # Interactive commands (#528) reuse the SAME gating above (allowlist +
@@ -1717,6 +1747,22 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
             acknowledge=not label_trigger,
         )
 
+    return _dispatch_recheck(
+        pr=pr, head_sha=head_sha, installation_id=int(installation_id), owner=owner,
+        repo_name=repo_name, pr_number=int(pr_number), sender_login=sender_login,
+        sender_type=sender_type, comment_id=int(comment_id) if comment_id and not label_trigger else 0,
+    )
+
+
+def _dispatch_recheck(
+    *, pr: dict[str, Any], head_sha: str, installation_id: int, owner: str,
+    repo_name: str, pr_number: int, sender_login: str, sender_type: str,
+    comment_id: int,
+) -> dict[str, str]:
+    """Run Chief and answer the requester if the command cannot be completed."""
+    from personas.publish_check import PUBLISH_FAILED  # type: ignore
+
+    pr_body = pr.get("body") or ""
     # Final guard (FLINT on #575): main.py forwards dispatch()
     # exceptions straight into a webhook 500, and GitHub does NOT
     # auto-redeliver on 5xx — an unexpected raise here would make
@@ -1727,8 +1773,8 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
             is_outside_human, is_trusted_operator,
         )
         evaluation, result_map = run_chief_recheck(
-            installation_id=int(installation_id), owner=owner,
-            repo=repo_name, head_sha=head_sha, pr_number=int(pr_number),
+            installation_id=installation_id, owner=owner,
+            repo=repo_name, head_sha=head_sha, pr_number=pr_number,
             pr_body=pr_body, author_trusted=is_trusted_operator(pr),
             author_outsider=is_outside_human(pr),
         )
@@ -1740,28 +1786,41 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
         log.error(
             "recheck_unhandled",
             extra={
-                "installation_id": int(installation_id),
+                "installation_id": installation_id,
                 "owner": owner,
                 "repo": repo_name,
-                "pr_number": int(pr_number),
+                "pr_number": pr_number,
                 "head_sha": head_sha[:8],
                 "kind": type(e).__name__,
             },
             exc_info=True,
+        )
+        _answer_recheck_outcome(
+            installation_id=installation_id, owner=owner, repo_name=repo_name,
+            pr_number=pr_number, comment_id=comment_id, failure="the check could not run",
         )
         return {"status": "skip", "trigger": "recheck", "reason": "unhandled_error"}
     if publish_result == PUBLISH_FAILED:
         log.error(
             "recheck_publish_failed",
             extra={
-                "installation_id": int(installation_id),
+                "installation_id": installation_id,
                 "owner": owner,
                 "repo": repo_name,
-                "pr_number": int(pr_number),
+                "pr_number": pr_number,
                 "head_sha": head_sha[:8],
             },
         )
+        _answer_recheck_outcome(
+            installation_id=installation_id, owner=owner, repo_name=repo_name,
+            pr_number=pr_number, comment_id=comment_id, failure="the check result could not be published",
+        )
         return {"status": "skip", "trigger": "recheck", "reason": "publish_failed"}
+    if _sender_is_allowed_app_bot(sender_type, sender_login):
+        _answer_recheck_outcome(
+            installation_id=installation_id, owner=owner, repo_name=repo_name,
+            pr_number=pr_number, comment_id=comment_id,
+        )
     log.info(
         "recheck_dispatched",
         extra={
