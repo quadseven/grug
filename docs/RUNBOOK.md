@@ -1392,7 +1392,10 @@ let the deploy roll it out. The deployed value is
 `k8s/poller-cronjob.yaml`, `k8s/api-deployment.yaml`; parity with live manifests
 is enforced in CI by `infra/scripts/attest_ops_docs_sync.py`, and OpenCode Go is
 back on after grug#1575 / grug#1225). The free cloud tier (`openrouter:free`) is
-switched off for all repositories. The pre-PR review on `grug-api` has no other
+switched off for all repositories. Whatever this value says, `openrouter`,
+`poolside` and `free-pool` answer only for a repository known to be public; the
+guard in `services/_shared/model_availability.py` refuses them otherwise, in
+every caller. The pre-PR review on `grug-api` has no other
 model in its pod and answers degraded. An entry that names no known backend or pool logs
 `grug_disabled_backends_unknown_entry` and disables nothing.
 

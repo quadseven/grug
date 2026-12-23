@@ -138,6 +138,18 @@ def _forget_outage_streak() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _fake_providers_read_any_test_code(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Most tests use OpenRouter or Poolside as a stand-in for "some backend"
+    and state no repository, which this rule refuses. A module that sets
+    `REAL_PUBLIC_ONLY_RULE` runs with the rule as shipped."""
+    availability = sys.modules.get("model_availability")
+    if availability is not None and not getattr(request.module, "REAL_PUBLIC_ONLY_RULE", False):
+        monkeypatch.setattr(availability, "_PUBLIC_ONLY_BACKENDS", frozenset())
+
+
+@pytest.fixture(autouse=True)
 def _reset_llm_provider_switches(monkeypatch: pytest.MonkeyPatch) -> None:
     """grug#1225: the LLM provider breaker is module state, and a shell's
     GRUG_DISABLED_BACKENDS must not reach a test. Without the reset, one test

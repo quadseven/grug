@@ -751,12 +751,22 @@ def _open_provider_breaker(
     )
 
 
+# Providers that are asked only for a repository known to be public, in every
+# caller, whatever `GRUG_DISABLED_BACKENDS` says.
+_PUBLIC_ONLY_BACKENDS = frozenset({Backend.OPENROUTER, Backend.POOLSIDE, Backend.FREE_POOL})
+
+
 def _refuse_unusable_backend(config: BackendConfig, *, public: bool) -> None:
     """`_call_backend`'s guard: raise before any network call to a backend
-    that is switched off or whose breaker is open."""
+    that is switched off, whose breaker is open, or that answers for public
+    repositories only."""
     if not _backend_enabled(config.backend, config.model):
         raise BackendDisabledError(
             f"{config.backend.value} is switched off (GRUG_DISABLED_BACKENDS)"
+        )
+    if config.backend in _PUBLIC_ONLY_BACKENDS and not public:
+        raise BackendDisabledError(
+            f"{config.backend.value} answers for public repositories only"
         )
     if (
         config.backend == Backend.OPENCODE_GO
