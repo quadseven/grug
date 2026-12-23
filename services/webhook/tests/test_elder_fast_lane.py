@@ -18,7 +18,7 @@ from llm_client import Finding as LlmFinding
 from personas import review_publish
 from personas.code_reviewer import dispatch as cr_dispatch
 from personas.code_reviewer.carry_forward import CarriedFinding
-from personas.code_reviewer.persona import CodeReviewEvaluation
+from personas.code_reviewer.persona import CodeReviewEvaluation, Finding
 from personas.review_publish import plan_publish, verdict_event
 from review_ladder import ReviewWalk
 
@@ -178,7 +178,16 @@ def test_verdict_event_lane_advisory():
                          lane_advisory=True) == "COMMENT"
     assert verdict_event(_evaluation("neutral", "all_failed"), conclusion="neutral",
                          lane_advisory=True) == "COMMENT"
-    assert verdict_event(failing, conclusion="failure") == "REQUEST_CHANGES"
+    # grug#2144: nothing published on a failure is a comment, never an approval.
+    assert verdict_event(failing, conclusion="failure") == "COMMENT"
+    published = CodeReviewEvaluation(
+        findings=(Finding(
+            file="a.py", line=1, severity="high", rule_name="null-deref",
+            message="the pointer is unchecked", suggestion=None,
+        ),),
+        conclusion="failure",
+    )
+    assert verdict_event(published, conclusion="failure") == "REQUEST_CHANGES"
 
 
 # --- no deep pass, no subscription lane ----------------------------------

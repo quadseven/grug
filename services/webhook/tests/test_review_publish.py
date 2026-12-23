@@ -11,7 +11,7 @@ import pathlib
 
 import pytest
 from personas import review_publish as rp
-from personas.code_reviewer.persona import CodeReviewEvaluation
+from personas.code_reviewer.persona import CodeReviewEvaluation, Finding
 
 _PERSONAS = pathlib.Path(rp.__file__).parent
 
@@ -45,9 +45,36 @@ def test_plan_publish_gate(mode, fails_closed, reason, want):
 
 
 def test_plan_publish_blocking_failure_requests_changes():
-    plan = rp.plan_publish(_eval("failure"), mode="blocking")
+    finding = Finding(
+        file="a.py", line=1, severity="high", rule_name="null-deref",
+        message="the pointer is unchecked", suggestion=None,
+    )
+    plan = rp.plan_publish(_eval("failure", findings=(finding,)), mode="blocking")
     assert (plan.conclusion, plan.event) == ("failure", "REQUEST_CHANGES")
     assert rp.plan_publish(_eval("failure"), mode="advisory").conclusion == "neutral"
+
+
+def test_empty_finding_list_does_not_request_changes():
+    """grug#2144: a blocking verdict with nothing published is a comment.
+
+    The check may still fail. The review does not request changes, and it
+    does not approve, so a failed review cannot open the merge gate."""
+    empty = _eval("failure")
+    plan = rp.plan_publish(empty, mode="blocking")
+    assert (plan.conclusion, plan.event) == ("failure", "COMMENT")
+    assert rp.verdict_event(empty, conclusion="failure") == "COMMENT"
+
+
+def test_a_vouched_neutral_run_with_no_findings_is_not_an_approval():
+    """grug#2144: an empty neutral evaluation is not a clean pass.
+
+    A neutral conclusion vouches for nothing, so the review stays a comment.
+    A vouched success whose check did not fail is the approval.
+    """
+    neutral = _eval("neutral")
+    assert rp.verdict_event(
+        neutral, conclusion="neutral", vouched=True, carried_blocking=False,
+    ) == "COMMENT"
 
 
 def test_unsettled_outcome_reads_the_evaluation_verdict():
