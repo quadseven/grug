@@ -149,7 +149,7 @@ def _shipped_env(name: str) -> str:
 
 def test_the_shipped_chain_leads_with_go_then_the_free_cloud_tiers(monkeypatch) -> None:
     """grug#1575: OpenCode Go leads again, then the free cloud tiers, and only
-    then the Cave. OpenRouter's paid pool stays off, Poolside is off while it
+    then the Cave. OpenRouter is off in both pools, Poolside is off while it
     answers 400, and the OpenRouter free tier is not shipped: its model left
     the catalogue. The Go fallback names the primary (grug#2031), so it
     collapses into one tier."""
@@ -168,7 +168,8 @@ def test_the_shipped_chain_leads_with_go_then_the_free_cloud_tiers(monkeypatch) 
         (Backend.OPENCODE_GO, "deepseek-v4.1-flash"),
     ]
     assert not availability._backend_enabled(Backend.OPENROUTER, "anthropic/claude-opus-4.7")
-    assert availability._backend_enabled(Backend.OPENROUTER, _FREE)
+    assert not availability._backend_enabled(Backend.OPENROUTER, _FREE)
+    assert lc._free_provider_fallback_configs() == []
 
 
 def test_the_shipped_deep_escalation_is_a_mode_the_client_accepts(monkeypatch, caplog) -> None:

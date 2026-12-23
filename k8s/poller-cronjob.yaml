@@ -94,8 +94,9 @@ spec:
                 - {name: GRUG_OPENCODE_GO_FALLBACK_MODEL, value: "deepseek-v4.1-flash"}
                 # grug#1225: a listed backend is never called. Re-enable one by deleting
                 # its entry; `openrouter:free` or `openrouter:paid` narrows to one pool.
-                # grug#1269: OpenRouter's paid pool stays off. grug#1575: OpenCode Go is back
-                # on 2026-11-01, its allowance renewed.
+                # grug#1269: OpenRouter's paid pool stays off. Its free cloud tier is switched off
+                # for all repositories. grug#1575: OpenCode Go is back on 2026-11-01, its allowance
+                # renewed.
                 # The cap counts paid Go calls per UTC day across every pod. 200 calls at
                 # 40k tokens is about 78% of the plan over 27 days (doc prices, 2026-11-01);
                 # the shared key keeps the rest. Identical on all three Elder workloads.
@@ -109,7 +110,7 @@ spec:
                 # model left the catalogue, and that tier has no private-code data-terms gate.
                 # The free pool stays off until the Elder walk trusts its empties; it times out or
                 # garbles while the Sparks are away. The Cave stays on: secrets are judged there.
-                - {name: GRUG_DISABLED_BACKENDS, value: "openrouter:paid,poolside,free-pool"}
+                - {name: GRUG_DISABLED_BACKENDS, value: "openrouter,poolside,free-pool"}
                 # grug#1269: the gateway's free provider pool is a cloud tier after
                 # Poolside, ahead of the Sparks (free cloud models first).
                 - {name: GRUG_CLOUD_FREE_POOL, value: "true"}

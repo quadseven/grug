@@ -87,6 +87,17 @@ def test_cave_models_match_the_webhook():
         assert consumer.get(key) == webhook.get(key), key
 
 
+def test_the_judge_and_the_second_reader_ask_for_the_local_model_by_name():
+    # The review model is already asked for by name; `spark:warm-any` lets the
+    # router pick, so a pod that keeps it does not know who answers.
+    for name in ("consumer-deployment.yaml", "webhook-deployment.yaml"):
+        env = _env(name)
+        named = env["GRUG_CAVE_REVIEW_MODEL"]
+        assert named and named != "spark:warm-any", name
+        assert env["GRUG_CAVE_JUDGE_MODEL"] == named, name
+        assert env["GRUG_CAVE_REASONER_MODEL"] == named, name
+
+
 def test_consumer_queue_telemetry_interval_is_300_seconds():
     """#2259 sets the interval to 300 seconds, the consumer clamp's cap.
 
