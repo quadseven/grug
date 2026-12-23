@@ -804,6 +804,24 @@ def _is_live_state_criterion(text: str) -> bool:
     )
 
 
+def is_live_run_criterion(text: str) -> bool:
+    """A `Live:` box met when something runs, and not a test box.
+
+    Chief reads this public name (grug#2145). The reading is
+    `_is_live_criterion`.
+    """
+    return _is_live_criterion(text)
+
+
+def is_live_state_criterion(text: str) -> bool:
+    """A box only a change to running state can meet, and not a test or doc box.
+
+    Chief reads this public name (grug#2145). The reading is
+    `_is_live_state_criterion`.
+    """
+    return _is_live_state_criterion(text)
+
+
 def _manages_state(production: list[DiffHunk], new_files: frozenset[str]) -> bool:
     """Any production change other than a brand-new script: an edit to an
     existing file, or new config, IaC or code the deploy picks up."""

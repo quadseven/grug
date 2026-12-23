@@ -28,9 +28,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from personas.code_reviewer.criteria_coverage import (
-    _is_live_criterion,
-    _is_live_state_criterion,
     is_future_post_merge_observation,
+    is_live_run_criterion,
+    is_live_state_criterion,
 )
 from personas.tpm.ticket_compliance import strip_code_spans
 from personas.tpm.in_scope import check_in_scope
@@ -1009,8 +1009,8 @@ def _cannot_meet_before_deploy(text: str) -> bool:
     words cover a box that names the deploy without a `Live:` prefix.
     """
     return bool(
-        _is_live_criterion(text)
-        or _is_live_state_criterion(text)
+        is_live_run_criterion(text)
+        or is_live_state_criterion(text)
         or is_future_post_merge_observation(text)
         or _AFTER_DEPLOY_RE.search(text or "")
     )
