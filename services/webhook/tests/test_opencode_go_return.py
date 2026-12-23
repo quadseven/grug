@@ -413,8 +413,8 @@ def _shipped(name: str) -> dict[str, str]:
     return found
 
 
-def test_every_workload_ships_go_on_with_paid_openrouter_and_poolside_off() -> None:
-    assert set(_shipped("GRUG_DISABLED_BACKENDS").values()) == {"openrouter:paid,poolside,free-pool"}
+def test_every_workload_ships_go_on_with_openrouter_and_poolside_off() -> None:
+    assert set(_shipped("GRUG_DISABLED_BACKENDS").values()) == {"openrouter,poolside,free-pool"}
 
 
 def test_every_workload_ships_the_same_daily_floor() -> None:
@@ -470,7 +470,7 @@ def test_past_the_even_line_and_the_floor_the_review_goes_to_the_cave_not_anothe
 ) -> None:
     """With the shipped switches, paid Go spent for the day hands the review to
     the Cave: no paid Go call, and no Poolside or OpenRouter call first."""
-    monkeypatch.setenv("GRUG_DISABLED_BACKENDS", "openrouter:paid,poolside,free-pool")
+    monkeypatch.setenv("GRUG_DISABLED_BACKENDS", "openrouter,poolside,free-pool")
     monkeypatch.setenv("GRUG_OPENCODE_GO_FALLBACK_MODEL", _PAID)
     urls: list[str] = []
 

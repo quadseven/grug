@@ -471,13 +471,12 @@ readable by the Elder workloads; `code_reviewer_enabled=True` and
 Production manifests must show `GRUG_ELDER_DURABLE_QUEUE=1` and
 `GRUG_ELDER_SETTLE_SECONDS=5` on `grug-webhook` (`k8s/webhook-deployment.yaml`),
 plus `GRUG_REVIEW_DEPTH=tiered` (or `deep` only during a deliberate dual-arm
-rollback), `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`,
-and `GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool` on
-`grug-webhook`, `grug-consumer`, and `grug-poller`
+rollback) and `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`
+on `grug-webhook`, `grug-consumer`, and `grug-poller`
 (`k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`,
-`k8s/poller-cronjob.yaml`), while `grug-api` (`k8s/api-deployment.yaml`) sets
-`GRUG_DISABLED_BACKENDS=openrouter:paid` (parity with live manifests is
-enforced in CI by `infra/scripts/attest_ops_docs_sync.py`).
+`k8s/poller-cronjob.yaml`), and `GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool` on
+those three and on `grug-api` (`k8s/api-deployment.yaml`; parity with live
+manifests is enforced in CI by `infra/scripts/attest_ops_docs_sync.py`).
 
 **Steps:** open a small PR on a Grug-installed repo and leave its head unchanged
 for at least the settle window. Verify via `kubectl -n grug logs` (1) webhook
@@ -542,8 +541,8 @@ routable from it. `scripts/guard_sast_planted_local.py` stood in: the same
 redaction and parsing) on a tree whose `services/` is byte-identical to build
 commit `8b2ab25f` (`git diff 8b2ab25f HEAD -- services/` empty), the
 Dockerfile-pinned opengrep `1.27.1`, Python `3.13` (the image base is
-`python:3.13-slim`), and the consumer's judge env
-(`GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool`). The merged
+`python:3.13-slim`), and the judge env the consumer had
+then (`openrouter:paid`, `poolside` and `free-pool` switched off). The merged
 script verifies that reconstruction itself before it runs — the engine's
 reported `--version` and the binary's sha256 against the `services/Dockerfile`
 pins, and the interpreter's major.minor against the image base — and refuses
@@ -1388,12 +1387,13 @@ optionally narrowed to one pool (`openrouter:free`, `openrouter:paid`). The
 review chain, the overload fallback, the judge and Teller / ask / learn all
 skip a listed backend. To re-enable one, delete its entry from that line and
 let the deploy roll it out. The deployed value is
-`GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool` on the Elder
-workloads (`k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`,
-`k8s/poller-cronjob.yaml`) and `GRUG_DISABLED_BACKENDS=openrouter:paid` on
-`grug-api` (`k8s/api-deployment.yaml`; parity with live manifests is enforced in
-CI by `infra/scripts/attest_ops_docs_sync.py`, and OpenCode Go is back on after
-grug#1575 / grug#1225). An entry that names no known backend or pool logs
+`GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool` on all four workloads
+(`k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`,
+`k8s/poller-cronjob.yaml`, `k8s/api-deployment.yaml`; parity with live manifests
+is enforced in CI by `infra/scripts/attest_ops_docs_sync.py`, and OpenCode Go is
+back on after grug#1575 / grug#1225). The free cloud tier (`openrouter:free`) is
+switched off for all repositories. The pre-PR review on `grug-api` has no other
+model in its pod and answers degraded. An entry that names no known backend or pool logs
 `grug_disabled_backends_unknown_entry` and disables nothing.
 
 With `GRUG_OPENCODE_GO_FREE_DISCOVERY` enabled, Elder tries live-listed free
@@ -1419,7 +1419,7 @@ call that cannot have been billed (no connection, no key, a 4xx or 429
 refusal) gives its slot back; a timeout or a 5xx keeps it, since the provider
 may have billed it. Past the floor grug logs `opencode_go_paced`, holds
 paid Go for 5 minutes, and the review moves to the next tier. With the shipped
-switches (`openrouter:paid,poolside,free-pool` off) that next tier is the Cave
+switches (`openrouter,poolside,free-pool` off) that next tier is the Cave
 (`test_past_the_even_line_and_the_floor_the_review_goes_to_the_cave_not_another_cloud_tier`).
 The shipped floor of 480 calls a day costs about 2 points of the month a day at
 the measured rate of 1 point per 228 served reviews (the Go plan allowance

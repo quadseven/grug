@@ -42,7 +42,7 @@ Environment:
   GRUG_LOCAL_JUDGE_MODEL  model id to send
   GRUG_LOCAL_JUDGE_KEY    bearer key for that endpoint
   GRUG_CAVE_GATEWAY_URL   set it to run the UNPATCHED in-cluster Cave route
-  GRUG_DISABLED_BACKENDS  keep the deployed value (openrouter:paid,poolside,free-pool)
+  GRUG_DISABLED_BACKENDS  keep the deployed value (openrouter,poolside,free-pool)
                           so the per-install SaaS pick is refused exactly as in
                           production and the fallback actually carries the batch
   GRUG_SAST_RULES_DIR     optional; defaults to services/webhook/sast_rules
@@ -289,7 +289,7 @@ def main() -> None:
     from guard_sast_counts import measure
 
     disabled = os.getenv("GRUG_DISABLED_BACKENDS", "")
-    print(f"GRUG_DISABLED_BACKENDS={disabled or '<unset>'} (deployed: openrouter:paid,poolside,free-pool)",
+    print(f"GRUG_DISABLED_BACKENDS={disabled or '<unset>'} (deployed: openrouter,poolside,free-pool)",
           file=sys.stderr)
 
     report = measure(args.image_digest)
