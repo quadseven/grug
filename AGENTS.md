@@ -310,6 +310,8 @@ The section `How work moves here` above is synced. These lines are where this re
 
 ## Pitfalls
 
+- A new thread comparison must use the existing shared listing, preserve the resolver fallback when listing fails, and mock the comparison token in dispatch fixtures; otherwise the listing identity and offline re-review tests fail (#2297).
+
 - A test fake for a compare request can catch the existing review diff ancestry request too. Match the original finding commit in the URL and return the appropriate response for each compare path (#2297).
 
 - A renamed repository returns a redirect on the open pull request list. Resolve the stored ID within the installation and scope retries to one repository so a stale name cannot stop check recovery for its neighbors.

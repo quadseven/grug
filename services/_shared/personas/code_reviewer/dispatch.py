@@ -1230,7 +1230,6 @@ def _tidy_fixed_threads(
         or not review_published
         or evaluation is None
         or evaluation.degraded_reason
-        or threads is None
     ):
         return 0
     resolved = 0

@@ -214,12 +214,11 @@ def verify_outdated_threads(installation_id: int, owner: str, repo: str,
     A listing can describe a different head from the review. Compare at most
     twenty distinct original commits against the reviewed head. Missing,
     truncated or failed comparisons cannot establish a fixing change.
+    Update the shared listing in place so its consumers see the same evidence.
     """
     comparisons: dict[str, dict[str, set[int]]] = {}
-    verified: list[dict] = []
-    for thread in threads:
+    for index, thread in enumerate(threads):
         if not thread.get("isOutdated"):
-            verified.append(thread)
             continue
         nodes = (thread.get("comments") or {}).get("nodes") or []
         root = nodes[0] if nodes else {}
@@ -227,7 +226,6 @@ def verify_outdated_threads(installation_id: int, owner: str, repo: str,
         path = root.get("path")
         line = root.get("originalLine")
         if not is_grug((root.get("author") or {}).get("login")):
-            verified.append(thread)
             continue
         if original and original not in comparisons and len(comparisons) < _MAX_COMPARED_HEADS:
             try:
@@ -239,8 +237,9 @@ def verify_outdated_threads(installation_id: int, owner: str, repo: str,
                 comparisons[original] = {}
         original_lines = {line, *listed_lines(root.get("body") or "")}
         changed = original_lines <= comparisons.get(original, {}).get(path, set())
-        verified.append({**thread, "isOutdated": changed})
-    return verified
+        if not changed:
+            threads[index] = {**thread, "isOutdated": False}
+    return threads
 
 
 def _only_grug_comments(thread: dict, pr_author: str | None = None) -> list[dict] | None:

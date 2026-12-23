@@ -5278,7 +5278,17 @@ def _run_rerun_dedup(
         lambda *a, **kw: list(threads),
     )
 
+    from personas.code_reviewer import thread_resolver
+
+    monkeypatch.setattr(thread_resolver, "with_install_token_retry", lambda _i, fn: fn("tok"))
+
     def _fake_get(url, *a, **kw):
+        if url.endswith(f"/compare/{'1' * 40}...abcd1234efgh"):
+            # The earlier finding's original line was replaced in the changed-file fixture.
+            return httpx.Response(200, request=httpx.Request("GET", url), json={
+                "status": "ahead", "behind_by": 0,
+                "files": [{"filename": "src/x.py", "patch": "@@ -2 +2 @@\n-old\n+new"}],
+            })
         if url.endswith("/comments"):
             resp = MagicMock()
             resp.status_code = 200
