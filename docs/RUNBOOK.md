@@ -633,8 +633,8 @@ publication. Review messages renew both their SQS visibility and ownership-token
 database leases every 120 seconds. A dead worker's expired lease is reclaimable;
 a completed snapshot leaves a 30-day tombstone. Model, freshness-check, or
 publication failures release the owned lease and raise so SQS redrives the
-message. Four bounded workers per pod (`GRUG_RERUN_WORKERS=4` across
-`replicas: 2` in `k8s/consumer-deployment.yaml`, 8 total; parity enforced in CI
+message. Three bounded workers per pod (`GRUG_RERUN_WORKERS=3` across
+`replicas: 2` in `k8s/consumer-deployment.yaml`, 6 total; parity enforced in CI
 by `infra/scripts/attest_ops_docs_sync.py`) consume separate per-PR FIFO groups,
 so one large review cannot globally block unrelated reviews or `/grug ask`.
 Repeated failures reach the rerun DLQ.

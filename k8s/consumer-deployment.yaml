@@ -21,14 +21,13 @@ spec:
   # per-PR work across any number of consumers, and the cave-results handler
   # is stateless w.r.t. the dispatching process (full invariant inventory on
   # #701). Per-pod GRUG_RERUN_WORKERS was halved 6->3 at the split to keep
-  # TOTAL in-flight Elder concurrency unchanged; #2232 raises it to 4 per pod
-  # (8 slots) because reviews waited ~24 min for a slot while Elder itself
-  # filled only ~2.5 of the 6 (see the env entry below).
+  # TOTAL in-flight Elder concurrency unchanged. #2232 raised it to 4 per pod
+  # (8 slots) twice; both raises were taken back (see the env entry below).
   # RollingUpdate (was Recreate): with 2 replicas Recreate would kill both
   # on every deploy. Surge-first (maxSurge 1, maxUnavailable 0, grug#1275):
   # a rollout never runs with fewer than the normal 2 ready consumers, so
   # review capacity holds through a deploy. A surge pod briefly runs 3
-  # pods = 12 workers, above the 8-worker budget GRUG_RERUN_WORKERS
+  # pods = 9 workers, above the 6-worker budget GRUG_RERUN_WORKERS
   # exists to hold (CodeRabbit, PR #704) - accepted for
   # the rollout window because duplicate work is prevented by the
   # Postgres owner-token claim leases (a contended acquire returns busy)
@@ -245,16 +244,13 @@ spec:
             - {name: GRUG_OPENROUTER_REVIEW_MODEL, value: "nvidia/nemotron-3-ultra-550b-a55b:free"}
             # Apex: more concurrent durable reviews so a busy multi-repo
             # night does not serialize Elder behind unrelated large PRs.
-            # #2232: 4 per pod x 2 replicas = 8 slots (was 3 x 2 = 6, #701).
-            # Elder runs filled ~2.5 of the 6 on average and reviews waited
-            # p50 1452s for a slot; the workers mostly wait on the network
-            # (CPU p50 under 60m, memory peak 608Mi of 1Gi), so 8 slots keep
-            # Elder well under the concurrency the 6-slot budget protected.
-            # The first try (#2236) was reverted (#2238) after two
-            # deadline-watchdog restarts; the GitHub retry backoff now ends
-            # when a review is cancelled. A consumer_stuck_worker_restarting
-            # after this deploy sends it back to 3 until the cause is found.
-            - {name: GRUG_RERUN_WORKERS, value: "4"}
+            # 3 per pod x 2 replicas = 6 slots (#701). #2232 tried 4 per pod
+            # (8 slots) twice. The first try (#2236) was reverted (#2238)
+            # after two deadline-watchdog restarts. The second (#2282) was
+            # raised on the condition that a consumer_stuck_worker_restarting
+            # after its deploy sends it back to 3; that event was logged on
+            # 2026-12-23. It stays at 3 until the cause is found.
+            - {name: GRUG_RERUN_WORKERS, value: "3"}
             # #2259: the queue-depth sweep probes six queues per pod, and
             # every probe is a billed SQS request when the Datadog switch
             # (#1208) is on. 300s is the consumer clamp's cap, sized to
@@ -284,7 +280,7 @@ spec:
             # every big-diff review degrade to all_failed - a large-diff
             # reasoner pass was measured at ~318s live (2026-07-13).
             - {name: GRUG_REVIEW_LLM_TIMEOUT_S, value: "330"}
-            # Four handlers per pod (eight across the pair, #2232) plus their
+            # Three handlers per pod (six across the pair, #701) plus their
             # short claim-renewal heartbeats may touch Postgres concurrently;
             # keep per-process pool headroom above the per-pod worker count.
             - {name: GRUG_PG_POOL_MAX, value: "10"}
@@ -371,8 +367,8 @@ spec:
           # process itself; if a consumer thread dies the process exits
           # (thread join in main) and the kubelet restarts the pod.
           resources:
-            # Four network-heavy review workers share this process (eight
-            # across the two-replica pair, #2232). Leave room for concurrent
+            # Three network-heavy review workers share this process (six
+            # across the two-replica pair, #701). Leave room for concurrent
             # prompts and occasional Semgrep reruns without an OOM restart
             # halfway through a leased review.
             requests: {cpu: 100m, memory: 256Mi}
