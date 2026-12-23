@@ -833,7 +833,16 @@ def verdict_event(
     - `conclusion` is the check conclusion after every fold, so a
       carried-forward block in blocking mode reads as `failure` here;
       `carried_blocking` says the same in advisory mode, where the check
-      stays `neutral`.
+      stays `neutral`. A carried block still requests changes when this
+      pass published nothing (grug#2144).
+    - An empty published finding list never requests changes. A vouched
+      empty failure is `COMMENT`, never `APPROVE`: a merge gate counts an
+      approval, and the ticket allows an approval or a comment. A vouched
+      success whose check conclusion is `failure`, and which published
+      nothing, is also `COMMENT`. A published finding on a failure stays
+      `REQUEST_CHANGES`. A vouched success whose check did not fail stays
+      `APPROVE`. A neutral evaluation with no findings stays `COMMENT`
+      (grug#2144).
     - `vouched=False` means the run could not confirm that nothing earlier
       still stands (the carry-forward listing failed, or a lock file went
       unread), so a clean pass is `COMMENT`, not `APPROVE`.
@@ -845,13 +854,22 @@ def verdict_event(
         return "COMMENT"
     if lane_advisory:
         return "APPROVE" if vouched else "COMMENT"
-    if (
-        evaluation.conclusion == "failure"
-        or conclusion == "failure"
-        or carried_blocking
+    # grug#2144: REQUEST_CHANGES needs a published finding on a failure,
+    # or a carried block. An empty failure is COMMENT, never APPROVE: a
+    # merge gate counts an approval. A vouched success whose check failed
+    # and published nothing is also COMMENT. A vouched success whose check
+    # did not fail stays APPROVE.
+    published = bool(evaluation.findings)
+    if carried_blocking or (
+        published
+        and (evaluation.conclusion == "failure" or conclusion == "failure")
     ):
         return "REQUEST_CHANGES"
-    if evaluation.conclusion == "success" and vouched:
+    if (
+        evaluation.conclusion == "success"
+        and vouched
+        and conclusion != "failure"
+    ):
         return "APPROVE"
     return "COMMENT"
 
@@ -923,7 +941,13 @@ def _gate(
     if mode == "advisory" or evaluation.degraded_reason:
         return "neutral", "COMMENT"
     if evaluation.conclusion == "failure":
-        return "failure", "REQUEST_CHANGES"
+        # grug#2144: the check may still fail. Nothing published is
+        # COMMENT, never APPROVE and never REQUEST_CHANGES. A published
+        # finding on a failure stays REQUEST_CHANGES.
+        event: ReviewEvent = (
+            "REQUEST_CHANGES" if evaluation.findings else "COMMENT"
+        )
+        return "failure", event
     return evaluation.conclusion, "COMMENT"
 
 
