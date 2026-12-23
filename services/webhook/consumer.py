@@ -333,8 +333,10 @@ def _clear_active_board_notes() -> int:
 
 
 def _release_inflight_reviews() -> tuple[int, int]:
-    """Return SQS work first, then release the claims required to retry it."""
-    leases = _release_active_review_leases()
+    """Release the claims first, then return the SQS work that needs them.
+
+    A message returned first can be redelivered while its claim is still held,
+    and a busy claim hides the message until the claim expires (#2232)."""
     try:
         claims = _release_active_review_claims()
     except Exception as e:  # noqa: BLE001 - termination must survive cleanup failure
@@ -344,6 +346,7 @@ def _release_inflight_reviews() -> tuple[int, int]:
             exc_info=True,
         )
         claims = 0
+    leases = _release_active_review_leases()
     try:
         _clear_active_board_notes()
     except Exception as e:  # termination must survive cleanup failure
@@ -1348,9 +1351,8 @@ def main() -> None:
     join_deadline = time.monotonic() + 15.0
     for t in threads:
         t.join(timeout=max(0.0, join_deadline - time.monotonic()))
-    # Return every still-active SQS receipt BEFORE releasing its snapshot
-    # claim. A replacement worker can then receive immediately and acquire a
-    # clean claim instead of waiting through two independent orphan leases.
+    # Release every snapshot claim BEFORE returning its SQS receipt, so the
+    # replacement worker that receives the message finds the claim free.
     try:
         leases, claims = _release_inflight_reviews_bounded()
         if leases or claims:

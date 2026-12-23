@@ -669,6 +669,11 @@ Repeated failures reach the rerun DLQ.
   `review_timeout` summary. The SQS messages remain eligible for redelivery.
   Look for `elder_review_timeout_publish_failed` or
   `consumer_review_timeout_publish_budget_exceeded` if a check stays pending.
+- `elder_review_snapshot_claim_busy` or `elder_rerun_claim_busy`, followed by
+  `consumer_job_not_due`, means a delivery met the claim of a review that still
+  runs or was killed. The message is hidden for `hide_s`, until the claim has
+  expired (at most 1200 seconds after its last renewal), and spends one
+  delivery. Later jobs in the same queue group wait behind it.
 - **Elder fallback failed:** the cave fallback is LIVE
   (ADR-0005, #310/#316/#313). A one-cloud failure is visible as a provisional
   partial review and is retried rather than marked complete.

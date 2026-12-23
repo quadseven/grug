@@ -1741,7 +1741,7 @@ def test_hot_review_dispatch_error_releases_claim_and_raises_for_redrive(monkeyp
 def test_shutdown_release_frees_claims_orphaned_by_a_killed_review(monkeypatch):
     """grug#515 blocking hardening: a consumer pod killed mid-review never
     reaches its except/finally, orphaning the snapshot claim for up to the
-    900s lease and bouncing the SQS redelivery off "claim busy". main() calls
+    1200s lease and hiding the SQS redelivery until it ends. main() calls
     release_active_review_claims() on shutdown; every still-registered claim
     must be released exactly once and the registry drained."""
     release = MagicMock(return_value=True)
@@ -1946,8 +1946,11 @@ def test_hot_review_release_failure_redrives_until_lease_is_reclaimable(monkeypa
 
     with pytest.raises(RuntimeError, match="review crashed"):
         rerun._run_one(_job(kind="review", settle_seconds=0))
-    with pytest.raises(RuntimeError, match="claim is still in progress"):
+    # The claim ends in 500s; the message comes back 5s after that (#2232).
+    monkeypatch.setattr(rerun, "review_claim_remaining_seconds", lambda **_: 500)
+    with pytest.raises(rerun_queue.ReviewClaimBusy, match="claim is busy") as busy:
         rerun._run_one(_job(kind="review", settle_seconds=0))
+    assert busy.value.delay_seconds == 505
 
     assert rerun._run_one(_job(kind="review", settle_seconds=0)) == "dispatched"
     assert acquire.call_count == 3
@@ -4601,21 +4604,54 @@ def test_dispatch_elder_rerun_acquires_and_releases_scoped_claim_lease(monkeypat
 
 
 def test_dispatch_elder_rerun_redrives_when_claim_is_busy(monkeypatch):
-    """Concurrent Elder rerun delivery redrives when the scoped claim is busy."""
+    """Concurrent Elder rerun delivery hides its message when the scoped claim
+    is busy: until 5s after the claim's end (#2232)."""
     monkeypatch.setattr(
         "adapters.install_store.acquire_review_claim",
         lambda **kw: "busy",
     )
+    monkeypatch.setattr(rerun, "review_claim_remaining_seconds", lambda **_: 500)
     called = []
     monkeypatch.setattr(rerun, "dispatch_code_review", lambda *a, **kw: called.append(1))
     pr = {"head": {"sha": "deadbeef"}, "base": {"sha": "base123"}, "title": "t", "body": "b"}
-    with pytest.raises(RuntimeError, match="busy"):
+    with pytest.raises(rerun_queue.ReviewClaimBusy, match="busy") as busy:
         rerun._dispatch_elder_rerun(
             {"pr_number": 7},
             install_id=11, owner="o", repo_name="r", pr_number=7,
             pr=pr, cfg={}, receive_count=2,
         )
+    assert busy.value.delay_seconds == 505
     assert called == []
+
+
+def test_the_claim_life_and_the_hiding_busy_claim_belong_together(monkeypatch):
+    """#2232, both halves of one rule. The claim outlives the longest review,
+    so nobody takes it over while that review runs. And a delivery that meets
+    the claim of a killed review hides until the claim ends; with 1200s and a
+    plain raise instead, two deliveries can burn on one kill."""
+    import review_timing
+
+    rule = (
+        "the 1200s claim life (elder_review._REVIEW_CLAIM_LEASE_SECONDS) and the "
+        "busy claim that hides its message (rerun_queue.ReviewClaimBusy, raised "
+        "by rerun._claim_busy) belong together (#2232): change both or neither"
+    )
+    assert elder_review._REVIEW_CLAIM_LEASE_SECONDS == 1200, rule
+    assert elder_review._REVIEW_CLAIM_LEASE_SECONDS > review_timing.MAX_REVIEW_LIFE_S
+
+    monkeypatch.setattr(
+        rerun, "with_install_token_retry", lambda iid, fn: _pr_data(head_sha="busy-head"),
+    )
+    _patch_hot_claims(monkeypatch, status="busy")
+    monkeypatch.setattr(rerun, "review_claim_remaining_seconds", lambda **_: 0)
+    raised = None
+    try:
+        rerun._run_one(_job(kind="review", settle_seconds=0))
+    except Exception as error:  # noqa: BLE001 - its type is what is under test
+        raised = error
+    assert isinstance(raised, rerun_queue.JobNotDue), rule
+    # The claim went away between the acquire and the read: a short hide only.
+    assert raised.delay_seconds == 5
 
 
 def test_dispatch_elder_rerun_aborts_claim_and_clears_label_on_redrive_or_cancel(

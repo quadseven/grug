@@ -246,8 +246,9 @@ def test_review_job_timeout_clamps_and_falls_back(monkeypatch):
         )
 
 
-def test_shutdown_returns_sqs_leases_before_releasing_review_claims(monkeypatch):
-    """Redelivery must be runnable before its durable claim is made available."""
+def test_shutdown_releases_review_claims_before_returning_sqs_leases(monkeypatch):
+    """#2232: a message returned first was redelivered while the dying pod
+    still held its claim, and a busy claim hides the message until it ends."""
     order: list[str] = []
     monkeypatch.setattr(
         consumer, "_release_active_review_leases",
@@ -259,7 +260,7 @@ def test_shutdown_returns_sqs_leases_before_releasing_review_claims(monkeypatch)
     )
 
     assert consumer._release_inflight_reviews() == (2, 2)
-    assert order == ["leases", "claims"]
+    assert order == ["claims", "leases"]
 
 
 def test_shutdown_cleanup_claim_failure_is_reported_without_raising(
@@ -2092,6 +2093,80 @@ def test_poll_job_not_due_on_final_attempt_announces_terminal_failure(caplog):
         r.msg for r in caplog.records if r.levelname == "WARNING"
     ]
     assert "consumer_job_not_due_final_attempt" in warning_msgs
+
+
+@pytest.mark.parametrize("command", [False, True], ids=["review", "grug-improve"])
+def test_poll_hides_the_message_of_a_busy_claim_until_the_claim_ends(
+    monkeypatch, caplog, command,
+):
+    """#2232: a claim with 500s left hides its message for 505s. It is not a
+    failure: no redrive warning, no announcement, and no fresh copy, which
+    would start the delivery count again."""
+    pr = {
+        "number": 7, "state": "open", "draft": False, "title": "t", "body": "b",
+        "user": {"login": "alice"}, "head": {"sha": "head-7"},
+        "base": {"sha": "base", "repo": {"id": 22}},
+    }
+    if command:
+        body = rerun_queue.encode_rerun(
+            install_id=11, repo="a/b", pr_number=7, persona="elder",
+        ).body
+    else:
+        body = rerun_queue.encode_review(
+            install_id=11, repo="a/b", pr_number=7, requested_head_sha="head-7",
+            requested_snapshot_id="snapshot-7", settle_seconds=0,
+        ).body
+    monkeypatch.setattr(rerun, "_fetch_current_pr", lambda *_: pr)
+    monkeypatch.setattr(rerun, "_fetch_pr_if_changed", lambda *_: (pr, ""))
+    monkeypatch.setattr(rerun, "with_install_token_retry", lambda _iid, _fn: pr)
+    monkeypatch.setattr(rerun, "get_repo_config", lambda *_: {})
+    monkeypatch.setattr(rerun, "_replayed_review_status", lambda **_: "")
+    monkeypatch.setattr(rerun, "dispatch_code_review", lambda *a, **k: pytest.fail("reviewed"))
+    monkeypatch.setattr(rerun, "review_claim_remaining_seconds", lambda **_: 500)
+    monkeypatch.setattr(install_store, "acquire_review_claim", lambda **_: "busy")
+    sent, hidden = MagicMock(), MagicMock()
+    monkeypatch.setattr(rerun, "_sqs", sent)
+    monkeypatch.setattr(consumer._sqs, "change_message_visibility", hidden)
+    monkeypatch.setattr(consumer._sqs, "delete_message", lambda **_: pytest.fail("deleted"))
+    monkeypatch.setattr(consumer, "_announce_terminal_failure", lambda *_: pytest.fail("announced"))
+    monkeypatch.setattr(consumer, "_is_final_attempt", lambda *_: False)
+    monkeypatch.setattr(consumer, "_start_review_visibility_heartbeat", lambda *a, **k: None)
+    monkeypatch.setattr(consumer, "_stop_review_visibility_heartbeat", lambda _hb: None)
+    monkeypatch.setattr(
+        consumer._sqs, "receive_message", lambda **_: {"Messages": [{**_MSG, "Body": body}]},
+    )
+
+    spec = _spec(False, rerun.handle_rerun_jobs, kind="rerun-jobs")
+    assert consumer._poll_once(spec, "https://q", "arn") == 1
+
+    hidden.assert_called_once_with(
+        QueueUrl="https://q", ReceiptHandle="r-1", VisibilityTimeout=505,
+    )
+    sent.send_message.assert_not_called()
+    assert "consumer_handler_raised" not in [r.msg for r in caplog.records]
+
+
+def test_a_busy_claim_on_the_last_delivery_is_announced_by_name(monkeypatch):
+    """#2232: hiding the last delivery would dead-letter it in silence, so the
+    check on the pull request says that the claim was busy."""
+    posted = {}
+    monkeypatch.setattr(consumer, "_is_final_attempt", lambda *_: True)
+    monkeypatch.setattr(consumer, "_hide_until_due", lambda *_: pytest.fail("hidden"))
+    monkeypatch.setattr(consumer._sqs, "delete_message", lambda **_: pytest.fail("deleted"))
+    monkeypatch.setattr(consumer, "_start_review_visibility_heartbeat", lambda *a, **k: None)
+    monkeypatch.setattr(consumer, "_stop_review_visibility_heartbeat", lambda _hb: None)
+    monkeypatch.setattr(rerun, "elder_blocking_for", lambda *_: True)
+    monkeypatch.setattr(rerun, "_fetch_current_pr", lambda *_: {"head": {"sha": "head-7"}})
+    monkeypatch.setattr(
+        rerun, "_complete_elder_check_open", lambda **kw: posted.update(kw) or True,
+    )
+    monkeypatch.setattr(
+        consumer._sqs, "receive_message", lambda **_: {"Messages": [_REVIEW_MSG]},
+    )
+    handler = MagicMock(side_effect=rerun_queue.ReviewClaimBusy(505))
+    consumer._poll_once(_spec(False, handler, kind="rerun-jobs"), "https://q", "arn")
+    assert posted["conclusion"] == "failure"
+    assert "claim is busy" in posted["summary"]
 
 
 # --- grug#584: one decode call and one redrive decision for a malformed job ---
