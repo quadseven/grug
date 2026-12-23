@@ -52,6 +52,22 @@ def is_giant(source: str) -> bool:
     return len(source) > GIANT_SOURCE_CHARS
 
 
+# Whether the review running on this thread carried a giant Python file. The
+# consumer's memory line counts such reviews.
+_REVIEW = threading.local()
+
+
+def mark_giant_review() -> None:
+    _REVIEW.giant = True
+
+
+def take_giant_mark() -> bool:
+    """Read and clear this thread's mark."""
+    giant = getattr(_REVIEW, "giant", False)
+    _REVIEW.giant = False
+    return giant
+
+
 def too_large(path: str, chars: int) -> str:
     """The reason a review gives for a file it did not parse."""
     return (

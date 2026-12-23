@@ -85,7 +85,7 @@ from ledger import SECOND_LINEAGE_REVIEWER
 from redact import redact_secrets
 from voice_pack import VoiceSelection, entitled_voice
 from review_evidence import ElderEvidence, assemble_evidence
-from source_parse import is_giant, too_large
+from source_parse import is_giant, mark_giant_review, too_large
 from personas.review_publish import (
     DIFF_FETCH_TIMEOUT, PARTIAL_COVERAGE, PUBLISHABLE_DEGRADATIONS, PublishOutcome, ReviewMode,
     append_neutral_reason, fetch_file_contents, fetch_pr_diff, fetch_pr_diff_from_files,
@@ -4180,6 +4180,8 @@ def _review_documented_claims(
 def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) -> _ReviewAssessment:
     check_review_job_cancelled()
     inputs = _assemble_review_evidence(run, diff)
+    if any(p.endswith(".py") and is_giant(text) for p, text in inputs.file_contents.items()):
+        mark_giant_review()
     run.timing.advance("model")
     model_response, funnel = _review_and_adjudicate_tier1(run, diff, inputs, voice)
     correctness_only = bool(run.pr_context.get("review_scope"))
