@@ -232,6 +232,36 @@ def test_a_chunk_the_pace_moves_off_the_sparks_stays_on_them_when_private(only, 
     assert bool(walk.skip_reason(Backend.CAVE, "m")) is skipped
 
 
+def test_a_machine_that_is_down_is_asked_once_a_round(network) -> None:
+    """No author family held a model back, so a second walk would only ask the
+    same one again."""
+    net = network(own=httpx.ConnectError("down"))
+    assert review_diff(_evidence(PRIVATE_KINDS["private"]), installation_id=2).kind == "all_failed"
+    assert net.urls == [OWN]
+
+
+def test_a_private_rerun_starts_at_the_first_tier() -> None:
+    private = {**PRIVATE_KINDS["private"], "prior_degraded_passes": 3}
+    assert lc._RerunStart.of(private) == lc._RerunStart()
+    assert lc._RerunStart.of({**PUBLIC, "prior_degraded_passes": 3}).skip_self_hosted
+
+
+@pytest.mark.parametrize("private", [True, False])
+def test_every_walk_of_a_private_review_knows_it_has_one_tier(private) -> None:
+    walks: list = []
+
+    def cave(walk):
+        walks.append(walk)
+        return lc.LlmReviewResponse(kind="all_failed", error="down")
+
+    review_ladder.walk_review(
+        author_family="qwen", diff_chars=100, chunk=None, cancel_event=None, priority="cave",
+        repo_public=not private, cloud=lambda _w: None, cave=cave, pr_context=None,
+        engine_private=private,
+    )
+    assert len(walks) == 2 and {walk.self_hosted_only for walk in walks} == {private}
+
+
 @pytest.mark.parametrize("cloud_answers", [LANE, lc._OPENCODE_GO_URL, "/free-public/"])
 def test_a_public_review_still_reaches_each_cloud_rung(monkeypatch, network, cloud_answers) -> None:
     urls: list[str] = []
