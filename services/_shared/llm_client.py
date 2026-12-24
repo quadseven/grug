@@ -1478,6 +1478,12 @@ _CAVE_THINKING_OFF: dict = {
     "reasoning_effort": "none",
 }
 _CAVE_JUDGE_DEFAULT_MODEL = "qwen3.5:122b"
+# The judge's time for one call, all tries together. The answer arrives in
+# one piece, so a try that starts over after a timeout starts from nothing: the
+# first try may use all of it. A refused connection or a quick 429/503 is tried
+# again in the time that is left. The caller's deadline still ends the call
+# when less time is left.
+_CAVE_JUDGE_SECONDS = 180.0
 
 
 def _cave_judge_config() -> "BackendConfig | None":
@@ -1505,8 +1511,6 @@ def _cave_judge_config() -> "BackendConfig | None":
             **_CAVE_THINKING_OFF,
             "max_tokens": 4_096,
         },
-        # Short client timeout (_review_llm_timeout_s()) - must not queue
-        # behind a long-running agentic turn on a shared Ollama target.
         # X-Spark-Caller (2026-07-14 fix - grug Elder was the one production
         # caller with NO caller attribution at all, despite being the
         # highest-volume consumer; the gateway's dashboard/metrics `source`
@@ -1514,6 +1518,8 @@ def _cave_judge_config() -> "BackendConfig | None":
         extra_headers={"X-Spark-Priority": "interactive", "X-Spark-Caller": "grug-elder-judge"},
         # X-Spark-Job and X-Spark-Data-Class (grug#1269), from `_SPARK_JOB`.
         dynamic_headers=dict(_CAVE_JOB_HEADERS),
+        timeout_seconds=_CAVE_JUDGE_SECONDS,
+        total_seconds=_CAVE_JUDGE_SECONDS,
     )
 
 
@@ -2307,7 +2313,35 @@ def _call_backend(
     config: BackendConfig, messages: list[dict[str, str]],
     cancel_event: threading.Event | None = None,
 ) -> httpx.Response:
-    deadline = _call_deadline(config.backend)
+    if config.total_seconds is not None:
+        return _call_within_total(config, messages, cancel_event)
+    return _call_until(config, messages, cancel_event, _call_deadline(config.backend))
+
+
+def _call_within_total(
+    config: BackendConfig, messages: list[dict[str, str]],
+    cancel_event: threading.Event | None,
+) -> httpx.Response:
+    """One call whose tries together have `config.total_seconds`. An earlier
+    deadline of the caller wins, and the error says which of the two ended
+    the call: `ReviewDeadlineReached` for the caller's, a timeout for the
+    call's own."""
+    callers = _call_deadline(config.backend)
+    own = time.monotonic() + config.total_seconds
+    if callers is not None and callers <= own:
+        return _call_until(config, messages, cancel_event, callers)
+    try:
+        return _call_until(config, messages, cancel_event, own)
+    except ReviewDeadlineReached as e:
+        raise httpx.ReadTimeout(
+            f"no answer within the call's {config.total_seconds:.0f} seconds"
+        ) from e
+
+
+def _call_until(
+    config: BackendConfig, messages: list[dict[str, str]],
+    cancel_event: threading.Event | None, deadline: float | None,
+) -> httpx.Response:
     if config.backend == Backend.SUBSCRIPTION:
         resp = _call_subscription_riding_flaps(config, messages, cancel_event, deadline)
     else:
@@ -7984,8 +8018,8 @@ def judge_findings(
         name=_LLMOBS_JUDGE_NAME,
     ) as span:
         try:
-            # The judge runs outside the review's deadline, so it sets the
-            # Cave job itself.
+            # The judge runs under its caller's deadline but outside the
+            # review's Cave job scope, so it sets the job itself.
             with _spark_job_scope(pr_context):
                 resp = (
                     _call_backend(config, messages, cancel_event)
