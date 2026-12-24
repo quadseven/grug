@@ -1300,10 +1300,11 @@ def _elder_command_run_sk(repo: str, pr_number: int) -> str:
 
 def record_elder_command_run(
     *, install_id: int, repo: str, pr_number: int, head_sha: str,
-    started_at: float,
+    started_at: float, forced: bool = False,
 ) -> None:
     """Record that a command-triggered Elder run of `head_sha` started at
-    `started_at` (epoch seconds). Raises on a database error; the caller
+    `started_at` (epoch seconds), and whether it was `forced` (#2268: only
+    such a run serves another forced command). Raises on a database error; the caller
     treats the record as best-effort (a missing row only costs a repeat
     review, never a lost one)."""
     if not head_sha:
@@ -1311,7 +1312,7 @@ def record_elder_command_run(
     ttl = int(datetime.now(timezone.utc).timestamp() + _ELDER_COMMAND_RUN_TTL_SECONDS)
     attrs = {
         "repo": repo, "pr_number": int(pr_number), "head_sha": head_sha,
-        "started_at": float(started_at),
+        "started_at": float(started_at), "forced": bool(forced),
     }
     with get_pool().connection() as conn:
         conn.execute(
@@ -1334,13 +1335,14 @@ def get_elder_command_run(
     *, install_id: int, repo: str, pr_number: int,
 ) -> dict[str, Any] | None:
     """The latest command-triggered Elder run on this PR as
-    {"head_sha", "started_at"}, or None. Raises on a database error."""
+    {"head_sha", "started_at", "forced"}, or None. Raises on a database error."""
     item = _get_item(_inst_pk(install_id), _elder_command_run_sk(repo, pr_number))
     if not item or not item.get("head_sha"):
         return None
     return {
         "head_sha": str(item["head_sha"]),
         "started_at": float(item.get("started_at") or 0),
+        "forced": item.get("forced") is True,
     }
 
 

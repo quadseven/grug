@@ -1240,3 +1240,18 @@ def test_no_label_starts_a_review_by_that_command(review_world):
     out = d._handle_grug_command_label(
         {"label": {"name": "grug:review"}}, delivery_id="d-1")
     assert out["status"] == "no_op" and review_world["queued"] == []
+
+
+@pytest.mark.parametrize("budget_reset", [0.0, 1791218759.0], ids=["now", "budget-spent"])
+def test_a_forced_review_counts_as_queued_when_its_comment_was_written(
+    review_world, monkeypatch, budget_reset,
+):
+    review_world["role"] = "write"
+    monkeypatch.setattr(d, "_budget_reset_epoch", lambda _id: budget_reset)
+    for verb in ("review", "improve"):
+        payload = _comment_payload(body=f"/grug {verb}")
+        payload["comment"].update(id=901 if verb == "review" else 902, created_at="2026-01-02T03:04:05Z")
+        d.dispatch("issue_comment", payload)
+    review, improve = review_world["queued"]
+    assert review["forced"] is True and review["queued_at"] == 1767323045.0
+    assert "forced" not in improve and "queued_at" not in improve

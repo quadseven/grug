@@ -158,7 +158,7 @@ def test_build_review_result_posts_only_the_inline_share():
     assert len(result.comments) == 2
 
 
-def _review_with_eight_blocking(monkeypatch, *, action="opened", prior=frozenset()):
+def _review_with_eight_blocking(monkeypatch, *, action="opened", prior=frozenset(), forced=False):
     from unittest.mock import patch
 
     import httpx
@@ -202,7 +202,7 @@ def _review_with_eight_blocking(monkeypatch, *, action="opened", prior=frozenset
             module, "with_install_token_retry", lambda inst, fn: fn("t"),
         )
     payload = {
-        "action": action, "installation": {"id": 1},
+        "action": action, "forced": forced, "installation": {"id": 1},
         "repository": {"id": 2, "name": "r", "owner": {"login": "o"}},
         "pull_request": {
             "number": 3, "head": {"sha": "abcd1234"}, "base": {"sha": "base1234"},
@@ -297,6 +297,40 @@ def test_a_late_finding_stays_in_the_check(monkeypatch):
     # No inline comment, but the head's verdict still blocks (#1758).
     assert [(r.event, r.comments) for r in posted] == [("REQUEST_CHANGES", ())]
     assert checks[-1].conclusion == "failure"
+
+
+def _on_an_unchanged_head(monkeypatch, *, forced):
+    """A re-review of the head Elder reviewed last, with new findings."""
+    import adapters.install_store as store
+
+    monkeypatch.setenv("GRUG_COMMENT_BUDGET", "1")
+    monkeypatch.setattr(store, "get_elder_last_reviewed", lambda **kw: "abcd1234")
+    return _review_with_eight_blocking(monkeypatch, action="rerun", forced=forced)
+
+
+def test_a_forced_review_of_an_unchanged_head_posts_its_findings_at_their_lines(monkeypatch):
+    """#2268: nothing a forced review finds is late; the cap of five holds."""
+    posted, checks = _on_an_unchanged_head(monkeypatch, forced=True)
+
+    ((event, comments),) = [(r.event, r.comments) for r in posted]
+    assert event == "REQUEST_CHANGES" and len(comments) == 5
+    assert checks[-1].conclusion == "failure"
+
+
+def test_an_improve_of_an_unchanged_head_lists_new_findings_in_the_check(monkeypatch):
+    posted, checks = _on_an_unchanged_head(monkeypatch, forced=False)
+
+    assert [(r.event, r.comments) for r in posted] == [("REQUEST_CHANGES", ())]
+    assert checks[-1].conclusion == "failure"
+
+
+def test_only_a_forced_review_says_in_its_check_when_it_started(monkeypatch):
+    from personas.code_reviewer.markings import review_run_started
+
+    for forced in (True, False):
+        posted, checks = _on_an_unchanged_head(monkeypatch, forced=forced)
+        started = review_run_started(checks[-1].summary)
+        assert started == (review_run_started(posted[0].body) if forced else None)
 
 
 def test_eight_blocking_findings_post_five_and_still_fail_the_check(monkeypatch):

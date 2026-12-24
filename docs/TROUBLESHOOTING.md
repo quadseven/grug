@@ -197,7 +197,8 @@ Elder re-review.
   the reply:
   `Grug's GitHub budget is spent. Elder will re-review this PR when the budget resets.`
   (If the queue send itself fails while deferring, Grug replies:
-  `Grug could not queue the deferred review. Comment /grug improve again.`)
+  `Grug could not queue the deferred review. Comment /grug improve again.`,
+  or `/grug review` when that was the command.)
 - **Cause:** Before spending billable GitHub API calls on an Elder rerun, Grug
   checks the installation's hourly GitHub core rate limit. When remaining
   requests drop below **10%** of the hourly limit (`_LOW_BUDGET_FRACTION = 0.10`),
@@ -207,7 +208,7 @@ Elder re-review.
   - If Grug replied that Elder will re-review when the budget resets, **no
     action is needed**—your command is kept and runs automatically after the
     hourly reset.
-  - Only re-comment `/grug improve` if Grug explicitly replied that it could
+  - Only comment the command again if Grug explicitly replied that it could
     not queue the deferred review.
 
 ### Queued command reactions vs. replies
@@ -229,6 +230,8 @@ Elder re-review.
 - **Resolution:** No action is needed while the `eyes` reaction is present—wait
   for the in-flight Elder review to finish. If a newer review on the same head
   already covers your command, Grug coalesces the duplicate run automatically.
+  A `/grug review` is covered only by another `/grug review` that started after
+  it was written and ended with a verdict.
 
 ### 60-minute hold cap and Elder auto-pause
 
@@ -236,7 +239,7 @@ Elder re-review.
 
 - **Symptom:** Grug replies:
   `Grug held a queued /grug command for 60 minutes behind an Elder review of <sha> that has not ended, so the command was not run. Next step: comment /grug improve again once the Elder check on this commit concludes, or push a new commit to start a fresh review.`
-  and swaps the command reaction to `-1`.
+  (a held `/grug review` is told to comment `/grug review` again) and swaps the command reaction to `-1`.
 - **Cause:** A command queued behind an in-flight Elder review polls every
   **60 seconds** (`_COMMAND_HOLD_POLL_SECONDS = 60`). If the in-flight check
   run exceeds the **60-minute** stuck-run cutoff
@@ -244,7 +247,7 @@ Elder re-review.
   orphaned run as abandoned and runs the command; if the command itself hits
   the 60-minute hold cap (`_COMMAND_HOLD_MAX_SECONDS`), Grug stops waiting and
   posts the reply above.
-- **Resolution:** Comment `/grug improve` again once the Elder check on that
+- **Resolution:** Comment the command again once the Elder check on that
   commit concludes, or push a new commit to trigger a fresh review.
 
 #### Elder auto-pause (5 pushes in 10 minutes)
@@ -260,5 +263,5 @@ Elder re-review.
   - Comment **`/grug resume`** when ready: lifts auto-pause so Elder reviews
     everything that changed since its last look and resumes reviewing future
     pushes.
-  - Comment **`/grug review`** for a single review of the current head while
+  - Comment **`/grug review`** for a single review of the whole PR diff while
     keeping auto-pause active for further pushes.
