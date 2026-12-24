@@ -155,7 +155,7 @@ def test_dispatch_publishes_vulnerable_dep_finding(monkeypatch):
     r.text = _VULN_DIFF
     payload = {
         "action": "opened", "installation": {"id": 11},
-        "repository": {"id": 22, "name": "myrepo", "owner": {"login": "myorg"}},
+        "repository": {"id": 22, "name": "myrepo", "owner": {"login": "myorg"}, "private": False},
         "pull_request": {"number": 7, "head": {"sha": "abcd1234"}},
     }
     with patch("httpx.get", return_value=r):

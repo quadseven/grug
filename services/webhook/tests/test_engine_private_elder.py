@@ -26,7 +26,7 @@ from personas.code_reviewer.judge import _judge_evidence_packet
 from personas.tpm.dor_checks import IssueFacts
 from review_evidence import assemble_evidence
 
-GATEWAY_URL = "http://gateway.test/v1/chat/completions"
+GATEWAY_URL = "http://gateway.test/private/v1/chat/completions"
 CLOUD_URL = "http://cloud.test/v1/chat/completions"
 CODER = "nemotron-3.5-super-vl"
 REASONER = "qwen3.5:122b"
@@ -82,7 +82,7 @@ def _env(monkeypatch):
 def _marked_evidence(**extra) -> object:
     context = {
         "repo": "o/r", "pr_number": 1, "head_sha": "a" * 40,
-        "body": f"Refs {_TICKET}",
+        "body": f"Refs {_TICKET}", "repo_private": False,
     }
     context.update(extra)
     return assemble_evidence([_hunk()], pr_context=context)

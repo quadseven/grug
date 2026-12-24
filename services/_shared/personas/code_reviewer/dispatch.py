@@ -46,6 +46,7 @@ from urllib.parse import quote
 
 import httpx
 
+import private_code
 from activity_log import record_check_verdict
 from model_family import app_author_family, app_uses_author_footer, model_family
 from github_app_auth import (
@@ -1132,13 +1133,17 @@ _RE_REVIEW_ACTIONS = {"synchronize", "reopened", "review", "rerun"}
 
 def observe_outage(
     evaluation: CodeReviewEvaluation, *, blocking: bool, record: bool = True,
+    private: bool = True,
 ):
     """ADR-0027: is this degraded BLOCK-mode review part of a sustained
     backend outage? `record` moves the install's outage streak; the deep
-    append only reads it."""
+    append only reads it.
+
+    `private` work (`private_code`) has its own streak: self-hosted models
+    alone review it, so their outage says nothing about public work's."""
     return _observe_outage(
         evaluation.degraded_reason, evaluation.coverage,
-        blocking=blocking, record=record,
+        blocking=blocking, record=record, private=private,
     )
 
 
@@ -2734,19 +2739,6 @@ def _filter_intent_mismatches(
     )
 
 
-def _repo_private(payload: dict[str, Any]) -> bool | None:
-    """The payload's repo visibility, or None when it does not say (grug#1269).
-
-    Elder tells the spark-gateway whether a review is public work, and an
-    unknown repo counts as private, so only a real bool is trusted."""
-    private = (payload.get("repository") or {}).get("private")
-    if isinstance(private, bool):
-        return private
-    base_repo = ((payload.get("pull_request") or {}).get("base") or {}).get("repo") or {}
-    private = base_repo.get("private")
-    return private if isinstance(private, bool) else None
-
-
 @dataclass(frozen=True)
 class _ReviewRun:
     pr: dict[str, Any]
@@ -3176,7 +3168,7 @@ def _start_review_run(
     }
     if _is_stacked(pr, repo):
         pr_context["stacked_base"] = True
-    private = _repo_private(payload)
+    private = private_code.repo_private(payload)
     if private is not None:
         pr_context["repo_private"] = private
     author_family = _author_family(pr)
@@ -4332,6 +4324,11 @@ def _filter_resolved_findings(
 
 
 def _enqueue_review_fallback(run: _ReviewRun, hunks: tuple[DiffHunk, ...]) -> None:
+    if private_code.private_or_unknown(run.pr_context):
+        # The queue carries the diff itself. The review stays "could not
+        # review" on its check, and `/grug improve` or a push asks again.
+        log.info("elder_fallback_not_queued_for_private_code", extra={"pr": run.pr_name})
+        return
     from cave_fallback import enqueue_fallback
 
     enqueue_fallback(
@@ -4482,7 +4479,10 @@ def _plan_tier1_publication(
     comments: _ReviewComments,
 ) -> _Tier1Publication:
     evaluation = assessment.evaluation
-    outage = observe_outage(evaluation, blocking=run.blocking)
+    outage = observe_outage(
+        evaluation, blocking=run.blocking,
+        private=private_code.private_or_unknown(run.pr_context),
+    )
     # ADR-0029: the fast lane is advisory. Its findings post as comments and
     # never fail the check or request changes; a carried finding from an
     # earlier head does not either.
@@ -7028,6 +7028,7 @@ def _publish_deep_review(
     linked_issues: tuple[int, ...] = (),
     diff_text: str = "",
     run_started_at: datetime | None = None,
+    private: bool = True,
 ) -> None:
     """Publish the async deep review's novel findings as a GitHub review.
 
@@ -7055,7 +7056,7 @@ def _publish_deep_review(
         conclusion=plan_publish(
             combined_eval, mode=mode, degraded_fails_closed=True,
             outage_advisory=observe_outage(
-                combined_eval, blocking=mode == "blocking", record=False,
+                combined_eval, blocking=mode == "blocking", record=False, private=private,
             ).advisory,
         ).conclusion,
         event=event,
@@ -7516,7 +7517,8 @@ def _async_deep_append_if_needed(
     # ground the deep arm never finished walking.
     combined = with_degradation(combined, deep_eval)
 
-    outage = observe_outage(combined, blocking=blocking, record=False)
+    private = private_code.private_or_unknown(pr_context)
+    outage = observe_outage(combined, blocking=blocking, record=False, private=private)
     outcome = plan_publish(
         combined, mode=mode, degraded_fails_closed=True,
         outage_advisory=outage.advisory,
@@ -7659,6 +7661,7 @@ def _async_deep_append_if_needed(
         linked_issues=pinned_issues,
         diff_text=diff_text,
         run_started_at=run_started_at,
+        private=private,
     )
     if approves:
         _post_deferred_approval(

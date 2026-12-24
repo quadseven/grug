@@ -1018,6 +1018,22 @@ def enqueue_learn(
                                       "pr": pr_number, "comment_id": comment_id})
 
 
+def read_repo_private(install_id: int, repo_full: str) -> bool | None:
+    """The repo's visibility from GitHub, for a job whose message carries only
+    coordinates. None when it cannot be read, which counts as private."""
+    owner, _, name = repo_full.partition("/")
+    url = f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
+    try:
+        private = with_install_token_retry(
+            install_id, lambda token: _gh_get(token, url),
+        ).get("private")
+    except Exception as e:  # noqa: BLE001 - unknown is the safe answer
+        log.warning("repo_visibility_unreadable",
+                    extra={"repo": repo_full, "kind": type(e).__name__})
+        return None
+    return private if isinstance(private, bool) else None
+
+
 def _gh_get(token: str, url: str) -> dict[str, Any]:
     resp = httpx.get(
         url,

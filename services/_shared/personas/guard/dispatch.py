@@ -34,12 +34,13 @@ from typing import Any
 
 import httpx
 
+import private_code
 from activity_log import record_check_verdict
 from adapters.install_store import is_elder_paused, is_persona_enabled
 from github_app_auth import with_install_token_retry
 from github_checks_client import CheckRunResult, post_check_run
 from github_reviews_client import post_review
-from llm_client import _JUDGE_MAX_FINDINGS
+from llm_client import _JUDGE_MAX_FINDINGS, PrContext
 from markdown_safety import neutralize_mentions
 from personas.code_reviewer import secret_wait
 from personas.code_reviewer.diff_parser import DiffParseError, parse_diff
@@ -50,7 +51,7 @@ from personas.code_reviewer.engine_private import pull_request_is_private
 from personas.code_reviewer.iac_scan import scan_iac
 from personas.code_reviewer.persona import CodeReviewEvaluation, with_extra_findings
 from personas.code_reviewer.sast import judge_candidates, scan_candidates
-from personas.code_reviewer.sca import scan_dependencies
+from personas.code_reviewer.sca import extract_changed_deps, scan_dependencies
 from personas.code_reviewer.secret_scan import scan_secrets
 from personas.code_reviewer.secret_wait import (
     Knows, guard_external_id, marked_summary, run_start, with_retries,
@@ -90,9 +91,33 @@ def _md_table_cell(text: str) -> str:
 
 
 def _summary_markdown(
-    evaluation: CodeReviewEvaluation, *, waits: bool = False,
+    evaluation: CodeReviewEvaluation, *, waits: bool = False, deps_unchecked: bool = False,
 ) -> tuple[str, str]:
-    """Guard-voice (title, summary) for the check-run output."""
+    """Guard-voice (title, summary) for the check-run output. `deps_unchecked`
+    says the PR pins packages nobody looked up, so the result never reads as
+    if they were clean."""
+    title, summary = _verdict_markdown(evaluation, waits=waits)
+    if not deps_unchecked:
+        return title, summary
+    if not evaluation.findings and not evaluation.degraded_reason:
+        title = "🪨 Guard find no evil in what it looked at (dependencies not checked)"
+        summary = (
+            "Grug Guard watch the diff for leaked secrets, weak code, and open "
+            "doors. Nothing evil pass there."
+        )
+    return title, f"{summary}\n\n{_DEPS_NOT_CHECKED}"
+
+
+_DEPS_NOT_CHECKED = (
+    "Dependency check did not run: Guard looks up known advisories at a public "
+    "service, and package names from a private repository are not sent there. "
+    "The packages this pull request pins were not checked."
+)
+
+
+def _verdict_markdown(
+    evaluation: CodeReviewEvaluation, *, waits: bool,
+) -> tuple[str, str]:
     # Same closed caveman chip alphabet as Elder Markings (CR-dense scan).
     from personas.code_reviewer.dispatch import severity_chip
 
@@ -238,6 +263,7 @@ def _evaluate_security(
     head_sha: str,
     degraded_reason: str | None,
     pull_request: dict[str, Any],
+    pr_context: PrContext,
 ) -> tuple[CodeReviewEvaluation, Knows]:
     """Run the four security candidate scanners and exploitability judge,
     degrading to neutral when coverage or evaluation fails with no confirmed
@@ -253,9 +279,14 @@ def _evaluate_security(
         # A secret found here waits from now on, whatever breaks after it.
         secrets = tuple(scan_secrets(hunks))
         knows = "waits" if secrets else "judged"
+        if extract_changed_deps(hunks) and not private_code.private_or_unknown(pr_context):
+            # The advisory lookup leaves our machines, so the mark counts here too.
+            pr_context["engine_private"] = pull_request_is_private(
+                pull_request, installation_id=installation_id, owner=owner, repo=repo_name,
+            )
         others = (
             scan_candidates(hunks, file_contents=file_contents)
-            + scan_dependencies(hunks)
+            + (() if private_code.private_or_unknown(pr_context) else scan_dependencies(hunks))
             + scan_iac(hunks)
         )
         candidates = secrets + others
@@ -280,13 +311,7 @@ def _evaluate_security(
                 judge_failed = True
 
         unjudged_secrets: list[int] = []
-        pr_context: dict[str, Any] = {
-            "installation_id": installation_id,
-            "repo": f"{owner}/{repo_name}",
-            "pr_number": pull_number,
-            "head_sha": head_sha,
-        }
-        if candidates:
+        if candidates and "engine_private" not in pr_context:
             # An `engine:private` review's judge is the in-cluster one only,
             # in Guard as in Elder. An error here ends before any judge call.
             pr_context["engine_private"] = pull_request_is_private(
@@ -409,6 +434,15 @@ def dispatch_guard_review(
         file_contents = {}
         degraded_reason = "security_files_truncated"
 
+    pr_context: PrContext = {
+        "installation_id": installation_id,
+        "repo": f"{owner}/{repo_name}",
+        "pr_number": pull_number,
+        "head_sha": head_sha,
+    }
+    repo_private = private_code.repo_private(payload)
+    if repo_private is not None:
+        pr_context["repo_private"] = repo_private
     evaluation, knows = _evaluate_security(
         hunks,
         file_contents,
@@ -419,6 +453,10 @@ def dispatch_guard_review(
         head_sha=head_sha,
         degraded_reason=degraded_reason,
         pull_request=pr,
+        pr_context=pr_context,
+    )
+    deps_unchecked = (
+        private_code.private_or_unknown(pr_context) and bool(extract_changed_deps(hunks))
     )
 
     # Publish: check-run + inline review on independent surfaces, same
@@ -426,7 +464,9 @@ def dispatch_guard_review(
     # helpers + the grug-rule comment markers), not forked.
     outcome = plan_publish(evaluation, mode=mode)
     conclusion, event = outcome.conclusion, outcome.event
-    title, summary = _summary_markdown(evaluation, waits=knows == "waits")
+    title, summary = _summary_markdown(
+        evaluation, waits=knows == "waits", deps_unchecked=deps_unchecked,
+    )
     summary = marked_summary(summary, knows, started)
     check_publish_failed = False
     try:

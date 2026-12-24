@@ -17,10 +17,12 @@ import pytest
 from llm_client import Backend, Hunk, review_diff
 from review_evidence import assemble_evidence
 
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
+
 _CAVE = "http://cave.test/v1/chat/completions"
 _LANE = "http://lane.test/v1/chat/completions"
 _GO = "https://opencode.ai/"
-_PRIVATE = {"repo": "o/r", "pr_number": 1, "repo_private": True}
 _PUBLIC = {"repo": "o/r", "pr_number": 1, "repo_private": False}
 
 
@@ -82,22 +84,24 @@ def _review(http: _Http, context: dict) -> lc.LlmReviewResponse:
         return review_diff(evidence, installation_id=1)
 
 
-@pytest.mark.parametrize("context", [_PRIVATE, _PUBLIC], ids=["private", "public"])
-def test_a_lane_429_goes_on_to_the_cave(context) -> None:
+@pytest.mark.parametrize("priority", ["cave", "subscription"])
+def test_a_lane_429_goes_on_to_the_cave(monkeypatch, priority) -> None:
+    monkeypatch.setenv("GRUG_REVIEW_BACKEND_PRIORITY", priority)
     http = _Http({_LANE: _capped(), _CAVE: _answer("cave-model")})
 
-    resp = _review(http, context)
+    resp = _review(http, _PUBLIC)
 
     assert resp.kind == "reviewed", resp
     assert resp.backend_used == Backend.CAVE
 
 
-@pytest.mark.parametrize("context", [_PRIVATE, _PUBLIC], ids=["private", "public"])
-def test_the_local_daily_cap_goes_on_to_the_cave(monkeypatch, context) -> None:
+@pytest.mark.parametrize("priority", ["cave", "subscription"])
+def test_the_local_daily_cap_goes_on_to_the_cave(monkeypatch, priority) -> None:
+    monkeypatch.setenv("GRUG_REVIEW_BACKEND_PRIORITY", priority)
     monkeypatch.setenv("GRUG_SUBSCRIPTION_DAILY_CAP", "0")
     http = _Http({_LANE: _answer("lane-model"), _CAVE: _answer("cave-model")})
 
-    resp = _review(http, context)
+    resp = _review(http, _PUBLIC)
 
     assert resp.kind == "reviewed", resp
     assert resp.backend_used == Backend.CAVE
@@ -105,10 +109,11 @@ def test_the_local_daily_cap_goes_on_to_the_cave(monkeypatch, context) -> None:
 
 
 def test_every_tier_spent_names_each_tier(monkeypatch) -> None:
+    monkeypatch.setenv("GRUG_REVIEW_BACKEND_PRIORITY", "cave")
     monkeypatch.setenv("GRUG_SUBSCRIPTION_DAILY_CAP", "0")
     http = _Http({_CAVE: httpx.ConnectError("sparks away")})
 
-    resp = _review(http, _PRIVATE)
+    resp = _review(http, _PUBLIC)
 
     assert resp.kind == "subscription_limit_reached", resp
     assert "subscription" in resp.error
@@ -133,7 +138,7 @@ def test_a_spent_lane_goes_on_to_go_when_the_cave_cannot_answer(monkeypatch, cap
         _GO: _answer("deepseek-v4.1-flash"),
     })
 
-    resp = _review(http, _PRIVATE)
+    resp = _review(http, _PUBLIC)
 
     assert resp.kind == "reviewed", resp
     assert resp.backend_used == Backend.OPENCODE_GO

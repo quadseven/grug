@@ -7,19 +7,24 @@ import os
 import queue
 import threading
 import time
+from dataclasses import replace
 from typing import Any, Callable
 
 import httpx
 
 import model_availability as availability
+import private_code
 from llm_backend import Backend, BackendConfig
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.llm_client")
 
 
 def post(url: str, **kwargs: Any) -> httpx.Response:
-    """Send one HTTP request. Tests can substitute the provider at this boundary."""
-    return httpx.post(url, **kwargs)
+    """Send one HTTP request. Tests can substitute the provider at this boundary.
+
+    A redirect is an answer, never followed: it would carry the request to an
+    address nobody checked."""
+    return httpx.post(url, follow_redirects=False, **kwargs)
 
 
 # A call with less than this left is not sent: it could not finish a review.
@@ -97,7 +102,7 @@ def _post_with_retries(
     url: str, body: dict[str, Any], headers: dict[str, str],
     timeout_seconds: float, retry_attempts: int, transport_attempts: int,
     deadline: float | None = None,
-    *, sleep: Callable[[float], None] = time.sleep,
+    *, public: bool = False, sleep: Callable[[float], None] = time.sleep,
     cancel_event: threading.Event | None = None,
 ) -> httpx.Response:
     """The actual 429/503-retrying HTTP call, shared by both dispatch paths below. Always goes through the bare `httpx.post()` convenience
@@ -107,7 +112,12 @@ def _post_with_retries(
     `deadline` (grug#1216) is passed explicitly, not read from the context
     var, because the cancellable path runs this on a fresh thread that does
     not inherit it. Each attempt is clamped to the time left; a timeout that
-    only fired because of the clamp is re-raised as `ReviewDeadlineReached`."""
+    only fired because of the clamp is re-raised as `ReviewDeadlineReached`.
+
+    Every model call leaves here, so the bar for private code stands here,
+    on the address as it is sent. `public` is passed explicitly for the same
+    reason as `deadline`; a caller that does not say sends private work."""
+    private_code.refuse_outside(url, public=public)
     for attempt in range(retry_attempts):
         if cancel_event is not None and cancel_event.is_set():
             raise httpx.RequestError("cancelled before retry")
@@ -132,6 +142,8 @@ def _post_with_retries(
             # and a limit refusal opens a hold, so asking again only repeats it.
             and not availability._is_spent_quota_refusal(resp)
             and not availability._is_limit_refusal(resp)
+            # The gateway names its own, longer wait (`_call_private_until`).
+            and (public or private_code.busy_wait_seconds(resp) is None)
         ):
             _sleep_before_retry(
                 _RETRY_BASE_DELAY * (2 ** attempt), deadline, cancel_event, sleep,
@@ -273,11 +285,13 @@ def call(
     is the entire cost this gate adds to their calls."""
     if cancel_event is not None and cancel_event.is_set():
         raise httpx.RequestError("cancelled before dispatch")
+    if not public:
+        config = replace(config, url=private_code.private_address(config.url))
     floor_slot = availability.prepare_call(
         config, public=public, cancel_event=cancel_event, deadline=deadline,
     )
     try:
-        resp = _send(config, messages, cancel_event, deadline, sleep)
+        resp = _send(config, messages, cancel_event, deadline, sleep, public=public)
     except BaseException as e:
         # Nothing reached the provider, so nothing was billed: give the slot back.
         if isinstance(e, _BackendConfigError) or availability.unbilled_failure(e):
@@ -289,7 +303,7 @@ def call(
 
 def _send(
     config: BackendConfig, messages: list[dict], cancel_event: threading.Event | None,
-    deadline: float | None, sleep: Callable[[float], None],
+    deadline: float | None, sleep: Callable[[float], None], *, public: bool,
 ) -> httpx.Response:
     """Load the key and post, with retries; the admission step is done."""
     try:
@@ -316,11 +330,13 @@ def _send(
         if cancel_event is None:
             resp = _post_with_retries(
                 config.url, body, headers, config.timeout_seconds,
-                config.retry_attempts, transport_attempts, deadline, sleep=sleep,
+                config.retry_attempts, transport_attempts, deadline,
+                public=public, sleep=sleep,
             )
         else:
             resp = _post_with_retries_cancellable(
-                config, body, headers, transport_attempts, cancel_event, deadline, sleep=sleep,
+                config, body, headers, transport_attempts, cancel_event, deadline,
+                public=public, sleep=sleep,
             )
     return resp
 
@@ -417,7 +433,7 @@ def _post_with_retries_cancellable(
     config: BackendConfig, body: dict[str, Any], headers: dict[str, str],
     transport_attempts: int, cancel_event: threading.Event,
     deadline: float | None = None,
-    *, sleep: Callable[[float], None] = time.sleep,
+    *, public: bool = False, sleep: Callable[[float], None] = time.sleep,
 ) -> httpx.Response:
     """`_call_backend`'s cancellable path (#635 follow-up), split out to keep
     the call's branch count down. Runs the real call on a
@@ -435,7 +451,7 @@ def _post_with_retries_cancellable(
             resp = _post_with_retries(
                 config.url, body, headers, config.timeout_seconds,
                 config.retry_attempts, transport_attempts, deadline,
-                sleep=sleep, cancel_event=cancel_event,
+                public=public, sleep=sleep, cancel_event=cancel_event,
             )
             result_q.put(("ok", resp))
         except Exception as e:  # noqa: BLE001 - re-raised on the waiting side

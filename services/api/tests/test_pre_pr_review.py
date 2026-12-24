@@ -68,6 +68,8 @@ class FakeGitHub:
     needs and records every request, write or read."""
 
     repos: list[str] = field(default_factory=list)
+    # The repo's `private` as GitHub answers it; None is a repo it cannot read.
+    private: object = False
     calls: list[tuple[str, str]] = field(default_factory=list)
 
     def send(self, request: httpx.Request) -> httpx.Response:
@@ -82,6 +84,8 @@ class FakeGitHub:
                 "repositories": [{"full_name": r} for r in self.repos],
             }
             return httpx.Response(200, json=body, request=request)
+        if path == "/repos/myorg/myrepo" and self.private is not None:
+            return httpx.Response(200, json={"private": self.private}, request=request)
         if path == "/repos/myorg/myrepo/commits/main":
             return httpx.Response(200, text=_BASE_SHA, request=request)
         if path == "/repos/myorg/myrepo/commits/feature/x":
@@ -355,3 +359,18 @@ def test_admin_bypasses_allowlist_on_pre_pr_review(env):
 
     assert out["repo"] == "myorg/myrepo"
     assert len(env["reviewed"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("answer", "public"), [(False, True), (True, False), (None, False), ("false", False)],
+    ids=["public", "private", "unreadable", "not-a-bool"],
+)
+def test_the_review_knows_whether_the_repo_is_public(env, answer, public):
+    """Reviews of private repositories run on self-hosted models only, and a
+    repo whose visibility cannot be read counts as private."""
+    from private_code import private_or_unknown
+
+    env["gh"].private = answer
+    env["mod"].pre_pr_review(_request(env["mod"]), _user())
+
+    assert private_or_unknown(env["reviewed"][0].pr_context) is not public

@@ -145,7 +145,7 @@ def test_the_opencode_go_usage_breaker_is_shared(table, monkeypatch):
     _other_pod(monkeypatch)
     assert not availability._opencode_go_available()
     with pytest.raises(lc.OpencodeGoCircuitOpenError):
-        availability._refuse_unusable_backend(go, public=False)
+        availability._refuse_unusable_backend(go, public=True)
 
 
 def test_a_store_that_is_down_never_breaks_or_blocks_a_review(table, monkeypatch):

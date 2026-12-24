@@ -24,6 +24,9 @@ import pytest
 from llm_client import Backend, Hunk, review_diff
 from review_evidence import assemble_evidence
 
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
+
 _CAVE_URL = "http://cave.test/v1/chat/completions"
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 _LANE_URL = "http://lane.test/v1/chat/completions"

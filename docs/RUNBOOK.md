@@ -1313,6 +1313,29 @@ backends and since when. It is not an `Elder clear`, and nothing was reviewed.
 - Find advisories: check runs titled `Elder advisory: review backends down`.
   After the outage, re-run any PR that merged on one.
 
+- Private and public work keep separate streaks (ADR-0030). The private one is
+  the key `elder-private`.
+
+## Private repositories (ADR-0030)
+
+Reviews of private repositories run on self-hosted models only. A repository
+whose visibility is unknown counts as private.
+
+- `private_code_refused_outside_address` in the logs means a caller sent
+  private work towards an address off the short list, and the bar stopped it.
+  Expect none. Each one is a caller to fix; nothing was sent.
+- A public repository treated as private still gets its review, from the
+  self-hosted models. Look for a caller that does not pass `repo_private`.
+- Tracing of model calls, the lookup of file names in the log service and the
+  weekly dependency watch stay off for private work until a later change covers
+  them. The switches are `GRUG_DATADOG_ENABLED` for the first two and a
+  repository's `dep_watch_enabled` for the third.
+- The deep arm's address (`GRUG_DEEP_SHADOW_URL`) must be a self-hosted machine;
+  the short list takes it from the setting as it is.
+- Before rolling an Elder image back, add `opencode-go` and `subscription` to
+  `GRUG_DISABLED_BACKENDS` on the Elder workloads. All reviews, public ones too,
+  then run on self-hosted models whatever the image.
+
 ## Elder fast lane (ADR-0029)
 
 - A low-risk PR (docs only, tests only, or at most 50 changed lines across at

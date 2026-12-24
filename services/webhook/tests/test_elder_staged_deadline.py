@@ -24,6 +24,9 @@ from review_evidence import assemble_evidence
 import model_availability as availability
 import provider_wire
 
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
+
 
 @pytest.fixture(autouse=True)
 def _owned_ladder(monkeypatch):
@@ -106,7 +109,7 @@ def test_a_call_is_clamped_to_the_time_left() -> None:
 
     deadline = time.monotonic() + 30.0
     with patch.object(httpx, "post", side_effect=respond):
-        provider_wire._post_with_retries("http://x.test", {}, {}, 330.0, 1, 1, deadline)
+        provider_wire._post_with_retries("http://x.test", {}, {}, 330.0, 1, 1, deadline, public=True)
 
     assert len(sent) == 1
     assert sent[0] <= 30.0
@@ -116,6 +119,7 @@ def test_a_call_is_not_sent_once_the_deadline_has_passed() -> None:
     with patch.object(httpx, "post") as post, pytest.raises(lc.ReviewDeadlineReached):
         provider_wire._post_with_retries(
             "http://x.test", {}, {}, 330.0, 1, 1, time.monotonic() + 1.0,
+            public=True,
         )
     post.assert_not_called()
 
@@ -128,7 +132,7 @@ def test_no_deadline_keeps_the_configured_timeout() -> None:
         return httpx.Response(200, json={})
 
     with patch.object(httpx, "post", side_effect=respond):
-        provider_wire._post_with_retries("http://x.test", {}, {}, 330.0, 1, 1)
+        provider_wire._post_with_retries("http://x.test", {}, {}, 330.0, 1, 1, public=True)
 
     assert sent == [330.0]
 
@@ -145,6 +149,7 @@ def test_a_deadline_cut_timeout_does_not_slow_bench_the_model() -> None:
     ):
         provider_wire._post_with_retries(
             "http://x.test", {}, {}, 45.0, 1, 1, time.monotonic() + 20.0,
+            public=True,
         )
 
     for _ in range(10):
@@ -162,6 +167,7 @@ def test_a_full_timeout_under_a_distant_deadline_is_still_a_timeout() -> None:
     ):
         provider_wire._post_with_retries(
             "http://x.test", {}, {}, 45.0, 1, 1, time.monotonic() + 600.0,
+            public=True,
         )
 
 
@@ -541,6 +547,7 @@ def test_cancellable_post_raises_deadline_reached_and_stops_abandoned_retries(
             provider_wire._post_with_retries_cancellable(
                 cfg, {}, {}, transport_attempts=3, cancel_event=cancel_event,
                 deadline=deadline, sleep=lambda _s: None,
+                public=True,
             )
     finally:
         release.set()
@@ -567,6 +574,7 @@ def test_cancellable_post_raises_deadline_reached_and_stops_abandoned_retries(
         provider_wire._post_with_retries(
             "http://x.test", {}, {}, 60.0, 3, 3,
             sleep=sleeps.append, cancel_event=retry_cancel,
+            public=True,
         )
     assert retry_calls == 1
     assert sleeps == []
