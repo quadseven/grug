@@ -28,6 +28,7 @@ import logging
 import os
 import re
 import time
+from datetime import datetime
 from typing import Any
 
 from adapters.install_store import (
@@ -1155,7 +1156,7 @@ def _run_issue_dor_for(
 
 def _defer_grug_command(
     *, cmd, installation_id: int, owner: str, repo_name: str, pr_number: int,
-    comment_id: int, token_fn, defer_until: float,
+    comment_id: int, token_fn, defer_until: float, commented_at: float = 0.0,
 ) -> dict[str, str]:
     """Hand the command to the interactive lane with a `not_before`.
 
@@ -1168,13 +1169,13 @@ def _defer_grug_command(
     return run_command(
         cmd.verb, cmd.arg, install_id=installation_id, owner=owner,
         repo=repo_name, pr_number=pr_number, comment_id=comment_id,
-        token_fn=token_fn, defer_until=defer_until,
+        token_fn=token_fn, defer_until=defer_until, commented_at=commented_at,
     )
 
 
 def _defer_if_budget_spent(
     *, cmd, installation_id: int, owner: str, repo_name: str, pr_number: int,
-    comment_id: int, token_fn, reset_epoch: float = 0.0,
+    comment_id: int, token_fn, reset_epoch: float = 0.0, commented_at: float = 0.0,
 ) -> dict[str, str] | None:
     """The deferred command when the installation's GitHub budget is spent,
     else None.
@@ -1204,8 +1205,18 @@ def _defer_if_budget_spent(
     return _defer_grug_command(
         cmd=cmd, installation_id=installation_id, owner=owner,
         repo_name=repo_name, pr_number=pr_number, comment_id=comment_id,
-        token_fn=token_fn, defer_until=reset_epoch,
+        token_fn=token_fn, defer_until=reset_epoch, commented_at=commented_at,
     )
+
+
+def _comment_epoch(comment: dict[str, Any]) -> float:
+    """When a comment was written, in epoch seconds; 0 when it does not say."""
+    try:
+        return datetime.fromisoformat(
+            str(comment.get("created_at") or "").replace("Z", "+00:00"),
+        ).timestamp()
+    except ValueError:
+        return 0.0
 
 
 def _enqueue_walkthrough_for_pr(
@@ -1736,6 +1747,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
         repo_name=repo_name, pr_number=int(pr_number),
         comment_id=int(comment_id) if comment_id is not None else 0,
         token_fn=lambda fn: with_install_token_retry(int(installation_id), fn),
+        commented_at=_comment_epoch(comment),
     )
     if deferred:
         return deferred
@@ -1769,6 +1781,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
             comment_id=int(comment_id) if comment_id is not None else 0,
             token_fn=lambda fn: with_install_token_retry(int(installation_id), fn),
             reset_epoch=float(primary_rate_limit_reset_epoch(e.response)),
+            commented_at=_comment_epoch(comment),
         )
         if deferred:
             return deferred
@@ -1822,7 +1835,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
             token_fn=lambda fn: with_install_token_retry(int(installation_id), fn),
             head_sha=head_sha, actor=sender_login if accepting else "",
             reveal_learning_authors=bool(has_write),
-            acknowledge=not label_trigger,
+            acknowledge=not label_trigger, commented_at=_comment_epoch(comment),
         )
 
     return _dispatch_recheck(

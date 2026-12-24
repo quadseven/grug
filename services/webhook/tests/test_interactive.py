@@ -179,6 +179,43 @@ def test_review_enqueues_once_and_keeps_the_pause(monkeypatch):
     assert "/grug resume" in replies[0]
 
 
+@pytest.mark.parametrize("defer_until", [0.0, 1791218759.0], ids=["now", "budget-spent"])
+@pytest.mark.parametrize("verb, forced", [("review", True), ("resume", False), ("improve", False)])
+def test_only_review_queues_a_forced_job(monkeypatch, verb, forced, defer_until):
+    """#2268: `/grug review` is the force request, queued now or kept for
+    the budget's reset."""
+    monkeypatch.setattr(interactive, "httpx", _FakeHttp())
+    monkeypatch.setattr(interactive, "_already_reviewed_answer", lambda **k: None)
+    _elder_state(monkeypatch)
+    enq = []
+    interactive.run_command(
+        verb, "", install_id=1, owner="o", repo="r", pr_number=2, comment_id=5,
+        token_fn=_tok, claim=lambda k: True, enqueue=lambda **k: enq.append(k),
+        resume=lambda **k: False, is_paused=lambda **k: False, head_sha=_HEAD,
+        defer_until=defer_until, commented_at=1_700.0,
+    )
+    (job,) = enq
+    assert job.get("forced", False) is forced and job["comment_id"] == 5
+    assert job.get("queued_at") == (1_700.0 if forced else None)
+
+
+@pytest.mark.parametrize("verb, named", [
+    ("review", "/grug review"), ("resume", "/grug improve"), ("improve", "/grug improve")])
+def test_a_refused_deferral_names_the_command_to_repeat(monkeypatch, verb, named):
+    fake = _FakeHttp(); monkeypatch.setattr(interactive, "httpx", fake)
+
+    def _boom(**_k):
+        raise RuntimeError("queue down")
+
+    interactive.run_command(
+        verb, "", install_id=1, owner="o", repo="r", pr_number=2, comment_id=5,
+        token_fn=_tok, claim=lambda k: True, enqueue=_boom, head_sha=_HEAD,
+        defer_until=1791218759.0,
+    )
+    (body,) = [c[2]["body"] for c in fake.calls if c[0] == "post"]
+    assert f"`{named}` again" in body
+
+
 def test_resume_store_failure_still_reviews_and_says_so(monkeypatch, caplog):
     fake = _FakeHttp(); monkeypatch.setattr(interactive, "httpx", fake)
     res, enq, _ = _wake(monkeypatch, "resume", paused=True, resume_raises=True)

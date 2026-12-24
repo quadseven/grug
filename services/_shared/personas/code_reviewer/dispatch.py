@@ -244,7 +244,7 @@ from adapters.install_store import (  # type: ignore
     CommentFindingOrigin,
     put_comment_record,
 )
-from personas.code_reviewer.markings import FinishedPass, Markings, project, review_run_started
+from personas.code_reviewer.markings import FinishedPass, Markings, project, review_run_started, run_marker
 from personas.code_reviewer.markings import _verdict_only_review
 from personas.code_reviewer.red_ci import (
     pull_base_branch, red_ci_note, red_required_checks, required_check_names,
@@ -2768,6 +2768,9 @@ class _ReviewRun:
     run_started_at: datetime
     timing: ReviewTiming
     started_at: str
+    # `/grug review` (#2268): judge the whole PR diff, on an unchanged
+    # approved head too.
+    forced: bool = False
 
     @property
     def full_repo(self) -> str:
@@ -3015,7 +3018,8 @@ def _review_pass(
         _fetch_full_pr_diff, run.installation_id, run.owner, run.repo_name,
         run.pull_number, base_sha=run.base_sha, head_sha=run.head_sha,
     ))
-    carried = carry_verdict.carry_if_unchanged(
+    # A forced review (#2268) never answers from the stored verdict.
+    carried = None if run.forced else carry_verdict.carry_if_unchanged(
         carry_request, fetch_pr_diff=full_pr_diff, timing=run.timing,
     )
     if carried is not None:
@@ -3193,6 +3197,7 @@ def _start_review_run(
         action=action, author_login=author_login, labels=labels, pr_context=pr_context,
         blocking=blocking, mode=mode, cancel_event=cancel_event, run_started_at=run_started_at,
         timing=ReviewTiming(run_started_monotonic), started_at=started_at,
+        forced=payload.get("forced") is True,
     )
 
 
@@ -3200,6 +3205,7 @@ def _living_review_range(run: _ReviewRun) -> _LivingRange:
     # Living Hunt (#557): if we already finished a review on an older head
     # for this PR, scope the LLM to the delta (prior..head) instead of the
     # full PR base..head. Best-effort: store blips fall back to full review.
+    # A forced review (#2268) always reads the full PR base..head.
     prior_review_head = ""
     living_prior_sha = ""
     living_range = ""
@@ -3212,7 +3218,7 @@ def _living_review_range(run: _ReviewRun) -> _LivingRange:
             pr_number=run.pull_number,
         )
         prior_review_head = prior or ""
-        if prior and prior != run.head_sha:
+        if prior and prior != run.head_sha and not run.forced:
             living_prior_sha = prior
             living_range = f"{prior[:8]}..{run.head_sha[:8]}"
     except Exception as e:  # noqa: BLE001 - never fail a review for memory
@@ -4364,7 +4370,8 @@ def _plan_review_comments(
     if budget_on:
         budget = _plan_comment_budget(
             evaluation, prior_keys=prior_keys,
-            changed_lines=_round_changed_lines(
+            # A forced review (#2268) reads the head afresh: nothing it finds is late.
+            changed_lines=None if run.forced else _round_changed_lines(
                 diff.hunks, prior_review_head=diff.living.prior_review_head, head_sha=run.head_sha,
                 delta_reviewed=bool(diff.living.range), keys_known=prior_keys_read,
             ),
@@ -4668,13 +4675,16 @@ def _fallback_tier1_markings(
 
 
 def _post_tier1_check(run: _ReviewRun, plan: _Tier1Publication) -> _PostedCheck:
+    # A forced review (#2268) says in its check when it started, so that a
+    # redelivery of its job knows the check as its own.
+    started = f"\n\n{run_marker(run.run_started_at)}" if run.forced else ""
     check_result = CheckRunResult(
         name=_CHECK_NAME,
         head_sha=run.head_sha,
         status="completed",
         conclusion=plan.conclusion,
         title=plan.title,
-        summary=plan.summary,
+        summary=plan.summary + started,
     )
     try:
         check_resp = with_install_token_retry(

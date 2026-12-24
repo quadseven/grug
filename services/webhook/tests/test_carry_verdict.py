@@ -646,7 +646,7 @@ def test_unreadable_reviews_count_as_owed(world, monkeypatch):
     assert cv.approval_owed(_request()) is True
 
 
-def _run_queued_elder_job(monkeypatch):
+def _run_queued_elder_job(monkeypatch, **fields):
     """One `enqueue_rerun(persona="elder")` message through the consumer's own
     entry, down to Elder's dispatch. Only GitHub and the claim store are
     replaced."""
@@ -659,6 +659,7 @@ def _run_queued_elder_job(monkeypatch):
     monkeypatch.setattr(rerun, "_sqs", SimpleNamespace(send_message=lambda **k: sent.update(k)))
     rerun.enqueue_rerun(
         install_id=11, repo="o/r", pr_number=5, persona="elder", dedup_key="guard-judged:1:x",
+        **fields,
     )
     assert json.loads(sent["MessageBody"])["persona"] == "elder"
     pr = _payload()["pull_request"]
@@ -675,6 +676,45 @@ def _run_queued_elder_job(monkeypatch):
     monkeypatch.setattr("adapters.install_store.release_review_claim", lambda **k: True)
     monkeypatch.setattr("adapters.install_store.renew_review_claim", lambda **k: True)
     return rerun.handle_rerun_jobs({"Records": [{"eventSource": "aws:sqs", "body": sent["MessageBody"]}]})
+
+
+@pytest.mark.parametrize("baseline", [_HEAD, _PRIOR], ids=["same-head", "after-a-push"])
+def test_a_forced_job_reviews_the_whole_pr_diff(world, monkeypatch, baseline):
+    """#2268: `/grug review` through the queue. The head is one Elder passed
+    and approved with the same threads; the review runs, and it reads the
+    whole base-to-head diff whatever head Elder reviewed last."""
+    import adapters.install_store as store
+
+    world["record"] = _record(head=_HEAD)
+    monkeypatch.setattr(store, "get_elder_last_reviewed", lambda **k: baseline)
+    whole, scoped = [], []
+
+    def _whole(*a, **k):
+        whole.append((k["base_sha"], k["head_sha"]))
+        raise _ReviewRan()
+
+    monkeypatch.setattr(cr_dispatch, "fetch_pr_diff", _whole)
+    monkeypatch.setattr(cr_dispatch, "fetch_pr_diff_with_scope", lambda *a, **k: scoped.append(k))
+    with pytest.raises(_ReviewRan):
+        _run_queued_elder_job(monkeypatch, forced=True)
+    assert whole == [("mainbase", _HEAD)] and scoped == []
+    assert world["posted"] == []
+
+
+def test_a_review_that_is_not_forced_still_reads_the_delta_after_a_push(world, monkeypatch):
+    import adapters.install_store as store
+
+    monkeypatch.setattr(store, "get_elder_last_reviewed", lambda **k: _PRIOR)
+    scoped = []
+
+    def _scoped(*a, **k):
+        scoped.append((k["base_sha"], k["head_sha"]))
+        raise _ReviewRan()
+
+    monkeypatch.setattr(cr_dispatch, "fetch_pr_diff_with_scope", _scoped)
+    with pytest.raises(_ReviewRan):
+        _run_queued_elder_job(monkeypatch)
+    assert scoped == [(_PRIOR, _HEAD)]
 
 
 @pytest.mark.parametrize("last_word", [_HELD, _WITHDRAWN], ids=["held", "withdrawn"])

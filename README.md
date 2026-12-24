@@ -40,7 +40,7 @@ the bot is `grug-tribe[bot]`, and the at-sign handle belongs to someone else.
 | `/grug recheck` | Chief re-runs the Hunt Plan checks. |
 | `/grug ask <question>` | Answers a question about the diff as a reply. A placeholder reply goes up first and turns into the answer in place; the eyes reaction on the question flips to +1 (answered) or -1 (no answer). |
 | `/grug fix` | Applies every unresolved suggested fix as one commit. |
-| `/grug review` | One Elder review now, even while Elder is paused. Needs a write role on the repo or an allowed App. |
+| `/grug review` | One Elder review of the whole PR diff now, on an unchanged approved head too, and even while Elder is paused. Needs a write role on the repo or an allowed App. |
 | `/grug resume` | Lifts the auto-pause (five pushes in ten minutes) and reviews what changed. |
 
 `/grug review`, `/grug resume` and `/grug test-gaps` (Smasher) also end
