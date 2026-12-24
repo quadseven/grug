@@ -187,6 +187,29 @@ def list_check_runs_for_ref(
     return runs
 
 
+def list_named_check_runs(
+    install_token: str, owner: str, repo: str, ref: str, *, name: str, app_id: str,
+) -> list[dict]:
+    """Every run of one App's check `name` on a commit, superseded ones included
+    (`filter=all`), newest first. `list_check_runs_for_ref` shows the latest
+    only."""
+    runs: list[dict] = []
+    for page in range(1, 11):
+        resp = httpx.get(
+            f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+            f"/commits/{quote(ref, safe='')}/check-runs",
+            params={"app_id": app_id, "check_name": name, "filter": "all", "per_page": 100, "page": page},
+            headers=_headers(install_token),
+            timeout=10,
+        )
+        resp.raise_for_status()
+        batch = (resp.json() or {}).get("check_runs") or []
+        runs.extend(batch)
+        if len(batch) < 100:
+            break
+    return runs
+
+
 def has_completed_check_run(
     install_token: str, owner: str, repo: str, head_sha: str, *,
     app_id: str, name: str, external_id: str,

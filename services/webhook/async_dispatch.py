@@ -63,6 +63,7 @@ from personas.code_reviewer.elder_review import (
     durable_elder_settle_seconds,
     review_snapshot_id_from_pr,
 )
+from personas.code_reviewer.engine_private import engine_private_labels
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.async_dispatch")
 
@@ -192,12 +193,15 @@ def _slim_payload(payload: dict[str, Any]) -> dict[str, Any]:
             },
             "title": str(pr.get("title") or ""),
             "body": body,
+            # Guard and Elder read `engine:private` here; no other label.
+            "labels": engine_private_labels(pr),
             "draft": bool(pr.get("draft", False)),
             "user": {
                 "login": str((pr.get("user") or {}).get("login") or ""),
             },
         },
         "repository": {
+            "id": repo.get("id"),
             "owner": {"login": (repo.get("owner") or {}).get("login")},
             "name": repo.get("name"),
             # grug#1269: Elder tells the spark-gateway whether it is public.

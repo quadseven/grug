@@ -1488,8 +1488,8 @@ _CAVE_JUDGE_SECONDS = 180.0
 
 def _cave_judge_config() -> "BackendConfig | None":
     """BackendConfig for the in-cluster spark-gateway judge (#439,
-    ADR-0009), or None when unconfigured (fail-open: callers fall back to
-    today's SaaS judge). The base URL arrives via env - on the shared OKE
+    ADR-0009), or None when unconfigured. Without it a secret finding has no
+    judge and waits (`secret_wait`). The base URL arrives via env - on the shared OKE
     cluster the manifests set the non-secret in-cluster Service DNS
     (`spark-gateway.spark-gateway.svc`, named in ADR-0009); a tailnet URL
     would come via SSM instead, never a repo literal. The gateway is an

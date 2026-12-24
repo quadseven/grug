@@ -27,6 +27,18 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 
 @pytest.fixture(autouse=True)
+def _no_guard_run_on_the_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Elder and Guard read a head's Guard runs from GitHub (`secret_wait`).
+    A test that is not about them sees none, and never waits between tries."""
+    from personas.code_reviewer import secret_wait
+
+    monkeypatch.setattr(secret_wait, "get_app_id", lambda: "1")
+    monkeypatch.setattr(secret_wait, "with_install_token_retry", lambda i, fn: fn("tok"))
+    monkeypatch.setattr(secret_wait, "list_named_check_runs", lambda *a, **k: [])
+    monkeypatch.setattr(secret_wait, "_PAUSES_SECONDS", (0.0, 0.0))
+
+
+@pytest.fixture(autouse=True)
 def _mock_command_label_setup(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep ordinary pull-request dispatch tests from making label API calls.
 

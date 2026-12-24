@@ -739,7 +739,10 @@ def test_watchdog_requeues_only_the_overdue_review(monkeypatch):
         }
 
     def not_found(url, **_):
-        return httpx.Response(404, request=httpx.Request("GET", url))
+        request = httpx.Request("GET", url)
+        if url.endswith("/check-runs"):
+            return httpx.Response(200, json={"check_runs": []}, request=request)
+        return httpx.Response(404, request=request)
 
     spec = replace(consumer._specs()[0], workers=3)
     workers = consumer._consumer_threads([spec])
