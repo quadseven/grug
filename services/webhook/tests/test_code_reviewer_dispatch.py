@@ -2247,8 +2247,10 @@ def test_dispatch_all_failed_enqueues_cave_fallback(monkeypatch):
         lambda hunks, **kw: (calls.append((hunks, kw)) or True),
     )
 
+    payload = _payload()
+    payload["repository"]["private"] = False  # the queue takes public diffs only
     with patch("httpx.get", return_value=_diff_response()):
-        cr_dispatch.dispatch_code_review(_payload(), blocking=False)
+        cr_dispatch.dispatch_code_review(payload, blocking=False)
 
     assert len(calls) == 1, "all_failed must enqueue exactly one fallback job"
     hunks, kw = calls[0]

@@ -89,6 +89,7 @@ from reviewability import (
 )
 from review_evidence import ElderEvidence, Hunk, seal
 from model_family import ReviewFamilies, model_family, review_families
+import private_code
 from datadog_switch import datadog_enabled
 from personas.code_reviewer.diff_parser import split_hunk_text
 import call_report
@@ -315,8 +316,8 @@ class PrContext(TypedDict, total=False):
     # label — or the read failed closed. Written only by dispatch, and only
     # an explicit True restricts: the walk then runs the Spark arms first,
     # falls back to the Nemotron family rather than a cloud family, and the
-    # judges make no cloud call. Unset (direct callers, canaries) keeps
-    # today's arm order.
+    # judges make no cloud call. It adds to `repo_private` and never lifts it
+    # (`private_code.private_or_unknown`).
     engine_private: bool
     # How many earlier passes of this review message did not settle, from the
     # queue's delivery count (grug#2119). Unset or 0 is a first pass.
@@ -524,7 +525,7 @@ class _SparkJob:
     """What the spark-gateway is told about the review a Cave call serves."""
 
     job: str | None  # "owner/repo#N", or None when either part is unknown
-    public: bool  # True only when the repo is known to be public
+    public: bool  # True only for `private_code`'s known-public work
 
 
 # The review's job and data class (grug#1269), set beside the deadline so the
@@ -547,7 +548,7 @@ def _spark_job(pr_context: PrContext | None) -> _SparkJob:
         and type(number) is int and number > 0
     ):
         job = f"{repo}#{number}"
-    return _SparkJob(job=job, public=ctx.get("repo_private") is False)
+    return _SparkJob(job=job, public=not private_code.private_or_unknown(ctx))
 
 
 @contextlib.contextmanager
@@ -2338,17 +2339,52 @@ def _call_within_total(
         ) from e
 
 
+def _BUSY_SLEEP(seconds: float, cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None:
+        cancel_event.wait(seconds)
+    else:
+        time.sleep(seconds)
+
+
+def _call_private_until(
+    config: BackendConfig, messages: list[dict[str, str]],
+    cancel_event: threading.Event | None, deadline: float | None,
+) -> httpx.Response:
+    """A call for private work. While the self-hosted models say they are busy
+    it waits as told and asks the same address again: there is no other one.
+    `deadline` bounds that; when the next wait does not fit, or no deadline is
+    set, the busy answer stands and the caller ends without a review."""
+    while True:
+        resp = provider_wire.call(
+            config, messages, cancel_event, deadline=deadline, public=False,
+            sleep=_RETRY_SLEEP,
+        )
+        wait = private_code.busy_wait_seconds(resp)
+        if wait is None or deadline is None or (
+            deadline - time.monotonic() < wait + provider_wire._DEADLINE_CALL_FLOOR_SECONDS
+        ):
+            return resp
+        log.info(
+            "llm_private_waits_for_self_hosted",
+            extra={"backend": config.backend.value, "wait_s": wait},
+        )
+        _BUSY_SLEEP(wait, cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            raise httpx.RequestError("cancelled before retry")
+
+
 def _call_until(
     config: BackendConfig, messages: list[dict[str, str]],
     cancel_event: threading.Event | None, deadline: float | None,
 ) -> httpx.Response:
     if config.backend == Backend.SUBSCRIPTION:
         resp = _call_subscription_riding_flaps(config, messages, cancel_event, deadline)
-    else:
+    elif _spark_data_class_header() == "public":
         resp = provider_wire.call(
-            config, messages, cancel_event, deadline=deadline,
-            public=_spark_data_class_header() == "public", sleep=_RETRY_SLEEP,
+            config, messages, cancel_event, deadline=deadline, public=True, sleep=_RETRY_SLEEP,
         )
+    else:
+        resp = _call_private_until(config, messages, cancel_event, deadline)
     if resp.is_success:
         # Ends the backend's failure streak and closes its alert (grug#2301).
         note_backend_answered(config.backend.value)
@@ -2981,6 +3017,15 @@ def _interactive_tags(
     return tags
 
 
+def _interactive_refused(call: str, pr_context: Optional[PrContext]) -> bool:
+    """Teller, /grug ask and the learn classifier have cloud backends only,
+    so private code gets their "no answer" result and no call is made."""
+    if not private_code.private_or_unknown(pr_context):
+        return False
+    log.info("llm_interactive_not_available_for_private_code", extra={"call": call})
+    return True
+
+
 def _choices_content(body: Any) -> str:
     """Assistant text from an OpenAI-compatible response body ('' if absent).
     A Responses-API reply (opencode Go on the "responses" wire) is normalised
@@ -3071,7 +3116,10 @@ def summarize_pr(
 
     Emits one `teller_walkthrough` LLMObs span per backend attempt so DD
     can filter walkthrough latency/quality separately from Elder review.
-    Optional `pr_context` attaches repo/pr_number/head_sha tags."""
+    `pr_context` attaches repo/pr_number/head_sha tags and says whether the
+    repo is public; without that there is no summary."""
+    if _interactive_refused("teller", pr_context):
+        return None
     diff_text = _redact_secrets(diff_text)[:24000]
     paths_block = "\n".join(file_paths[:200])
     messages = [
@@ -3094,13 +3142,14 @@ def summarize_pr(
     pr_tags = _interactive_tags(installation_id, pr_context)
     for backend in _interactive_backend_order(installation_id):
         config = _BACKEND_CONFIGS[backend]
-        attempt = _run_llm_attempt(
-            backend=backend, config=config, messages=messages, variant="default",
-            pr_tags=pr_tags, span_name=_LLMOBS_TELLER_NAME,
-            success_kind="summarized",
-            response_parser=lambda resp: _parse_interactive_attempt(resp, "summary"),
-            report_direct_call=False,
-        )
+        with _spark_job_scope(pr_context):
+            attempt = _run_llm_attempt(
+                backend=backend, config=config, messages=messages, variant="default",
+                pr_tags=pr_tags, span_name=_LLMOBS_TELLER_NAME,
+                success_kind="summarized",
+                response_parser=lambda resp: _parse_interactive_attempt(resp, "summary"),
+                report_direct_call=False,
+            )
         if attempt.error_kind is not None:
             continue
         data = _interactive_payload(attempt.content, "summary")
@@ -3130,8 +3179,11 @@ def answer_pr_question(
     answer text, or None on any backend/parse failure (the caller posts a
     graceful fallback). Read-only: it reasons over the diff, never mutates.
 
-    Emits one `grug_ask` LLMObs span per backend attempt. Optional
-    `pr_context` attaches repo/pr_number tags for DD filtering."""
+    Emits one `grug_ask` LLMObs span per backend attempt. `pr_context`
+    attaches repo/pr_number tags for DD filtering and says whether the repo
+    is public; without that there is no answer."""
+    if _interactive_refused("ask", pr_context):
+        return None
     diff_text = _redact_secrets(diff_text)[:24000]  # bound the context + scrub secrets
     system = (
         "You are Grug, a caveman code reviewer with a plain, terse voice. "
@@ -3158,13 +3210,14 @@ def answer_pr_question(
     pr_tags = _interactive_tags(installation_id, pr_context)
     for backend in _interactive_backend_order(installation_id):
         config = _BACKEND_CONFIGS[backend]
-        attempt = _run_llm_attempt(
-            backend=backend, config=config, messages=messages, variant="default",
-            pr_tags=pr_tags, span_name=_LLMOBS_ASK_NAME,
-            success_kind="answered",
-            response_parser=lambda resp: _parse_interactive_attempt(resp, "answer"),
-            report_direct_call=False,
-        )
+        with _spark_job_scope(pr_context):
+            attempt = _run_llm_attempt(
+                backend=backend, config=config, messages=messages, variant="default",
+                pr_tags=pr_tags, span_name=_LLMOBS_ASK_NAME,
+                success_kind="answered",
+                response_parser=lambda resp: _parse_interactive_attempt(resp, "answer"),
+                report_direct_call=False,
+            )
         if attempt.error_kind is not None:
             continue
         data = _interactive_payload(attempt.content, "answer")
@@ -3324,7 +3377,12 @@ def classify_learning(
 
     When durable, `learning` is the reply restated as a short self-instructive
     rule Grug can apply verbatim, and `scope_path` is an optional glob (e.g.
-    `**/middleware/*.py`) or "" for repo-wide. Emits a `grug_learn` span."""
+    `**/middleware/*.py`) or "" for repo-wide. Emits a `grug_learn` span.
+
+    Private code, or a repo whose visibility is unknown, raises
+    LearnClassifierUnusable at once: no retry finds a backend for it."""
+    if _interactive_refused("learn", pr_context):
+        raise LearnClassifierUnusable(("private_code",))
     rule = finding_tags.get("rule_name", "")
     reply = _redact_secrets(reply_text)[:4000]
     finding = _redact_secrets(finding_text)[:2000]
@@ -3376,7 +3434,8 @@ def classify_learning(
             name=_LLMOBS_LEARN_NAME,
         ) as span:
             try:
-                resp = _call_backend(config, messages)
+                with _spark_job_scope(pr_context):
+                    resp = _call_backend(config, messages)
             except (_BackendConfigError, httpx.RequestError, httpx.TimeoutException) as e:
                 # Not counted as unusable: _BackendConfigError also wraps a
                 # transient SSM failure loading the key, which a retry clears.
@@ -4919,7 +4978,8 @@ class _RerunStart:
             prior = int((pr_context or {}).get("prior_degraded_passes") or 0)
         except (TypeError, ValueError):
             prior = 0
-        if prior < 1:
+        # A private review has no tier above the self-hosted one to start at.
+        if prior < 1 or private_code.private_or_unknown(pr_context):
             return cls()
         start = cls(skip_self_hosted=True, strongest_first=prior >= _rerun_strongest_after())
         log.warning(
@@ -6353,11 +6413,10 @@ def _fast_lane(pr_context: PrContext | None) -> bool:
 
 
 def _engine_private(pr_context: PrContext | None) -> bool:
-    """Whether this review must stay inside the house: the dispatch read
-    the `engine:private` label (on the PR's linked ticket or its parent
-    epic) and it was there, or the read failed closed. Only an explicit
-    True restricts — an unset key is a caller that never asked."""
-    return bool((pr_context or {}).get("engine_private"))
+    """Whether this review stays on self-hosted models: the repository is
+    private or its visibility is unknown, or the review carries the
+    `engine:private` mark (`private_code.private_or_unknown`)."""
+    return private_code.private_or_unknown(pr_context)
 
 
 def _review_backend_priority() -> str:
@@ -6620,12 +6679,11 @@ def _review_diff_dispatch(
         chunk=chunk,
         cancel_event=cancel_event,
         priority="cave" if private else _review_backend_priority(),
-        repo_public=(pr_context or {}).get("repo_private") is False,
+        repo_public=not private,
         cloud=partial(_review_cloud_primary, evidence, installation_id, voice, cancel_event, review_map),
         cave=partial(_review_cave_primary, evidence, installation_id, voice, cancel_event, review_map),
         pr_context=pr_context,
         engine_private=private,
-        repo_private=(pr_context or {}).get("repo_private") is True,
     )
 
 
@@ -7042,19 +7100,19 @@ def _go_last_resort_enabled() -> bool:
 
 def _go_last_resort_config() -> BackendConfig | None:
     """The OpenCode Go model the last-resort tier calls, or None when the tier
-    is off, the model is not one of the Go models approved for private code,
+    is off, the model is not one of the Go models whose terms were read,
     the model is a free one (the free pool already covers those), or the Go
     breaker is open. It rides the existing key and the existing pace gate
     (`GRUG_OPENCODE_GO_DAILY_FLOOR`), so it adds no spend of its own.
 
     The name comes from the environment, so it is checked against the
-    approved list (`_OPENCODE_GO_PRIVATE_SAFE_MODELS`) before anything is
+    vetted list (`_OPENCODE_GO_VETTED_MODELS`) before anything is
     built from it: a misspelled or unvetted name turns the tier off with one
     warning rather than calling an unknown model on the paid key."""
     if not _go_last_resort_enabled():
         return None
     model = os.getenv("GRUG_ELDER_GO_LAST_RESORT_MODEL", "").strip() or _OPENCODE_GO_MODEL
-    if model not in availability._OPENCODE_GO_PRIVATE_SAFE_MODELS:
+    if model not in availability._OPENCODE_GO_VETTED_MODELS:
         log.warning("elder_go_last_resort_model_not_approved", extra={"model": model[:80]})
         return None
     if availability._opencode_go_model_is_free(model):

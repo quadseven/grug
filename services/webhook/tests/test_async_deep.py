@@ -516,6 +516,23 @@ def test_sustained_outage_advisory_is_not_held_for_a_deep_rerun(monkeypatch):
     assert out[0].get("rerun_scheduled") is None
 
 
+@pytest.mark.parametrize("private", [False, True])
+def test_the_deep_pass_reads_the_streak_of_the_code_it_read(monkeypatch, private):
+    """ADR-0030: private and public work keep separate outage streaks."""
+    asked: list = []
+    monkeypatch.setattr(
+        cr_dispatch, "observe_outage",
+        lambda *a, record=True, private=None, **kw: asked.append((record, private)) or OutageVerdict(False),
+    )
+    payload = _payload()
+    payload["repository"]["private"] = private
+    _run_escalated_review(
+        monkeypatch, deep=LlmReviewResponse(kind="all_failed", error="backend down"),
+        payload=payload,
+    )
+    assert (False, private) in asked and {p for _, p in asked} == {private}
+
+
 def test_async_deep_arm_failure_stays_neutral_in_warn_mode(monkeypatch):
     """WARN mode is unchanged by grug#1212: the failed deep arm completes
     its check `neutral`, still led by the degraded line."""

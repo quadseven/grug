@@ -196,6 +196,9 @@ _GATEWAY_OUTAGE_TRANSPORT_ERRORS = frozenset(
 )
 
 
+_REFUSED = "http_403"
+
+
 def _routes_through_gateway(url: str) -> bool:
     base = os.getenv("GRUG_CAVE_GATEWAY_URL", "").strip().rstrip("/")
     return bool(base) and url.startswith(f"{base}/")
@@ -568,6 +571,9 @@ class ReviewWalk:
     same_family_only: bool = False
     chunk: ChunkAttempt | None = None
     lane_first: bool = False
+    # Private code: no tier follows the self-hosted arms, so a chunk the pace
+    # would move off them still asks them.
+    self_hosted_only: bool = False
     lane_asked: bool = False
     # The lane refused on its daily limit during this walk. That is a tier
     # skip: the walk goes on, and a degraded end still names the lane.
@@ -585,7 +591,10 @@ class ReviewWalk:
             return f"{backend.value}: {model} is gated out by model family"
         if self.chunk is not None and (backend.value, model) in self.chunk.skip:
             return f"{backend.value}: {model} already failed on this chunk"
-        if self.chunk is not None and self.chunk.skip_self_hosted and backend in _SELF_HOSTED:
+        if (
+            self.chunk is not None and self.chunk.skip_self_hosted
+            and not self.self_hosted_only and backend in _SELF_HOSTED
+        ):
             return f"{backend.value}: {model} is too slow for the chunks left"
         return ""
 
@@ -631,7 +640,6 @@ def walk_review(
     cave: Callable[[ReviewWalk], LlmReviewResponse],
     pr_context: PrContext | None,
     engine_private: bool = False,
-    repo_private: bool = False,
 ) -> LlmReviewResponse:
     """Try other families first, then the author's family if neither path answered.
 
@@ -641,9 +649,8 @@ def walk_review(
     skipped for a private review, so the walk's last chance inside the
     house is the Nemotron arms.
 
-    A diff from a private repo walks the Sparks first: no free cloud model
-    may read it, and the Cave path then asks the subscription lane, so the
-    paid OpenCode Go plan comes last rather than first."""
+    `engine_private` is `private_code.private_or_unknown`: the mark, a private
+    repository, or one whose visibility is unknown."""
     def ask_sparks_again(low_confidence: LlmReviewResponse | None) -> bool:
         """A re-run's first attempt leaves the Sparks out (grug#2119) and a
         short empty answer is never retried, so without them the chunk ends
@@ -655,26 +662,6 @@ def walk_review(
         chunk.rerun_skipped_self_hosted = False
         return True
 
-    def sparks_first(walk: ReviewWalk) -> LlmReviewResponse:
-        response = cave(walk)
-        if cancel_event and cancel_event.is_set():
-            return response
-        if response.kind == "reviewed" and not _is_low_confidence_empty(response):
-            return response
-        result = cloud(walk)
-        if result.answer is not None and (
-            result.answer.kind == "reviewed" or not _is_low_confidence_empty(response)
-        ):
-            return result.answer
-        low_confidence = result.low_confidence
-        if ask_sparks_again(low_confidence):
-            response = cave(walk)
-        if low_confidence is not None and response.kind in ("all_failed", "parse_failed"):
-            return low_confidence
-        if response.kind == "subscription_limit_reached" and result.error:
-            return replace(response, error=f"{response.error}; cloud chain: {result.error}")
-        return response
-
     def run(same_family_only: bool, walk_family: str | None = None) -> LlmReviewResponse:
         walk = ReviewWalk(
             diff_chars=diff_chars,
@@ -683,9 +670,8 @@ def walk_review(
             same_family_only=same_family_only,
             chunk=chunk,
             lane_first=_lane_reviews_first(priority, repo_public),
+            self_hosted_only=engine_private,
         )
-        if priority != "cave" and repo_private:
-            return sparks_first(walk)
         result = cloud(walk) if priority != "cave" else _CloudPrimaryResult()
         if result.answer is not None:
             return result.answer
@@ -718,6 +704,12 @@ def walk_review(
     if response.kind == "reviewed" or (cancel_event and cancel_event.is_set()):
         return response
     if engine_private:
+        if not author_family or (chunk is not None and any(
+            attempt.reason == _REFUSED for attempt in chunk.trail
+        )):
+            # No family was held back, so a second walk would only ask the same
+            # models again; and a 403 is a fault in the address, not an outage.
+            return response
         # The family rule's fallback for a marked PR: the Nemotron arms,
         # never a cloud family (box 3 of quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work). When the
         # author's own family is nemotron this is the same-family pass the

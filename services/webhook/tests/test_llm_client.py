@@ -21,6 +21,9 @@ import model_availability as availability
 import provider_wire
 import review_ladder
 
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
+
 
 @pytest.fixture(autouse=True)
 def _patch_keys(monkeypatch):
@@ -1279,7 +1282,7 @@ def test_timeout_treated_as_failure(monkeypatch, caplog, review_attempt_pr) -> N
 def test_request_uses_openai_chat_completions_shape() -> None:
     captured: list = []
 
-    def capture(url, *, json, headers, timeout):
+    def capture(url, *, json, headers, timeout, **_kwargs):
         captured.append({"url": url, "json": json, "headers": headers, "timeout": timeout})
         return httpx.Response(200, json=_openai_json_response('{"findings":[]}'))
 
@@ -3710,7 +3713,7 @@ def test_classify_learning_tells_the_model_an_acceptance_is_not_durable() -> Non
     classifier restated Elder's own finding as a team preference."""
     captured: dict = {}
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, **_kwargs):
         captured["system"] = json["messages"][0]["content"]
         return httpx.Response(200, json=_openai_json_response(
             '{"durable": false, "learning": "", "scope_path": ""}'))
@@ -4742,7 +4745,7 @@ def test_opencode_go_chain_request_caps_the_default_models_reasoning(monkeypatch
     now `reasoning_effort: low`)."""
     captured: dict = {}
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, **_kwargs):
         captured["body"] = json
         return httpx.Response(
             200, json={"choices": [{"message": {"content": '{"findings": []}'}}]},
@@ -4816,7 +4819,7 @@ def test_responses_wire_sends_input_and_text_format(monkeypatch) -> None:
     opencode-go currently points at."""
     captured: dict = {}
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, **_kwargs):
         captured["url"] = url
         captured["json"] = json
         return httpx.Response(200, json={"model": "gpt-5.6-luna", "output": []})
@@ -4848,7 +4851,7 @@ def test_opencode_go_sends_session_and_user_agent_headers(monkeypatch) -> None:
     the real API. Both headers must be on every opencode-go request."""
     captured: dict = {}
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, **_kwargs):
         captured["headers"] = headers
         return httpx.Response(200, json={"model": "gpt-5.6-luna", "output": []})
 
@@ -4870,7 +4873,7 @@ def test_opencode_go_session_header_is_fresh_per_call(monkeypatch) -> None:
     shape (mirroring key_loader) exists to avoid."""
     captured: list = []
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, **_kwargs):
         captured.append(headers["x-opencode-session"])
         return httpx.Response(200, json={"model": "gpt-5.6-luna", "output": []})
 
@@ -4901,7 +4904,7 @@ def test_dynamic_headers_cannot_override_authorization(monkeypatch) -> None:
 def test_chat_wire_is_unchanged(monkeypatch) -> None:
     captured: dict = {}
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, **_kwargs):
         captured["json"] = json
         return httpx.Response(200, json={"model": "m", "choices": []})
 

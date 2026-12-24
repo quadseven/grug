@@ -10,7 +10,8 @@ The rule, in one place:
   * Every Elder review result is classified: `healthy` (a real review),
     `outage` (a degraded review caused by failing backends) or `other`
     (anything else: a partial review of a huge PR, `no_diff`).
-  * The install keeps one streak of consecutive `outage` results. A `healthy`
+  * The install keeps one streak of consecutive `outage` results for public
+    work and one for private work (ADR-0030), which other backends review. A `healthy`
     result ends it; an `other` result leaves it alone.
   * A BLOCK-mode outage result whose streak is at least `window` old (default
     20 minutes) publishes an ADVISORY check instead of a failure: conclusion
@@ -60,6 +61,7 @@ _PARTIAL = "partial_review"
 
 _SINCE_BASE = 4_000_000_000.0
 _KEY = "elder"
+_PRIVATE_KEY = "elder-private"
 
 Kind = Literal["healthy", "outage", "other"]
 
@@ -181,55 +183,64 @@ def advisory_summary(verdict: OutageVerdict, summary: str, now: float | None = N
 # -- the streak store -------------------------------------------------------
 
 _lock = threading.Lock()
-_local: Streak | None = None
+_local: dict[str, Streak] = {}
 
 
-def _read(gap_s: float, now: float) -> Streak | None:
+def _read(gap_s: float, now: float, key: str = _KEY) -> Streak | None:
     if shared_benches.enabled():
-        last_until = shared_benches.blocked_until("outage", "last", _KEY)
-        since_enc = shared_benches.blocked_until("outage", "since", _KEY)
+        last_until = shared_benches.blocked_until("outage", "last", key)
+        since_enc = shared_benches.blocked_until("outage", "since", key)
         if not last_until or not since_enc:
             return None
         return Streak(since=_SINCE_BASE - since_enc, last=last_until - gap_s)
     with _lock:
-        return _local
+        return _local.get(key)
 
 
-def _write(prev: Streak | None, new: Streak | None, gap_s: float) -> None:
-    global _local
+def _write(
+    prev: Streak | None, new: Streak | None, gap_s: float, key: str = _KEY,
+) -> None:
     if shared_benches.enabled():
         if new is None:
-            shared_benches.clear("outage", "last", _KEY)
-            shared_benches.clear("outage", "since", _KEY)
+            shared_benches.clear("outage", "last", key)
+            shared_benches.clear("outage", "since", key)
             return
         if prev is None or prev.since != new.since:
-            shared_benches.clear("outage", "since", _KEY)
-        shared_benches.publish("outage", "since", _KEY, _SINCE_BASE - new.since)
-        shared_benches.publish("outage", "last", _KEY, new.last + gap_s)
+            shared_benches.clear("outage", "since", key)
+        shared_benches.publish("outage", "since", key, _SINCE_BASE - new.since)
+        shared_benches.publish("outage", "last", key, new.last + gap_s)
         return
     with _lock:
-        _local = new
+        if new is None:
+            _local.pop(key, None)
+        else:
+            _local[key] = new
 
 
 def observe(
     reason: str | None, coverage: Any, *, blocking: bool | None,
     record: bool = True, settings: OutageSettings | None = None,
     now: float | None = None, failed: Sequence[str] | None = None,
+    private: bool = False,
 ) -> OutageVerdict:
     """Classify one Elder result, move the streak (when `record`), decide.
 
     Never raises: a store problem leaves the review failing closed, as
-    ADR-0023 says. `failed` overrides the discovered backend names (tests)."""
+    ADR-0023 says. `failed` overrides the discovered backend names (tests).
+
+    `private` work keeps a streak of its own: other backends review it, so
+    neither side's results start, feed or end the other's."""
+    key = _PRIVATE_KEY if private else _KEY
     cfg = settings or settings_from_env()
     kind = classify(reason, coverage)
     try:
         stamp = time.time() if now is None else now
-        prev = _read(cfg.gap_s, stamp)
+        prev = _read(cfg.gap_s, stamp, key)
         streak = advance(prev, kind, stamp, cfg.gap_s) if record else (
             advance(prev, "other", stamp, cfg.gap_s)
         )
         if record:
-            _write(prev, streak, cfg.gap_s)
+            _write(prev, streak, cfg.gap_s, key)
         names = failed if failed is not None else failed_backends(coverage)
         return decide(
             settings=cfg, blocking=blocking, kind=kind, streak=streak,

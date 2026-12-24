@@ -37,8 +37,11 @@ import model_availability as availability
 import provider_wire
 import review_ladder
 
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
+
 _CAVE_URL = "http://cave.test/v1/chat/completions"
-_FREE_GATEWAY_URL = "http://cave.test/free/v1/chat/completions"
+_FREE_GATEWAY_URL = "http://cave.test/free-public/v1/chat/completions"
 _POOLSIDE_URL = "https://inference.poolside.ai/v1/chat/completions"
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 _SUBSCRIPTION_URL = "http://cave.test/subscription/v1/chat/completions"
@@ -921,9 +924,8 @@ def test_a_lane_answer_with_findings_does_not_log_an_empty(monkeypatch, caplog) 
     assert "elder_subscription_lane_empty" not in caplog.messages
 
 
-def test_a_private_repo_walks_the_sparks_then_the_lane_then_go(monkeypatch) -> None:
-    """Private code: free cloud may not read it, so the Sparks go first, the
-    subscription lane next, and the paid Go plan last."""
+def test_a_private_repo_asks_neither_the_lane_nor_go(monkeypatch) -> None:
+    """Private code is reviewed on self-hosted models only."""
     private = dict(_PUBLIC_PR, repo_private=True)
     resp, recorder = _lane_first(
         monkeypatch,
@@ -931,9 +933,9 @@ def test_a_private_repo_walks_the_sparks_then_the_lane_then_go(monkeypatch) -> N
         pr=private,
     )
 
-    assert resp.backend_used == Backend.SUBSCRIPTION
-    assert "subscription" not in recorder.called_urls[0]
-    assert not any("opencode" in url for url in recorder.called_urls)
+    assert resp.kind != "reviewed"
+    assert recorder.called_urls
+    assert all("/private/v1/" in url for url in recorder.called_urls)
 
 
 def test_the_lane_hears_the_data_class(monkeypatch) -> None:

@@ -258,10 +258,12 @@ _DIFF = """diff --git a/src/x.py b/src/x.py
 """
 
 
-def _payload():
+def _payload(private=False):
     return {
         "action": "opened", "installation": {"id": 11},
-        "repository": {"id": 22, "name": "myrepo", "owner": {"login": "myorg"}},
+        "repository": {
+            "id": 22, "name": "myrepo", "owner": {"login": "myorg"}, "private": private,
+        },
         "pull_request": {
             "number": 7, "head": {"sha": "abcd1234efgh"},
             "base": {"sha": "base5678ijkl"},
@@ -287,13 +289,13 @@ def run(monkeypatch):
     monkeypatch.setattr(oa.time, "time", lambda: clock["now"])
     monkeypatch.setattr(oa, "failed_backends", lambda cov: ("poolside (timeout)",))
 
-    def go(llm, *, blocking=True, advance_min=0.0):
+    def go(llm, *, blocking=True, advance_min=0.0, private=False):
         clock["now"] += advance_min * MIN
         monkeypatch.setattr(cr_dispatch, "review_diff", lambda *a, **kw: llm)
         r = MagicMock(spec=httpx.Response)
         r.status_code, r.text, r.raise_for_status = 200, _DIFF, MagicMock()
         with patch("httpx.get", return_value=r):
-            cr_dispatch.dispatch_code_review(_payload(), blocking=blocking)
+            cr_dispatch.dispatch_code_review(_payload(private), blocking=blocking)
         return posted[-1]
 
     return go
@@ -320,6 +322,62 @@ def test_publish_fails_closed_then_advisory_then_blocks_again(run):
     assert clear.title.startswith("Elder clear") and clear.title != oa.ADVISORY_TITLE
     again = run(_DOWN, advance_min=1)
     assert again.conclusion == "failure"
+
+
+@pytest.mark.parametrize("private", [True, None], ids=["private", "unknown"])
+def test_private_failures_never_soften_the_check_of_public_work(run, private):
+    """ADR-0030: self-hosted models alone review private work, so its outage
+    keeps a streak of its own."""
+    run(_DOWN, private=private)
+    assert run(_DOWN, private=private, advance_min=25).conclusion == "neutral"
+    assert run(_DOWN).conclusion == "failure", "the first public failure"
+
+
+def test_a_healthy_review_ends_the_streak_of_its_own_side_only(run):
+    run(_DOWN, private=True)
+    run(_UP, advance_min=5)
+    assert run(_DOWN, private=True, advance_min=20).conclusion == "neutral"
+    run(_UP, private=True)
+    assert run(_DOWN, private=True, advance_min=1).conclusion == "failure"
+
+
+@pytest.mark.parametrize("private", [True, None], ids=["private", "unknown"])
+def test_a_private_review_nobody_gave_is_an_outage_and_approves_nothing(run, monkeypatch, private):
+    """From the last bar to the check: every address is refused, so nothing
+    is sent. That is an outage, never a clear head, before and after the
+    advisory's window, and an approval of another commit is withdrawn."""
+    import llm_client as lc
+    import private_code
+    import review_evidence
+
+    monkeypatch.setenv("GRUG_CAVE_GATEWAY_URL", "http://gateway.test")
+    monkeypatch.setattr(private_code, "own_addresses", lambda: frozenset())
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: pytest.fail("something was sent"))
+    for name in ("_repo_learnings_block", "_repo_guidelines_block", "_team_practices_block", "_few_shot_block"):
+        monkeypatch.setattr(lc, name, lambda *_a, **_kw: "")
+    refused = lc.review_diff(review_evidence.assemble_evidence(
+        [lc.Hunk(path="a.py", body="@@ -1 +1 @@\n-a\n+b")],
+        pr_context={"repo": "o/r", "pr_number": 7, "repo_private": private},
+    ), installation_id=11)
+    assert refused.kind == "all_failed"
+    assert oa.classify(refused.kind) == "outage"
+
+    events, withdrawn = [], []
+    monkeypatch.setattr(cr_dispatch, "post_review", lambda *a, **kw: events.append(kw["result"].event) or {"id": 2})
+    monkeypatch.setattr(
+        cr_dispatch, "_dismiss_superseded_reviews", lambda *a, **kw: withdrawn.append((a[4], kw)),
+    )
+    first = run(refused, private=private)
+    later = run(refused, private=private, advance_min=25)
+    assert (first.conclusion, later.conclusion) == ("failure", "neutral")
+    for check in (first, later):
+        assert "Elder clear" not in check.title
+        assert "not a verdict" in check.summary
+    assert "APPROVE" not in events
+    head = _payload()["pull_request"]["head"]["sha"]
+    assert withdrawn and all(
+        sha == head and kw["state"] == "APPROVED" and kw["other_commits_only"] for sha, kw in withdrawn
+    )
 
 
 def test_publish_switch_off_keeps_adr_0023(run, monkeypatch):

@@ -115,6 +115,28 @@ def mock_transport_client() -> Iterator[Callable[..., httpx.Client]]:
         c.close()
 
 
+@pytest.fixture
+def unstated_repo_is_public(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For test files about routing between backends, not about privacy: a
+    review or call that does not say whose code it holds is public there.
+
+    In production it is private (`private_code`), and `test_private_code`
+    tests that without this fixture. What a test does say still counts: a
+    private repo or an `engine:private` mark is private here too."""
+    import llm_client
+    import private_code
+
+    real = private_code.private_or_unknown
+    monkeypatch.setattr(
+        private_code, "private_or_unknown",
+        lambda context: real({"repo_private": False, **(context or {})}),
+    )
+    monkeypatch.setattr(
+        llm_client, "_spark_data_class_header",
+        lambda: "private" if (job := llm_client._SPARK_JOB.get()) and not job.public else "public",
+    )
+
+
 @pytest.fixture(autouse=True)
 def _every_poller_pass_is_due(monkeypatch: pytest.MonkeyPatch) -> None:
     """Which run a pass lands on depends on the clock. A test of what a pass
@@ -142,11 +164,11 @@ def _forget_outage_streak() -> Iterator[None]:
     reviews must not age into the next test's advisory."""
     mod = sys.modules.get("personas.code_reviewer.outage_advisory")
     if mod is not None:
-        mod._local = None  # noqa: SLF001
+        mod._local.clear()  # noqa: SLF001
     yield
     mod = sys.modules.get("personas.code_reviewer.outage_advisory")
     if mod is not None:
-        mod._local = None  # noqa: SLF001
+        mod._local.clear()  # noqa: SLF001
 
 
 @pytest.fixture(autouse=True)

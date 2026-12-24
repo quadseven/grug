@@ -24,6 +24,9 @@ from adapters.pg_rate_limit_store import try_reserve_day_slot
 from llm_client import Backend, Hunk, review_diff
 from review_evidence import assemble_evidence
 
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
+
 _RESERVE_DAY = "adapters.pg_rate_limit_store.try_reserve_day_slot"
 _RELEASE = "adapters.pg_rate_limit_store.release_day_slot"
 _PAID = "deepseek-v4.1-flash"
@@ -432,22 +435,20 @@ def test_every_shipped_go_model_has_verified_data_terms() -> None:
         *_shipped("GRUG_OPENCODE_GO_FALLBACK_MODEL").values(),
         lc._OPENCODE_GO_DEFAULT_MODEL,
     }
-    assert shipped <= availability._OPENCODE_GO_PRIVATE_SAFE_MODELS
+    assert shipped <= availability._OPENCODE_GO_VETTED_MODELS
 
 
 @pytest.mark.parametrize("off_list", ["muse-spark-1.3-contributor", "iceman-contributor-free"])
-@pytest.mark.parametrize("pr_context", [_PRIVATE, {"repo": "o/r", "pr_number": 1}, None],
-                         ids=["private", "visibility-unknown", "no-context"])
-def test_a_model_off_the_list_never_receives_a_private_diff(
+@pytest.mark.parametrize("pr_context", [_PRIVATE, {**_PUBLIC, "engine_private": True}],
+                         ids=["private", "marked-public"])
+def test_no_go_model_ever_receives_a_private_diff(
     monkeypatch, off_list, pr_context,
 ) -> None:
     monkeypatch.setenv("GRUG_OPENCODE_GO_SECOND_MODEL", off_list)
     http = _Http({_PAID: httpx.ConnectError("down"), _FREE_GO: _finding()})
     _review(http, _Counter(), pr_context)
     assert off_list not in http.models
-    # A private diff asks the Sparks before Go, so compare the Go calls only;
-    # the free Go model is not private-safe, so only the paid one is asked.
-    assert [m for m in http.models if m in (_PAID, _FREE_GO)] == [_PAID]
+    assert [m for m in http.models if m in (_PAID, _FREE_GO)] == []
 
 
 @pytest.mark.parametrize("trains", [
@@ -458,7 +459,7 @@ def test_a_training_go_model_serves_known_public_repos_only(trains) -> None:
     """grug#2031: OpenCode retired Beam Free for Beam Contributor, which
     trains on request data. No Beam, contributor or SubQ model may be
     approved for private code, and the gate refuses it before the network."""
-    assert trains not in availability._OPENCODE_GO_PRIVATE_SAFE_MODELS
+    assert trains not in availability._OPENCODE_GO_VETTED_MODELS
     tier = lc._opencode_go_extra_model_config(trains, 5.0)
     with pytest.raises(lc.BackendDisabledError):
         availability._refuse_unusable_backend(tier, public=False)
@@ -480,7 +481,7 @@ def test_past_the_even_line_and_the_floor_the_review_goes_to_the_cave_not_anothe
             return super().__call__(url, **kwargs)
 
     http = _Recording({_PAID: _finding(_PAID)})
-    _review(http, _Counter(used=2), _PRIVATE)
+    _review(http, _Counter(used=2), _PUBLIC)
     assert _PAID not in http.models
     assert urls, "the Cave was never asked"
     assert all(urlsplit(url).hostname == "cave.test" for url in urls), urls

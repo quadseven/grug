@@ -25,8 +25,9 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Optional, cast
 
+import private_code
 from llm_backend import BackendConfig
 from llm_client import (
     JUDGE_BATCH_SIZE, FindingJudgement, Hunk, JudgeFindingRepr, PrContext,
@@ -537,7 +538,11 @@ def _judge_secrets(
     judge_status: Callable[[bool], None] | None,
     secrets_unjudged: Callable[[int], None] | None,
 ) -> tuple[Finding, ...]:
-    """The secret candidates' findings, from the in-cluster judge only."""
+    """The secret candidates' findings, from the in-cluster judge only.
+
+    The evidence holds the raw value, so the call is private work whatever the
+    repository: the last bar and the gateway's self-hosted-only route hold it."""
+    pr_context = cast(PrContext, {**(pr_context or {}), "engine_private": True})
     if cave is None:
         log.warning(
             "secrets_await_judge_unconfigured",
@@ -643,7 +648,7 @@ def _judge_batch(
         not judgements
         and config is None
         and redact
-        and not bool((pr_context or {}).get("engine_private"))
+        and not private_code.private_or_unknown(pr_context)
     ):
         cave = _cave_judge_config()
         if cave is not None:
