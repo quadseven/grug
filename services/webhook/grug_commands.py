@@ -79,6 +79,10 @@ ELDER_RERUN_VERBS = frozenset({"improve", "resume", "review"})
 # answered on the pull request. Every other verb keeps the author-or-write gate.
 BOT_RERUN_VERBS = ELDER_RERUN_VERBS | {"recheck"}
 
+# The re-run verbs that need a write role on the repo or an allowed App
+# (#2268). `/grug review` is for people and Apps that work on the repo.
+WRITE_ROLE_VERBS = frozenset({"review"})
+
 
 @dataclass(frozen=True)
 class GrugCommand:

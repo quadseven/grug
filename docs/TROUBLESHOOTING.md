@@ -78,10 +78,14 @@ for the full slash-command reference.
 ### Write-permission refusals
 
 - **Symptom:**
-  - For `/grug improve`, `/grug resume`, `/grug review`, or `/grug recheck`,
+  - For `/grug improve`, `/grug resume`, or `/grug recheck`,
     Grug replies:
     `Grug refused /grug <verb>: the sender has no write role on this repo. Only the PR author, a write collaborator, or an allowed App bot can re-run <Chief|Elder> here. Comment /grug <verb> again.`
     or `Grug refused /grug <verb>: the permission lookup failed...`
+  - For `/grug review`, Grug replies once per pull request:
+    `/grug review needs a write role on this repo or an allowed App.`
+    or, when the role could not be read, at most once in ten minutes:
+    `Grug could not read your role on this repo. Comment /grug review again.`
   - For `/grug learnings delete <digest>` (any non-`list` mutation), Grug
     replies:
     `Grug refused /grug learnings mutation: write access to this repo is required.`
@@ -90,9 +94,11 @@ for the full slash-command reference.
 - **Cause:**
   - Standard commands require the PR author or a collaborator with `write`,
     `maintain`, or `admin` permission.
-  - Rerun commands (`improve`, `resume`, `review`, `recheck`) also allow a
+  - Rerun commands (`improve`, `resume`, `recheck`) also allow a
     GitHub App bot (`Bot` account) whose login is listed in
     `GRUG_ALLOWED_APP_BOT_LOGINS`.
+  - `/grug review` requires a collaborator with `write`, `maintain`, or `admin`
+    permission, or such an App bot.
   - `/grug learnings delete` requires `write`, `maintain`, or `admin`
     permission on the repository; the PR-author short-circuit does not apply
     (so fork authors without write access are refused). `/grug learnings list`

@@ -125,7 +125,8 @@ def _note_body(policy: AutoPausePolicy) -> str:
         "Tribe still hunting, so Elder rest and not review each push.\n\n"
         "- Comment `/grug resume` when ready: Elder wake and review all "
         "that changed since Elder last looked.\n"
-        "- Comment `/grug review` for one look now. Elder keep resting after."
+        "- Comment `/grug review` for one look now (needs a write role). "
+        "Elder keep resting after."
     )
 
 

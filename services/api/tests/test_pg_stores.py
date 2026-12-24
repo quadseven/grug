@@ -663,6 +663,17 @@ def test_elder_shutdown_sweep_releases_real_claim(pg):
     lease.close()
 
 
+def test_a_released_delivery_can_be_claimed_again(pg):
+    from adapters import pg_install_store as store
+
+    assert store.claim_delivery("answer-1", ttl_seconds=600) is True
+    assert store.claim_delivery("answer-2") is True
+    assert store.claim_delivery("answer-1", ttl_seconds=600) is False
+    store.release_delivery("answer-1")
+    assert store.claim_delivery("answer-1", ttl_seconds=600) is True
+    assert store.claim_delivery("answer-2") is False
+
+
 def test_claim_delivery_concurrent_exactly_one_winner(pg):
     """The reason this suite needs REAL Postgres: N racing claimants,
     exactly one True."""
