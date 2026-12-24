@@ -1332,10 +1332,9 @@ whose visibility is unknown counts as private.
   repository's `dep_watch_enabled` for the third.
 - The deep arm's address (`GRUG_DEEP_SHADOW_URL`) must be a self-hosted machine;
   the short list takes it from the setting as it is.
-- Before rolling an Elder image back, set
-  `GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool,opencode-go,subscription`
-  on the Elder workloads. All reviews, public ones too, then run on self-hosted
-  models whatever the image.
+- Before rolling an Elder image back, add `opencode-go` and `subscription` to
+  `GRUG_DISABLED_BACKENDS` on the Elder workloads. All reviews, public ones too,
+  then run on self-hosted models whatever the image.
 
 ## Elder fast lane (ADR-0029)
 
