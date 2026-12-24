@@ -87,6 +87,7 @@ from personas.code_reviewer.elder_review import (
     stop_staleness_watch,
 )
 from personas.code_reviewer.markings import review_run_started
+from personas.code_reviewer.engine_private import engine_private_labels
 from personas.guard.dispatch import dispatch_guard_review
 from personas.smasher.dispatch import dispatch_smasher_review
 from personas.walkthrough.dispatch import dispatch_walkthrough_review
@@ -1255,7 +1256,9 @@ def _run_one(
     # Neither dispatch raises a wire exception: each fetches the diff, re-runs
     # its persona, publishes, and upserts the verdict (heal-in-place on an
     # unchanged head, append on a moved-on PR). A repeat outage degrades to a
-    # published `errored` row - the job still completed.
+    # published `errored` row - the job still completed. Guard alone raises when
+    # a check that holds or frees Elder's approval did not land: this message
+    # runs again.
     if persona in _GUARD:
         dispatch_guard_review(
             payload, blocking=bool(cfg.get("guard_blocking", False)),
@@ -2147,6 +2150,9 @@ def _review_payload(
             "number": pr_number,
             "title": str(pr.get("title") or ""),
             "body": str(pr.get("body") or ""),
+            # Only the label that picks the engine: every label here also
+            # enters the skip rules and the carried verdict's context.
+            "labels": engine_private_labels(pr),
             "draft": bool(pr.get("draft", False)),
             "user": {
                 "login": str((pr.get("user") or {}).get("login") or ""),

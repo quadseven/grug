@@ -48,10 +48,11 @@ import httpx
 from activity_log import record_check_verdict
 from github_app_auth import get_app_id, with_install_token_retry
 from github_checks_client import CheckRunResult, list_check_runs_for_ref, post_check_run
+from github_reviews_client import list_reviews
 from personas.code_reviewer import carry_forward
 from personas.code_reviewer.elder_review import check_review_job_cancelled
 from personas.code_reviewer.review_timing import ReviewTiming
-from personas.code_reviewer.thread_resolver import MAX_LISTED_THREADS, verify_outdated_threads
+from personas.code_reviewer.thread_resolver import MAX_LISTED_THREADS, is_grug, verify_outdated_threads
 from personas.tribe import CHECK_ELDER
 
 log = logging.getLogger(
@@ -63,6 +64,8 @@ log = logging.getLogger(
 # approved head with unchanged patch and context and no open carried
 # thread (#2266); anything unproven reviews normally.
 CARRY_ACTIONS = frozenset({"synchronize", "review"})
+
+_ELDER_REVIEW_TAG = "<!-- grug:review persona=elder -->"
 
 _HUNK_HEADER_RE = re.compile(r"^@@ [^@]* @@")
 _BINARY_MARKERS = ("Binary files ", "GIT binary patch")
@@ -188,6 +191,8 @@ class CarryRequest:
     config: str = ""
     # The PR's base commit, which a carried base merge must come from.
     base_sha: str = ""
+    # The app's own pull request: it never gets an approval.
+    own_pr: bool = False
 
     @property
     def pr(self) -> str:
@@ -425,6 +430,30 @@ def _reverified(
     return carry_forward.reverify_carried(selected, head, None, None)
 
 
+def approval_owed(req: CarryRequest) -> bool:
+    """Whether this passed head has no live approval by Elder: held back,
+    withdrawn or never given. "Already reviewed" would leave it so, and the
+    review runs instead. Reviews that cannot be read count as owed. The app
+    never approves its own pull request, so nothing is owed there."""
+    if req.own_pr:
+        return False
+    try:
+        reviews = with_install_token_retry(
+            req.installation_id,
+            lambda token: list_reviews(token, req.owner, req.repo_name, pull_number=req.pull_number),
+        )
+    except Exception as e:  # noqa: BLE001 - unproven means a normal review
+        log.warning("elder_same_head_reviews_unread", extra={"pr": req.pr, "kind": type(e).__name__})
+        return True
+    return not any(
+        review.get("state") == "APPROVED"
+        and review.get("commit_id") == req.head_sha
+        and _ELDER_REVIEW_TAG in str(review.get("body") or "")
+        and is_grug((review.get("user") or {}).get("login"))
+        for review in reviews or ()
+    )
+
+
 def _same_head_answer(req: CarryRequest, carried: _Carried) -> dict[str, Any] | None:
     """The structured already-reviewed answer for an unchanged head, or None
     so the review runs (#2268).
@@ -432,8 +461,12 @@ def _same_head_answer(req: CarryRequest, carried: _Carried) -> dict[str, Any] | 
     The thread state must be the one stored with the passed head: no open
     carried thread and a digest equal to the stored one. A thread that was
     resolved, replied to or added since the pass reviews again. So does a
+    head on which no approval by Elder stands (`approval_owed`), a
     thread listing that fails, and a record with no digest (written before
     #2268)."""
+    if approval_owed(req):
+        log.info("elder_already_reviewed_approval_owed", extra={"pr": req.pr, "head": req.head_sha[:8]})
+        return None
     threads = carry_forward.list_threads(
         req.installation_id, req.owner, req.repo_name, req.pull_number,
     )

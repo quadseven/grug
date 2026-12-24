@@ -439,6 +439,7 @@ def test_dispatch_publishes_kept_sast_finding_and_drives_verdict(monkeypatch):
     SAST finding drives the verdict to failure. The Elder LLM review is clean
     (no findings) so the published finding is purely the SAST tracer's."""
     monkeypatch.setattr(guard_dispatch, "with_install_token_retry", lambda iid, fn: fn("tok"))
+    monkeypatch.setattr(guard_dispatch, "withdraw_approvals_awaiting_judge", lambda *a: 0)
     # The exploitability judge KEEPS the candidate.
     monkeypatch.setattr(
         "personas.code_reviewer.sast.judge_findings",
@@ -469,6 +470,7 @@ def test_dispatch_suppressed_sast_finding_not_published(monkeypatch):
     """#400 AC2: the #391-shape candidate the judge SUPPRESSES is NOT published
     (no inline comment, verdict stays clean)."""
     monkeypatch.setattr(guard_dispatch, "with_install_token_retry", lambda iid, fn: fn("tok"))
+    monkeypatch.setattr(guard_dispatch, "withdraw_approvals_awaiting_judge", lambda *a: 0)
     monkeypatch.setattr(
         "personas.code_reviewer.sast.judge_findings",
         lambda *a, **kw: (FindingJudgement(finding_index=0, is_real_bug=False, reasoning="public param name, not a secret value"),),
@@ -761,6 +763,7 @@ def _wire_guard_dispatch(
     posted_review: list = []
     verdicts: list[dict] = []
     monkeypatch.setattr(guard_dispatch, "with_install_token_retry", lambda iid, fn: fn("tok"))
+    monkeypatch.setattr(guard_dispatch, "withdraw_approvals_awaiting_judge", lambda *a: 0)
     monkeypatch.setattr(guard_dispatch, "fetch_pr_diff", lambda *a, **kw: diff_text)
     monkeypatch.setattr(
         guard_dispatch,

@@ -136,6 +136,7 @@ def test_dispatch_publishes_vulnerable_dep_finding(monkeypatch):
     """#434 AC: a vulnerable dep the judge KEEPS publishes via the existing
     check-run + inline-review path."""
     monkeypatch.setattr(guard_dispatch, "with_install_token_retry", lambda iid, fn: fn("tok"))
+    monkeypatch.setattr(guard_dispatch, "withdraw_approvals_awaiting_judge", lambda *a: 0)
     # No SAST candidates; one SCA candidate.
     monkeypatch.setattr(guard_dispatch, "scan_candidates", lambda *a, **kw: ())
     monkeypatch.setattr(

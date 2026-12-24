@@ -239,7 +239,7 @@ from personas.code_reviewer.verify import (
     downgrade_unresolved_symbols,
     verify_findings,
 )
-from personas.tribe import CHECK_ELDER
+from personas.tribe import CHECK_ELDER, CHECK_GUARD
 from adapters.install_store import (  # type: ignore
     CommentFindingOrigin,
     put_comment_record,
@@ -250,6 +250,8 @@ from personas.code_reviewer.red_ci import (
     pull_base_branch, red_ci_note, red_required_checks, required_check_names,
     withdrawal_message,
 )
+from personas.code_reviewer import secret_wait
+from personas.code_reviewer.secret_wait import AWAITING_NOTE, UNREAD_NOTE, with_retries
 from personas.code_reviewer.markings import (  # noqa: F401 - re-exported: callers and tests import these from dispatch
     _activity_families,
     _AGENT_META_PREAMBLE,
@@ -2861,9 +2863,9 @@ class _Tier1Publication:
     deferred_approval: bool
     # Why a head with nothing blocking is still not approved, or "".
     withheld: str = ""
-    # grug#2075: required checks red on the head that turned an APPROVE
-    # into a COMMENT; the review body names them.
-    red_checks: tuple[str, ...] = ()
+    # What on the head turned an APPROVE into a COMMENT (`_ApprovalHold`):
+    # the review body carries it. "" when nothing did.
+    hold_note: str = ""
     # grug#2156: the carried high/critical findings a REQUEST_CHANGES rests
     # on, named in the review body; "" when none.
     carried_note: str = ""
@@ -3060,8 +3062,8 @@ def _review_pass(
         comments = _read_prior_comments(run, comments)
         try:
             markings = _project_tier1(run, diff, assessment, comments, plan)
-            review_result = _with_body_note(_with_red_ci_note(
-                markings.review, plan.red_checks,
+            review_result = _with_body_note(_with_hold_note(
+                markings.review, plan.hold_note,
                 head_sha=run.head_sha, run_started_at=run.run_started_at,
             ), plan.carried_note)
         except ValueError as e:
@@ -3351,6 +3353,7 @@ def _carry_request(run: _ReviewRun, base_repo_config: RepoConfig) -> carry_verdi
         blocking=run.blocking, title=run.pr_context["title"], body=run.pr_context["body"],
         labels=run.labels, author_family=run.pr_context.get("author_family") or "",
         config=repr(base_repo_config), base_sha=run.base_sha,
+        own_pr=is_grug(run.author_login),
     )
 
 
@@ -4432,23 +4435,24 @@ def _render_tier1_summary(
 
 def _gate_tier1_approval(
     run: _ReviewRun, event: ReviewEvent,
-) -> tuple[ReviewEvent, tuple[str, ...]]:
-    """(event, red required checks) once an APPROVE has met its last gates;
+) -> tuple[ReviewEvent, str]:
+    """(event, what holds it back) once an APPROVE has met its last gates;
     any other event passes through untouched."""
     if event != "APPROVE":
-        return event, ()
+        return event, ""
     if _pr_head_state(
         run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
     ) != "current":
         # #1781: a push landed after this run read the head (or the head
         # could not be confirmed). Never approve a head that is not current.
-        return "COMMENT", ()
-    # grug#2075: a merge gate trusts this approval, so it never lands over a
-    # required check that is already red on the head.
-    red_checks = _red_required_on_head(
+        return "COMMENT", ""
+    # A merge gate trusts this approval, so it never lands over a required
+    # check that is already red on the head (#2075), nor while a secret
+    # finding on it awaits its judge (`secret_wait`).
+    note = _approval_hold_on_head(
         run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
-    )
-    return ("COMMENT" if red_checks else "APPROVE"), red_checks
+    ).note
+    return ("COMMENT" if note else "APPROVE"), note
 
 
 def _tier1_paths_complete(diff: _PreparedDiff, assessment: _ReviewAssessment) -> bool:
@@ -4542,7 +4546,7 @@ def _plan_tier1_publication(
     # defers its approval to the deep append, which approves only if it
     # finishes clean; if it fails or degrades the head stays unapproved.
     deferred_approval = verdict == "APPROVE" and deep_plan is not None
-    event, red_checks = _gate_tier1_approval(
+    event, hold_note = _gate_tier1_approval(
         run, "COMMENT" if deferred_approval else verdict,
     )
     # grug#1429 pin + closure, then grug#1212's degraded lead: a degraded
@@ -4553,8 +4557,8 @@ def _plan_tier1_publication(
         withheld=withheld,
     )
     summary = _lead_if_degraded(summary, evaluation)
-    if red_checks:
-        summary += f"\n\n{red_ci_note(red_checks)}"
+    if hold_note:
+        summary += f"\n\n{hold_note}"
     if outage.advisory:
         title = ADVISORY_TITLE
         summary = advisory_summary(outage, summary)
@@ -4574,7 +4578,7 @@ def _plan_tier1_publication(
         conclusion=conclusion, title=title, summary=summary, outcome=outcome,
         event=event, phase=tier1_phase, pinned_issues=pinned_issues, listed_threads=listed_threads,
         deep_plan=deep_plan, deferred_approval=deferred_approval, withheld=withheld,
-        red_checks=red_checks,
+        hold_note=hold_note,
         carried_note=carry_forward.review_note(carried) if event == "REQUEST_CHANGES" else "",
         # A degraded pass can report earlier findings, but its lack of model
         # coverage is not new evidence against an approval of this head.
@@ -4586,19 +4590,19 @@ def _plan_tier1_publication(
     )
 
 
-def _with_red_ci_note(
-    review: ReviewResult | None, red_checks: tuple[str, ...], *,
+def _with_hold_note(
+    review: ReviewResult | None, note: str, *,
     head_sha: str, run_started_at: datetime,
 ) -> ReviewResult | None:
-    """The review an approval turned into a COMMENT over red required checks
-    (grug#2075), carrying the sentence that names them. A COMMENT with no new
+    """The review an approval turned into a COMMENT, carrying the sentence
+    that says what holds it back (`_ApprovalHold`). A COMMENT with no new
     inline comment builds no review, so this one is body-only; the note goes
     above the machine-read tags."""
-    if not red_checks:
+    if not note:
         return review
     if review is None:
         review = _verdict_only_review(head_sha, "COMMENT", "elder", run_started_at)
-    return _with_body_note(review, red_ci_note(red_checks))
+    return _with_body_note(review, note)
 
 
 def _with_body_note(review: ReviewResult | None, note: str) -> ReviewResult | None:
@@ -6397,28 +6401,71 @@ def _required_checks_for_pr(
         return None
 
 
-def _red_required_on_head(
+@dataclass(frozen=True)
+class _ApprovalHold:
+    """What on a head stands against Elder's approval, by its check runs."""
+
+    red_checks: tuple[str, ...] = ()
+    # A secret finding on the head has no verdict yet (`secret_wait`).
+    waits_for_judge: bool = False
+    # The check runs could not be read, so neither question has an answer.
+    unread: bool = False
+
+    @property
+    def note(self) -> str:
+        """The sentences the review carries, or "" when nothing holds it."""
+        return "\n\n".join(filter(None, (
+            red_ci_note(self.red_checks),
+            AWAITING_NOTE if self.waits_for_judge else "",
+            UNREAD_NOTE if self.unread else "",
+        )))
+
+
+def _approval_hold_on_head(
     installation_id: int, owner: str, repo_name: str, pull_number: int,
     head_sha: str,
-) -> tuple[str, ...]:
-    """The required checks red on `head_sha` right now (grug#2075).
+) -> _ApprovalHold:
+    """What stands against an approval of `head_sha` right now, read fresh.
 
-    Read fresh just before an approval. A failed check-run listing is no
-    evidence of red and returns (): the `check_run.completed` handler still
-    withdraws the approval when the red result lands. The rules are read
-    only when some non-Grug check is red, so a green head costs one call."""
+    A check-run listing that keeps failing holds the approval back (fail
+    closed): Guard may already have finished on this head, and then nothing
+    comes after the approval to withdraw it."""
     try:
-        runs = with_install_token_retry(
+        runs = with_retries(lambda: with_install_token_retry(
             installation_id,
             lambda token: list_check_runs_for_ref(token, owner, repo_name, head_sha),
+        ))
+        secrets = secret_wait.read_head_state(
+            installation_id, owner, repo_name, pull_number, head_sha,
         )
-    except Exception as e:  # noqa: BLE001 - no evidence of red
+    except Exception as e:  # noqa: BLE001 - no answer; the approval waits
         log.warning(
-            "elder_red_ci_check_runs_unreadable",
+            "elder_head_check_runs_unreadable",
             extra={"pr": f"{owner}/{repo_name}#{pull_number}", "kind": type(e).__name__},
         )
-        return ()
+        return _ApprovalHold(unread=True)
     runs = list(runs or ())
+    hold = _ApprovalHold(
+        red_checks=_red_required_among(
+            runs, installation_id, owner, repo_name, pull_number,
+        ),
+        waits_for_judge=secrets.waits,
+    )
+    if hold.waits_for_judge:
+        log.info(
+            "elder_approval_withheld_secret_awaits_judge",
+            extra={"pr": f"{owner}/{repo_name}#{pull_number}"},
+        )
+    return hold
+
+
+def _red_required_among(
+    runs: list[dict[str, Any]],
+    installation_id: int, owner: str, repo_name: str, pull_number: int,
+) -> tuple[str, ...]:
+    """The required checks red among a head's check runs (#2075). The
+    rules are read only when some non-Grug check is red, so a green head
+    costs no further call."""
     if not red_required_checks(runs, None):
         return ()
     required = _required_checks_for_pr(installation_id, owner, repo_name, pull_number)
@@ -6431,36 +6478,47 @@ def _red_required_on_head(
     return red
 
 
-def _withdraw_if_red_after_approval(
+def _withdraw_if_held_after_approval(
     installation_id: int, owner: str, repo_name: str, pull_number: int,
     head_sha: str,
 ) -> int:
-    """Read the head's checks once more right after Elder posted an APPROVE
-    (grug#2075), and withdraw it if a required check is red by now.
+    """Read the head's checks once more right after Elder posted an APPROVE,
+    and withdraw it if a required check is red by now (#2075) or Guard
+    says by now that a secret finding awaits its judge.
 
     Closes the window between the pre-approval read and the post: a check
-    that went red there had its `check_run.completed` delivery handled while
-    the approval was not yet listed, so the handler found nothing to
-    dismiss. A completion before this read is seen here; one after it is
-    delivered after the approval exists, and the handler dismisses it."""
-    red = _red_required_on_head(installation_id, owner, repo_name, pull_number, head_sha)
-    if not red:
-        return 0
-    return withdraw_approvals_over_red_check(
-        installation_id, owner, repo_name, pull_number, head_sha, red[0],
-    )
+    that landed there was handled while the approval was not yet listed, so
+    its handler (or Guard itself) found nothing to dismiss. A check before
+    this read is seen here; one after it finds the approval and dismisses
+    it. A read that fails here leaves that window open, so it withdraws too
+    (fail closed)."""
+    hold = _approval_hold_on_head(installation_id, owner, repo_name, pull_number, head_sha)
+    if hold.red_checks:
+        return withdraw_approvals_over_red_check(
+            installation_id, owner, repo_name, pull_number, head_sha, hold.red_checks[0],
+        )
+    if hold.waits_for_judge:
+        return withdraw_approvals_awaiting_judge(
+            installation_id, owner, repo_name, pull_number, head_sha,
+        )
+    if hold.note:
+        return _withdraw_head_approvals(
+            installation_id, owner, repo_name, pull_number, head_sha,
+            message=hold.note, reason="checks_unread",
+        )
+    return 0
 
 
 def _recheck_tier1_approval(
     run: _ReviewRun, plan: _Tier1Publication, review: _PostedReview,
 ) -> _Tier1Publication:
-    """The plan as published: a Tier-1 APPROVE withdrawn because a required
-    check went red after the pre-approval read reads as a COMMENT, so the
+    """The plan as published: a Tier-1 APPROVE withdrawn over what landed on
+    the head after the pre-approval read reads as a COMMENT, so the
     withdrawn approval does not dismiss Elder's older blocks."""
     if (
-        plan.event == "APPROVE" and not plan.red_checks
+        plan.event == "APPROVE"
         and review.response is not None
-        and _withdraw_if_red_after_approval(
+        and _withdraw_if_held_after_approval(
             run.installation_id, run.owner, run.repo_name, run.pull_number,
             run.head_sha,
         )
@@ -6474,11 +6532,35 @@ def withdraw_approvals_over_red_check(
     head_sha: str, check_name: str,
 ) -> int:
     """Dismiss Elder's approvals of exactly `head_sha` because a required
-    check went red on it after the review (grug#2075). Approvals of other
-    heads and anyone else's reviews are left alone. Best-effort: a failure
-    is logged. Returns how many were dismissed."""
+    check went red on it after the review (#2075). Returns how many
+    were dismissed."""
+    return _withdraw_head_approvals(
+        installation_id, owner, repo_name, pull_number, head_sha,
+        message=withdrawal_message(check_name, head_sha), reason="red_ci", check=check_name,
+    )
+
+
+def withdraw_approvals_awaiting_judge(
+    installation_id: int, owner: str, repo_name: str, pull_number: int,
+    head_sha: str,
+) -> int:
+    """Dismiss Elder's approvals of exactly `head_sha` because a secret
+    finding on it awaits its judge. Returns how many were dismissed."""
+    return _withdraw_head_approvals(
+        installation_id, owner, repo_name, pull_number, head_sha,
+        message=AWAITING_NOTE, reason="secret_awaits_judge", check=CHECK_GUARD,
+    )
+
+
+def _withdraw_head_approvals(
+    installation_id: int, owner: str, repo_name: str, pull_number: int,
+    head_sha: str, *, message: str, reason: str, check: str = "",
+) -> int:
+    """Dismiss Elder's approvals of exactly `head_sha`, saying `message`.
+    The log row keeps its name for every cause; `reason` tells them apart.
+    Approvals of other heads and anyone else's reviews are left alone.
+    Best-effort: a failure is logged."""
     pr = f"{owner}/{repo_name}#{pull_number}"
-    message = withdrawal_message(check_name, head_sha)
     dismissed = 0
     try:
         reviews = with_install_token_retry(
@@ -6509,7 +6591,7 @@ def withdraw_approvals_over_red_check(
     if dismissed:
         log.info(
             "elder_approval_withdrawn_red_ci",
-            extra={"pr": pr, "check": check_name, "count": dismissed},
+            extra={"pr": pr, "check": check, "count": dismissed, "reason": reason},
         )
     return dismissed
 
@@ -6750,21 +6832,21 @@ def _post_deferred_approval(
     ):
         log.info("elder_deferred_approval_stood_down", extra={"pr": pr})
         return
-    red_checks = _red_required_on_head(
+    hold_note = _approval_hold_on_head(
         installation_id, owner, repo_name, pull_number, head_sha,
-    )
-    # grug#2075: over a red required check the approval becomes a
-    # body-only COMMENT that names the check.
-    review = _with_red_ci_note(
-        None, red_checks, head_sha=head_sha, run_started_at=run_started_at,
-    ) if red_checks else build_review_result(
+    ).note
+    # Over a red required check (#2075) or an unjudged secret finding
+    # the approval becomes a body-only COMMENT that says so.
+    review = _with_hold_note(
+        None, hold_note, head_sha=head_sha, run_started_at=run_started_at,
+    ) if hold_note else build_review_result(
         CodeReviewEvaluation(findings=(), conclusion="success"),
         head_sha=head_sha, event="APPROVE", posts_verdict=True,
         run_started_at=run_started_at,
     )[0]
     if review is None:
         return
-    if note and not red_checks:
+    if note and not hold_note:
         review = replace(review, body=f"{review.body}\n\n{note}")
     try:
         response = with_install_token_retry(
@@ -6779,11 +6861,11 @@ def _post_deferred_approval(
             extra={"pr": pr, "kind": type(e).__name__, **_http_error_detail(e)},
         )
         return
-    if red_checks:
-        log.info("elder_deferred_approval_withheld_red_ci", extra={"pr": pr})
+    if hold_note:
+        log.info("elder_deferred_approval_withheld", extra={"pr": pr})
         return
     log.info("elder_deferred_approval_posted", extra={"pr": pr})
-    if _withdraw_if_red_after_approval(
+    if _withdraw_if_held_after_approval(
         installation_id, owner, repo_name, pull_number, head_sha,
     ):
         return

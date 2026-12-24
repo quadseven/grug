@@ -23,10 +23,15 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from llm_client import _cave_judge_config, FindingJudgement, Hunk, JudgeFindingRepr, PrContext, judge_findings
+from llm_backend import BackendConfig
+from llm_client import (
+    JUDGE_BATCH_SIZE, FindingJudgement, Hunk, JudgeFindingRepr, PrContext,
+    _cave_judge_config, _review_deadline, judge_findings,
+)
 from review_evidence import assemble_evidence, without_author_text
 
 from .analyzer_sandbox import SandboxUnavailable, read_only_tree, run_analyzer, sandbox_env, without_engine_config
@@ -45,6 +50,10 @@ CLEARTEXT_SECRET_LOG = "cleartext-secret-log"
 # can special-case it without importing secret_scan, which would cycle
 # (secret_scan imports Candidate from this module). secret_scan re-imports it.
 EXPOSED_SECRET = "exposed-secret"
+# The in-cluster judge's time for all secret findings of one Guard run: the
+# scanner's cap of 100 is four calls. With the calls for the other findings
+# after it, Guard's job stays inside the queue's 900-second lease.
+_SECRET_JUDGE_SECONDS = 300.0
 
 # IaC misconfiguration class (#447). Defined here (not in iac_scan) for the same
 # no-cycle reason as EXPOSED_SECRET; iac_scan re-imports it.
@@ -472,6 +481,7 @@ def judge_candidates(
     pr_context: Optional[PrContext] = None,
     file_contents: dict[str, str] | None = None,
     judge_status: Callable[[bool], None] | None = None,
+    secrets_unjudged: Callable[[int], None] | None = None,
 ) -> tuple[Finding, ...]:
     """Precision layer: LLM-judge each candidate for real exploitability and
     return Findings for the KEPT (exploitable) ones, suppressing the rest.
@@ -489,57 +499,24 @@ def judge_candidates(
     if not candidates:
         return ()
 
-    # #439 (ADR-0009): route the exposed-secret class to the in-cluster
-    # Cave judge (raw value never leaves the boundary) and the remaining
-    # classes to the SaaS judge with REDACTED input (2d). When the Cave is
-    # unconfigured/unreachable, secrets fall back to today's SaaS path
-    # (unredacted - the class needs the raw value; detection beats privacy
-    # regression until the gateway route is live), logged either way.
+    # #439 (ADR-0009): the exposed-secret class goes to the in-cluster Cave
+    # judge and nowhere else, so its raw value never leaves the boundary. The
+    # remaining classes go to the SaaS judge with REDACTED input (2d). A
+    # secret candidate without a verdict (no Cave configured, no answer, or
+    # an answer that skips it) is counted for `secrets_unjudged`: Guard says
+    # so on its check and Elder's approval waits (`secret_wait`).
     cave = _cave_judge_config()
     secrets = tuple(c for c in candidates if c.vuln_class == EXPOSED_SECRET)
     others = tuple(c for c in candidates if c.vuln_class != EXPOSED_SECRET)
 
-    if cave is None or not secrets:
-        # Single-call path. Redact iff no secret candidate rides along
-        # (a secret candidate on SaaS still needs its raw value).
-        kept, ok = _judge_batch(
-            candidates, hunks, installation_id,
+    kept: tuple[Finding, ...] = ()
+    if secrets:
+        kept = _judge_secrets(
+            secrets, hunks, installation_id, cave,
             pr_context=pr_context, file_contents=file_contents,
-            config=None, redact=not secrets,
+            judge_status=judge_status, secrets_unjudged=secrets_unjudged,
         )
-        if judge_status is not None:
-            judge_status(ok)
-        return kept
-
-    kept, cave_ok = _judge_batch(
-        secrets, hunks, installation_id,
-        pr_context=pr_context, file_contents=file_contents,
-        config=cave, redact=False,
-    )
-    if judge_status is not None:
-        judge_status(cave_ok)
-    if not cave_ok:
-        # The Cave judge FAILED (transport/config/parse - NOT an
-        # all-suppressed verdict, which returns judged_ok=True with an
-        # empty kept). FAIL-CLOSED (codex PR #486 round 2): once the
-        # in-cluster boundary is CONFIGURED, a raw secret batch never
-        # falls back to SaaS - the outage moment is exactly when the
-        # privacy control matters most. The secret candidates are
-        # suppressed for THIS pass (same fail-closed shape as any judge
-        # outage), re-triggered on the next push/rerun; the monitored
-        # log line below is the alerting channel.
-        log.warning(
-            "cave_judge_failed_secrets_suppressed",
-            extra={"installation_id": installation_id, "secrets": len(secrets)},
-        )
-        kept = ()
-    else:
-        log.info(
-            "cave_judge_used",
-            extra={"installation_id": installation_id, "secrets": len(secrets),
-                   "kept": len(kept)},
-        )
-    others_kept, others_ok = _judge_batch(
+    others_kept, others_ok, _ = _judge_batch(
         others, hunks, installation_id,
         pr_context=pr_context, file_contents=file_contents,
         config=None, redact=True,
@@ -547,6 +524,69 @@ def judge_candidates(
     if judge_status is not None and others:
         judge_status(others_ok)
     return kept + others_kept
+
+
+def _judge_secrets(
+    secrets: tuple[Candidate, ...],
+    hunks: tuple[DiffHunk, ...],
+    installation_id: int,
+    cave: BackendConfig | None,
+    *,
+    pr_context: Optional[PrContext],
+    file_contents: dict[str, str] | None,
+    judge_status: Callable[[bool], None] | None,
+    secrets_unjudged: Callable[[int], None] | None,
+) -> tuple[Finding, ...]:
+    """The secret candidates' findings, from the in-cluster judge only."""
+    if cave is None:
+        log.warning(
+            "secrets_await_judge_unconfigured",
+            extra={"installation_id": installation_id, "secrets": len(secrets)},
+        )
+        kept, cave_ok, unjudged = (), False, len(secrets)
+    else:
+        kept, cave_ok, unjudged = (), True, 0
+        # The judge takes a bounded number of findings per call. All calls of
+        # a run share one limit, so a silent judge cannot hold Guard's job
+        # past the queue's lease.
+        with _review_deadline(time.monotonic() + _SECRET_JUDGE_SECONDS):
+            for start in range(0, len(secrets), JUDGE_BATCH_SIZE):
+                batch_kept, batch_ok, batch_unjudged = _judge_batch(
+                    secrets[start:start + JUDGE_BATCH_SIZE], hunks, installation_id,
+                    pr_context=pr_context, file_contents=file_contents,
+                    config=cave, redact=False,
+                )
+                kept += batch_kept
+                cave_ok = cave_ok and batch_ok
+                unjudged += batch_unjudged
+    if judge_status is not None:
+        judge_status(cave_ok)
+    if unjudged and secrets_unjudged is not None:
+        secrets_unjudged(unjudged)
+    if cave is None:
+        return ()
+    if not cave_ok:
+        # The Cave judge FAILED (transport/config/parse - NOT an
+        # all-suppressed verdict, which returns judged_ok=True with an
+        # empty kept). FAIL-CLOSED (codex PR #486 round 2): once the
+        # in-cluster boundary is CONFIGURED, a raw secret batch never
+        # falls back to SaaS - the outage moment is exactly when the
+        # privacy control matters most. The secret candidates are
+        # not published for THIS pass (same fail-closed shape as any judge
+        # outage) and wait for a later push or rerun; the monitored log
+        # line below is the alerting channel.
+        log.warning(
+            "cave_judge_failed_secrets_suppressed",
+            extra={"installation_id": installation_id, "secrets": len(secrets),
+                   "unjudged": unjudged, "kept": len(kept)},
+        )
+    else:
+        log.info(
+            "cave_judge_used",
+            extra={"installation_id": installation_id, "secrets": len(secrets),
+                   "kept": len(kept)},
+        )
+    return kept
 
 
 def _judge_batch(
@@ -558,11 +598,12 @@ def _judge_batch(
     file_contents: dict[str, str] | None,
     config,
     redact: bool,
-) -> tuple[tuple[Finding, ...], bool]:
+) -> tuple[tuple[Finding, ...], bool, int]:
     """One judge call over one candidate batch - the pre-#439 body of
     judge_candidates, parameterized by backend config + redaction.
 
-    Returns (kept_findings, judged_ok). `judged_ok` distinguishes "the
+    Returns (kept_findings, judged_ok, unjudged): `unjudged` counts the
+    candidates that got no verdict of their own. `judged_ok` distinguishes "the
     judge RAN and returned verdicts" (kept may legitimately be empty -
     every candidate suppressed) from "the judge FAILED" (error or the
     ()-on-failure shape) - codex PR #486 HIGH: conflating the two made a
@@ -570,7 +611,7 @@ def _judge_batch(
     leaking exactly the benign/example credentials the in-cluster judge
     had correctly suppressed."""
     if not candidates:
-        return (), True
+        return (), True, 0
     reprs = [_candidate_to_repr(c) for c in candidates]
     # grug#1569: author prose must never talk the judge out of a detection.
     evidence = assemble_evidence(
@@ -613,13 +654,15 @@ def _judge_batch(
             judgements = call_judge(cave, False)
     if not judgements:
         # judge_findings' ()-on-failure shape for a non-empty batch.
-        return (), False
+        return (), False, len(candidates)
 
     by_index = {j.finding_index: j for j in judgements}
     kept: list[Finding] = []
+    unjudged = 0
     for i, c in enumerate(candidates):
         j = by_index.get(i)
         if j is None:
+            unjudged += 1
             # The judge returned no verdict for this candidate -> can't confirm
             # exploitability -> suppress (fail-closed, same as an outage).
             log.info(
@@ -647,7 +690,7 @@ def _judge_batch(
                 suggestion=None,
             )
         )
-    return tuple(kept), True
+    return tuple(kept), True, unjudged
 
 
 # The judge sees the full raw file content (#336), so its free-text `reasoning`
