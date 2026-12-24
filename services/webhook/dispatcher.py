@@ -1382,6 +1382,72 @@ def _refuse_accept(
     )
 
 
+# Why a re-run command was not run, as its refusal says it.
+_LOOKUP_FAILED = "the permission lookup failed"
+_NO_WRITE_ROLE = "the sender has no write role on this repo"
+
+# How long the one answer per pull request holds (#2268): longer than a
+# pull request stays open. The answer to a failed lookup asks for another
+# try, so it is given again after ten minutes.
+_WRITE_ROLE_ANSWER_TTL_S = 365 * 24 * 3600
+_LOOKUP_FAILED_ANSWER_TTL_S = 600
+
+
+def _answer_write_role_once(
+    reason: str, *, installation_id: int, owner: str, repo_name: str,
+    pr_number: int, verb: str,
+) -> None:
+    """Say once per pull request that `/grug <verb>` needs a write role or an
+    allowed App (#2268); every repeat, whoever sends it, is only logged. A
+    failed role lookup has its own answer, at most one in ten minutes.
+
+    The claim comes before the reply, so two comments at once get one answer.
+    A claim that cannot be read stays silent. A reply that GitHub refused, or
+    that never reached it, gives the claim back; one whose answer was lost on
+    the way keeps it, since the comment may stand. Never raises."""
+    import httpx  # type: ignore
+    from adapters.pg_install_store import claim_delivery, release_delivery  # type: ignore
+    from github_app_auth import with_install_token_retry  # type: ignore
+    from interactive import _post_reply  # type: ignore
+
+    lookup_failed = reason == _LOOKUP_FAILED
+    where = {"owner": owner, "repo": repo_name, "pr_number": pr_number, "verb": verb}
+    key = (
+        f"write-role:{verb}:{'lookup' if lookup_failed else 'role'}:"
+        f"{installation_id}:{owner}/{repo_name}#{pr_number}"
+    )
+    try:
+        first = claim_delivery(
+            key, ttl_seconds=_LOOKUP_FAILED_ANSWER_TTL_S if lookup_failed else _WRITE_ROLE_ANSWER_TTL_S,
+        )
+    except Exception as e:  # noqa: BLE001 - an unreadable claim answers nothing
+        log.warning("write_role_answer_claim_failed", extra={**where, "kind": type(e).__name__})
+        return
+    if not first:
+        log.info("write_role_answer_repeated", extra=where)
+        return
+    body = (
+        f"Grug could not read your role on this repo. Comment `/grug {verb}` again."
+        if lookup_failed else
+        f"`/grug {verb}` needs a write role on this repo or an allowed App."
+    )
+    try:
+        with_install_token_retry(
+            int(installation_id),
+            lambda token: _post_reply(token, owner, repo_name, int(pr_number), body),
+        )
+        return
+    except Exception as e:  # noqa: BLE001 - token minting can fail outside httpx
+        log.warning("write_role_answer_failed", extra={**where, "kind": type(e).__name__})
+        never_sent = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+        if isinstance(e, httpx.RequestError) and not isinstance(e, never_sent):
+            return
+    try:
+        release_delivery(key)
+    except Exception as e:  # noqa: BLE001 - costs the one answer, never the webhook
+        log.warning("write_role_answer_release_failed", extra={**where, "kind": type(e).__name__})
+
+
 def _refuse_rerun_command(
     reason: str, *, installation_id: int, owner: str, repo_name: str,
     pr_number: int, verb: str,
@@ -1390,10 +1456,18 @@ def _refuse_rerun_command(
 
     A refused command that vanishes looks like one that worked (grug#1270),
     so the reader is told why and invited to comment again. Best-effort: a
-    reply GitHub refuses must not turn the refusal into a webhook 500."""
+    reply GitHub refuses must not turn the refusal into a webhook 500.
+    A verb in WRITE_ROLE_VERBS has its own answer, once per pull request."""
     from github_app_auth import with_install_token_retry  # type: ignore
+    from grug_commands import WRITE_ROLE_VERBS  # type: ignore
     from interactive import _reply  # type: ignore
 
+    if verb in WRITE_ROLE_VERBS:
+        _answer_write_role_once(
+            reason, installation_id=installation_id, owner=owner,
+            repo_name=repo_name, pr_number=pr_number, verb=verb,
+        )
+        return
     _reply(
         lambda fn: with_install_token_retry(int(installation_id), fn),
         owner, repo_name, int(pr_number),
@@ -1449,7 +1523,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
     comment_id = comment.get("id")
     label_trigger = bool(payload.get("_grug_label_trigger"))
     from grug_commands import (  # type: ignore
-        BOT_RERUN_VERBS, ELDER_RERUN_VERBS, VERB_PERSONA, parse_command,
+        BOT_RERUN_VERBS, ELDER_RERUN_VERBS, VERB_PERSONA, WRITE_ROLE_VERBS, parse_command,
     )
     cmd = parse_command(body)
     if cmd is None:
@@ -1570,14 +1644,18 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
             # the lookup would fail (404) - short circuit it instead. Only
             # improve / resume / review and recheck (grug#1722) are opened to
             # bots; the other verbs keep the strict author-or-write gate.
+            # `review` needs the write role itself or an allowed App (#2268);
+            # another App has no role to look up.
             if cmd.verb in BOT_RERUN_VERBS and _sender_is_allowed_app_bot(
                 sender_type, sender_login
             ):
                 has_write = True
+            elif cmd.verb in WRITE_ROLE_VERBS and sender_type == "Bot":
+                has_write = False
             else:
                 has_write = _actor_has_write(
                     int(installation_id), owner, repo_name, sender_login,
-                    allow_author=(cmd.verb != "learnings"),
+                    allow_author=cmd.verb != "learnings" and cmd.verb not in WRITE_ROLE_VERBS,
                     pr_author_login=pr_author_login,
                 )
     except httpx.RequestError as e:
@@ -1591,7 +1669,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
         # Transport failures must answer reruns just like failed HTTP lookups.
         elif cmd.verb in BOT_RERUN_VERBS and not label_trigger:
             _refuse_rerun_command(
-                "the permission lookup failed", installation_id=int(installation_id),
+                _LOOKUP_FAILED, installation_id=int(installation_id),
                 owner=owner, repo_name=repo_name, pr_number=int(pr_number),
                 verb=cmd.verb,
             )
@@ -1609,7 +1687,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
             )
         elif cmd.verb in BOT_RERUN_VERBS and not label_trigger:
             _refuse_rerun_command(
-                "the permission lookup failed", installation_id=int(installation_id),
+                _LOOKUP_FAILED, installation_id=int(installation_id),
                 owner=owner, repo_name=repo_name, pr_number=int(pr_number),
                 verb=cmd.verb,
             )
@@ -1633,7 +1711,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
             )
         elif cmd.verb in BOT_RERUN_VERBS and not label_trigger:
             _refuse_rerun_command(
-                "the sender has no write role on this repo",
+                _NO_WRITE_ROLE,
                 installation_id=int(installation_id), owner=owner,
                 repo_name=repo_name, pr_number=int(pr_number),
                 verb=cmd.verb,

@@ -2522,7 +2522,7 @@ def _delivery_pk(delivery_id: str) -> str:
     return f"DELIVERY#{delivery_id}"
 
 
-def claim_delivery(delivery_id: str) -> bool:
+def claim_delivery(delivery_id: str, *, ttl_seconds: int = _DELIVERY_CLAIM_TTL_HOURS * 3600) -> bool:
     """Win-once idempotency claim. True = this caller won; False = the
     delivery was already claimed (redelivery / async retry -> SKIP).
 
@@ -2532,12 +2532,12 @@ def claim_delivery(delivery_id: str) -> bool:
     Fails OPEN on empty delivery_id (same reasoning as the DDB adapter:
     a possible double-review beats a silently-skipped one). Any other
     database error propagates - callers degrade explicitly, we never
-    swallow into a false 'claimed'.
+    swallow into a false 'claimed'. `ttl_seconds` is how long the claim holds.
     """
     if not delivery_id:
         return True
     pg_base.maybe_purge_expired()
-    ttl = int(datetime.now(timezone.utc).timestamp() + _DELIVERY_CLAIM_TTL_HOURS * 3600)
+    ttl = int(datetime.now(timezone.utc).timestamp() + ttl_seconds)
     with get_pool().connection() as conn:
         row = conn.execute(
             """
@@ -2556,6 +2556,16 @@ def claim_delivery(delivery_id: str) -> bool:
             },
         ).fetchone()
     return row is not None
+
+
+def release_delivery(delivery_id: str) -> None:
+    """Give a `claim_delivery` claim back, for a caller whose claimed write
+    did not land. Raises on a database error."""
+    with get_pool().connection() as conn:
+        conn.execute(
+            "DELETE FROM grug_kv WHERE pk = %s AND sk = %s",
+            (_delivery_pk(delivery_id), "META"),
+        )
 
 
 _PULSE_NUDGE_TTL_DAYS = 7
