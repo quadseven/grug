@@ -196,8 +196,8 @@ from personas.code_reviewer.quarantine import (
     sensitive_paths,
 )
 from personas.code_reviewer.persona import (
-    CodeReviewEvaluation, Finding, evaluate_diff, with_degradation,
-    with_extra_findings, with_findings,
+    CodeReviewEvaluation, DroppedFinding, Finding, evaluate_diff, with_degradation,
+    with_dropped, with_dropped_findings, with_extra_findings, with_findings,
 )
 from personas.code_reviewer.removed_files import (
     REMOVED_REFERENCE_CHECK_FAILED, apply_removal_acceptances,
@@ -3982,7 +3982,9 @@ def _review_and_adjudicate_tier1(
             hunks=diff.hunks, unreviewed_paths=diff.unreviewed_paths,
         )
         if killed:
-            current = with_findings(current, verified)
+            current = with_dropped_findings(
+                with_findings(current, verified), ((k.reason, k.finding) for k in killed),
+            )
         _record_verification_kills(
             killed, installation_id=run.installation_id, owner=run.owner,
             repo_name=run.repo_name, pull_number=run.pull_number, arm="tier1",
@@ -5313,6 +5315,8 @@ class _QuarantinedPassResult:
     outcome: str
     sensitive_paths: int
     model_calls: int
+    dropped_by_check: tuple[tuple[str, int], ...] = ()
+    dropped_blocking: tuple[DroppedFinding, ...] = ()
 
 
 def _execute_quarantined_pass(
@@ -5336,6 +5340,7 @@ def _execute_quarantined_pass(
     pr = f"{owner}/{repo_name}#{pull_number}"
     outcome = "unavailable"
     findings: tuple[Finding, ...] | None = None
+    graded: CodeReviewEvaluation | None = None
     model_calls = 0
     try:
         with _review_deadline(started + _staged_review_budget_s()):
@@ -5370,6 +5375,8 @@ def _execute_quarantined_pass(
         outcome=outcome,
         sensitive_paths=len(paths),
         model_calls=model_calls,
+        dropped_by_check=graded.dropped_by_check if graded and findings is not None else (),
+        dropped_blocking=graded.dropped_blocking if graded and findings is not None else (),
     )
 
 
@@ -5406,6 +5413,7 @@ def _merge_quarantined_pass(
     )
     if merged is not None and merged.findings != evaluation.findings:
         evaluation = with_findings(evaluation, merged.findings)
+    evaluation = with_dropped(evaluation, result.dropped_by_check, result.dropped_blocking)
     return evaluation, "" if outcome == "reviewed" else QUARANTINE_UNAVAILABLE_NOTE
 
 
@@ -5512,6 +5520,8 @@ class _SecondLineagePassResult:
     outcome: str
     sensitive_paths: int
     model_calls: int
+    dropped_by_check: tuple[tuple[str, int], ...] = ()
+    dropped_blocking: tuple[DroppedFinding, ...] = ()
 
 
 def _execute_second_lineage_pass(
@@ -5534,6 +5544,7 @@ def _execute_second_lineage_pass(
     pr = f"{owner}/{repo_name}#{pull_number}"
     author_family = (fresh.pr_context or {}).get("author_family")
     findings: tuple[Finding, ...] | None = None
+    graded: CodeReviewEvaluation | None = None
     outcome = "single-lineage"
     model_calls = 0
     try:
@@ -5570,6 +5581,8 @@ def _execute_second_lineage_pass(
         outcome=outcome,
         sensitive_paths=len(paths),
         model_calls=model_calls,
+        dropped_by_check=graded.dropped_by_check if graded and findings is not None else (),
+        dropped_blocking=graded.dropped_blocking if graded and findings is not None else (),
     )
 
 
@@ -5614,6 +5627,7 @@ def _merge_second_lineage_pass(
     )
     if merged is not None and merged.findings != evaluation.findings:
         evaluation = with_findings(evaluation, merged.findings)
+    evaluation = with_dropped(evaluation, result.dropped_by_check, result.dropped_blocking)
     return evaluation, "" if merged is not None else SINGLE_LINEAGE_NOTE
 
 
@@ -5944,7 +5958,10 @@ def _apply_bound_name_downgrade(
                 "arm": arm,
             },
         )
-    return with_findings(evaluation, findings)
+    return with_dropped_findings(with_findings(evaluation, findings), (
+        (reason, finding) for finding, reason, _ in rows
+        if reason in ("cited_code_not_in_file", "direction_claim_held")
+    ))
 
 
 def _apply_unresolved_symbol_downgrade(
@@ -6171,7 +6188,9 @@ def _grade_deep_response(
             unreviewed_paths=evidence.unreviewed_paths,
         )
         if killed:
-            current = with_findings(current, verified)
+            current = with_dropped_findings(
+                with_findings(current, verified), ((k.reason, k.finding) for k in killed),
+            )
         _record_verification_kills(
             killed,
             installation_id=installation_id,
@@ -6202,7 +6221,11 @@ def _grade_deep_response(
         installation_id=installation_id,
         pr=f"{owner}/{repo_name}#{pull_number}",
     )
-    return funnel.evaluation, funnel.graded, funnel.verdicts, len(funnel.suppressed)
+    # Tier-1 has a line of its own for these; no other pass does.
+    graded = with_dropped(
+        funnel.evaluation, (("no_reachable_caller", funnel.defensive_dropped),),
+    )
+    return graded, funnel.graded, funnel.verdicts, len(funnel.suppressed)
 
 
 def _publish_deep_check(
@@ -7516,6 +7539,9 @@ def _async_deep_append_if_needed(
     # budget on a diff Tier-1 already judged clean published `success` over
     # ground the deep arm never finished walking.
     combined = with_degradation(combined, deep_eval)
+    combined = with_dropped(
+        combined, deep_eval.dropped_by_check, deep_eval.dropped_blocking,
+    )
 
     private = private_code.private_or_unknown(pr_context)
     outage = observe_outage(combined, blocking=blocking, record=False, private=private)

@@ -14,6 +14,7 @@ import logging
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 from unittest.mock import MagicMock
 
 import httpx
@@ -412,76 +413,201 @@ def test_a_private_second_lineage_reaches_no_one(network, context) -> None:
     assert net.urls == []
 
 
+_LLM = "_shared/llm_client.py"
 # Functions that pass a call on and leave the scope to whoever calls them.
-_INNER = frozenset({
-    "_ask_subscription_lanes", "_call_llm_attempt", "_deep_response", "_dispatch",
-    "_file_split", "_review_cave_primary", "_review_cloud_primary", "_review_diff_dispatch",
-    "_review_reasoner_diff_once", "_run_cohort", "_run_deep_arm", "_run_free_provider_fallback",
+# Before adding one, read that every caller of it opens the scope.
+_INNER = {(_LLM, name) for name in (
+    "_ask_subscription_lanes", "_call_llm_attempt", "_deep_response", "_dispatch", "_file_split",
+    "_review_cave_primary", "_review_cloud_primary", "_review_diff_dispatch",
+    "_review_reasoner_diff_once", "_run_cohort", "_run_deep_arm",
+    "_run_free_provider_fallback",
     "_run_go_last_resort", "_run_llm_attempt", "_run_review_arm", "_run_subscription_fallback",
-    "_run_whole_diff", "_split_and_merge", "_try_cloud_primary",
-    "_ask_subscription_lanes.ask", "_run_whole_diff.call", "review_reasoner_diff.run_cohort",
-})
+    "_run_whole_diff", "_split_and_merge", "_try_cloud_primary", "_ask_subscription_lanes.ask",
+    "_run_whole_diff.call", "review_reasoner_diff.run_cohort",
+)}
 # Calls that name no repository on purpose: only self-hosted models get them.
-_OWN_MODELS_ONLY = frozenset({"_generate_docstring", "_generate_tests", "_shadow_deep_vllm"})
+_OWN_MODELS_ONLY = {
+    ("webhook/docstring_action.py", "_generate_docstring"),
+    ("webhook/test_action.py", "_generate_tests"),
+    (_LLM, "_shadow_deep_vllm"),
+}
+# The only functions that may send through the wire themselves.
+_AT_THE_WIRE = {
+    (_LLM, "_call_subscription_riding_flaps"), (_LLM, "_call_private_until"), (_LLM, "_call_until"),
+}
+_SENDERS = frozenset({"call", "post", "_send", "_post_with_retries", "_post_with_retries_cancellable"})
 
 
-def _ways_without_a_scope() -> set[str]:
-    """Every function from which a model call can start outside a scope that
-    says whose code it holds, followed upwards from `_call_backend`. A nested
-    function reads `outer.inner` and counts where `outer` uses it."""
-    root = Path(lc.__file__).resolve().parent.parent
-    uses: list[tuple[str, bool, str, bool, str]] = []  # name, plain, function, in a scope, file
-    defined: dict[str, set[str]] = {}
+class _Use(NamedTuple):
+    """One place that reads a name."""
 
-    def visit(node, function, scoped, file) -> None:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            defined[file].add(node.name)
-            function = f"{function}.{node.name}" if function else node.name
-            scoped = False
-        if isinstance(node, ast.With):
-            calls = [i.context_expr.func for i in node.items if isinstance(i.context_expr, ast.Call)]
-            inner = scoped or any(
-                getattr(c, "attr", getattr(c, "id", "")) in ("_spark_job_scope", "_deadline") for c in calls
-            )
-            for item in node.items:
-                visit(item, function, scoped, file)
-            for child in node.body:
-                visit(child, function, inner, file)
-            return
-        if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
-            plain = isinstance(node, ast.Name)
-            uses.append((node.id if plain else node.attr, plain, function or file, scoped, file))
-        for child in ast.iter_child_nodes(node):
-            visit(child, function, scoped, file)
+    name: str
+    owner: str | None  # the module or object it is read from, None for a local name
+    function: str  # `outer.inner` for a nested one, the file at module level
+    scoped: bool  # inside a `with` that says whose code it is
+    file: str
 
-    for part in ("_shared", "webhook", "api"):
-        for path in (root / part).rglob("*.py"):
-            if "tests" not in path.parts:
-                file = str(path.relative_to(root))
-                defined[file] = set()
-                visit(ast.parse(path.read_text(encoding="utf-8")), None, False, file)
+
+def _imported(tree: ast.Module) -> dict[str, tuple[str, str | None]]:
+    """Each local name an import gives: the name it stands for, and the module
+    it was taken from (None for a module itself)."""
+    return {
+        alias.asname or alias.name: (alias.name, getattr(node, "module", None))
+        for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+    }
+
+
+def _opens_a_scope(node: ast.With) -> bool:
+    calls = [i.context_expr.func for i in node.items if isinstance(i.context_expr, ast.Call)]
+    return any(getattr(c, "attr", getattr(c, "id", "")) in ("_spark_job_scope", "_deadline") for c in calls)
+
+
+class _Reader(ast.NodeVisitor):
+    """Collects the uses of one file, renamed imports under their real name."""
+
+    def __init__(self, file: str, tree: ast.Module) -> None:
+        self.file, self.names = file, _imported(tree)
+        self.function, self.scoped = "", False
+        self.uses: list[_Use] = []
+        self.defined: set[str] = set()
+        self.visit(tree)
+
+    def visit_FunctionDef(self, node) -> None:
+        self.defined.add(node.name)
+        before = self.function, self.scoped
+        self.function, self.scoped = f"{self.function}.{node.name}".lstrip("."), False
+        self.generic_visit(node)
+        self.function, self.scoped = before
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_With(self, node: ast.With) -> None:
+        for item in node.items:
+            self.visit(item)
+        before = self.scoped
+        self.scoped = before or _opens_a_scope(node)
+        for child in node.body:
+            self.visit(child)
+        self.scoped = before
+
+    def _use(self, name: str, owner: str | None) -> None:
+        self.uses.append(_Use(name, owner, self.function or self.file, self.scoped, self.file))
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if isinstance(node.ctx, ast.Load):
+            self._use(*self.names.get(node.id, (node.id, None)))
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if isinstance(node.ctx, ast.Load):
+            owner = node.value.id if isinstance(node.value, ast.Name) else ""
+            self._use(node.attr, self.names.get(owner, (owner, None))[0])
+        self.generic_visit(node)
+
+
+_SERVICES = Path(lc.__file__).resolve().parent.parent
+
+
+def _readers(root: Path) -> dict[str, _Reader]:
+    paths = (p for part in ("_shared", "webhook", "api") for p in (root / part).rglob("*.py"))
+    files = {str(p.relative_to(root)): p for p in paths if "tests" not in p.parts}
+    return {file: _Reader(file, ast.parse(p.read_text(encoding="utf-8"))) for file, p in files.items()}
+
+
+def _reaches(use: _Use, door: tuple[str, str], readers: dict[str, _Reader]) -> bool:
+    """True when `use` is a use of `door`, a (file, function) pair."""
+    home, function = door
+    outer, _, name = function.rpartition(".")
+    if use.name != name or (use.file, use.function) == door:
+        return False
+    if outer:
+        return use.owner is None and use.file == home and f"{use.function}.".startswith(f"{outer}.")
+    return use.file == home or name not in readers[use.file].defined
+
+
+def _ways_without_a_scope(root: Path = _SERVICES) -> set[tuple[str, str]]:
+    """Every (file, function) from which a model call can start outside a
+    scope that says whose code it holds, followed upwards from
+    `_call_backend`. A nested function counts where its outer one uses it."""
+    readers = _readers(root)
+    open_uses = [use for reader in readers.values() for use in reader.uses if not use.scoped]
     found: set[tuple[str, str]] = set()
-    todo = [("_call_backend", "_shared/llm_client.py")]
+    todo = [(_LLM, "_call_backend")]
     while todo:
-        door, home = todo.pop()
-        outer, _, name = door.rpartition(".")
-        for used, plain, function, scoped, file in uses:
-            if used != name or scoped or function == door or (function, file) in found:
-                continue
-            if outer and not (plain and file == home and f"{function}.".startswith(f"{outer}.")):
-                continue
-            if not outer and file != home and name in defined[file]:
-                continue
-            found.add((function, file))
-            if function not in _OWN_MODELS_ONLY:
-                todo.append((function, file))
-    return {function for function, _file in found}
+        door = todo.pop()
+        new = {(u.file, u.function) for u in open_uses if _reaches(u, door, readers)} - found
+        found |= new
+        todo += new - _OWN_MODELS_ONLY
+    return found
+
+
+def _at_the_wire(root: Path = _SERVICES) -> set[tuple[str, str]]:
+    """Every (file, function) that uses a sending function of `provider_wire`,
+    as `provider_wire.call` or imported by name."""
+    return {
+        (file, use.function) for file, reader in _readers(root).items() for use in reader.uses
+        if use.name in _SENDERS and use.owner == "provider_wire"
+    }
 
 
 def test_every_way_to_a_model_says_whose_code_it_holds() -> None:
     """A new caller outside `_spark_job_scope` counts as private, so public
     work would silently lose its backends. Give it the scope."""
     assert _ways_without_a_scope() == _INNER | _OWN_MODELS_ONLY
+
+
+def test_only_three_functions_send_through_the_wire() -> None:
+    """`provider_wire.call` takes `public` from its caller. These functions
+    ask the one question; another one could answer it by itself."""
+    assert _at_the_wire() == _AT_THE_WIRE
+
+
+_PLANTED = {
+    "a renamed import": (
+        "from llm_client import _call_backend as ask\ndef look():\n    ask()\n", "look",
+    ),
+    "a renamed module": (
+        "import llm_client as other\ndef look():\n    other._call_backend()\n", "look",
+    ),
+    "a name that is allowed elsewhere": (
+        "import llm_client\ndef _dispatch():\n    llm_client._call_backend()\n", "_dispatch",
+    ),
+    "a call kept in a variable": (
+        "from llm_client import _call_backend\ndef look():\n    ask = _call_backend\n    ask()\n", "look",
+    ),
+    "a function inside a scope": (
+        "import llm_client as lc\ndef look():\n    with lc._spark_job_scope({}):\n"
+        "        def later():\n            lc._call_backend()\n        return later\n", "look.later",
+    ),
+}
+
+
+def _planted(tmp_path: Path, source: str) -> Path:
+    for file, text in ((_LLM, "def _call_backend():\n    pass\n"), ("webhook/new.py", source)):
+        (tmp_path / file).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / file).write_text(text, encoding="utf-8")
+    return tmp_path
+
+
+@pytest.mark.parametrize(("source", "function"), _PLANTED.values(), ids=_PLANTED.keys())
+def test_the_guard_finds_a_planted_way(tmp_path, source, function) -> None:
+    ways = _ways_without_a_scope(_planted(tmp_path, source))
+    assert ("webhook/new.py", function) in ways - _INNER - _OWN_MODELS_ONLY
+
+
+def test_the_guard_passes_a_call_inside_a_scope(tmp_path) -> None:
+    source = "import llm_client as lc\ndef look():\n    with lc._spark_job_scope({}):\n        lc._call_backend()\n"
+    assert _ways_without_a_scope(_planted(tmp_path, source)) == set()
+
+
+@pytest.mark.parametrize("source", [
+    "import provider_wire\ndef look():\n    provider_wire.call(1, public=True)\n",
+    "import provider_wire as wire\ndef look():\n    wire.call(1, public=True)\n",
+    "from provider_wire import call as ask\ndef look():\n    ask(1, public=True)\n",
+    "from provider_wire import _post_with_retries\ndef look():\n    _post_with_retries(1, public=True)\n",
+])
+def test_the_guard_finds_a_planted_call_at_the_wire(tmp_path, source) -> None:
+    assert _at_the_wire(_planted(tmp_path, source)) == {("webhook/new.py", "look")}
 
 
 # --- the judges -------------------------------------------------------------
@@ -915,7 +1041,8 @@ def test_a_private_change_without_new_pins_says_nothing_about_them(monkeypatch) 
 
 
 @pytest.mark.parametrize(
-    ("context", "queued"), [(PUBLIC, 1), *((c, 0) for c in PRIVATE_KINDS.values() if c)],
+    ("context", "queued"), [(PUBLIC, 1), *((c, 0) for c in PRIVATE_KINDS.values())],
+    ids=["public", *PRIVATE_KINDS],
 )
 def test_only_public_hunks_go_to_the_fallback_queue(monkeypatch, context, queued) -> None:
     jobs: list = []
