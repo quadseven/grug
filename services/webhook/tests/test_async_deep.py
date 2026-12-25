@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
@@ -570,6 +571,32 @@ def test_async_deep_arm_ran_clean_still_publishes_success(monkeypatch):
     assert "did not run" not in deep[-1]["title"]
     assert "did not run" not in deep[-1]["summary"]
     assert "appended after Tier-1 completed" in deep[-1]["summary"]
+
+
+def test_the_deep_append_says_what_its_checks_dropped(monkeypatch):
+    """The counts of both passes, and the place of a high finding (#2338)."""
+    from llm_client import Finding as LlmFinding
+
+    def ran(*rules):
+        return replace(_clean_tier1(), findings=tuple(
+            LlmFinding(path="src/auth.py", line=2, rule=rule, severity=severity,
+                       message="`other_client.fetch_all(everything)` never ends")
+            for rule, severity in rules
+        ))
+
+    monkeypatch.setattr(cr_dispatch, "grade_findings", lambda *a, **kw: ())
+    monkeypatch.setattr(
+        cr_dispatch, "fetch_file_contents",
+        lambda *a, **kw: {"src/auth.py": "context\nnew1\nnew2\n"},
+    )
+    posted = _run_escalated_review(
+        monkeypatch, deep=ran(("lost-error", "critical")),
+        tier1=lambda *a, **kw: ran(("race-condition", "high")),
+    )
+    summary = _deep_checks(posted)[-1]["summary"]
+    assert "dropped 2 finding(s): `cited_code_not_in_file` 2." in summary
+    assert "`lost-error` (critical) at `src/auth.py:2`" in summary
+    assert "`race-condition` (high) at `src/auth.py:2`" in summary
 
 
 def test_async_deep_clean_advisory_pass_says_why_it_is_neutral(monkeypatch):

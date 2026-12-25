@@ -18,6 +18,7 @@ import llm_client as lc
 from llm_client import Backend, LlmReviewResponse
 from llm_client import Finding as LlmFinding
 from personas.code_reviewer import dispatch as cr_dispatch
+from personas.code_reviewer.finding_funnel import filter_findings
 from personas.code_reviewer.markings import _review_stack_body, _summary_markdown
 from personas.code_reviewer.persona import (
     CodeReviewEvaluation, DroppedFinding, Finding, with_degradation, with_dropped,
@@ -57,7 +58,7 @@ _REAL_FIXES = {
     "a keyword": ("run(cmd.args, check=False)", "run(cmd.args, check=True)"),
     "in words": ("if session.expires > moment:", "compare session.expires with <= instead"),
     "in words, both sides": ("return key.strip() == other", "apply .strip() to both sides"),
-    "in words, one named": ("return join(key, other).strip()", "apply .strip() to other"),
+    "in words, one named": ("return join(key, rest).strip()", "apply .strip() to key"),
     "in words, deeper": ("return join(raw.strip())", "apply .strip() to the joined text"),
     "in words, order": ("return raw.strip()", "call .strip() on the text before the lookup"),
     "in words, two calls": ("return raw.strip()", "apply .strip() and .lower()"),
@@ -256,6 +257,14 @@ def test_a_dropped_high_or_critical_finding_is_named_by_place(no_model) -> None:
     ) in summary
 
 
+def test_a_scope_filter_counts_what_it_takes_out() -> None:
+    data = _finding(file="tests/fixtures/a/files/x.py", rule_name="dead-code")
+    evaluation = CodeReviewEvaluation(findings=(data, _finding()), conclusion="success")
+    left = filter_findings(evaluation, {}, {}).evaluation
+    assert left.findings == (_finding(),)
+    assert left.dropped_by_check == (("fixture_data", 1),)
+
+
 def test_a_place_another_pass_published_is_not_named() -> None:
     published = _finding(rule_name="missing-timeout", severity="critical")
     evaluation = with_dropped(
@@ -298,6 +307,29 @@ def test_the_counts_of_the_security_pass_reach_the_review(monkeypatch, no_model)
     assert dict(merged.dropped_by_check) == {
         **dict(_COUNTS), "fix_already_present": 3, "cited_code_not_in_file": 1,
     }
+    assert merged.dropped_blocking == (_NAMED,)
+
+
+def test_the_counts_of_the_second_lineage_reach_the_review(monkeypatch, no_model) -> None:
+    monkeypatch.setattr(cr_dispatch, "second_lineage_enabled", lambda: True)
+    monkeypatch.setattr(cr_dispatch, "high_risk_paths", lambda *a, **kw: ("src/x.py",))
+    monkeypatch.setattr(cr_dispatch, "_is_second_lineage", lambda *a, **kw: True)
+    monkeypatch.setattr(cr_dispatch, "put_second_lineage_rows", lambda rows: None)
+    monkeypatch.setattr(
+        cr_dispatch, "review_second_lineage", lambda *a, **kw: _response(*_DROPPED, _FOREIGN),
+    )
+    hunks = tuple(cr_dispatch.parse_diff(_DIFF))
+    evidence = assemble_evidence(
+        [lc.Hunk(path=h.file_path, body=h.body) for h in hunks],
+        pr_context={"repo_private": False}, file_contents={"src/x.py": _SOURCE},
+    )
+    first = CodeReviewEvaluation(findings=(), conclusion="success")
+    merged, _ = cr_dispatch._run_second_lineage_pass(
+        first, hunks, evidence, 11, primary_models=("a",), repo_config=cr_dispatch.RepoConfig(),
+        started=time.monotonic(), cancel_event=None, owner="o", repo_name="r",
+        pull_number=7, head_sha="abc", skip=False,
+    )
+    assert dict(merged.dropped_by_check) == {**dict(_COUNTS), "cited_code_not_in_file": 1}
     assert merged.dropped_blocking == (_NAMED,)
 
 

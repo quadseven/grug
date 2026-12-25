@@ -2946,7 +2946,11 @@ def test_dispatch_verification_kills_contradicted_finding(monkeypatch, caplog):
         review_span_context={"span_id": "rs1"},
     )
     monkeypatch.setattr(cr_dispatch, "review_diff", lambda *a, **kw: llm)
-    monkeypatch.setattr(cr_dispatch, "post_check_run", lambda *a, **kw: {})
+    checks: list = []
+    monkeypatch.setattr(
+        cr_dispatch, "post_check_run",
+        lambda token, owner, repo, result, **kw: checks.append(result) or {},
+    )
     # Judge says REAL - verification must still kill on repo evidence.
     monkeypatch.setattr(
         cr_dispatch, "grade_findings",
@@ -2978,6 +2982,9 @@ def test_dispatch_verification_kills_contradicted_finding(monkeypatch, caplog):
     assert row.reason == "sync_context"
     assert row.rule == "sync-io-in-async"
     assert row.path == "src/x.py"
+    # The review says so itself, with the place of a high one (#2338).
+    assert "dropped 1 finding(s): `sync_context` 1." in checks[-1].summary
+    assert "`sync-io-in-async` (high) at `src/x.py:2`" in checks[-1].summary
 
 
 def test_dispatch_refute_gate_kills_confidently_refuted_high_finding(monkeypatch, caplog):
