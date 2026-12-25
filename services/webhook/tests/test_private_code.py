@@ -7,11 +7,13 @@ and a public review must still be able to.
 """
 from __future__ import annotations
 
+import ast
 import http.server
 import json
 import logging
 import threading
 import time
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import httpx
@@ -32,6 +34,7 @@ from personas.code_reviewer import dispatch as cr_dispatch
 from personas.code_reviewer.criteria_coverage import LinkedCriterion
 from personas.code_reviewer.diff_parser import DiffHunk
 from personas.code_reviewer.judge import _judge_evidence_packet
+from personas.code_reviewer.quarantine import quarantined_evidence
 from personas.guard import dispatch as guard_dispatch
 from personas.walkthrough import dispatch as wt_dispatch
 from review_evidence import assemble_evidence
@@ -351,6 +354,134 @@ def test_a_403_ends_the_private_review_at_once(network, clock, family) -> None:
     net = network(own=lambda: _gateway_says("spark_gateway_forbidden", 403))
     assert review_diff(_evidence(context), installation_id=2).kind == "all_failed"
     assert net.urls == [OWN] and clock == []
+
+
+def _deep_evidence(context, staged: bool):
+    files, lines = (6, 900) if staged else (1, 40)
+    hunks = [
+        Hunk(path=f"src/m{i}.py", body="@@ -1 +1 @@\n" + "\n".join(f"+value_{j} = call({i}, {j})" for j in range(lines)))
+        for i in range(files)
+    ]
+    assert lc.review_is_staged(hunks) is staged
+    return assemble_evidence(hunks, pr_context=context)
+
+
+both_roads = pytest.mark.parametrize("staged", [False, True], ids=["whole", "staged"])
+
+
+@both_roads
+@pytest.mark.parametrize("priority", ["subscription", "cloud"])
+def test_a_public_deep_pass_asks_the_cloud_first(monkeypatch, network, refused, priority, staged) -> None:
+    monkeypatch.setenv("GRUG_REVIEW_BACKEND_PRIORITY", priority)
+    net = network()
+    out = lc.review_reasoner_diff(_deep_evidence(PUBLIC, staged), installation_id=2)
+    assert out.kind == "reviewed"
+    assert set(net.urls) == {lc._OPENCODE_GO_URL} and refused() == 0
+    assert lc._SPARK_JOB.get() is None, "the pass must not leave its scope behind"
+
+
+@both_roads
+@pytest.mark.parametrize("own", [None, httpx.ConnectError("down")], ids=["up", "down"])
+@private_kinds
+def test_a_private_deep_pass_stays_inside_on_both_roads(network, refused, context, own, staged) -> None:
+    net = network(own=own)
+    lc.review_reasoner_diff(_deep_evidence(context, staged), installation_id=2)
+    assert net.urls and net.outside == [] and refused() == 0
+
+
+@pytest.mark.parametrize("context", [PUBLIC, *PRIVATE_KINDS.values()], ids=["public", *PRIVATE_KINDS])
+def test_the_code_only_pass_keeps_whose_code_it_reads(network, refused, context) -> None:
+    """It drops the author's text from the context, never the visibility."""
+    net = network()
+    fresh = quarantined_evidence(_evidence(context), ("src/x.py",))
+    assert review_diff(fresh, installation_id=2).kind == "reviewed"
+    assert net.urls == [LANE if context is PUBLIC else OWN] and refused() == 0
+
+
+def test_a_public_second_lineage_asks_the_lane(network, refused) -> None:
+    net = network()
+    out = lc.review_second_lineage(_evidence(PUBLIC), 2, ("a-model",))
+    assert out.kind == "reviewed"
+    assert net.urls == [LANE] and refused() == 0
+
+
+@private_kinds
+def test_a_private_second_lineage_reaches_no_one(network, context) -> None:
+    net = network()
+    assert lc.review_second_lineage(_evidence(context), 2, ("a-model",)).kind != "reviewed"
+    assert net.urls == []
+
+
+# Functions that pass a call on and leave the scope to whoever calls them.
+_INNER = frozenset({
+    "_ask_subscription_lanes", "_call_llm_attempt", "_deep_response", "_dispatch",
+    "_file_split", "_review_cave_primary", "_review_cloud_primary", "_review_diff_dispatch",
+    "_review_reasoner_diff_once", "_run_cohort", "_run_deep_arm", "_run_free_provider_fallback",
+    "_run_go_last_resort", "_run_llm_attempt", "_run_review_arm", "_run_subscription_fallback",
+    "_run_whole_diff", "_split_and_merge", "_try_cloud_primary",
+    "_ask_subscription_lanes.ask", "_run_whole_diff.call", "review_reasoner_diff.run_cohort",
+})
+# Calls that name no repository on purpose: only self-hosted models get them.
+_OWN_MODELS_ONLY = frozenset({"_generate_docstring", "_generate_tests", "_shadow_deep_vllm"})
+
+
+def _ways_without_a_scope() -> set[str]:
+    """Every function from which a model call can start outside a scope that
+    says whose code it holds, followed upwards from `_call_backend`. A nested
+    function reads `outer.inner` and counts where `outer` uses it."""
+    root = Path(lc.__file__).resolve().parent.parent
+    uses: list[tuple[str, bool, str, bool, str]] = []  # name, plain, function, in a scope, file
+    defined: dict[str, set[str]] = {}
+
+    def visit(node, function, scoped, file) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defined[file].add(node.name)
+            function = f"{function}.{node.name}" if function else node.name
+            scoped = False
+        if isinstance(node, ast.With):
+            calls = [i.context_expr.func for i in node.items if isinstance(i.context_expr, ast.Call)]
+            inner = scoped or any(
+                getattr(c, "attr", getattr(c, "id", "")) in ("_spark_job_scope", "_deadline") for c in calls
+            )
+            for item in node.items:
+                visit(item, function, scoped, file)
+            for child in node.body:
+                visit(child, function, inner, file)
+            return
+        if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+            plain = isinstance(node, ast.Name)
+            uses.append((node.id if plain else node.attr, plain, function or file, scoped, file))
+        for child in ast.iter_child_nodes(node):
+            visit(child, function, scoped, file)
+
+    for part in ("_shared", "webhook", "api"):
+        for path in (root / part).rglob("*.py"):
+            if "tests" not in path.parts:
+                file = str(path.relative_to(root))
+                defined[file] = set()
+                visit(ast.parse(path.read_text(encoding="utf-8")), None, False, file)
+    found: set[tuple[str, str]] = set()
+    todo = [("_call_backend", "_shared/llm_client.py")]
+    while todo:
+        door, home = todo.pop()
+        outer, _, name = door.rpartition(".")
+        for used, plain, function, scoped, file in uses:
+            if used != name or scoped or function == door or (function, file) in found:
+                continue
+            if outer and not (plain and file == home and f"{function}.".startswith(f"{outer}.")):
+                continue
+            if not outer and file != home and name in defined[file]:
+                continue
+            found.add((function, file))
+            if function not in _OWN_MODELS_ONLY:
+                todo.append((function, file))
+    return {function for function, _file in found}
+
+
+def test_every_way_to_a_model_says_whose_code_it_holds() -> None:
+    """A new caller outside `_spark_job_scope` counts as private, so public
+    work would silently lose its backends. Give it the scope."""
+    assert _ways_without_a_scope() == _INNER | _OWN_MODELS_ONLY
 
 
 # --- the judges -------------------------------------------------------------

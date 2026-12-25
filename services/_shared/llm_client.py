@@ -4486,7 +4486,10 @@ def review_reasoner_diff(
         order_key=cohort_risk_key,
     )
     if not plan.staged:
-        with _review_deadline(time.monotonic() + _staged_review_budget_s()):
+        with (
+            _review_deadline(time.monotonic() + _staged_review_budget_s()),
+            _spark_job_scope(pr_context),
+        ):
             return _review_reasoner_diff_once(
                 evidence, installation_id, voice, cancel_event,
             )
@@ -7227,11 +7230,12 @@ def review_second_lineage(
         mechanical_diff=is_mechanical_diff([hunk.body for hunk in evidence.hunks]),
         author_family=avoid or None,
     )
-    response = _run_subscription_fallback(
-        messages, "v2", _llmobs_tags(pr_context), list(evidence.hunks),
-        pr_context, installation_id, walk=walk,
-        **({"cancel_event": cancel_event} if cancel_event is not None else {}),
-    )
+    with _spark_job_scope(pr_context):
+        response = _run_subscription_fallback(
+            messages, "v2", _llmobs_tags(pr_context), list(evidence.hunks),
+            pr_context, installation_id, walk=walk,
+            **({"cancel_event": cancel_event} if cancel_event is not None else {}),
+        )
     if response is None:
         return LlmReviewResponse(kind="all_failed", error="subscription lane unavailable")
     return response

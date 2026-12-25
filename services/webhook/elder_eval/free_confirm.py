@@ -193,10 +193,11 @@ def ask_model(
         for state in (getattr(availability, "_bench_state", None), getattr(availability, "_slow_bench_state", None)):
             if isinstance(state, dict):
                 state.clear()
-        outcome = lc._run_review_arm(
-            lc.Backend.OPENCODE_GO, messages, _PROMPT_VARIANT, {}, None, config_override=tier,
-            walk=ReviewWalk(diff_chars=sum(len(hunk.body) for hunk in hunks)),
-        )
+        with lc._spark_job_scope({"repo_private": False}):  # the corpus ships in this public repo
+            outcome = lc._run_review_arm(
+                lc.Backend.OPENCODE_GO, messages, _PROMPT_VARIANT, {}, None, config_override=tier,
+                walk=ReviewWalk(diff_chars=sum(len(hunk.body) for hunk in hunks)),
+            )
         paths = _finding_paths(outcome)
         if paths is not None:
             return CaseResult(case.case_id, case.defective, label_answer(case, paths))
