@@ -663,6 +663,17 @@ def test_elder_shutdown_sweep_releases_real_claim(pg):
     lease.close()
 
 
+def test_a_released_delivery_can_be_claimed_again(pg):
+    from adapters import pg_install_store as store
+
+    assert store.claim_delivery("answer-1", ttl_seconds=600) is True
+    assert store.claim_delivery("answer-2") is True
+    assert store.claim_delivery("answer-1", ttl_seconds=600) is False
+    store.release_delivery("answer-1")
+    assert store.claim_delivery("answer-1", ttl_seconds=600) is True
+    assert store.claim_delivery("answer-2") is False
+
+
 def test_claim_delivery_concurrent_exactly_one_winner(pg):
     """The reason this suite needs REAL Postgres: N racing claimants,
     exactly one True."""
@@ -2030,7 +2041,11 @@ def test_elder_command_run_keeps_the_latest_start_per_pr(pg):
     assert store.get_elder_command_run(**pr) is None
     store.record_elder_command_run(**pr, head_sha="sha-a", started_at=100.5)
     store.record_elder_command_run(**pr, head_sha="sha-b", started_at=200.0)
-    assert store.get_elder_command_run(**pr) == {"head_sha": "sha-b", "started_at": 200.0}
+    assert store.get_elder_command_run(**pr) == {
+        "head_sha": "sha-b", "started_at": 200.0, "forced": False}
+    store.record_elder_command_run(**pr, head_sha="sha-b", started_at=300.0, forced=True)
+    assert store.get_elder_command_run(**pr) == {
+        "head_sha": "sha-b", "started_at": 300.0, "forced": True}
     # another PR and another install see nothing
     assert store.get_elder_command_run(install_id=7, repo="o/r", pr_number=4) is None
     assert store.get_elder_command_run(install_id=8, repo="o/r", pr_number=3) is None

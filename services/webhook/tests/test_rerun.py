@@ -3723,7 +3723,7 @@ def test_a_held_command_runs_once_the_review_ends(monkeypatch):
     requeue.assert_not_called()
     assert recorded == [{
         "install_id": 11, "repo": "myorg/myrepo", "pr_number": 7,
-        "head_sha": "abc123", "started_at": 1_100.0,
+        "head_sha": "abc123", "started_at": 1_100.0, "forced": False,
     }]
 
 
@@ -4469,6 +4469,278 @@ def test_one_command_yields_one_review_across_redeliveries(monkeypatch):
     statuses = [rerun._run_one(_command_job(), message_id="m-1") for _ in range(2)]
     assert statuses == ["dispatched", "rerun_coalesced"]
     dispatch.assert_called_once()
+
+
+# --- #2268: `/grug review` is the force request ----------------------------
+
+
+def _forced_job(**over) -> str:
+    return _command_job(**{"forced": True, **over})
+
+
+def _forced_flags(dispatch) -> list:
+    return [call.args[0]["forced"] for call in dispatch.call_args_list]
+
+
+_PASS = {"persona": "code_reviewer", "result": "pass"}
+
+
+def test_only_a_job_that_carries_the_mark_is_dispatched_as_forced(monkeypatch):
+    """A job queued without the mark, or with anything but true in it, reads
+    as not forced."""
+    dispatch, _, recorded = _command_fixture(monkeypatch)
+    dispatch.return_value = _PASS
+    for job in (_forced_job(), _command_job(), _command_job(forced="yes")):
+        assert rerun._run_one(job, message_id="m-f") == "dispatched"
+    assert _forced_flags(dispatch) == [True, False, False]
+    assert [r["forced"] for r in recorded] == [True, False, False]
+
+
+def _sent_job(monkeypatch, run) -> dict:
+    """The body of the one job `run` puts on the queue, through the real
+    `enqueue_rerun` and encoder."""
+    sent = []
+    monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/jobs.fifo")
+    monkeypatch.setattr(
+        rerun, "_sqs", type("Q", (), {"send_message": staticmethod(lambda **k: sent.append(k))}),
+    )
+    run()
+    (message,) = sent
+    return json.loads(message["MessageBody"])
+
+
+def _real_enqueue(monkeypatch):
+    real = rerun.enqueue_rerun
+    fixture = _command_fixture(monkeypatch, running=True)
+    monkeypatch.setattr(rerun, "enqueue_rerun", real)
+    return fixture
+
+
+@pytest.mark.parametrize("comment_id", [901, 0], ids=["command", "no-comment-id"])
+@pytest.mark.parametrize("forced", [True, False])
+def test_the_mark_survives_every_requeue(monkeypatch, comment_id, forced):
+    """Each path that replaces a job with a fresh copy: the hold behind a
+    review in flight, a hold that did not take, and an exhausted budget."""
+    _real_enqueue(monkeypatch)
+    over = {"comment_id": comment_id, **({"forced": True} if forced else {})}
+    copies = []
+    if comment_id:
+        copies.append(_sent_job(monkeypatch, lambda: rerun._run_one(
+            _command_job(**over), message_id="m-h")))
+    copies.append(_sent_job(monkeypatch, lambda: rerun._run_one(
+        _command_job(not_before=9_000.0, **over), message_id="m-d", receive_count=2)))
+
+    request = httpx.Request("GET", "https://api.github.com/repos/myorg/myrepo/pulls/7")
+    spent = httpx.Response(403, request=request, headers={
+        "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "2000",
+        "X-RateLimit-Resource": "core"})
+
+    def _spent(*_a):
+        raise httpx.HTTPStatusError("Forbidden", request=request, response=spent)
+
+    monkeypatch.setattr(rerun, "_fetch_current_pr", _spent)
+    copies.append(_sent_job(monkeypatch, lambda: rerun._run_one(
+        _command_job(**over), message_id="m-b", receive_count=1)))
+
+    assert len(copies) == (3 if comment_id else 2)
+    for copy in copies:
+        assert copy["not_before"] > 0
+        assert copy.get("forced", False) is forced
+        assert copy.get("comment_id", 0) == comment_id
+
+
+def test_a_forced_job_without_a_comment_id_is_not_collapsed_into_a_plain_rerun():
+    base = dict(install_id=1, repo="o/r", pr_number=2, persona="code_reviewer")
+    plain, forced = rerun_queue.encode_rerun(**base), rerun_queue.encode_rerun(**base, forced=True)
+    assert plain.dedup_id != forced.dedup_id
+    assert "forced" not in json.loads(plain.body)
+
+
+@pytest.mark.parametrize("served_by, status", [
+    ({"last_run": {"head_sha": "abc123", "started_at": 1_005.0, "forced": True}}, "rerun_coalesced"),
+    ({"last_run": {"head_sha": "abc123", "started_at": 999.0, "forced": True}}, "dispatched"),
+    ({"last_run": {"head_sha": "other", "started_at": 1_005.0, "forced": True}}, "dispatched"),
+    # an improve: it may have been answered as already reviewed
+    ({"last_run": {"head_sha": "abc123", "started_at": 1_005.0, "forced": False}}, "dispatched"),
+    # a row written before the mark existed
+    ({"last_run": {"head_sha": "abc123", "started_at": 1_005.0}}, "dispatched"),
+    # a review of a push or an edit: it may have been carried or read a delta
+    ({"reviews": [_verdict_review(1_005.0)]}, "dispatched"),
+], ids=["forced", "forced-before", "forced-other-head", "improve", "old-row", "other-review"])
+def test_only_a_later_forced_run_serves_a_forced_command(monkeypatch, served_by, status):
+    dispatch, _, _ = _command_fixture(monkeypatch, **served_by)
+    assert rerun._run_one(_forced_job(), message_id="m-s") == status
+    assert _forced_flags(dispatch) == ([True] if status == "dispatched" else [])
+
+
+def _command_store(monkeypatch) -> None:
+    rows = {}
+    monkeypatch.setattr(
+        "adapters.install_store.get_elder_command_run", lambda **k: rows.get("run"))
+    monkeypatch.setattr(
+        "adapters.install_store.record_elder_command_run", lambda **k: rows.update(run=k))
+
+
+@pytest.mark.parametrize("result", ["pass", "fail", "review_rejected"])
+def test_two_forced_commands_at_once_give_one_review(monkeypatch, result):
+    dispatch, _, _ = _command_fixture(monkeypatch)
+    dispatch.return_value = {**_PASS, "result": result}
+    _command_store(monkeypatch)
+    statuses = [
+        rerun._run_one(_forced_job(comment_id=cid), message_id=f"m-{cid}") for cid in (901, 902)
+    ]
+    assert statuses == ["dispatched", "rerun_coalesced"]
+    assert _forced_flags(dispatch) == [True]
+
+
+@pytest.mark.parametrize("reason", [rerun.SUPERSEDED_BY_LATER_RUN, "model_error"])
+def test_a_forced_run_without_its_own_result_is_not_done_and_serves_no_other(monkeypatch, reason):
+    """It stood down for a later run, or degraded on its last try: the
+    comment gets -1 and a waiting forced command runs itself."""
+    dispatch, _, recorded = _command_fixture(monkeypatch)
+    _command_store(monkeypatch)
+    calls = _record_reactions(monkeypatch)
+    dispatch.side_effect = [
+        {"persona": "code_reviewer", "result": "skipped", "degraded_reason": reason}, _PASS]
+    out = [rerun._run_one(_forced_job(comment_id=c), message_id=f"m-{c}") for c in (901, 902)]
+    assert out == ["dispatched"] * 2
+    assert _outcome(calls) == ["-1", "+1"]
+
+
+def test_an_improve_that_stood_down_for_a_later_run_is_done(monkeypatch):
+    dispatch, _, _ = _command_fixture(monkeypatch)
+    calls = _record_reactions(monkeypatch)
+    dispatch.return_value = {"persona": "code_reviewer", "result": "skipped",
+                             "degraded_reason": rerun.SUPERSEDED_BY_LATER_RUN}
+    rerun._run_one(_command_job(), message_id="m-i")
+    assert _outcome(calls) == ["+1"]
+
+
+def test_one_comment_delivered_twice_gives_one_forced_review(monkeypatch):
+    """Both jobs count as queued when the comment was written, so the run of
+    the first one serves the second, whenever that was sent."""
+    dispatch, _, _ = _command_fixture(monkeypatch)
+    dispatch.return_value = _PASS
+    _command_store(monkeypatch)
+    job = _forced_job(queued_at=1_000.0)
+    out = [rerun._run_one(job, message_id="m-1")]
+    monkeypatch.setattr(rerun, "_now", lambda: 5_000.0)
+    out.append(rerun._run_one(job, message_id="m-2"))
+    assert out == ["dispatched", "rerun_coalesced"]
+
+
+def test_two_forced_comments_never_collapse_in_the_queue():
+    ids = {
+        rerun_queue.encode_rerun(
+            install_id=1, repo="o/r", pr_number=2, persona="code_reviewer",
+            forced=True, comment_id=cid, queued_at=1.0,
+        ).dedup_id for cid in (901, 902)
+    }
+    assert len(ids) == 2
+
+
+def test_an_improve_answered_as_already_reviewed_does_not_serve_a_waiting_forced_command(monkeypatch):
+    dispatch, _, _ = _command_fixture(monkeypatch)
+    _command_store(monkeypatch)
+    dispatch.return_value = {"persona": "code_reviewer", "result": "pass", "already_reviewed": True}
+    jobs = (_command_job(comment_id=901), _forced_job(comment_id=902))
+    assert [rerun._run_one(j, message_id="m-i") for j in jobs] == ["dispatched"] * 2
+    assert _forced_flags(dispatch) == [False, True]
+
+
+def test_a_forced_run_serves_a_waiting_improve(monkeypatch):
+    dispatch, _, _ = _command_fixture(monkeypatch)
+    dispatch.return_value = _PASS
+    _command_store(monkeypatch)
+    jobs = (_forced_job(comment_id=901), _command_job(comment_id=902))
+    assert [rerun._run_one(j, message_id="m-i") for j in jobs] == ["dispatched", "rerun_coalesced"]
+    assert _forced_flags(dispatch) == [True]
+
+
+def _settled_check(completed_epoch: float) -> dict:
+    return {
+        "id": 9, "name": rerun._ELDER_CHECK_NAME, "status": "completed", "conclusion": "success",
+        "external_id": "grug-cr:myorg/myrepo#7:abc123",  # leak-guard-allow: test fixture
+        "app": {"slug": "grug-tribe"}, "output": {"summary": "clear"},
+        "completed_at": _iso(completed_epoch),
+    }
+
+
+@pytest.mark.parametrize("run_started, status", [
+    (900.0, "dispatched"),              # the review the command waited for
+    (1_060.0, "dispatched"),            # one that started before the job was due
+    (1_085.0, "replay_already_reviewed"),  # this message's own earlier delivery
+])
+def test_a_redelivered_forced_job_settles_from_its_own_review_only(monkeypatch, run_started, status):
+    """A held job is received once before it is due (1040 here, due 1080), so
+    the review it waited for ended after the first receive as well."""
+    dispatch, _, _ = _command_fixture(
+        monkeypatch, reviews=[_verdict_review(run_started)])
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *a: [_settled_check(1_090.0)])
+    out = rerun._run_one(
+        _forced_job(not_before=1_080.0), message_id="m-r", receive_count=2,
+        first_received_at=1_040.0,
+    )
+    assert out == status
+    assert dispatch.called is (status == "dispatched")
+
+
+def test_a_redelivered_plain_command_settles_from_any_check_since_its_first_receive(monkeypatch):
+    dispatch, _, _ = _command_fixture(monkeypatch, reviews=[_verdict_review(900.0)])
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *a: [_settled_check(1_090.0)])
+    assert rerun._run_one(
+        _command_job(not_before=1_080.0), message_id="m-r", receive_count=2,
+        first_received_at=1_040.0,
+    ) == "replay_already_reviewed"
+    dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("run_started, completed, status", [
+    (1_085.0, 1_090.0, "replay_already_reviewed"),  # its own run posted the check only
+    (1_060.0, 1_090.0, "dispatched"),  # the review waited for, ended after the due time
+    (None, 1_090.0, "dispatched"),     # a check that does not say when it started
+])
+def test_a_redelivered_forced_job_knows_its_own_check(monkeypatch, run_started, completed, status):
+    """The earlier delivery posted its check and no review."""
+    from datetime import datetime, timezone
+
+    from personas.code_reviewer.markings import run_marker
+
+    check = _settled_check(completed)
+    if run_started:
+        check["output"]["summary"] += "\n\n" + run_marker(
+            datetime.fromtimestamp(run_started, tz=timezone.utc))
+    dispatch, _, _ = _command_fixture(monkeypatch, reviews=[])
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *a: [check])
+    assert rerun._run_one(
+        _forced_job(not_before=1_080.0), message_id="m-r", receive_count=2,
+        first_received_at=1_040.0,
+    ) == status
+    assert dispatch.called is (status == "dispatched")
+
+
+@pytest.mark.parametrize("review", [
+    _verdict_review(1_085.0, commit="other"),
+    _verdict_review(1_085.0, login="someone"),
+    {**_verdict_review(1_085.0), "body": "no marker"},
+])
+def test_no_other_review_ends_a_redelivered_forced_job(monkeypatch, review):
+    dispatch, _, _ = _command_fixture(monkeypatch, reviews=[review])
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *a: [_settled_check(1_090.0)])
+    assert rerun._run_one(
+        _forced_job(), message_id="m-r", receive_count=2, first_received_at=1_040.0,
+    ) == "dispatched"
+    dispatch.assert_called_once()
+
+
+def test_a_forced_command_past_the_hold_cap_is_told_to_ask_for_a_review_again(monkeypatch):
+    replies = []
+    _command_fixture(monkeypatch, running=True, replies=replies)
+    started = 1_100.0 - rerun._COMMAND_HOLD_MAX_SECONDS
+    assert rerun._run_one(
+        _forced_job(hold_started_at=started), message_id="m-c") == "rerun_hold_cap_reached"
+    assert "`/grug review` again" in replies[0]["body"]
+    assert "/grug improve" not in replies[0]["body"]
 
 
 def test_a_run_that_stood_down_for_a_later_verdict_counts_as_done():

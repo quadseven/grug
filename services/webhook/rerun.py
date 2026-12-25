@@ -87,6 +87,7 @@ from personas.code_reviewer.elder_review import (
     stop_staleness_watch,
 )
 from personas.code_reviewer.markings import review_run_started
+from personas.code_reviewer.engine_private import engine_private_labels
 from personas.guard.dispatch import dispatch_guard_review
 from personas.smasher.dispatch import dispatch_smasher_review
 from personas.walkthrough.dispatch import dispatch_walkthrough_review
@@ -162,6 +163,7 @@ def enqueue_rerun(
     queued_at: float = 0.0,
     hold_started_at: float = 0.0,
     requested_head_sha: str = "",
+    forced: bool = False,
 ) -> None:
     """Send a `RerunJob` to `grug-rerun-jobs` (the webhook-side producer used by
     Elder self-recovery, #418). Same job shape + FIFO dedup as the api producer:
@@ -190,7 +192,10 @@ def enqueue_rerun(
     the command was queued; stamped now when not given) so the consumer can
     hold it behind a review in flight and coalesce it with a run that
     already served it. `hold_started_at` is when the consumer first held it,
-    which bounds the hold."""
+    which bounds the hold.
+
+    `forced` (#2268) marks a `/grug review`: Elder reviews the whole PR
+    diff, on an unchanged approved head too."""
     if not _RERUN_QUEUE_URL:
         raise RuntimeError("GRUG_RERUN_QUEUE_URL not configured")
     encoded = encode_rerun(
@@ -205,6 +210,7 @@ def enqueue_rerun(
         queued_at=float(queued_at or _now()) if comment_id else 0.0,
         hold_started_at=hold_started_at,
         requested_head_sha=requested_head_sha,
+        forced=forced,
     )
     _sqs.send_message(QueueUrl=_RERUN_QUEUE_URL, **encoded.message_kwargs())
     log.info(
@@ -212,7 +218,7 @@ def enqueue_rerun(
         extra={
             "install_id": install_id, "repo": repo, "pr": pr_number,
             "persona": persona, "not_before": int(not_before),
-            "comment_id": int(comment_id),
+            "comment_id": int(comment_id), "forced": forced,
         },
     )
 
@@ -580,6 +586,33 @@ def _replay_conclusion(state: str) -> tuple[str, str, str]:
     return "neutral", "Elder review posted", "It requested no changes."
 
 
+def _run_started_since(text: str, since: float) -> bool:
+    """Whether the run marker in `text` (#1764) names a start at or after
+    `since`; False without a marker."""
+    started = review_run_started(text)
+    return started is not None and started.timestamp() >= since
+
+
+def _elder_run_posted_since(
+    reviews: list[dict[str, Any]], *, head_sha: str, since: float,
+) -> bool:
+    """True when an Elder run that started at or after `since` posted a
+    review on `head_sha`. The start comes from the review's run marker
+    (#1764), never its post time."""
+    tag = _REVIEW_PERSONA_TAG.format("elder")
+    for review in reviews or ():
+        if (
+            not isinstance(review, dict)
+            or str(review.get("commit_id") or "") != head_sha
+            or not is_grug(str((review.get("user") or {}).get("login") or ""))
+            or tag not in str(review.get("body") or "")
+        ):
+            continue
+        if _run_started_since(str(review.get("body") or ""), since):
+            return True
+    return False
+
+
 def _replayed_review_status(
     *,
     install_id: int,
@@ -590,6 +623,7 @@ def _replayed_review_status(
     receive_count: int,
     first_received_at: float,
     retry_context: dict[str, bool] | None = None,
+    forced_due_at: float | None = None,
 ) -> str | None:
     """grug#1275: make replaying an interrupted Elder review idempotent.
 
@@ -610,7 +644,15 @@ def _replayed_review_status(
     from that review, never by posting a second one. Raises if that
     conclusion cannot be written, so the redelivery tries again rather than
     leave the check `in_progress`. A failed read raises too: guessing
-    "nothing posted" is exactly how the duplicate happened."""
+    "nothing posted" is exactly how the duplicate happened.
+
+    `forced_due_at` is set for a forced job (#2268) and is the time it was
+    held until (0 when it was not held). A held job is received once before
+    it is due, so the review it waited for also ended after the first
+    receive. That review is not the forced one: only a check or a review
+    whose run marker says it started once the job was due counts as what
+    this message did. A check's end alone does not tell: the review waited
+    for may end between the due time and the next receive."""
     if receive_count < 2 or first_received_at <= 0 or not head_sha:
         return None
     runs = with_install_token_retry(
@@ -627,6 +669,21 @@ def _replayed_review_status(
         if retry_context is not None and DEEP_TIMEOUT_MARKER in pending:
             retry_context["prior_deep_timeout"] = True
         return None
+    if forced_due_at is not None:
+        due = max(first_received_at, forced_due_at)
+        check = _settled_elder_check(
+            runs, owner=owner, repo_name=repo_name, pr_number=pr_number,
+            head_sha=head_sha, since=due,
+        )
+        summary = str(((check or {}).get("output") or {}).get("summary") or "")
+        if not _run_started_since(summary, due) and not _elder_run_posted_since(
+            with_install_token_retry(
+                install_id,
+                lambda token: list_reviews(token, owner, repo_name, pull_number=pr_number),
+            ),
+            head_sha=head_sha, since=due,
+        ):
+            return None
     settled = _settled_elder_check(
         runs, owner=owner, repo_name=repo_name, pr_number=pr_number,
         head_sha=head_sha, since=first_received_at,
@@ -961,6 +1018,22 @@ def enqueue_learn(
                                       "pr": pr_number, "comment_id": comment_id})
 
 
+def read_repo_private(install_id: int, repo_full: str) -> bool | None:
+    """The repo's visibility from GitHub, for a job whose message carries only
+    coordinates. None when it cannot be read, which counts as private."""
+    owner, _, name = repo_full.partition("/")
+    url = f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
+    try:
+        private = with_install_token_retry(
+            install_id, lambda token: _gh_get(token, url),
+        ).get("private")
+    except Exception as e:  # noqa: BLE001 - unknown is the safe answer
+        log.warning("repo_visibility_unreadable",
+                    extra={"repo": repo_full, "kind": type(e).__name__})
+        return None
+    return private if isinstance(private, bool) else None
+
+
 def _gh_get(token: str, url: str) -> dict[str, Any]:
     resp = httpx.get(
         url,
@@ -1047,13 +1120,14 @@ def _comment_unreact(
 _COMMAND_DONE_RESULTS = frozenset({"pass", "fail", "review_rejected"})
 
 
-def _command_done(result: Any) -> bool:
+def _command_done(result: Any, *, forced: bool = False) -> bool:
     """True when a persona dispatch result is a finished command. A run that
     stood down for a later run's verdict on the head was answered by that
-    verdict (grug#2160)."""
+    verdict (#2160). A forced run (#2268) is finished by its own result
+    only."""
     return isinstance(result, dict) and (
         str(result.get("result", "")) in _COMMAND_DONE_RESULTS
-        or result.get("degraded_reason") == SUPERSEDED_BY_LATER_RUN
+        or (not forced and result.get("degraded_reason") == SUPERSEDED_BY_LATER_RUN)
     )
 
 
@@ -1255,7 +1329,9 @@ def _run_one(
     # Neither dispatch raises a wire exception: each fetches the diff, re-runs
     # its persona, publishes, and upserts the verdict (heal-in-place on an
     # unchanged head, append on a moved-on PR). A repeat outage degrades to a
-    # published `errored` row - the job still completed.
+    # published `errored` row - the job still completed. Guard alone raises when
+    # a check that holds or frees Elder's approval did not land: this message
+    # runs again.
     if persona in _GUARD:
         dispatch_guard_review(
             payload, blocking=bool(cfg.get("guard_blocking", False)),
@@ -1306,11 +1382,13 @@ def _run_one(
         # grug#1275: a redelivery of a re-run whose earlier delivery already
         # published on this head settles from what it published.
         retry_context: dict[str, bool] = {}
+        forced = _is_forced(job)
         replayed = _replayed_review_status(
             install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, head_sha=head_sha,
             receive_count=receive_count, first_received_at=first_received_at,
             retry_context=retry_context,
+            forced_due_at=float(job.get("not_before", 0) or 0) if forced else None,
         )
         if replayed:
             _settle_command_reaction(
@@ -1321,20 +1399,23 @@ def _run_one(
         started_at = _now()
         # Elder re-run: the `grug:reviewing` label rides it (grug#1270).
         result = _dispatch_elder_rerun(
-            {**payload, **retry_context}, install_id=install_id, owner=owner, repo_name=repo_name,
+            {**payload, **retry_context, "forced": forced},
+            install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, pr=pr, cfg=cfg,
             receive_count=receive_count,
         )
         # Recorded only once the run returned: a record written at the start
         # let a run killed by a restart coalesce its own redelivery, dropping
         # the command with a +1 (grug#1983).
+        done = _command_done(result, forced=forced)
         _record_command_run(
             job, install_id=install_id, repo_full=repo_full,
             pr_number=pr_number, head_sha=head_sha, started_at=started_at,
+            forced=forced and done,
         )
         _settle_command_reaction(
             job, install_id=install_id, owner=owner, repo_name=repo_name,
-            done=_command_done(result),
+            done=done,
         )
     log.info(
         "rerun_dispatched",
@@ -1481,12 +1562,21 @@ def _deferred_rerun_status(
     return _hold_or_requeue_deferred(job, remaining, receive_count, message_id)
 
 
+def _is_forced(job: dict[str, Any]) -> bool:
+    """Whether `job` is a `/grug review` (#2268). Only a literal true counts,
+    so a job queued without the mark reads as not forced."""
+    return job.get("forced") is True
+
+
 def _command_fields(job: dict[str, Any]) -> dict[str, Any]:
     """The command identity a requeued copy of `job` must keep (grug#1430):
-    the same comment, queued time, hold start, and last known head."""
+    the same comment, queued time, hold start, last known head, and the
+    forced mark (#2268)."""
+    forced = {"forced": True} if _is_forced(job) else {}
     if not job.get("comment_id"):
-        return {}
+        return forced
     return {
+        **forced,
         "comment_id": int(job["comment_id"]),
         "queued_at": float(job.get("queued_at", 0) or 0),
         "hold_started_at": float(job.get("hold_started_at", 0) or 0),
@@ -1622,7 +1712,10 @@ def _command_already_served(
     """True when a command-triggered Elder run of this same head started
     after this command was queued: that run read everything the commenter
     changed, so a second review would only repeat it. A store error is NOT
-    served - a repeat review beats a lost one."""
+    served - a repeat review beats a lost one.
+
+    A forced command (#2268) is served by a forced run only: any other run
+    may have answered from the stored verdict or read a delta."""
     from adapters.install_store import get_elder_command_run  # type: ignore
 
     queued_at = float(job.get("queued_at", 0) or 0)
@@ -1638,9 +1731,13 @@ def _command_already_served(
             extra={"repo": repo_full, "pr": pr_number, "kind": type(error).__name__},
         )
         return False
-    if last and last["head_sha"] == head_sha and last["started_at"] >= queued_at:
+    forced = _is_forced(job)
+    if (
+        last and last["head_sha"] == head_sha and last["started_at"] >= queued_at
+        and (not forced or last.get("forced") is True)
+    ):
         return True
-    return _verdict_since_command(
+    return not forced and _verdict_since_command(
         install_id=install_id, repo_full=repo_full, pr_number=pr_number,
         head_sha=head_sha, queued_at=queued_at,
     )
@@ -1699,7 +1796,7 @@ def _command_queue_status(
     - coalesced: a command-triggered run of this head that started after the
       command was queued already served it, or any Elder run that did so
       posted a verdict on the head (grug#2160); the job completes without a
-      second review.
+      second review. A forced command counts forced runs only (#2268).
     - held: an Elder review is in flight on this head. The job goes back on
       the queue (its own group, so it stays behind the in-flight work) with
       a short `not_before`, keeping its identity, until that review ends.
@@ -1771,7 +1868,8 @@ def _command_queue_status(
                 f"Grug held a queued `/grug` command for {held_min} minutes "
                 f"behind an Elder review of {head_sha[:8]} that has not "
                 "ended, so the command was not run. Next step: comment "
-                "`/grug improve` again once the Elder check on this commit "
+                f"`/grug {'review' if _is_forced(job) else 'improve'}` again "
+                "once the Elder check on this commit "
                 "concludes, or push a new commit to start a fresh review."
             ),
         ):
@@ -1804,11 +1902,13 @@ _COMMAND_SETTLED_STATUSES = {
 
 def _record_command_run(
     job: dict[str, Any], *, install_id: int, repo_full: str, pr_number: int,
-    head_sha: str, started_at: float,
+    head_sha: str, started_at: float, forced: bool = False,
 ) -> None:
     """Record the start time of a command-triggered Elder run that returned,
-    so commands queued before it coalesce into it (grug#1430). Best-effort: a
-    missing row only costs a repeat review."""
+    so commands queued before it coalesce into it (#1430). `forced`: a
+    forced run that ended with its own result (#2268), the only kind that
+    serves another forced command. Best-effort: a missing row only costs a
+    repeat review."""
     if not job.get("comment_id") or not head_sha:
         return
     from adapters.install_store import record_elder_command_run  # type: ignore
@@ -1816,7 +1916,7 @@ def _record_command_run(
     try:
         record_elder_command_run(
             install_id=install_id, repo=repo_full, pr_number=pr_number,
-            head_sha=head_sha, started_at=started_at,
+            head_sha=head_sha, started_at=started_at, forced=forced,
         )
     except Exception as error:  # noqa: BLE001 - best-effort coalescing record
         log.warning(
@@ -2147,6 +2247,9 @@ def _review_payload(
             "number": pr_number,
             "title": str(pr.get("title") or ""),
             "body": str(pr.get("body") or ""),
+            # Only the label that picks the engine: every label here also
+            # enters the skip rules and the carried verdict's context.
+            "labels": engine_private_labels(pr),
             "draft": bool(pr.get("draft", False)),
             "user": {
                 "login": str((pr.get("user") or {}).get("login") or ""),

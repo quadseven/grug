@@ -1,11 +1,11 @@
-"""Every grug container that reads the shared OpenRouter key keeps its paid pool off.
+"""Every grug container that reads the shared OpenRouter key ships it switched off.
 
 The shared key now carries a small credit limit that belongs to one fleet
-lane outside grug, tracked in the infrastructure repo. Grug must stay on the
-key's `:free` models, so every container given the key sets
-`GRUG_DISABLED_BACKENDS` with
-`openrouter:paid` (or all of `openrouter`). The API pod had the key and no
-such entry, so its pre-PR review fallback could send the paid default model.
+lane outside grug, tracked in the infrastructure repo, so the paid pool stays
+off. The free cloud tier is switched off too, for all repositories. Every
+container given the key therefore sets
+`GRUG_DISABLED_BACKENDS` with all of `openrouter`, and all four ship the same
+value, so no pod keeps a switch the others dropped.
 """
 
 from __future__ import annotations
@@ -60,3 +60,17 @@ def test_a_container_with_the_key_switches_the_paid_pool_off(env):
     assert entries & {"openrouter:paid", "openrouter"}, env.get(
         "GRUG_DISABLED_BACKENDS"
     )
+
+
+@pytest.mark.parametrize("env", _KEYED)
+def test_a_container_with_the_key_switches_the_free_tier_off(env):
+    # `openrouter:paid` alone leaves the free tier on, so it does not count.
+    entries = {
+        e.strip().lower() for e in (env.get("GRUG_DISABLED_BACKENDS") or "").split(",")
+    }
+    assert "openrouter" in entries, env.get("GRUG_DISABLED_BACKENDS")
+
+
+def test_every_container_with_the_key_ships_the_same_switches():
+    values = {p.id: p.values[0].get("GRUG_DISABLED_BACKENDS") for p in _KEYED}
+    assert set(values.values()) == {"openrouter,poolside,free-pool"}, values

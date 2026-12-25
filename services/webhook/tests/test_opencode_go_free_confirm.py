@@ -27,6 +27,9 @@ from review_evidence import assemble_evidence
 import model_availability as availability
 import review_ladder
 
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
+
 PAID = "deepseek-v4.1-flash"
 FREE_A = "alpha-free"
 FREE_B = "beta-free"

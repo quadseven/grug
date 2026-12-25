@@ -6,9 +6,13 @@ a verdict. Under cave priority the order is unchanged.
 """
 from __future__ import annotations
 
+import pytest
 from llm_client import Backend, FindingJudgement, Hunk
 from personas.code_reviewer import judge
 from review_evidence import assemble_evidence
+
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
 
 
 _FINDINGS = [{"rule_name": "r", "file": "src/x.py", "line": 1,

@@ -333,8 +333,8 @@ def test_paired_budget_reviews_every_hunk_beyond_the_live_plan_limit(case, monke
 
 @pytest.mark.parametrize(("phase", "wire_reason", "judge_call_count"), [
     ("grade", None, 0),
-    ("grade", "provider_fallback_rejected", 1),
-    ("refute", "provider_fallback_rejected", 2),
+    ("grade", "no verdict", 1),
+    ("refute", "no verdict", 2),
     ("grade", "backend_timeout", 1),
 ])
 def test_missing_published_verdict_does_not_become_a_score(
@@ -364,8 +364,11 @@ def test_missing_published_verdict_does_not_become_a_score(
             raise httpx.ReadTimeout("private transport detail")
         return _reply({"verdicts": []})
 
+    # A replay case does not say whose code it holds, so it counts as private
+    # (ADR-0030): after an empty answer no cloud judge is tried, and there is
+    # no refused fallback to name.
     coverage = {"phase": phase, "expected": 1, "returned": 0, "covered": 0}
-    if wire_reason:
+    if wire_reason == "backend_timeout":
         coverage["wire_reason"] = wire_reason
     assert replay_arm.evaluate(case, post=post) == {
         "status": "invalid", "reason": "incomplete_publication_verdicts",

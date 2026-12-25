@@ -6,7 +6,9 @@ already passed.
 """
 from __future__ import annotations
 
+import dataclasses
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -70,7 +72,7 @@ def world(monkeypatch):
     state = {
         "record": None, "runs": [_elder_run()], "pr_diff": _DIFF,
         "threads": [], "posted": [], "stored": [], "diff_bases": [],
-        "model_calls": 0,
+        "model_calls": 0, "reviews": [_APPROVED],
     }
 
     def _full_diff(install_id, owner, repo, number, *, base_sha, head_sha):
@@ -99,6 +101,7 @@ def world(monkeypatch):
     monkeypatch.setattr(cv, "get_app_id", lambda: _APP_ID)
     monkeypatch.setattr(cv, "with_install_token_retry", lambda i, fn: fn("tok"))
     monkeypatch.setattr(cv, "list_check_runs_for_ref", lambda *a, **k: state["runs"])
+    monkeypatch.setattr(cv, "list_reviews", lambda *a, **k: state["reviews"])
     monkeypatch.setattr(cv, "post_check_run", lambda *a, **k: state["posted"].append((a, k)) or {"id": 9})
     monkeypatch.setattr(cv, "record_check_verdict", lambda **k: None)
     monkeypatch.setattr(cv.carry_forward, "list_threads", lambda *a, **k: state["threads"])
@@ -575,8 +578,8 @@ def test_the_carried_approval_names_the_head_and_supersedes_a_same_head_block(mo
     monkeypatch.setattr(cr_dispatch, "_pr_head_state", lambda *a, **k: "current")
     monkeypatch.setattr(cr_dispatch, "_newer_run_started", lambda **k: False)
     monkeypatch.setattr(cr_dispatch, "_newer_elder_verdict_review", lambda **k: False)
-    monkeypatch.setattr(cr_dispatch, "_red_required_on_head", lambda *a, **k: ())
-    monkeypatch.setattr(cr_dispatch, "_withdraw_if_red_after_approval", lambda *a, **k: False)
+    monkeypatch.setattr(cr_dispatch, "_approval_hold_on_head", lambda *a, **k: cr_dispatch._ApprovalHold())
+    monkeypatch.setattr(cr_dispatch, "_withdraw_if_held_after_approval", lambda *a, **k: False)
     monkeypatch.setattr(
         cr_dispatch, "post_review",
         lambda *a, result, **k: posted.append(result) or {"html_url": "u"},
@@ -606,6 +609,129 @@ def test_same_head_unchanged_rerun_is_already_reviewed(world, monkeypatch):
     out = cr_dispatch.dispatch_code_review(_payload(action="rerun"), blocking=True)
     assert out["result"] == "pass" and out["already_reviewed"] is True
     assert world["posted"] == [] and world["approvals"] == [] and world["model_calls"] == 0
+
+
+def _elder_review(state, *, head=_HEAD, login="grug-tribe[bot]"):
+    return {
+        "state": state, "commit_id": head, "user": {"login": login},
+        "body": "text\n\n<!-- grug:review persona=elder -->",
+    }
+
+
+_HELD = _elder_review("COMMENTED")
+_WITHDRAWN = _elder_review("DISMISSED")
+_APPROVED = _elder_review("APPROVED")
+
+
+@pytest.mark.parametrize(("reviews", "owed"), [
+    ([], True),
+    ([_HELD], True),
+    ([_WITHDRAWN], True),
+    ([_elder_review("APPROVED", head=_PRIOR)], True),
+    ([_elder_review("APPROVED", login="someone")], True),
+    ([_APPROVED], False),
+    ([_WITHDRAWN, _APPROVED], False),
+])
+def test_a_passed_head_without_a_live_approval_is_owed_one(world, reviews, owed):
+    world["reviews"] = reviews
+    assert cv.approval_owed(_request()) is owed
+    assert cv.approval_owed(dataclasses.replace(_request(), own_pr=True)) is False
+
+
+def test_unreadable_reviews_count_as_owed(world, monkeypatch):
+    def fail(*a, **k):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(cv, "list_reviews", fail)
+    assert cv.approval_owed(_request()) is True
+
+
+def _run_queued_elder_job(monkeypatch, **fields):
+    """One `enqueue_rerun(persona="elder")` message through the consumer's own
+    entry, down to Elder's dispatch. Only GitHub and the claim store are
+    replaced."""
+    import json
+
+    import rerun
+
+    sent = {}
+    monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/rerun.fifo")
+    monkeypatch.setattr(rerun, "_sqs", SimpleNamespace(send_message=lambda **k: sent.update(k)))
+    rerun.enqueue_rerun(
+        install_id=11, repo="o/r", pr_number=5, persona="elder", dedup_key="guard-judged:1:x",
+        **fields,
+    )
+    assert json.loads(sent["MessageBody"])["persona"] == "elder"
+    pr = _payload()["pull_request"]
+    pr = {**pr, "state": "open", "draft": False, "base": {**pr["base"], "repo": {"id": 22, "default_branch": "main"}}}
+    monkeypatch.setattr(rerun, "is_install_allowlisted", lambda i: True)
+    monkeypatch.setattr(rerun, "_repo_on_installation", lambda *a: True)
+    monkeypatch.setattr(rerun, "_fetch_current_pr", lambda *a: pr)
+    monkeypatch.setattr(rerun, "get_repo_config", lambda *a: {"code_reviewer_blocking": True})
+    monkeypatch.setattr(rerun, "_mark_reviewing_label", lambda **k: None)
+    monkeypatch.setattr(rerun, "_clear_reviewing_label", lambda **k: None)
+    monkeypatch.setattr(rerun, "start_staleness_watch", lambda *a, **k: type("W", (), {"cancel": None})())
+    monkeypatch.setattr(rerun, "stop_staleness_watch", lambda w: None)
+    monkeypatch.setattr("adapters.install_store.acquire_review_claim", lambda **k: "acquired")
+    monkeypatch.setattr("adapters.install_store.release_review_claim", lambda **k: True)
+    monkeypatch.setattr("adapters.install_store.renew_review_claim", lambda **k: True)
+    return rerun.handle_rerun_jobs({"Records": [{"eventSource": "aws:sqs", "body": sent["MessageBody"]}]})
+
+
+@pytest.mark.parametrize("baseline", [_HEAD, _PRIOR], ids=["same-head", "after-a-push"])
+def test_a_forced_job_reviews_the_whole_pr_diff(world, monkeypatch, baseline):
+    """#2268: `/grug review` through the queue. The head is one Elder passed
+    and approved with the same threads; the review runs, and it reads the
+    whole base-to-head diff whatever head Elder reviewed last."""
+    import adapters.install_store as store
+
+    world["record"] = _record(head=_HEAD)
+    monkeypatch.setattr(store, "get_elder_last_reviewed", lambda **k: baseline)
+    whole, scoped = [], []
+
+    def _whole(*a, **k):
+        whole.append((k["base_sha"], k["head_sha"]))
+        raise _ReviewRan()
+
+    monkeypatch.setattr(cr_dispatch, "fetch_pr_diff", _whole)
+    monkeypatch.setattr(cr_dispatch, "fetch_pr_diff_with_scope", lambda *a, **k: scoped.append(k))
+    with pytest.raises(_ReviewRan):
+        _run_queued_elder_job(monkeypatch, forced=True)
+    assert whole == [("mainbase", _HEAD)] and scoped == []
+    assert world["posted"] == []
+
+
+def test_a_review_that_is_not_forced_still_reads_the_delta_after_a_push(world, monkeypatch):
+    import adapters.install_store as store
+
+    monkeypatch.setattr(store, "get_elder_last_reviewed", lambda **k: _PRIOR)
+    scoped = []
+
+    def _scoped(*a, **k):
+        scoped.append((k["base_sha"], k["head_sha"]))
+        raise _ReviewRan()
+
+    monkeypatch.setattr(cr_dispatch, "fetch_pr_diff_with_scope", _scoped)
+    with pytest.raises(_ReviewRan):
+        _run_queued_elder_job(monkeypatch)
+    assert scoped == [(_PRIOR, _HEAD)]
+
+
+@pytest.mark.parametrize("last_word", [_HELD, _WITHDRAWN], ids=["held", "withdrawn"])
+def test_the_queued_review_runs_on_a_head_elder_already_passed(world, monkeypatch, last_word):
+    """The job Guard queues when the judge has answered: Elder passed this
+    head and its approval was held or withdrawn, so the review must run."""
+    world["record"] = _record(head=_HEAD)
+    world["reviews"] = [last_word]
+    with pytest.raises(_ReviewRan):
+        _run_queued_elder_job(monkeypatch)
+
+
+def test_the_queued_review_is_answered_where_the_approval_stands(world, monkeypatch):
+    world["record"] = _record(head=_HEAD)
+    world["reviews"] = [_APPROVED]
+    _run_queued_elder_job(monkeypatch)
+    assert world["model_calls"] == 0 and world["posted"] == []
 
 
 @pytest.mark.parametrize("change", [

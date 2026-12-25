@@ -17,6 +17,7 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+import private_code
 from activity_log import record_check_verdict
 from github_app_auth import with_install_token_retry
 from github_checks_client import CheckRunResult, patch_check_run, post_check_run
@@ -440,6 +441,7 @@ def dispatch_walkthrough_review(
                     "repo": f"{owner}/{repo_name}",
                     "pr_number": pull_number,
                     "head_sha": head_sha,
+                    "repo_private": private_code.repo_private(payload),
                 },
             )
         except Exception as e:  # noqa: BLE001 - a summary hiccup must not drop the walkthrough

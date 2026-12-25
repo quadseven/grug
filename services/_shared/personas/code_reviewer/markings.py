@@ -222,6 +222,38 @@ def _withdrawn_places(places: tuple[tuple[str, str, int], ...]) -> str:
     return f": {shown}{more}"
 
 
+def _dropped_blocking_note(evaluation: CodeReviewEvaluation) -> str:
+    """Each high or critical finding a check dropped, by place, unless another
+    pass published one of the same rule there (#2338)."""
+    published = {(f.file, f.line, f.rule_name) for f in evaluation.findings}
+    named = [
+        f"`{_md_code_span(d.rule_name)}` ({d.severity}) at "
+        f"`{_md_code_span(d.file)}:{d.line}` by `{_md_code_span(d.check)}`"
+        for d in getattr(evaluation, "dropped_blocking", ())
+        if (d.file, d.line, d.rule_name) not in published
+    ]
+    if not named:
+        return ""
+    more = f" and {len(named) - _DROPPED_SHOWN} more" if len(named) > _DROPPED_SHOWN else ""
+    return f" High or critical among them, for a reader: {', '.join(named[:_DROPPED_SHOWN])}{more}."
+
+
+# Named places in one line of the review; the count covers the rest.
+_DROPPED_SHOWN = 20
+
+
+def _dropped_by_check_line(evaluation: CodeReviewEvaluation) -> str:
+    """How many findings the checks dropped, by check (#2338)."""
+    dropped = getattr(evaluation, "dropped_by_check", ())
+    if not dropped:
+        return "Checks before publication dropped 0 findings."
+    named = ", ".join(f"`{_md_code_span(check)}` {count}" for check, count in dropped)
+    return (
+        f"Checks before publication dropped {sum(n for _, n in dropped)} "
+        f"finding(s): {named}.{_dropped_blocking_note(evaluation)}"
+    )
+
+
 def _review_transparency(
     evaluation: CodeReviewEvaluation,
     suppressed_count: int,
@@ -243,6 +275,8 @@ def _review_transparency(
             "the reviewer itself withdrew (its own verdict or text ruled them out)"
             f"{_withdrawn_places(evaluation.withdrawn_places)}."
         )
+    if not is_blackout(evaluation.degraded_reason):
+        lines += f"\n\n{_dropped_by_check_line(evaluation)}"
     coverage = evaluation.coverage
     if coverage is not None:
         lines += _coverage_lines(coverage)
@@ -1470,6 +1504,10 @@ def _review_stack_body(
             families=getattr(evaluation, "families", None),
             models_used=getattr(evaluation, "models_used", ()),
         ),
+        # The check run states the count on every review; the comment, only
+        # when a check dropped something.
+        f"- {_dropped_by_check_line(evaluation)}"
+        if getattr(evaluation, "dropped_by_check", ()) else "",
     ] if p)
     if detail:
         parts.extend([

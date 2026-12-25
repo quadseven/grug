@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from llm_client import Backend, Finding as LlmFinding, LlmReviewResponse
+from review_pipeline import ReviewCoverage
 from personas.code_reviewer import carry_forward as cf
 from personas import review_publish
 from personas.code_reviewer import dispatch as cr_dispatch
@@ -507,7 +508,7 @@ def _payload(action="synchronize"):
 
 
 def _run(monkeypatch, *, blocking, threads, action="synchronize", llm=None,
-         reviews=None):
+         reviews=None, resolver=None):
     monkeypatch.setattr(
         cr_dispatch, "with_install_token_retry",
         lambda install_id, fn: fn("tok"))
@@ -517,6 +518,8 @@ def _run(monkeypatch, *, blocking, threads, action="synchronize", llm=None,
     llm = llm or LlmReviewResponse(kind="reviewed", findings=(),
                                    backend_used=Backend.POOLSIDE)
     monkeypatch.setattr(cr_dispatch, "review_diff", lambda *a, **kw: llm)
+    from personas.code_reviewer import thread_resolver
+    monkeypatch.setattr(thread_resolver, "with_install_token_retry", lambda _i, fn: fn("tok"))
     checks: list = []
     monkeypatch.setattr(cr_dispatch, "post_check_run",
                         lambda tok, o, r, res, **kw: checks.append(res) or {})
@@ -533,9 +536,16 @@ def _run(monkeypatch, *, blocking, threads, action="synchronize", llm=None,
     monkeypatch.setattr(cr_dispatch.carry_forward, "list_threads", list_threads)
     seen: list = []
     monkeypatch.setattr(cr_dispatch, "resolve_fixed_threads",
-                        lambda *a, **kw: seen.append(kw) or 0)
+                        resolver or (lambda *a, **kw: seen.append(kw) or 0))
 
     def get(url, **kw):
+        if "/compare/c0ffee..." in url:
+            response = MagicMock(spec=httpx.Response)
+            response.status_code = 200
+            response.json.return_value = {"status": "ahead", "files": [
+                {"filename": "a.py", "patch": "@@ -10 +10 @@\n-old\n+new"},
+            ]}
+            return response
         if "/comments" in url:
             r = MagicMock(spec=httpx.Response)
             r.status_code = 200
@@ -1029,3 +1039,88 @@ def test_a_re_review_carries_a_phantom_blocking_thread_as_a_note(monkeypatch):
     )
     assert conclusion == "failure"
     assert any(c.blocking for c in carried)
+
+
+def test_author_app_resolve_without_reply_keeps_dead_code_finding_live(monkeypatch):
+    """#2297: the author App resolved a low duplicate-branch finding without a reply."""
+    thread = _thread(resolved=True, severity="👁 low", rule="dead-code",
+                     message="The same condition appears twice in a row.")
+    thread["resolvedBy"] = {"login": "author-app", "__typename": "Bot"}
+    reviews = []
+    check, _, _ = _run(monkeypatch, blocking=True, threads=[thread], reviews=reviews)
+    # The ticket requires this unresolved finding to remain live and prevent approval.
+    assert "1 earlier finding(s) still open" in check.title
+    assert check.conclusion == "failure"
+    assert reviews[-1].event != "APPROVE"
+
+
+
+def test_one_improve_after_author_fix_reply_approves(monkeypatch):
+    """Ticket #2297: a prior-head finding answered by the author settles in one improve."""
+    from personas.code_reviewer import thread_resolver
+
+    reply = _comment(author="alice")
+    reply["body"] = "Fixed in abcd1234"
+    thread = _thread(comments=[_comment(), reply])
+    reviews = []
+    resolved = []
+
+    def resolve(installation_id, thread_id, comment_id, **kwargs):
+        assert not reviews, "The author reply must settle before the verdict is posted"
+        resolved.append(thread_id)
+        return "resolved"
+
+    monkeypatch.setattr(thread_resolver, "_resolve_or_collapse", resolve)
+    monkeypatch.setattr(thread_resolver, "_update_board_closed_threads", lambda *a: None)
+    check, _, _ = _run(monkeypatch, blocking=True, threads=[thread], action="rerun",
+                       reviews=reviews, resolver=thread_resolver.resolve_fixed_threads)
+    assert resolved == ["T1"]
+    assert thread["isResolved"]
+    assert check.conclusion == "success"
+    assert reviews[-1].event == "APPROVE"
+
+
+@pytest.mark.parametrize("incomplete", [
+    LlmReviewResponse(kind="reviewed", error="low confidence: incomplete answer"),
+    LlmReviewResponse(kind="reviewed", error="partial review: failed cohort",
+                      coverage=ReviewCoverage(2, 1, (1,), ("first", "second"))),
+    LlmReviewResponse(kind="reviewed", coverage=ReviewCoverage(2, 1, (1,), ("first", "second"))),
+    LlmReviewResponse(kind="reviewed", coverage=ReviewCoverage(1, 1, (), ("first",), capped_cohorts=(0,))),
+    LlmReviewResponse(kind="parse_failed"),
+])
+def test_incomplete_review_carries_author_fix_until_complete_review(monkeypatch, incomplete):
+    """#2297: a reply needs a complete review before it settles the finding."""
+    from personas.code_reviewer import thread_resolver
+
+    reply = _comment(author="alice")
+    reply["body"] = "Fixed in abcd1234"
+    thread = _thread(comments=[_comment(), reply])
+    reviews = []
+    resolved = []
+
+    def resolve(installation_id, thread_id, comment_id, **kwargs):
+        assert not reviews, "The author reply must settle before the verdict is posted"
+        resolved.append(thread_id)
+        return "resolved"
+
+    monkeypatch.setattr(thread_resolver, "_resolve_or_collapse", resolve)
+    monkeypatch.setattr(thread_resolver, "_update_board_closed_threads", lambda *a: None)
+    check, _, _ = _run(monkeypatch, blocking=True, threads=[thread], action="rerun",
+                       llm=incomplete, reviews=reviews,
+                       resolver=thread_resolver.resolve_fixed_threads)
+    # A partial or failed review has no authority to settle the fixture's finding.
+    assert resolved == []
+    assert not thread["isResolved"]
+    assert "`a.py:10` `null-deref` high" in check.summary
+    assert check.conclusion == "failure"
+    assert all(review.event != "APPROVE" for review in reviews)
+
+    reviews.clear()
+    check, _, _ = _run(monkeypatch, blocking=True, threads=[thread], action="rerun",
+                       llm=LlmReviewResponse(kind="reviewed", coverage=ReviewCoverage(1, 1, (), ("first",))),
+                       reviews=reviews, resolver=thread_resolver.resolve_fixed_threads)
+    # A complete clean review may now settle the same reply and approve.
+    assert resolved == ["T1"]
+    assert thread["isResolved"]
+    assert check.conclusion == "success"
+    assert reviews[-1].event == "APPROVE"

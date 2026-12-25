@@ -18,7 +18,7 @@ Covers:
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -749,6 +749,7 @@ def test_an_elder_command_whose_pr_fetch_fails_is_answered(
     payload = _comment_payload(body=f"/grug {verb}", sender_login="alice", pr_author="alice")
     http = _InteractiveHttp()
     monkeypatch.setattr(interactive, "httpx", http)
+    monkeypatch.setattr(d, "_actor_permission", lambda *a: "write")  # `review` asks for it
 
     with patch("github_app_auth.with_install_token_retry", side_effect=lambda _i, fn: fn("tok")), \
          patch("httpx.get", side_effect=fetch), \
@@ -763,11 +764,10 @@ def test_an_elder_command_whose_pr_fetch_fails_is_answered(
     assert f"/grug {verb}` again" in bodies[0]
 
 
-def test_a_recheck_whose_pr_fetch_fails_keeps_its_own_handling(
+def test_a_recheck_whose_pr_fetch_fails_is_answered(
     _no_install_lookups, monkeypatch,
 ):
-    """Only Elder re-run verbs get the new answer; Chief's recheck is not
-    changed by grug#1430."""
+    """#2297: a failed Chief PR fetch gets the same answer as an Elder rerun."""
     import interactive
 
     payload = _comment_payload(body="/grug recheck", sender_login="alice", pr_author="alice")
@@ -779,7 +779,9 @@ def test_a_recheck_whose_pr_fetch_fails_keeps_its_own_handling(
         out = d.dispatch("issue_comment", payload)
 
     assert out["status"] == "skip"
-    assert http.posts == []
+    assert len(http.posts) == 1
+    assert "could not read this PR" in http.posts[0]["body"]
+    assert "/grug recheck` again" in http.posts[0]["body"]
 
 
 def test_budget_reset_epoch_defers_when_the_budget_is_low(monkeypatch):
@@ -957,12 +959,14 @@ def test_allowed_app_bot_recheck_runs_chief_with_no_collaborator_lookup(
     with patch("github_app_auth.with_install_token_retry", side_effect=lambda _i, fn: fn("tok")), \
          patch("httpx.get", side_effect=_get), \
          patch("personas.tpm.persona.evaluate_pull_request", return_value=_FakeResult()) as ev, \
-         patch("personas.tpm.persona.publish_tpm_evaluation"):
+         patch("personas.tpm.persona.publish_tpm_evaluation"), \
+         patch("interactive._post_reaction") as reaction:
         out = d.dispatch("issue_comment", _recheck_payload(sender_login="loom-brain[bot]"))
 
     assert out["status"] == "dispatched"
     assert out["trigger"] == "recheck"
     ev.assert_called_once()
+    reaction.assert_called_once_with("tok", "myorg", "myrepo", 778, "+1")
     assert not any("/collaborators/" in u for u in urls), urls
 
 
@@ -1050,3 +1054,204 @@ def test_allowed_app_bot_keeps_the_strict_gate_for_other_verbs(
     assert out["status"] == "skip"
     assert out["reason"] == "perm_lookup_failed"
     assert any("/collaborators/" in u for u in urls), urls
+
+
+# --- #2268: `/grug review` needs a write role or a listed App ----------------
+
+
+@pytest.fixture
+def review_world(_no_install_lookups, monkeypatch):
+    """The command path down to the queue: GitHub's role lookup, the claim
+    store and the reply are stand-ins; everything between them runs."""
+    import interactive
+    import review_label
+
+    world = {"role": "read", "claims": {}, "queued": [], "lookups": [], "reply_error": None, "now": 0}
+    monkeypatch.setenv("GRUG_ALLOWED_APP_BOT_LOGINS", "loom-brain[bot]")
+    monkeypatch.setattr(d, "_budget_reset_epoch", lambda _id: 0.0)
+    monkeypatch.setattr(review_label, "elder_check_state", lambda **k: "absent")
+    http = _InteractiveHttp()
+    monkeypatch.setattr(interactive, "httpx", http)
+    monkeypatch.setattr(interactive, "_pause_after_wake", lambda *a: ("false", "Elder is reviewing this PR."))
+    monkeypatch.setattr(interactive, "_mark_reviewing", lambda **k: None)
+    monkeypatch.setattr(interactive, "_already_reviewed_answer", lambda **k: None)
+    replies = []
+
+    def _post_reply(_token, _owner, _repo, pr_number, body):
+        if world["reply_error"]:
+            raise world["reply_error"]
+        replies.append((pr_number, body))
+
+    monkeypatch.setattr(interactive, "_post_reply", _post_reply)
+    world["replies"] = replies
+
+    def _claim(key, *, ttl_seconds=86400):
+        if world["claims"] is None:
+            raise RuntimeError("db down")
+        if world["claims"].get(key, 0) > world["now"]:
+            return False
+        world["claims"][key] = world["now"] + ttl_seconds
+        return True
+
+    monkeypatch.setattr("adapters.pg_install_store.claim_delivery", _claim)
+    monkeypatch.setattr(
+        "adapters.pg_install_store.release_delivery", lambda key: world["claims"].pop(key))
+    monkeypatch.setattr("github_app_auth.with_install_token_retry", lambda _i, fn: fn("tok"))
+    monkeypatch.setattr("rerun.enqueue_rerun", lambda **kw: world["queued"].append(kw))
+
+    def _get(url, **_kw):
+        if "/collaborators/" not in url:
+            return _pr_response()
+        world["lookups"].append(url)
+        if isinstance(world["role"], Exception):
+            raise world["role"]
+        status = 200 if world["role"] else 404
+        return httpx.Response(
+            status, json={"permission": world["role"]}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr("httpx.get", _get)
+    return world
+
+
+def _command(verb, *, sender="contributor", sender_type="User", author="contributor",
+             comment_id=901, number=42, repo="myrepo", install_id=1):
+    payload = _comment_payload(
+        body=f"/grug {verb}", sender_login=sender, pr_author=author, install_id=install_id)
+    payload["repository"]["name"] = repo
+    payload["sender"]["type"] = sender_type
+    payload["comment"]["id"] = comment_id
+    payload["issue"]["number"] = number
+    return d.dispatch("issue_comment", payload)
+
+
+_NEEDS_ROLE = "`/grug review` needs a write role on this repo or an allowed App."
+
+
+@pytest.mark.parametrize("role", ["read", "triage", "none"])
+@pytest.mark.parametrize("sender", ["contributor", "someone-else"])
+def test_review_needs_a_write_role(review_world, role, sender):
+    review_world["role"] = role
+    out = _command("review", sender=sender)
+    assert out == {"status": "no_op", "reason": "sender lacks write perm"}
+    assert review_world["queued"] == []
+    assert review_world["replies"] == [(42, _NEEDS_ROLE)]
+
+
+@pytest.mark.parametrize("role", ["write", "maintain", "admin"])
+@pytest.mark.parametrize("sender", ["contributor", "someone-else"])
+def test_review_runs_for_a_write_role(review_world, role, sender):
+    review_world["role"] = role
+    assert _command("review", sender=sender)["status"] == "dispatched"
+    assert [job["persona"] for job in review_world["queued"]] == ["code_reviewer"]
+
+
+def test_review_runs_for_a_listed_app_on_any_pull_request(review_world):
+    out = _command("review", sender="loom-brain[bot]", sender_type="Bot")
+    assert out["status"] == "dispatched" and len(review_world["queued"]) == 1
+    assert review_world["lookups"] == []
+
+
+def test_an_app_that_is_not_listed_is_told_the_same_without_a_lookup(review_world):
+    out = _command("review", sender="other[bot]", sender_type="Bot", author="other[bot]")
+    assert out["status"] == "no_op" and review_world["queued"] == []
+    assert review_world["replies"] == [(42, _NEEDS_ROLE)]
+    assert review_world["lookups"] == []
+
+
+@pytest.mark.parametrize("verb", ["improve", "resume"])
+def test_the_author_runs_the_other_elder_commands_without_a_lookup(review_world, verb):
+    review_world["role"] = "read"
+    assert _command(verb)["status"] == "dispatched"
+    assert len(review_world["queued"]) == 1 and review_world["lookups"] == []
+
+
+def test_the_author_runs_recheck_without_a_lookup(review_world, monkeypatch):
+    monkeypatch.setattr("personas.tpm.persona.evaluate_pull_request", lambda *a, **k: _FakeResult())
+    monkeypatch.setattr("personas.tpm.persona.publish_tpm_evaluation", MagicMock())
+    assert _command("recheck")["status"] == "dispatched"
+    assert review_world["lookups"] == []
+
+
+def test_the_need_for_a_role_is_said_once_per_pull_request(review_world):
+    for n, sender in enumerate(["contributor", "contributor", "someone-else"]):
+        assert _command("review", sender=sender, comment_id=900 + n)["status"] == "no_op"
+    assert review_world["replies"] == [(42, _NEEDS_ROLE)]
+    _command("review", number=43)
+    assert review_world["replies"] == [(42, _NEEDS_ROLE), (43, _NEEDS_ROLE)]
+    review_world["now"] = 300 * 86400
+    _command("review")
+    assert len(review_world["replies"]) == 2 and review_world["queued"] == []
+
+
+def test_the_same_number_in_another_repo_or_installation_has_its_own_answer(review_world):
+    for where in ({}, {"repo": "other"}, {"install_id": 2}, {}):
+        _command("review", **where)
+    assert review_world["replies"] == [(42, _NEEDS_ROLE)] * 3
+
+
+@pytest.mark.parametrize("role", ["", httpx.ConnectError("down")], ids=["http-error", "transport"])
+def test_a_role_that_cannot_be_read_is_answered_again_after_ten_minutes(review_world, role):
+    review_world["role"] = role
+    said = []
+    for now, sender in ((0, "someone-else"), (599, "contributor"), (600, "contributor")):
+        review_world["now"] = now
+        assert _command("review", sender=sender)["status"] == "skip"
+        said.append(len(review_world["replies"]))
+    assert said == [1, 1, 2]
+    for _, body in review_world["replies"]:
+        assert "could not read your role" in body and "`/grug review` again" in body
+    assert review_world["queued"] == []
+    # It does not use up the other answer.
+    review_world["role"] = "read"
+    _command("review")
+    assert review_world["replies"][2:] == [(42, _NEEDS_ROLE)]
+
+
+def test_an_unreadable_claim_says_nothing(review_world, caplog):
+    review_world["claims"] = None
+    with caplog.at_level("WARNING"):
+        assert _command("review")["status"] == "no_op"
+    assert review_world["replies"] == [] and review_world["queued"] == []
+    assert "write_role_answer_claim_failed" in caplog.text
+
+
+def _refused_by_github():
+    request = httpx.Request("POST", "https://api.github.com/x")
+    return httpx.HTTPStatusError("no", request=request, response=httpx.Response(403, request=request))
+
+
+@pytest.mark.parametrize("error, answered_next", [
+    (_refused_by_github(), True),
+    (httpx.ConnectError("down"), True),
+    (httpx.ConnectTimeout("slow"), True),
+    (RuntimeError("no token"), True),
+    (httpx.ReadTimeout("slow"), False),   # the comment may stand
+    (httpx.RemoteProtocolError("cut"), False),
+], ids=["refused", "no-connection", "connect-timeout", "no-token", "read-timeout", "cut-off"])
+def test_only_an_answer_that_surely_did_not_land_is_given_again(review_world, error, answered_next):
+    review_world["reply_error"] = error
+    assert _command("review")["status"] == "no_op"
+    review_world["reply_error"] = None
+    _command("review", comment_id=902)
+    assert review_world["replies"] == ([(42, _NEEDS_ROLE)] if answered_next else [])
+
+
+def test_no_label_starts_a_review_by_that_command(review_world):
+    out = d._handle_grug_command_label(
+        {"label": {"name": "grug:review"}}, delivery_id="d-1")
+    assert out["status"] == "no_op" and review_world["queued"] == []
+
+
+@pytest.mark.parametrize("budget_reset", [0.0, 1791218759.0], ids=["now", "budget-spent"])
+def test_a_forced_review_counts_as_queued_when_its_comment_was_written(
+    review_world, monkeypatch, budget_reset,
+):
+    review_world["role"] = "write"
+    monkeypatch.setattr(d, "_budget_reset_epoch", lambda _id: budget_reset)
+    for verb in ("review", "improve"):
+        payload = _comment_payload(body=f"/grug {verb}")
+        payload["comment"].update(id=901 if verb == "review" else 902, created_at="2026-01-02T03:04:05Z")
+        d.dispatch("issue_comment", payload)
+    review, improve = review_world["queued"]
+    assert review["forced"] is True and review["queued_at"] == 1767323045.0
+    assert "forced" not in improve and "queued_at" not in improve

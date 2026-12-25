@@ -144,6 +144,7 @@ def encode_rerun(
     queued_at: float = 0.0,
     hold_started_at: float = 0.0,
     requested_head_sha: str = "",
+    forced: bool = False,
 ) -> EncodedJob:
     """An explicit persona rerun. Dedup on `(install, repo, pr, persona)`
     with no head sha: a rerun always targets the PR's current head, so two
@@ -152,7 +153,8 @@ def encode_rerun(
     plain id may still sit inside SQS's 5-minute window and a collapsed
     send would lose the job. The caller stamps `queued_at` for a command.
     The optional queued head addresses a failure check if Elder cannot read
-    the PR."""
+    the PR. `forced` (#2268) marks a review that runs on an unchanged
+    approved head too; the key is absent otherwise."""
     job: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "install_id": install_id,
@@ -168,6 +170,9 @@ def encode_rerun(
         dedup_key = dedup_key or f"cmd{int(comment_id)}"
     if requested_head_sha:
         job["requested_head_sha"] = requested_head_sha
+    if forced:
+        job["forced"] = True
+        dedup_key = dedup_key or "forced"  # never collapsed into a plain rerun
     plain = f"{install_id}:{repo}:{pr_number}:{persona}"
     if not_before > 0:
         job["not_before"] = float(not_before)

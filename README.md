@@ -16,8 +16,8 @@ Each part of the review is a persona with its own check run, named
 | Check | What it looks at | When it fails |
 |---|---|---|
 | `Grug - Chief` | The PR body, read as a Hunt Plan (see Contributing). Runs at once, no LLM. | An operator hold is pending, a required section is missing or empty, the PR is `Size: XL`, a linked ticket has no epic, a ticket the PR delivers (`Refs #N`) has a box not quoted with its proof under `## Ticket evidence`, or a ticket behind a closing keyword has a box quoted there without an `Evidence:` line. |
-| `Grug - Elder` | The code. An LLM review with whole-file and cross-file context, posted as inline findings plus a findings table in the check summary. A finding reported on several lines of a file gets one thread that names every line. When a recheck window remains incomplete, Elder skips later windows for that chunk and keeps the original low-confidence result. | It finds a real problem. A degraded review (model outage, unreadable answer) ends `neutral`, never a block, on a repo where Elder only warns. Where Elder blocks, it fails closed, except that a sustained backend outage (20 minutes by default) publishes a neutral `Elder advisory: review backends down` until the backends return (ADR-0027). |
-| `Grug - Guard` | Security: SAST, secrets on added lines, dependency CVEs, and Terraform, Kubernetes and Dockerfile misconfigs. An LLM judge drops the noise first. | Advisory by default: findings post as `neutral` until the repo turns on Guard blocking. |
+| `Grug - Elder` | The code. An LLM review with whole-file and cross-file context, posted as inline findings plus a findings table in the check summary. A finding reported on several lines of a file gets one thread that names every line. On re-review an outdated anchor requires a change to the flagged line on the reviewed head before it is marked addressed. An unanswered author or App resolve on unchanged code withholds approval. When a recheck window remains incomplete, Elder skips later windows for that chunk and keeps the original low-confidence result. | It finds a real problem. A degraded review (model outage, unreadable answer) ends `neutral`, never a block, on a repo where Elder only warns. Where Elder blocks, it fails closed, except that a sustained backend outage (20 minutes by default) publishes a neutral `Elder advisory: review backends down` until the backends return (ADR-0027). |
+| `Grug - Guard` | Security: SAST, secrets on added lines, dependency CVEs, and Terraform, Kubernetes and Dockerfile misconfigs. An LLM judge drops the noise first. | Advisory by default: findings post as `neutral` until the repo turns on Guard blocking. In either mode Elder's approval waits while a secret finding has no verdict from the judge; a later Guard run with the verdict ends the wait. |
 
 Also on by default:
 
@@ -40,7 +40,7 @@ the bot is `grug-tribe[bot]`, and the at-sign handle belongs to someone else.
 | `/grug recheck` | Chief re-runs the Hunt Plan checks. |
 | `/grug ask <question>` | Answers a question about the diff as a reply. A placeholder reply goes up first and turns into the answer in place; the eyes reaction on the question flips to +1 (answered) or -1 (no answer). |
 | `/grug fix` | Applies every unresolved suggested fix as one commit. |
-| `/grug review` | One Elder review now, even while Elder is paused. |
+| `/grug review` | One Elder review of the whole PR diff now, on an unchanged approved head too, and even while Elder is paused. Needs a write role on the repo or an allowed App. |
 | `/grug resume` | Lifts the auto-pause (five pushes in ten minutes) and reviews what changed. |
 
 `/grug review`, `/grug resume` and `/grug test-gaps` (Smasher) also end

@@ -9,15 +9,20 @@ import provider_wire
 from llm_client import Backend, Hunk, review_diff
 from review_evidence import assemble_evidence
 
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
+
 
 @pytest.mark.parametrize(
     ("priority", "public", "cave_answers", "cap", "expected_routes", "kind", "backend"),
     [
-        ("cave", False, True, 1, ["cave"], "reviewed", Backend.CAVE),
-        ("cave", False, False, 1, ["cave", "subscription"], "reviewed", Backend.SUBSCRIPTION),
-        ("cave", False, False, 0, ["cave"], "subscription_limit_reached", None),
+        ("cave", True, True, 1, ["cave"], "reviewed", Backend.CAVE),
+        ("cave", True, False, 1, ["cave", "subscription"], "reviewed", Backend.SUBSCRIPTION),
+        ("cave", True, False, 0, ["cave"], "subscription_limit_reached", None),
+        ("cave", False, False, 1, ["private"], "all_failed", None),
+        ("subscription", False, False, 1, ["private"], "all_failed", None),
         ("subscription", True, True, 1, ["subscription"], "reviewed", Backend.SUBSCRIPTION),
-        ("subscription", False, True, 1, ["cave"], "reviewed", Backend.CAVE),
+        ("subscription", False, True, 1, ["private"], "reviewed", Backend.CAVE),
     ],
 )
 def test_ladder_routes_through_provider_wire(
@@ -35,7 +40,11 @@ def test_ladder_routes_through_provider_wire(
     monkeypatch.setenv("GRUG_SUBSCRIPTION_DAILY_CAP", str(cap))
 
     routes = []
-    endpoints = {f"{base}/v1/chat/completions": "cave", subscription: "subscription"}
+    endpoints = {
+        f"{base}/v1/chat/completions": "cave",
+        f"{base}/private/v1/chat/completions": "private",
+        subscription: "subscription",
+    }
     finding = {
         "path": "src/x.py", "line": 1, "rule": "unhandled-error",
         "severity": "high", "message": "Check the return value.",
@@ -45,7 +54,7 @@ def test_ladder_routes_through_provider_wire(
     def fake_post(url, *, json, headers, timeout):
         route = endpoints[url]
         routes.append(route)
-        if route == "cave" and not cave_answers:
+        if route in ("cave", "private") and not cave_answers:
             raise httpx.ConnectError("offline")
         assert headers["X-Spark-Data-Class"] == ("public" if public else "private")
         assert "messages" in json

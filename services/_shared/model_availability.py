@@ -66,7 +66,7 @@ def _record_subscription_call() -> None:
 # Knobs: `_TTL_SECONDS` (cache, default 2700), `_MAX_TIERS` (discovered tiers
 # per walk, default 2), `_HOURLY_CEILING` (calls per hour per pod to all free
 # Go models, default 240), `_CONCURRENCY` (calls in flight, default 2).
-# Private code still reaches only `_OPENCODE_GO_PRIVATE_SAFE_MODELS`.
+# Private code reaches none of them (`private_code`).
 _opencode_go_free_catalog: "opencode_go_free.FreeModelCatalog | None" = None
 _opencode_go_free_gate: "opencode_go_free.FreeCallGate | None" = None
 _opencode_go_free_lock = threading.Lock()
@@ -131,7 +131,7 @@ def go_chain_tiers(
     found = [
         model for model in free if model not in have and not gate.cooling(model)
     ]
-    found.sort(key=lambda model: model not in _OPENCODE_GO_PRIVATE_SAFE_MODELS)
+    found.sort(key=lambda model: model not in _OPENCODE_GO_VETTED_MODELS)
     discovered = [discovered_config(model) for model in found[:limit]]
     return [*configured_free, *discovered, *configured_paid]
 
@@ -199,16 +199,20 @@ class OpencodeGoCircuitOpenError(httpx.RequestError):
     transport failure."""
 
 
-# The Go models a private repo's code may reach, each read against OpenCode's
-# published terms on 2026-11-01. Check the terms before adding one. A model off
-# this list serves known-public repos only, so a training model can never see
-# private code. Unknown visibility counts as private.
+# The Go models a private repo's code may reach: none. Private code is reviewed
+# on self-hosted models only, and unknown visibility counts as private. The bar
+# behind this list (`private_code.refuse_outside`) checks the address, so a name
+# added here would still not open the way.
+_OPENCODE_GO_PRIVATE_SAFE_MODELS: frozenset[str] = frozenset()
+
+# The Go models whose published terms were read (2026-11-01). The last-resort
+# tier calls no other name, and discovery asks these first. Public code only.
 #   deepseek-v4.1-flash: not used for training, 0 days under a zero-retention
 #     agreement valid through 2026-11-30, renewed monthly.
 # grug#2031: beam-free left the list on 2026-12-07. OpenCode retired it for
 # beam-contributor, which the catalogue marks `training: true, zdr: false`;
 # every `*-contributor` model and subq-savant-*-free train on request data.
-_OPENCODE_GO_PRIVATE_SAFE_MODELS = frozenset({"deepseek-v4.1-flash"})
+_OPENCODE_GO_VETTED_MODELS = frozenset({"deepseek-v4.1-flash"})
 
 
 def _opencode_go_model_is_free(model: str) -> bool:
@@ -764,7 +768,7 @@ def _refuse_unusable_backend(config: BackendConfig, *, public: bool) -> None:
         and not public
     ):
         raise BackendDisabledError(
-            f"{config.model} has no verified data terms for private code"
+            f"{config.model} serves known-public code only"
         )
     if config.backend in _BENCH_CLOUD_BACKENDS and not _provider_available(
         config.backend, config.model,

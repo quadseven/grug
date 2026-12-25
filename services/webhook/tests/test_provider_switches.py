@@ -19,6 +19,9 @@ from review_evidence import assemble_evidence
 import model_availability as availability
 import review_ladder
 
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
+
 _GO_URL = "opencode.ai"
 _OR_URL = "openrouter.ai"
 _POOLSIDE_URL = "poolside.ai"
@@ -149,7 +152,7 @@ def _shipped_env(name: str) -> str:
 
 def test_the_shipped_chain_leads_with_go_then_the_free_cloud_tiers(monkeypatch) -> None:
     """grug#1575: OpenCode Go leads again, then the free cloud tiers, and only
-    then the Cave. OpenRouter's paid pool stays off, Poolside is off while it
+    then the Cave. OpenRouter is off in both pools, Poolside is off while it
     answers 400, and the OpenRouter free tier is not shipped: its model left
     the catalogue. The Go fallback names the primary (grug#2031), so it
     collapses into one tier."""
@@ -168,7 +171,8 @@ def test_the_shipped_chain_leads_with_go_then_the_free_cloud_tiers(monkeypatch) 
         (Backend.OPENCODE_GO, "deepseek-v4.1-flash"),
     ]
     assert not availability._backend_enabled(Backend.OPENROUTER, "anthropic/claude-opus-4.7")
-    assert availability._backend_enabled(Backend.OPENROUTER, _FREE)
+    assert not availability._backend_enabled(Backend.OPENROUTER, _FREE)
+    assert lc._free_provider_fallback_configs() == []
 
 
 def test_the_shipped_deep_escalation_is_a_mode_the_client_accepts(monkeypatch, caplog) -> None:
@@ -207,7 +211,7 @@ def test_the_free_pool_sends_a_private_repo_only_to_private_safe_providers(monke
     public = {"repo": "o/r", "pr_number": 1, "repo_private": False}
     with lc._spark_job_scope(public):
         assert lc._free_pool_chain_config().url == "http://cave.test/free-public/v1/chat/completions"
-    for ctx in ({"repo": "o/r", "pr_number": 1, "repo_private": True}, {}, None):
+    for ctx in ({"repo": "o/r", "pr_number": 1, "repo_private": True}, {**public, "engine_private": True}):
         with lc._spark_job_scope(ctx):
             assert lc._free_pool_chain_config().url == "http://cave.test/free/v1/chat/completions"
 
@@ -219,14 +223,14 @@ def test_the_free_pool_answers_before_any_spark_is_asked(monkeypatch) -> None:
     fake = _Recorder({
         _OR_URL: httpx.ConnectTimeout("openrouter down"),
         _POOLSIDE_URL: httpx.ConnectTimeout("poolside down"),
-        "cave.test/free/": _finding_response(),
+        "cave.test/free-public/": _finding_response(),
     })
     with patch.object(httpx, "post", side_effect=fake):
         out = review_diff(assemble_evidence([_hunk()]), installation_id=1)
     assert out.kind == "reviewed"
     assert out.backend_used == Backend.FREE_POOL
     assert [u for u in fake.urls if "cave.test" in u] == [
-        "http://cave.test/free/v1/chat/completions"
+        "http://cave.test/free-public/v1/chat/completions"
     ]
 
 
@@ -252,7 +256,7 @@ def test_free_tier_empties_never_pass_a_pr_the_sparks_review_it(monkeypatch) -> 
     fake = _Recorder({
         _OR_URL: _lazy_empty(),
         _POOLSIDE_URL: _lazy_empty(),
-        "cave.test/free/": _lazy_empty(),
+        "cave.test/free-public/": _lazy_empty(),
         _CAVE_URL: _finding_response(),
     })
     with patch.object(httpx, "post", side_effect=fake):

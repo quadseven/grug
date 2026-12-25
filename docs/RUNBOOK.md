@@ -111,7 +111,7 @@ certificate - see the Roles Anywhere section below.
 | An async deep review never appeared after a GitHub brownout | the deep `post_review` failed after the reasoner call finished | self-heals: the review was stored (`elder_deep_publish_retry_queued`) and the `grug-poller` CronJob retries it every 15m with backoff, never posting it twice (ADR-0025). `elder_deep_publish_retry_abandoned` means it gave up after 8 retries; the row stays in `grug_kv` under pk `PUBLISH_RETRY` until its 7-day TTL |
 | A PR still carries the `grug:reviewing` label hours after the review ended | a removal path was missed (the run crashed, the head moved) | self-heals: the consumer's sweep removes any `grug:reviewing` label whose head has no in-progress Elder check, every ~10 min; the label is only a sign - the Elder check run is the truth |
 | `/grug improve` answered "Grug's GitHub budget is spent" | the installation's hourly GitHub budget was exhausted | the command was KEPT: it re-runs when the budget resets (`not_before` = the reset epoch). Nothing is dropped - check `interactive_elder_rerun_deferred` in the webhook log for the reset time. If the queue itself refuses the deferred job, the command answers "Comment `/grug improve` again" instead of vanishing |
-| `/grug resume` or `/grug review` answered "Elder is already reviewing <sha>. Grug queued this command" (or `/grug improve` got only an `eyes` reaction with no reply) | a review was already in flight on that head | the command is queued behind it (#1430): `/grug improve` acknowledges with an `eyes` reaction only (no queued comment reply), while `/grug resume` and `/grug review` post the queued reply comment. The consumer logs `rerun_command_held_behind_review` every 60s until the check ends, then runs it; a run in progress past the stuck-run cutoff (60 min, #1447) is closed as abandoned (`rerun_command_superseded_abandoned_run`) and the command runs at once; a hold that reaches the same cap is answered on the PR as not run (`rerun_command_hold_cap_reached`); or logs `rerun_command_coalesced` when a later command-triggered run of the same head already served it |
+| `/grug resume` or `/grug review` answered "Elder is already reviewing <sha>. Grug queued this command" (or `/grug improve` got only an `eyes` reaction with no reply) | a review was already in flight on that head | the command is queued behind it (#1430): `/grug improve` acknowledges with an `eyes` reaction only (no queued comment reply), while `/grug resume` and `/grug review` post the queued reply comment. The consumer logs `rerun_command_held_behind_review` every 60s until the check ends, then runs it; a run in progress past the stuck-run cutoff (60 min, #1447) is closed as abandoned (`rerun_command_superseded_abandoned_run`) and the command runs at once; a hold that reaches the same cap is answered on the PR as not run (`rerun_command_hold_cap_reached`); or logs `rerun_command_coalesced` when a later command-triggered run of the same head already served it (a `/grug review` counts only another `/grug review`, #2268) |
 | `/grug improve` answered "Grug could not queue this command" or "could not read this PR" | the rerun queue send or the PR fetch failed | nothing was queued; comment the command again. Check `interactive_enqueue_failed` / `recheck_pr_fetch_failed` in the webhook logs |
 
 ### GitHub API error rate
@@ -471,13 +471,12 @@ readable by the Elder workloads; `code_reviewer_enabled=True` and
 Production manifests must show `GRUG_ELDER_DURABLE_QUEUE=1` and
 `GRUG_ELDER_SETTLE_SECONDS=5` on `grug-webhook` (`k8s/webhook-deployment.yaml`),
 plus `GRUG_REVIEW_DEPTH=tiered` (or `deep` only during a deliberate dual-arm
-rollback), `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`,
-and `GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool` on
-`grug-webhook`, `grug-consumer`, and `grug-poller`
+rollback) and `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`
+on `grug-webhook`, `grug-consumer`, and `grug-poller`
 (`k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`,
-`k8s/poller-cronjob.yaml`), while `grug-api` (`k8s/api-deployment.yaml`) sets
-`GRUG_DISABLED_BACKENDS=openrouter:paid` (parity with live manifests is
-enforced in CI by `infra/scripts/attest_ops_docs_sync.py`).
+`k8s/poller-cronjob.yaml`), and `GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool` on
+those three and on `grug-api` (`k8s/api-deployment.yaml`; parity with live
+manifests is enforced in CI by `infra/scripts/attest_ops_docs_sync.py`).
 
 **Steps:** open a small PR on a Grug-installed repo and leave its head unchanged
 for at least the settle window. Verify via `kubectl -n grug logs` (1) webhook
@@ -542,8 +541,8 @@ routable from it. `scripts/guard_sast_planted_local.py` stood in: the same
 redaction and parsing) on a tree whose `services/` is byte-identical to build
 commit `8b2ab25f` (`git diff 8b2ab25f HEAD -- services/` empty), the
 Dockerfile-pinned opengrep `1.27.1`, Python `3.13` (the image base is
-`python:3.13-slim`), and the consumer's judge env
-(`GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool`). The merged
+`python:3.13-slim`), and the judge env the consumer had
+then (`openrouter:paid`, `poolside` and `free-pool` switched off). The merged
 script verifies that reconstruction itself before it runs — the engine's
 reported `--version` and the binary's sha256 against the `services/Dockerfile`
 pins, and the interpreter's major.minor against the image base — and refuses
@@ -1314,6 +1313,29 @@ backends and since when. It is not an `Elder clear`, and nothing was reviewed.
 - Find advisories: check runs titled `Elder advisory: review backends down`.
   After the outage, re-run any PR that merged on one.
 
+- Private and public work keep separate streaks (ADR-0030). The private one is
+  the key `elder-private`.
+
+## Private repositories (ADR-0030)
+
+Reviews of private repositories run on self-hosted models only. A repository
+whose visibility is unknown counts as private.
+
+- `private_code_refused_outside_address` in the logs means a caller sent
+  private work towards an address off the short list, and the bar stopped it.
+  Expect none. Each one is a caller to fix; nothing was sent.
+- A public repository treated as private still gets its review, from the
+  self-hosted models. Look for a caller that does not pass `repo_private`.
+- Tracing of model calls, the lookup of file names in the log service and the
+  weekly dependency watch stay off for private work until a later change covers
+  them. The switches are `GRUG_DATADOG_ENABLED` for the first two and a
+  repository's `dep_watch_enabled` for the third.
+- The deep arm's address (`GRUG_DEEP_SHADOW_URL`) must be a self-hosted machine;
+  the short list takes it from the setting as it is.
+- Before rolling an Elder image back, add `opencode-go` and `subscription` to
+  `GRUG_DISABLED_BACKENDS` on the Elder workloads. All reviews, public ones too,
+  then run on self-hosted models whatever the image.
+
 ## Elder fast lane (ADR-0029)
 
 - A low-risk PR (docs only, tests only, or at most 50 changed lines across at
@@ -1388,12 +1410,13 @@ optionally narrowed to one pool (`openrouter:free`, `openrouter:paid`). The
 review chain, the overload fallback, the judge and Teller / ask / learn all
 skip a listed backend. To re-enable one, delete its entry from that line and
 let the deploy roll it out. The deployed value is
-`GRUG_DISABLED_BACKENDS=openrouter:paid,poolside,free-pool` on the Elder
-workloads (`k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`,
-`k8s/poller-cronjob.yaml`) and `GRUG_DISABLED_BACKENDS=openrouter:paid` on
-`grug-api` (`k8s/api-deployment.yaml`; parity with live manifests is enforced in
-CI by `infra/scripts/attest_ops_docs_sync.py`, and OpenCode Go is back on after
-grug#1575 / grug#1225). An entry that names no known backend or pool logs
+`GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool` on all four workloads
+(`k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`,
+`k8s/poller-cronjob.yaml`, `k8s/api-deployment.yaml`; parity with live manifests
+is enforced in CI by `infra/scripts/attest_ops_docs_sync.py`, and OpenCode Go is
+back on after grug#1575 / grug#1225). The free cloud tier (`openrouter:free`) is
+switched off for all repositories. The pre-PR review on `grug-api` has no other
+model in its pod and answers degraded. An entry that names no known backend or pool logs
 `grug_disabled_backends_unknown_entry` and disables nothing.
 
 With `GRUG_OPENCODE_GO_FREE_DISCOVERY` enabled, Elder tries live-listed free
@@ -1419,7 +1442,7 @@ call that cannot have been billed (no connection, no key, a 4xx or 429
 refusal) gives its slot back; a timeout or a 5xx keeps it, since the provider
 may have billed it. Past the floor grug logs `opencode_go_paced`, holds
 paid Go for 5 minutes, and the review moves to the next tier. With the shipped
-switches (`openrouter:paid,poolside,free-pool` off) that next tier is the Cave
+switches (`openrouter,poolside,free-pool` off) that next tier is the Cave
 (`test_past_the_even_line_and_the_floor_the_review_goes_to_the_cave_not_another_cloud_tier`).
 The shipped floor of 480 calls a day costs about 2 points of the month a day at
 the measured rate of 1 point per 228 served reviews (the Go plan allowance

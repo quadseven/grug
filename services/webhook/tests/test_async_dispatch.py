@@ -39,6 +39,7 @@ def _full_gh_payload(body=""):
             "user": {"login": "alice"},
         },
         "repository": {
+            "id": 22,
             "owner": {"login": "quadseven", "id": 999, "url": "https://x"},
             "name": "grug",
             "private": False,
@@ -65,8 +66,10 @@ def test_slim_payload_keeps_bounded_review_context():
             "body": "m" * 5000,
             "draft": False,
             "user": {"login": "alice"},
+            "labels": [],
         },
         "repository": {
+            "id": 22,
             "owner": {"login": "quadseven"}, "name": "grug", "private": False,
             "default_branch": "main",
         },
@@ -129,6 +132,7 @@ def test_enqueue_k8s_runtime_runs_in_process_thread(monkeypatch):
         "body": "m" * 5000,
         "draft": False,
         "user": {"login": "alice"},
+        "labels": [],
     }
     assert "sender" not in seen["payload"]
 

@@ -28,6 +28,7 @@ import logging
 import os
 import re
 import time
+from datetime import datetime
 from typing import Any
 
 from adapters.install_store import (
@@ -1155,7 +1156,7 @@ def _run_issue_dor_for(
 
 def _defer_grug_command(
     *, cmd, installation_id: int, owner: str, repo_name: str, pr_number: int,
-    comment_id: int, token_fn, defer_until: float,
+    comment_id: int, token_fn, defer_until: float, commented_at: float = 0.0,
 ) -> dict[str, str]:
     """Hand the command to the interactive lane with a `not_before`.
 
@@ -1168,13 +1169,13 @@ def _defer_grug_command(
     return run_command(
         cmd.verb, cmd.arg, install_id=installation_id, owner=owner,
         repo=repo_name, pr_number=pr_number, comment_id=comment_id,
-        token_fn=token_fn, defer_until=defer_until,
+        token_fn=token_fn, defer_until=defer_until, commented_at=commented_at,
     )
 
 
 def _defer_if_budget_spent(
     *, cmd, installation_id: int, owner: str, repo_name: str, pr_number: int,
-    comment_id: int, token_fn, reset_epoch: float = 0.0,
+    comment_id: int, token_fn, reset_epoch: float = 0.0, commented_at: float = 0.0,
 ) -> dict[str, str] | None:
     """The deferred command when the installation's GitHub budget is spent,
     else None.
@@ -1204,8 +1205,18 @@ def _defer_if_budget_spent(
     return _defer_grug_command(
         cmd=cmd, installation_id=installation_id, owner=owner,
         repo_name=repo_name, pr_number=pr_number, comment_id=comment_id,
-        token_fn=token_fn, defer_until=reset_epoch,
+        token_fn=token_fn, defer_until=reset_epoch, commented_at=commented_at,
     )
+
+
+def _comment_epoch(comment: dict[str, Any]) -> float:
+    """When a comment was written, in epoch seconds; 0 when it does not say."""
+    try:
+        return datetime.fromisoformat(
+            str(comment.get("created_at") or "").replace("Z", "+00:00"),
+        ).timestamp()
+    except ValueError:
+        return 0.0
 
 
 def _enqueue_walkthrough_for_pr(
@@ -1321,14 +1332,14 @@ def _handle_grug_walkthrough(
 def _answer_pr_fetch_failed(
     cmd, *, installation_id: int, owner: str, repo_name: str, pr_number: int,
 ) -> None:
-    """Answer an Elder re-run command whose PR could not be read (grug#1430).
+    """Answer a review re-run command whose PR could not be read (grug#1430).
 
     Without the PR there is no head to queue against, so the command cannot
     be kept; it is answered instead of vanishing, which is what made people
     fire the same command again. Other verbs keep their own handling."""
-    from grug_commands import ELDER_RERUN_VERBS  # type: ignore
+    from grug_commands import BOT_RERUN_VERBS  # type: ignore
 
-    if cmd.verb not in ELDER_RERUN_VERBS:
+    if cmd.verb not in BOT_RERUN_VERBS:
         return
     from github_app_auth import with_install_token_retry  # type: ignore
     from interactive import _reply  # type: ignore
@@ -1339,6 +1350,31 @@ def _answer_pr_fetch_failed(
         f"Grug could not read this PR from GitHub, so the command was not "
         f"queued. Comment `/grug {cmd.verb}` again.",
     )
+
+
+def _answer_recheck_outcome(*, installation_id: int, owner: str, repo_name: str,
+                            pr_number: int, comment_id: int, failure: str = "") -> None:
+    """Acknowledge an App recheck or explain why its result could not be published."""
+    if not comment_id:
+        return
+    from github_app_auth import with_install_token_retry  # type: ignore
+    from interactive import _react, _reply  # type: ignore
+
+    def token_fn(fn):
+        return with_install_token_retry(installation_id, fn)
+
+    try:
+        if not failure and _react(token_fn, owner, repo_name, comment_id, "+1"):
+            return
+        message = (
+            f"Chief could not complete the recheck: {failure}. Comment `/grug recheck` again."
+            if failure else "Chief completed the recheck. See the check result on this pull request."
+        )
+        if not _reply(token_fn, owner, repo_name, pr_number, message):
+            log.warning("recheck_ack_failed", extra={"pr_number": pr_number})
+    except (RuntimeError, ValueError) as error:
+        # The token may be unavailable even though the review itself completed.
+        log.warning("recheck_ack_failed", extra={"pr_number": pr_number, "kind": type(error).__name__})
 
 
 def _refuse_accept(
@@ -1357,6 +1393,72 @@ def _refuse_accept(
     )
 
 
+# Why a re-run command was not run, as its refusal says it.
+_LOOKUP_FAILED = "the permission lookup failed"
+_NO_WRITE_ROLE = "the sender has no write role on this repo"
+
+# How long the one answer per pull request holds (#2268): longer than a
+# pull request stays open. The answer to a failed lookup asks for another
+# try, so it is given again after ten minutes.
+_WRITE_ROLE_ANSWER_TTL_S = 365 * 24 * 3600
+_LOOKUP_FAILED_ANSWER_TTL_S = 600
+
+
+def _answer_write_role_once(
+    reason: str, *, installation_id: int, owner: str, repo_name: str,
+    pr_number: int, verb: str,
+) -> None:
+    """Say once per pull request that `/grug <verb>` needs a write role or an
+    allowed App (#2268); every repeat, whoever sends it, is only logged. A
+    failed role lookup has its own answer, at most one in ten minutes.
+
+    The claim comes before the reply, so two comments at once get one answer.
+    A claim that cannot be read stays silent. A reply that GitHub refused, or
+    that never reached it, gives the claim back; one whose answer was lost on
+    the way keeps it, since the comment may stand. Never raises."""
+    import httpx  # type: ignore
+    from adapters.pg_install_store import claim_delivery, release_delivery  # type: ignore
+    from github_app_auth import with_install_token_retry  # type: ignore
+    from interactive import _post_reply  # type: ignore
+
+    lookup_failed = reason == _LOOKUP_FAILED
+    where = {"owner": owner, "repo": repo_name, "pr_number": pr_number, "verb": verb}
+    key = (
+        f"write-role:{verb}:{'lookup' if lookup_failed else 'role'}:"
+        f"{installation_id}:{owner}/{repo_name}#{pr_number}"
+    )
+    try:
+        first = claim_delivery(
+            key, ttl_seconds=_LOOKUP_FAILED_ANSWER_TTL_S if lookup_failed else _WRITE_ROLE_ANSWER_TTL_S,
+        )
+    except Exception as e:  # noqa: BLE001 - an unreadable claim answers nothing
+        log.warning("write_role_answer_claim_failed", extra={**where, "kind": type(e).__name__})
+        return
+    if not first:
+        log.info("write_role_answer_repeated", extra=where)
+        return
+    body = (
+        f"Grug could not read your role on this repo. Comment `/grug {verb}` again."
+        if lookup_failed else
+        f"`/grug {verb}` needs a write role on this repo or an allowed App."
+    )
+    try:
+        with_install_token_retry(
+            int(installation_id),
+            lambda token: _post_reply(token, owner, repo_name, int(pr_number), body),
+        )
+        return
+    except Exception as e:  # noqa: BLE001 - token minting can fail outside httpx
+        log.warning("write_role_answer_failed", extra={**where, "kind": type(e).__name__})
+        never_sent = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+        if isinstance(e, httpx.RequestError) and not isinstance(e, never_sent):
+            return
+    try:
+        release_delivery(key)
+    except Exception as e:  # noqa: BLE001 - costs the one answer, never the webhook
+        log.warning("write_role_answer_release_failed", extra={**where, "kind": type(e).__name__})
+
+
 def _refuse_rerun_command(
     reason: str, *, installation_id: int, owner: str, repo_name: str,
     pr_number: int, verb: str,
@@ -1365,10 +1467,18 @@ def _refuse_rerun_command(
 
     A refused command that vanishes looks like one that worked (grug#1270),
     so the reader is told why and invited to comment again. Best-effort: a
-    reply GitHub refuses must not turn the refusal into a webhook 500."""
+    reply GitHub refuses must not turn the refusal into a webhook 500.
+    A verb in WRITE_ROLE_VERBS has its own answer, once per pull request."""
     from github_app_auth import with_install_token_retry  # type: ignore
+    from grug_commands import WRITE_ROLE_VERBS  # type: ignore
     from interactive import _reply  # type: ignore
 
+    if verb in WRITE_ROLE_VERBS:
+        _answer_write_role_once(
+            reason, installation_id=installation_id, owner=owner,
+            repo_name=repo_name, pr_number=pr_number, verb=verb,
+        )
+        return
     _reply(
         lambda fn: with_install_token_retry(int(installation_id), fn),
         owner, repo_name, int(pr_number),
@@ -1424,7 +1534,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
     comment_id = comment.get("id")
     label_trigger = bool(payload.get("_grug_label_trigger"))
     from grug_commands import (  # type: ignore
-        BOT_RERUN_VERBS, ELDER_RERUN_VERBS, VERB_PERSONA, parse_command,
+        BOT_RERUN_VERBS, ELDER_RERUN_VERBS, VERB_PERSONA, WRITE_ROLE_VERBS, parse_command,
     )
     cmd = parse_command(body)
     if cmd is None:
@@ -1463,7 +1573,10 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
     if repo_id is not None and not is_persona_enabled(
         int(installation_id), int(repo_id), persona,
     ):
-        if sender_type != "Bot" and not label_trigger:  # bots never answer bots
+        allowed_recheck = cmd.verb == "recheck" and _sender_is_allowed_app_bot(
+            sender_type, sender_login,
+        )
+        if not label_trigger and (sender_type != "Bot" or allowed_recheck):
             _refuse_persona_disabled(
                 persona, installation_id=int(installation_id), owner=owner,
                 repo_name=repo_name, pr_number=int(pr_number), verb=cmd.verb,
@@ -1503,7 +1616,6 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
         primary_rate_limit_reset_epoch,
         with_install_token_retry,
     )
-    from personas.publish_check import PUBLISH_FAILED  # type: ignore
     import httpx  # type: ignore
 
     # URL-encode user-controlled path components. GitHub repo + login
@@ -1543,14 +1655,18 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
             # the lookup would fail (404) - short circuit it instead. Only
             # improve / resume / review and recheck (grug#1722) are opened to
             # bots; the other verbs keep the strict author-or-write gate.
+            # `review` needs the write role itself or an allowed App (#2268);
+            # another App has no role to look up.
             if cmd.verb in BOT_RERUN_VERBS and _sender_is_allowed_app_bot(
                 sender_type, sender_login
             ):
                 has_write = True
+            elif cmd.verb in WRITE_ROLE_VERBS and sender_type == "Bot":
+                has_write = False
             else:
                 has_write = _actor_has_write(
                     int(installation_id), owner, repo_name, sender_login,
-                    allow_author=(cmd.verb != "learnings"),
+                    allow_author=cmd.verb != "learnings" and cmd.verb not in WRITE_ROLE_VERBS,
                     pr_author_login=pr_author_login,
                 )
     except httpx.RequestError as e:
@@ -1564,7 +1680,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
         # Transport failures must answer reruns just like failed HTTP lookups.
         elif cmd.verb in BOT_RERUN_VERBS and not label_trigger:
             _refuse_rerun_command(
-                "the permission lookup failed", installation_id=int(installation_id),
+                _LOOKUP_FAILED, installation_id=int(installation_id),
                 owner=owner, repo_name=repo_name, pr_number=int(pr_number),
                 verb=cmd.verb,
             )
@@ -1582,7 +1698,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
             )
         elif cmd.verb in BOT_RERUN_VERBS and not label_trigger:
             _refuse_rerun_command(
-                "the permission lookup failed", installation_id=int(installation_id),
+                _LOOKUP_FAILED, installation_id=int(installation_id),
                 owner=owner, repo_name=repo_name, pr_number=int(pr_number),
                 verb=cmd.verb,
             )
@@ -1606,7 +1722,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
             )
         elif cmd.verb in BOT_RERUN_VERBS and not label_trigger:
             _refuse_rerun_command(
-                "the sender has no write role on this repo",
+                _NO_WRITE_ROLE,
                 installation_id=int(installation_id), owner=owner,
                 repo_name=repo_name, pr_number=int(pr_number),
                 verb=cmd.verb,
@@ -1631,6 +1747,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
         repo_name=repo_name, pr_number=int(pr_number),
         comment_id=int(comment_id) if comment_id is not None else 0,
         token_fn=lambda fn: with_install_token_retry(int(installation_id), fn),
+        commented_at=_comment_epoch(comment),
     )
     if deferred:
         return deferred
@@ -1664,6 +1781,7 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
             comment_id=int(comment_id) if comment_id is not None else 0,
             token_fn=lambda fn: with_install_token_retry(int(installation_id), fn),
             reset_epoch=float(primary_rate_limit_reset_epoch(e.response)),
+            commented_at=_comment_epoch(comment),
         )
         if deferred:
             return deferred
@@ -1690,8 +1808,11 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
         return {"status": "skip", "reason": "pr_fetch_transport_failed"}
 
     head_sha = ((pr.get("head") or {}).get("sha")) or ""
-    pr_body = pr.get("body") or ""
     if not head_sha:
+        _answer_pr_fetch_failed(
+            cmd, installation_id=int(installation_id), owner=owner,
+            repo_name=repo_name, pr_number=int(pr_number),
+        )
         return {"status": "skip", "reason": "pr_has_no_head_sha"}
 
     # Interactive commands (#528) reuse the SAME gating above (allowlist +
@@ -1714,9 +1835,25 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
             token_fn=lambda fn: with_install_token_retry(int(installation_id), fn),
             head_sha=head_sha, actor=sender_login if accepting else "",
             reveal_learning_authors=bool(has_write),
-            acknowledge=not label_trigger,
+            acknowledge=not label_trigger, commented_at=_comment_epoch(comment),
         )
 
+    return _dispatch_recheck(
+        pr=pr, head_sha=head_sha, installation_id=int(installation_id), owner=owner,
+        repo_name=repo_name, pr_number=int(pr_number), sender_login=sender_login,
+        sender_type=sender_type, comment_id=int(comment_id) if comment_id and not label_trigger else 0,
+    )
+
+
+def _dispatch_recheck(
+    *, pr: dict[str, Any], head_sha: str, installation_id: int, owner: str,
+    repo_name: str, pr_number: int, sender_login: str, sender_type: str,
+    comment_id: int,
+) -> dict[str, str]:
+    """Run Chief and answer the requester if the command cannot be completed."""
+    from personas.publish_check import PUBLISH_FAILED  # type: ignore
+
+    pr_body = pr.get("body") or ""
     # Final guard (FLINT on #575): main.py forwards dispatch()
     # exceptions straight into a webhook 500, and GitHub does NOT
     # auto-redeliver on 5xx — an unexpected raise here would make
@@ -1727,8 +1864,8 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
             is_outside_human, is_trusted_operator,
         )
         evaluation, result_map = run_chief_recheck(
-            installation_id=int(installation_id), owner=owner,
-            repo=repo_name, head_sha=head_sha, pr_number=int(pr_number),
+            installation_id=installation_id, owner=owner,
+            repo=repo_name, head_sha=head_sha, pr_number=pr_number,
             pr_body=pr_body, author_trusted=is_trusted_operator(pr),
             author_outsider=is_outside_human(pr),
         )
@@ -1740,28 +1877,41 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
         log.error(
             "recheck_unhandled",
             extra={
-                "installation_id": int(installation_id),
+                "installation_id": installation_id,
                 "owner": owner,
                 "repo": repo_name,
-                "pr_number": int(pr_number),
+                "pr_number": pr_number,
                 "head_sha": head_sha[:8],
                 "kind": type(e).__name__,
             },
             exc_info=True,
+        )
+        _answer_recheck_outcome(
+            installation_id=installation_id, owner=owner, repo_name=repo_name,
+            pr_number=pr_number, comment_id=comment_id, failure="the check could not run",
         )
         return {"status": "skip", "trigger": "recheck", "reason": "unhandled_error"}
     if publish_result == PUBLISH_FAILED:
         log.error(
             "recheck_publish_failed",
             extra={
-                "installation_id": int(installation_id),
+                "installation_id": installation_id,
                 "owner": owner,
                 "repo": repo_name,
-                "pr_number": int(pr_number),
+                "pr_number": pr_number,
                 "head_sha": head_sha[:8],
             },
         )
+        _answer_recheck_outcome(
+            installation_id=installation_id, owner=owner, repo_name=repo_name,
+            pr_number=pr_number, comment_id=comment_id, failure="the check result could not be published",
+        )
         return {"status": "skip", "trigger": "recheck", "reason": "publish_failed"}
+    if _sender_is_allowed_app_bot(sender_type, sender_login):
+        _answer_recheck_outcome(
+            installation_id=installation_id, owner=owner, repo_name=repo_name,
+            pr_number=pr_number, comment_id=comment_id,
+        )
     log.info(
         "recheck_dispatched",
         extra={

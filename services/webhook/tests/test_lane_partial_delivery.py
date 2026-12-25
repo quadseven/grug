@@ -7,6 +7,7 @@ the station closed the ticket on merge.
 
 from __future__ import annotations
 
+import pytest
 import httpx
 from personas.code_reviewer import criteria_judge
 from personas.code_reviewer.criteria_coverage import LinkedCriterion
@@ -17,6 +18,9 @@ from personas.code_reviewer.partial_delivery import (
     criteria_evidence,
     scan_partial_delivery,
 )
+
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
 
 _FOOTER = "\n---\nLoom ticket example.link-8-r1, lane codex, model coder.\nRefs #8\n"
 

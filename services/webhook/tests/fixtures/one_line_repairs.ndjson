@@ -1,0 +1,529 @@
+{"commit": "30fb1ed3", "was": "    added = sum(len(files) for files in chunks.values()) - len(chunks)", "fix": "    added = len(cohorts) - len(plan.cohorts)"}
+{"commit": "30fb1ed3", "was": "                    cohort.paths, [evidence.hunks[i] for i in cohort.hunk_indexes],", "fix": "                    cohort.paths, [source[i] for i in cohort.hunk_indexes],"}
+{"commit": "dab63d09", "was": "    return _CloudPrimaryResult(low_confidence=low_confidence)", "fix": "    return _CloudPrimaryResult(low_confidence=low_confidence, error=last_error)"}
+{"commit": "13ddd20f", "was": "        return min(stop, 100.0 * elapsed + lead)", "fix": "        return min(stop, max(floor, 100.0 * elapsed + lead))"}
+{"commit": "13ddd20f", "was": "        base = min(stop, 100.0 * FINAL_FROM + lead)", "fix": "        base = min(stop, max(floor, 100.0 * FINAL_FROM + lead))"}
+{"commit": "daafb8fb", "was": "    \"\"\"Run one cohort under its share of the time left, less the lane's reserve.", "fix": "    \"\"\"Run one cohort under its fair share of the time left, less any lane reserve."}
+{"commit": "daafb8fb", "was": "    if deadline is None or not _subscription_lane_can_answer():", "fix": "    if deadline is None:"}
+{"commit": "daafb8fb", "was": "                _staged_review_budget_s(),", "fix": "                self._remaining_budget_s(),"}
+{"commit": "daafb8fb", "was": "        remaining = _remaining_staged_budget_s(self.started_at, _staged_review_budget_s())", "fix": "        remaining = self._remaining_budget_s()"}
+{"commit": "daafb8fb", "was": "            with _lane_reserve_released():", "fix": "            with _post_lane_rung_context(lane_could_answer):"}
+{"commit": "daafb8fb", "was": "from typing import Protocol, Sequence", "fix": "from typing import Any, Callable, Protocol, Sequence"}
+{"commit": "2bba85f0", "was": "            expected_head_sha, stop, cancel, fetch_pr_if_changed,", "fix": "            expected_head_sha, stop, cancel, fetch_pr_if_changed, etag,"}
+{"commit": "dae784a6", "was": "        if not expected_state or received_state != expected_state:", "fix": "        if not expected_state or not received_state or not hmac.compare_digest(received_state, expected_state):"}
+{"commit": "dae784a6", "was": "    @app.get(\"/logout\")", "fix": "    @app.post(\"/logout\")"}
+{"commit": "dae784a6", "was": "        return RedirectResponse(\"/\")", "fix": "        return RedirectResponse(\"/\", status_code=303)"}
+{"commit": "a8f65e90", "was": "@router.get(\"/metrics\")", "fix": "@router.get(\"/metrics\", dependencies=[Depends(admin_required)])"}
+{"commit": "15fc6bc3", "was": "    (re.compile(r\"ghs_[A-Za-z0-9]{36,}\"), \"[REDACTED:github-app-token]\"),", "fix": "    (re.compile(r\"gh[ousr]_[A-Za-z0-9]{36,}\"), \"[REDACTED:github-token]\"),"}
+{"commit": "8323abfd", "was": "    if os.environ.get(\"GRUG_ENV\", \"\") == \"prod\":", "fix": "    if _is_prod():"}
+{"commit": "663ff101", "was": "    Deliberately uses the fast default Haiku 4.5 model, NOT the Opus-plus-", "fix": "    Deliberately uses a small free model (no credit on the account), NOT the Opus-plus-"}
+{"commit": "15983ce2", "was": "    if _PRESERVE_SUBJECT_BAR_RE.search(subject):", "fix": "    if len(_split_clauses(subject)) > 1 or _RUNTIME_TRIGGER_RE.search(subject):"}
+{"commit": "15983ce2", "was": "        or _DOC_CRITERION_RE.search(text)", "fix": "        or _is_doc_only(text)"}
+{"commit": "3e91edcb", "was": "    )", "fix": "    ))"}
+{"commit": "4dc8cec2", "was": "    return os.getenv(_DATADOG_SWITCH, \"\").strip().lower() in (\"1\", \"true\", \"yes\", \"on\")", "fix": "    return _bot_getenv(_DATADOG_SWITCH, \"\").strip().lower() in (\"1\", \"true\", \"yes\", \"on\")"}
+{"commit": "4dc8cec2", "was": "    raw = os.getenv(_OLLAMA_BUDGET_ENV, \"\").strip()", "fix": "    raw = _bot_getenv(_OLLAMA_BUDGET_ENV, \"\").strip()"}
+{"commit": "4dc8cec2", "was": "        openai_compatible = os.getenv(\"GRUGTHINK_LLM_API\", \"ollama\").lower() == \"openai\"", "fix": "        openai_compatible = _bot_getenv(\"GRUGTHINK_LLM_API\", \"ollama\").lower() == \"openai\""}
+{"commit": "4dc8cec2", "was": "        forced_personality = os.getenv(\"FORCE_PERSONALITY\")", "fix": "        forced_personality = _bot_getenv(\"FORCE_PERSONALITY\")"}
+{"commit": "4dc8cec2", "was": "            \"Bot started successfully\", extra={\"bot_name\": config.name, \"guild_count\": len(client.guilds)}", "fix": "            \"Bot started successfully\", extra={\"bot_name\": config.name, \"guild_count\": len(instance.client.guilds)}"}
+{"commit": "4dc8cec2", "was": "    raw_value = os.getenv(\"OLLAMA_URLS\", \"\")", "fix": "    raw_value = _bot_getenv(\"OLLAMA_URLS\", \"\")"}
+{"commit": "4dc8cec2", "was": "            \"source\": \"os.environ\" if \"OLLAMA_URLS\" in os.environ else \"default\",", "fix": "            \"source\": \"settings\" if _bot_getenv(\"OLLAMA_URLS\") is not None else \"default\","}
+{"commit": "4dc8cec2", "was": "    raw_value = os.getenv(\"OLLAMA_MODELS\", \"llama3.2:3b\")", "fix": "    raw_value = _bot_getenv(\"OLLAMA_MODELS\", \"llama3.2:3b\")"}
+{"commit": "4dc8cec2", "was": "    key = os.getenv(\"GEMINI_API_KEY\")", "fix": "    key = _bot_getenv(\"GEMINI_API_KEY\")"}
+{"commit": "4dc8cec2", "was": "    return os.getenv(\"GEMINI_MODEL\", \"gemini-pro\")", "fix": "    return _bot_getenv(\"GEMINI_MODEL\", \"gemini-pro\")"}
+{"commit": "4dc8cec2", "was": "    return os.getenv(\"POOLSIDE_API_KEY\")", "fix": "    return _bot_getenv(\"POOLSIDE_API_KEY\")"}
+{"commit": "4dc8cec2", "was": "    \"\"\"Lazy-load configuration values from environment at runtime.", "fix": "    \"\"\"Read a per-bot configuration value at access time."}
+{"commit": "4dc8cec2", "was": "            \"trusted_users_count\": len(TRUSTED_USER_IDS),", "fix": "            \"trusted_users_count\": len(__getattr__(\"TRUSTED_USER_IDS\")),"}
+{"commit": "4dc8cec2", "was": "Config (env):", "fix": "Config (env, per bot in multi-bot mode via bot_settings):"}
+{"commit": "4dc8cec2", "was": "    return os.getenv(\"GRUGTHINK_LLM_MODEL\", \"poolside/Laguna-S-2.1-NVFP4\")", "fix": "    return _getenv(\"GRUGTHINK_LLM_MODEL\", \"poolside/Laguna-S-2.1-NVFP4\")"}
+{"commit": "4dc8cec2", "was": "    return os.getenv(\"GRUGTHINK_EMBED_URL\", \"\").rstrip(\"/\") or base_url()", "fix": "    return _getenv(\"GRUGTHINK_EMBED_URL\", \"\").rstrip(\"/\") or base_url()"}
+{"commit": "4dc8cec2", "was": "    return os.getenv(\"GRUGTHINK_EMBED_MODEL\", \"nomic-embed-text:v1.5\")", "fix": "    return _getenv(\"GRUGTHINK_EMBED_MODEL\", \"nomic-embed-text:v1.5\")"}
+{"commit": "4dc8cec2", "was": "        return float(os.getenv(\"GRUGTHINK_LLM_TIMEOUT\", \"60\"))", "fix": "        return float(_getenv(\"GRUGTHINK_LLM_TIMEOUT\", \"60\"))"}
+{"commit": "4dc8cec2", "was": "        forced_personality = self.forced_personality or os.getenv(\"FORCE_PERSONALITY\", \"\")", "fix": "        forced_personality = self.forced_personality or _bot_getenv(\"FORCE_PERSONALITY\", \"\")"}
+{"commit": "4dc8cec2", "was": "        forced_personality = self.forced_personality or os.getenv(\"FORCE_PERSONALITY\", \"\")", "fix": "        forced_personality = self.forced_personality or _bot_getenv(\"FORCE_PERSONALITY\", \"\")"}
+{"commit": "4dc8cec2", "was": "            if os.getenv(\"FORCE_PERSONALITY\"):", "fix": "            if _bot_getenv(\"FORCE_PERSONALITY\"):"}
+{"commit": "4dc8cec2", "was": "                    f\"Invalid FORCE_PERSONALITY '{os.getenv('FORCE_PERSONALITY')}'. \"", "fix": "                    f\"Invalid FORCE_PERSONALITY '{_bot_getenv('FORCE_PERSONALITY')}'. \""}
+{"commit": "4dc8cec2", "was": "                model = os.getenv(\"GRUGTHINK_EMBED_MODEL\", \"nomic-embed-text:v1.5\")", "fix": "                model = _bot_getenv(\"GRUGTHINK_EMBED_MODEL\", \"nomic-embed-text:v1.5\")"}
+{"commit": "0a0f9949", "was": "from ...bot_manager import BotManager", "fix": "from ...bot_manager import BotConfig, BotManager"}
+{"commit": "0a0f9949", "was": "from ..__version__ import __build_hash__, __version__", "fix": "from ..__version__ import __version__"}
+{"commit": "0a0f9949", "was": "                async def wrapper(interaction):", "fix": "                async def simple_wrapper(interaction):"}
+{"commit": "0a0f9949", "was": "                return wrapper", "fix": "                return simple_wrapper"}
+{"commit": "0a0f9949", "was": "from typing import Any, Optional", "fix": "from typing import Any, Dict, Optional"}
+{"commit": "0a0f9949", "was": "    return os.path.join(_PERSONALITIES_DIR, f\"{personality_id}.yaml\")", "fix": "    return os.path.join(writable_personalities_dir(), f\"{personality_id}.yaml\")"}
+{"commit": "0a0f9949", "was": "        log.error(\"Personality added to config but file persistence failed\", extra={\"personality_id\": personality_id})", "fix": "        log.error(\"Personality file write failed; config left unchanged\", extra={\"personality_id\": personality_id})"}
+{"commit": "0a0f9949", "was": "    os.makedirs(_PERSONALITIES_DIR, exist_ok=True)", "fix": "    target_dir = writable_personalities_dir()"}
+{"commit": "0a0f9949", "was": "    file_path = os.path.join(_PERSONALITIES_DIR, os.path.basename(f\"{personality_id}.yaml\"))", "fix": "    file_path = os.path.join(target_dir, os.path.basename(f\"{personality_id}.yaml\"))"}
+{"commit": "0a0f9949", "was": "            file_path = os.path.join(_PERSONALITIES_DIR, os.path.basename(f\"{personality_id}.yaml\"))", "fix": "            file_path = os.path.join(writable_personalities_dir(), os.path.basename(f\"{personality_id}.yaml\"))"}
+{"commit": "c5954984", "was": "                 \".\"],", "fix": "                 \"--disable-nosem\", \".\"],"}
+{"commit": "c5954984", "was": "    return map_opengrep_results(data, _changed_by_file(ctx.hunks))", "fix": "    return map_opengrep_results(data, _changed_by_file(ctx.hunks), kept)"}
+{"commit": "c5954984", "was": "                message=_finding_message(c, j),", "fix": "                message=message,"}
+{"commit": "1896b229", "was": "    receive_count: int = 0,", "fix": "    receive_count: int = 0, first_received_at: float = 0.0,"}
+{"commit": "cd730059", "was": "            prompt_text, cache_key, server_db, personality_name, current_bot_id", "fix": "            prompt_text, cache_key, lore_db, personality_name, current_bot_id"}
+{"commit": "35d3420f", "was": "    parts.extend(_stack_closing_note(evaluation))", "fix": "    parts.extend(_stack_closing_note(evaluation, has_committable=bool(committable)))"}
+{"commit": "5a0d4d0d", "was": "    delivery: str, pr: dict[str, Any],", "fix": "    pr: dict[str, Any],"}
+{"commit": "5a0d4d0d", "was": "        if nudged >= _MAX_NUDGES_PER_INSTALL_RUN:", "fix": "        if budget.spent:"}
+{"commit": "5a0d4d0d", "was": "                if nudged >= _MAX_NUDGES_PER_INSTALL_RUN:", "fix": "                if budget.spent:"}
+{"commit": "5a0d4d0d", "was": "    return nudged", "fix": "    return budget.used"}
+{"commit": "b0718314", "was": "            timeout=_TIMEOUT,", "fix": "            timeout=min(_TIMEOUT, _BUDGET),"}
+{"commit": "57975e89", "was": "        precedent_notes={},", "fix": "        precedent_notes=precedent_notes,"}
+{"commit": "99b794e9", "was": "    build_linked_issue_context, rendered_criteria,", "fix": "    build_linked_issue_context, rendered_criteria, rendered_criteria_with_state,"}
+{"commit": "99b794e9", "was": "    owner: str, repo_name: str, pull_number: int,", "fix": "    owner: str, repo_name: str, pull_number: int, pr_context: PrContext,"}
+{"commit": "99b794e9", "was": "    r\"^#(\\d+) criterion (\\d+) \\[(?:open|ticked)\\]: (.*)$\", re.MULTILINE,", "fix": "    r\"^#(\\d+) criterion (\\d+) \\[(open|ticked)\\]: (.*)$\", re.MULTILINE,"}
+{"commit": "bdd0accd", "was": "    shown: set[str] = set()", "fix": "    shown: dict[str, bool] = {}"}
+{"commit": "bdd0accd", "was": "from personas.code_reviewer.verify import verify_findings", "fix": "from personas.code_reviewer.verify import downgrade_bound_names, verify_findings"}
+{"commit": "c664da54", "was": "        return (), \"\", f\"http_{resp.status_code}\"", "fix": "        return ParsedReview((), \"\", f\"http_{resp.status_code}\")"}
+{"commit": "c664da54", "was": "        return (), \"\", \"envelope_json_decode_failed\"", "fix": "        return ParsedReview((), \"\", \"envelope_json_decode_failed\")"}
+{"commit": "c664da54", "was": "        return (), \"\", \"envelope_not_a_dict\"", "fix": "        return ParsedReview((), \"\", \"envelope_not_a_dict\")"}
+{"commit": "c664da54", "was": "        return (), model_name, \"missing choices/message/content\"", "fix": "        return ParsedReview((), model_name, \"missing choices/message/content\")"}
+{"commit": "c664da54", "was": "        \"finishing (finish_reason=length)\"", "fix": "        f\"finishing (finish_reason=length or {TRUNCATED_FINDINGS})\""}
+{"commit": "c664da54", "was": "        if attempt.finish_reason == \"length\":", "fix": "        if attempt.truncated:"}
+{"commit": "c664da54", "was": "                truncated=attempt.finish_reason == \"length\",", "fix": "                truncated=attempt.truncated,"}
+{"commit": "c664da54", "was": "            truncated=attempt.finish_reason == \"length\",", "fix": "            truncated=attempt.truncated,"}
+{"commit": "c664da54", "was": "production variant) and `_parse_response` (Elder's exact parser) - via the", "fix": "production variant) and `_parse_review` (Elder's exact parser) - via the"}
+{"commit": "c664da54", "was": "    _parse_response,", "fix": "    _parse_review,"}
+{"commit": "3af6cfcf", "was": "    status_line = _stack_status_line(evaluation, n, sev_bits)", "fix": "    status_line = _stack_status_line(evaluation, n, sev_bits, conclusion)"}
+{"commit": "3af6cfcf", "was": "            reason=reason, summary=check_summary,", "fix": "            reason=reason, summary=check_summary, blocking=blocking,"}
+{"commit": "3af6cfcf", "was": "            conclusion=\"neutral\",", "fix": "            conclusion=degraded_conclusion(blocking),"}
+{"commit": "3af6cfcf", "was": "    \"\"\"Post the \"skipped\" check-run when fetch/parse fails. Best-effort \u2014", "fix": "    \"\"\"Post the \"skipped\" check-run when fetch/parse fails. Best-effort -"}
+{"commit": "3af6cfcf", "was": "                    conclusion=\"neutral\", title=title, summary=summary,", "fix": "                    conclusion=conclusion, title=title, summary=summary,"}
+{"commit": "3af6cfcf", "was": "            install_id=int(body.get(\"install_id\", 0)),", "fix": "            install_id=install_id,"}
+{"commit": "3af6cfcf", "was": "            pr_number=int(body.get(\"pr_number\", 0)),", "fix": "            pr_number=pr_number,"}
+{"commit": "3af6cfcf", "was": "            summary=(", "fix": "            summary=lead_with_degraded_line("}
+{"commit": "3af6cfcf", "was": "            summary=(", "fix": "            summary=lead_with_degraded_line("}
+{"commit": "3af6cfcf", "was": "                \"forever (fail-open, merge not blocked). Push a no-op \"", "fix": "                \"forever. \" + gate_sentence(blocking) + \" Push a no-op \""}
+{"commit": "3af6cfcf", "was": "            conclusion=\"neutral\",", "fix": "            conclusion=degraded_conclusion(blocking),"}
+{"commit": "3af6cfcf", "was": "                    blocking=bool(cfg.get(\"code_reviewer_blocking\", False)),", "fix": "                    blocking=elder_blocking,"}
+{"commit": "3af6cfcf", "was": "                    summary=(", "fix": "                    summary=lead_with_degraded_line("}
+{"commit": "3af6cfcf", "was": "                    conclusion=\"neutral\",", "fix": "                    conclusion=degraded_conclusion(elder_blocking),"}
+{"commit": "3af6cfcf", "was": "                    summary=(", "fix": "                    summary=lead_with_degraded_line("}
+{"commit": "3af6cfcf", "was": "                    conclusion=\"neutral\",", "fix": "                    conclusion=degraded_conclusion(elder_blocking),"}
+{"commit": "513a5bec", "was": "from typing import Any, Callable, Literal, Optional, Sequence, TypedDict, cast, get_args", "fix": "from typing import Any, Callable, Iterator, Literal, Optional, Sequence, TypedDict, cast, get_args"}
+{"commit": "513a5bec", "was": "            config.retry_attempts, transport_attempts,", "fix": "            config.retry_attempts, transport_attempts, deadline,"}
+{"commit": "513a5bec", "was": "            config, body, headers, transport_attempts, cancel_event,", "fix": "            config, body, headers, transport_attempts, cancel_event, deadline,"}
+{"commit": "513a5bec", "was": "                config.retry_attempts, transport_attempts,", "fix": "                config.retry_attempts, transport_attempts, deadline,"}
+{"commit": "513a5bec", "was": "        responses.append(response)", "fix": "        responses.append(_deadline_cut_as_skipped(response))"}
+{"commit": "103c8658", "was": "  issue-link   - closes #N OR Part of #N OR fixes #N", "fix": "  issue-link   - Refs #N / Refs owner/name#N / Part of #N / closes #N ... (advisory)"}
+{"commit": "a06fb9b9", "was": ") -> \"LlmReviewResponse | None\":", "fix": ") -> _CloudPrimaryResult:"}
+{"commit": "a06fb9b9", "was": "    return _review_diff_dispatch_cave_primary(", "fix": "    response = _review_diff_dispatch_cave_primary("}
+{"commit": "a06fb9b9", "was": "    return is_real_degradation(reason) and not is_partial_coverage(reason)", "fix": "    return is_real_degradation(reason) and reason not in PUBLISHABLE_DEGRADATIONS"}
+{"commit": "a06fb9b9", "was": "            partial=is_partial_coverage(evaluation.degraded_reason),", "fix": "            partial=evaluation.degraded_reason in PUBLISHABLE_DEGRADATIONS,"}
+{"commit": "a06fb9b9", "was": "    if evaluation.degraded_reason not in (None, \"\", \"partial_review\"):", "fix": "    if evaluation.degraded_reason not in (None, \"\", *PUBLISHABLE_DEGRADATIONS):"}
+{"commit": "a06fb9b9", "was": "        and evaluation.degraded_reason in (None, \"\", \"partial_review\")", "fix": "        and evaluation.degraded_reason in (None, \"\", *PUBLISHABLE_DEGRADATIONS)"}
+{"commit": "f2b5f055", "was": "from personas.code_reviewer.thread_resolver import resolve_fixed_threads", "fix": "from personas.code_reviewer.thread_resolver import is_grug, resolve_fixed_threads"}
+{"commit": "f2b5f055", "was": "def _is_grug(login: str | None) -> bool:", "fix": "def is_grug(login: str | None) -> bool:"}
+{"commit": "f2b5f055", "was": "    if not _is_grug((nodes[0].get(\"author\") or {}).get(\"login\")):", "fix": "    if not is_grug((nodes[0].get(\"author\") or {}).get(\"login\")):"}
+{"commit": "f2b5f055", "was": "        if _is_grug(login):", "fix": "        if is_grug(login):"}
+{"commit": "f2b5f055", "was": "    if not _is_grug((nodes[0].get(\"author\") or {}).get(\"login\")):", "fix": "    if not is_grug((nodes[0].get(\"author\") or {}).get(\"login\")):"}
+{"commit": "f2b5f055", "was": "        if _is_grug(login):", "fix": "        if is_grug(login):"}
+{"commit": "d16bacfe", "was": "def _detect(text: str) -> tuple[tuple[str, str, str], ...]:", "fix": "def _detect(text: str, *, in_test_file: bool = False) -> tuple[tuple[str, str, str], ...]:"}
+{"commit": "d16bacfe", "was": "            for kind, raw, masked in _detect(text):", "fix": "            for kind, raw, masked in _detect(text, in_test_file=in_test):"}
+{"commit": "1263bbf2", "was": "    head_sha: str,", "fix": "    head_sha: str, threads: list[dict] | None = None,"}
+{"commit": "1263bbf2", "was": "        action not in {\"synchronize\", \"reopened\", \"review\"}", "fix": "        action not in _RE_REVIEW_ACTIONS"}
+{"commit": "1263bbf2", "was": "            head_sha=head_sha, findings=evaluation.findings,", "fix": "            head_sha=head_sha, findings=evaluation.findings, threads=threads,"}
+{"commit": "1263bbf2", "was": "        pull_number=pull_number, head_sha=head_sha,", "fix": "        pull_number=pull_number, head_sha=head_sha, threads=listed_threads,"}
+{"commit": "1263bbf2", "was": "              id databaseId isMinimized body path line originalLine", "fix": "              id databaseId isMinimized url body path line originalLine"}
+{"commit": "ceb83991", "was": "    def _reply(token: str) -> None:", "fix": "    def _react(token: str) -> None:"}
+{"commit": "ceb83991", "was": "    with_install_token_retry(install_id, _reply)", "fix": "    with_install_token_retry(install_id, _react)"}
+{"commit": "ceb83991", "was": "        ack = _LEARN_DECLINE_BODY", "fix": "        ack = LEARN_REACTION_ONE_OFF"}
+{"commit": "b5b471ed", "was": "              databaseId body path line originalLine", "fix": "              id databaseId isMinimized body path line originalLine"}
+{"commit": "340a1bf9", "was": "    Only a complete, published `synchronize` review may close threads: a", "fix": "    Only a complete, published re-review may close threads: a"}
+{"commit": "340a1bf9", "was": "        action != \"synchronize\"", "fix": "        action not in {\"synchronize\", \"reopened\", \"review\"}"}
+{"commit": "b3ec2f44", "was": "            \"chat_template_kwargs\": {\"enable_thinking\": False},", "fix": "            **_CAVE_THINKING_OFF,"}
+{"commit": "b3ec2f44", "was": "            \"chat_template_kwargs\": {\"enable_thinking\": False},", "fix": "            **_CAVE_THINKING_OFF,"}
+{"commit": "53cd5775", "was": "    for total, pr, overlap in scored[:_MAX_RELATED]:", "fix": "    for _total, pr, overlap in scored[:_MAX_RELATED]:"}
+{"commit": "5ffa3859", "was": "        ) + held + hunt", "fix": "        ) + starved_note + held + hunt"}
+{"commit": "670db505", "was": "    diff, _ = _fetch_pr_diff_with_scope(", "fix": "    diff, _, _ = _fetch_pr_diff_with_scope("}
+{"commit": "670db505", "was": "    return resp.text, used_compare", "fix": "    return resp.text, used_compare, baseline_rejected"}
+{"commit": "a847cdd1", "was": "                    \"llm_cloud_free_tier_parse_failed_falling_through\",", "fix": "                    \"llm_cloud_fallback_tier_parse_failed_falling_through\","}
+{"commit": "ac4b3184", "was": "        return _post_with_retries(", "fix": "        resp = _post_with_retries("}
+{"commit": "ac4b3184", "was": "    if os.getenv(\"GRUG_OPENCODE_GO_API_KEY_SSM\", \"\").strip():", "fix": "    if os.getenv(\"GRUG_OPENCODE_GO_API_KEY_SSM\", \"\").strip() and _opencode_go_available():"}
+{"commit": "6aa2d503", "was": "    \"GRUG_OPENROUTER_REVIEW_MODEL\", \"anthropic/claude-opus-4.7\",", "fix": "    \"GRUG_OPENROUTER_REVIEW_MODEL\", \"nvidia/nemotron-3-super-120b-a12b:free\","}
+{"commit": "08c6289a", "was": "        f\"sum(last_30m):sum:grug.deploy.rollback{{env:{env}}}.as_count() > 0\"", "fix": "        f\"sum(last_30m):default_zero(sum:grug.deploy.rollback{{env:{env}}}.as_count()) > 0\""}
+{"commit": "6ab7bd54", "was": "            f\"{install_id}\\x1f{repo}\\x1f{pr_number}\\x1f{comment_id}\".encode(\"utf-8\")", "fix": "            dedup_material.encode(\"utf-8\")"}
+{"commit": "6ab7bd54", "was": "    author: str = \"\",", "fix": "    author: str = \"\", *, defer_count: int = 0, first_deferred_at: float = 0.0,"}
+{"commit": "6ab7bd54", "was": "    if classification is _LEARN_UNUSABLE:", "fix": "    if classification is _LEARN_UNUSABLE or classification is _LEARN_DEFER_EXHAUSTED:"}
+{"commit": "ba5174e0", "was": "                data = _json.loads(content) if content else {}", "fix": "                data = _loads_leading_object(content) if content else {}"}
+{"commit": "ba5174e0", "was": "    from llm_client import classify_learning  # type: ignore", "fix": "    from llm_client import LearnClassifierUnusable, classify_learning  # type: ignore"}
+{"commit": "b65e6832", "was": "            reason=\"fetch_or_parse_failed\",", "fix": "            reason=reason, summary=check_summary,"}
+{"commit": "b65e6832", "was": "            summary=\"Grug could not look \u2014 diff fetch/parse failed\",", "fix": "            summary=verdict_summary,"}
+{"commit": "b65e6832", "was": "            degraded_reason=\"fetch_or_parse_failed\",", "fix": "            degraded_reason=reason,"}
+{"commit": "b65e6832", "was": "    head_sha: str, *, reason: str,", "fix": "    head_sha: str, *, reason: str, summary: str | None = None,"}
+{"commit": "b65e6832", "was": "    summary = (", "fix": "    summary = summary or ("}
+{"commit": "93f86d2b", "was": "                        metadata={\"model\": raw_model, \"url\": url, \"status_code\": r.status_code},", "fix": "                        metadata={\"model\": raw_model, \"url\": url, \"status_code\": status_code},"}
+{"commit": "93f86d2b", "was": "                        extra={\"bot_id\": bot_id, \"url\": url, \"status_code\": r.status_code, \"model\": raw_model},", "fix": "                        extra={\"bot_id\": bot_id, \"url\": url, \"status_code\": status_code, \"model\": raw_model},"}
+{"commit": "93f86d2b", "was": "                        metadata={\"model\": raw_model, \"url\": url, \"error\": f\"http_{r.status_code}\"},", "fix": "                        metadata={\"model\": raw_model, \"url\": url, \"error\": f\"http_{status_code}\"},"}
+{"commit": "93f86d2b", "was": "    \"\"\"Validate and process LLM response with lore extraction and caching.", "fix": "    \"\"\"Turn one raw model reply into the text posted to Discord, or None."}
+{"commit": "93f86d2b", "was": "    response = response.split(\"<END>\")[0].strip()", "fix": "    response = (response or \"\").split(\"<END>\")[0].strip()"}
+{"commit": "df41cc09", "was": "  /grug recheck        re-run the DoR + review (pre-existing)", "fix": "  /grug recheck        re-run Chief's DoR check (NOT Elder - use improve)"}
+{"commit": "26a43ddd", "was": "        model=os.getenv(\"GRUG_OPENCODE_GO_MODEL\", _OPENCODE_GO_DEFAULT_MODEL),", "fix": "        model=_OPENCODE_GO_MODEL,"}
+{"commit": "b495a0b8", "was": "    Returns the list of unchecked item texts (stripped, truncated to 100 chars).", "fix": "    Unchecked item texts are stripped and truncated to 100 chars."}
+{"commit": "b495a0b8", "was": "        open_items = _scan_unchecked_items(issue_body)", "fix": "        open_items, total_items = _scan_checklist(issue_body)"}
+{"commit": "2661ace4", "was": "from dataclasses import dataclass", "fix": "from dataclasses import dataclass, field"}
+{"commit": "49c849e6", "was": "        if len(ln) - len(ln.lstrip()) <= 2:", "fix": "        if len(ln) - len(ln.lstrip()) <= indent:"}
+{"commit": "49c849e6", "was": "        end = _job_block_end(lines, i + 1)", "fix": "        end = _block_end(lines, i + 1, 2)"}
+{"commit": "606763da", "was": "                model=os.getenv(\"GRUG_BENCH_OPENROUTER_MODEL\", _OPENROUTER_DEFAULT_MODEL),", "fix": "                model=openrouter_model,"}
+{"commit": "606763da", "was": "                extra_body=dict(_OPENROUTER_EXTRA_BODY),", "fix": "                extra_body=openrouter_extra_body,"}
+{"commit": "366aa21d", "was": "    a complete baseline.", "fix": "    a complete baseline. `anchored` (#545): see `run_case`."}
+{"commit": "366aa21d", "was": "            diff = fetch(case.repo, case.pr, token)", "fix": "            diff, anchored = diff_for_case(case, token, fetch_final=fetch)"}
+{"commit": "366aa21d", "was": "            case, diff, review=review, published=published", "fix": "            case, diff, review=review, published=published, anchored=anchored,"}
+{"commit": "366aa21d", "was": "            diff = fetch(case.repo, case.pr, token)", "fix": "            diff, anchored = diff_for_case(case, token, fetch_final=fetch)"}
+{"commit": "366aa21d", "was": "            few_shot=few_shot,", "fix": "            few_shot=few_shot, anchored=anchored,"}
+{"commit": "997388b0", "was": "            error=_partial_review_reason(failed_indexes, plan),", "fix": "            error=_partial_review_reason(failed_indexes, plan, truncated_indexes),"}
+{"commit": "997388b0", "was": "            findings=findings, span_context=span_context,", "fix": "            findings=findings, span_context=span_context, truncated=truncated,"}
+{"commit": "9df3ca92", "was": "        total_cohorts=len(plan.cohorts),", "fix": "        total_cohorts=plan.total_cohorts_planned,"}
+{"commit": "9df3ca92", "was": "    if excluded_paths or oversized_paths:", "fix": "    if excluded_paths or oversized_paths or duplicate_paths:"}
+{"commit": "9df3ca92", "was": "        conclusion=conclusion,", "fix": "        conclusion=_derive_conclusion(combined, evaluation.degraded_reason),"}
+{"commit": "9df3ca92", "was": "        conclusion=conclusion,", "fix": "        conclusion=_derive_conclusion(findings, evaluation.degraded_reason),"}
+{"commit": "ca00c44c", "was": "    **persona_flags: bool | str | None,", "fix": "    **persona_flags: bool | str | list[str] | None,"}
+{"commit": "ca00c44c", "was": "def _report_body(violations: list[Violation]) -> str:", "fix": "def _report_body(violations: list[Violation], *, dead_ref_configured: bool) -> str:"}
+{"commit": "ca00c44c", "was": "                json={\"body\": _report_body(violations)},", "fix": "                json={\"body\": body},"}
+{"commit": "ca00c44c", "was": "                    \"body\": _report_body(violations),", "fix": "                    \"body\": body,"}
+{"commit": "ca00c44c", "was": "                    violations.extend(scan_file(path, text))", "fix": "                    violations.extend(scan_file(path, text, dead_patterns))"}
+{"commit": "fcda737b", "was": "        name=\"[grug] Enforcement gap \u2014 repo with enforcement_type:none > 1h\",", "fix": "        name=\"[grug] Enforcement gap - repo not provably gated > 1h\","}
+{"commit": "5fc6567e", "was": "    state = detect_enforcement(", "fix": "    detection = detect_enforcement("}
+{"commit": "5fc6567e", "was": "from typing import Literal", "fix": "from typing import Literal, NamedTuple"}
+{"commit": "5fc6567e", "was": ") -> EnforcementState:", "fix": ") -> EnforcementDetection:"}
+{"commit": "5fc6567e", "was": "    return \"none\"", "fix": "    return EnforcementDetection(\"none\", None)"}
+{"commit": "5fc6567e", "was": "                        )", "fix": "                        ).state"}
+{"commit": "027d0e19", "was": "    if excluded_paths:", "fix": "    if excluded_paths or oversized_paths:"}
+{"commit": "027d0e19", "was": "        scope = _clean_review_scope(living_range, excluded_paths)", "fix": "        scope = _clean_review_scope(living_range, excluded_paths, oversized_paths)"}
+{"commit": "027d0e19", "was": "        concerns=_reviewability_concerns(frozen_cohorts, hunks, max_cohort_chars),", "fix": "        concerns=_reviewability_concerns(kept, hunks, max_cohort_chars, dropped),"}
+{"commit": "5e7b8ad5", "was": "                    summary=f\"Pulse nudge - PR quiet {_STALE_DAYS}+ days\",", "fix": "                    summary=f\"Drum nudge - PR quiet {_STALE_DAYS}+ days\","}
+{"commit": "5e7b8ad5", "was": "            f\"Grug Sentinel notice: this PR was {'merged' if merged else 'closed'} \"", "fix": "            f\"Grug Haunt notice: this PR was {'merged' if merged else 'closed'} \""}
+{"commit": "5e7b8ad5", "was": "        f\"Grug Sentinel notice: this PR was {outcome} while Elder's last \"", "fix": "        f\"Grug Haunt notice: this PR was {outcome} while Elder's last \""}
+{"commit": "5e7b8ad5", "was": "        lines.append(f\"| {r.name} | {icon} | {r.detail} |\")", "fix": "        lines.append(f\"| {check_display_name(r.name)} | {icon} | {r.detail} |\")"}
+{"commit": "5e7b8ad5", "was": "        return f\"No commits found since `{since}`. Grug Warder rest easy.\"", "fix": "        return f\"No commits found since `{since}`. Grug Totem rest easy.\""}
+{"commit": "5e7b8ad5", "was": "    lines = [f\"Grug Warder count the marks since `{since}`:\"]", "fix": "    lines = [f\"Grug Totem count the marks since `{since}`:\"]"}
+{"commit": "5e7b8ad5", "was": "            \"Grug Warder could not read the marks (commit fetch failed). \"", "fix": "            \"Grug Totem could not read the marks (commit fetch failed). \""}
+{"commit": "995e3e72", "was": "from review_types import EFFORTS", "fix": "from review_types import EFFORTS, SEVERITIES"}
+{"commit": "10e76876", "was": "    Degraded counts as news in the other direction: \"Grug could not review", "fix": "    A REAL degradation is news in the other direction: \"Grug could not review"}
+{"commit": "10e76876", "was": "    if evaluation.degraded_reason:", "fix": "    if is_real_degradation(evaluation.degraded_reason):"}
+{"commit": "10e76876", "was": "    elif evaluation.degraded_reason:", "fix": "    elif is_real_degradation(evaluation.degraded_reason):"}
+{"commit": "10e76876", "was": "            degraded=bool(evaluation.degraded_reason),", "fix": "            degraded=is_real_degradation(evaluation.degraded_reason),"}
+{"commit": "41e15386", "was": "    for m in _CLOSES_RE.finditer(pr_body or \"\"):", "fix": "    for m in _CLOSES_RE.finditer(strip_code_spans(pr_body)):"}
+{"commit": "e8c46533", "was": "        status_line = f\"Degraded (`{evaluation.degraded_reason}`) \u2014 advisory only\"", "fix": "        status_line = f\"Degraded (`{evaluation.degraded_reason}`) - advisory only\""}
+{"commit": "e8c46533", "was": "        status_line = \"Clear \u2014 no markings published\"", "fix": "        status_line = \"Clear - no markings published\""}
+{"commit": "e8c46533", "was": "    for f in findings[:25]:", "fix": "    for f in findings[:_STACK_TABLE_ROWS]:"}
+{"commit": "e8c46533", "was": "            \"Autofix push is not enabled \u2014 apply suggestions or hand the agent \"", "fix": "            \"Autofix push is not enabled - apply suggestions or hand the agent \""}
+{"commit": "e8c46533", "was": "                app_id=get_app_id(),", "fix": "                app_id=get_app_id(), create_if_absent=create_if_absent,"}
+{"commit": "e8c46533", "was": "    Chief passes NO header: only the persona that counts findings has the", "fix": "    Chief passes no `header`: only the persona that counts findings has the"}
+{"commit": "e8c46533", "was": "    else:", "fix": "    elif create_if_absent:"}
+{"commit": "85a0190e", "was": "from personas.code_reviewer.snapshot import review_snapshot_id_from_pr", "fix": "from personas.code_reviewer.snapshot import review_freshness_id_from_pr"}
+{"commit": "85a0190e", "was": "    expected_snapshot_id: str,", "fix": "    expected_freshness_id: str,"}
+{"commit": "85a0190e", "was": "    expected_snapshot_id: str,", "fix": "    expected_freshness_id: str,"}
+{"commit": "85a0190e", "was": "        args=(install_id, owner, repo_name, pr_number, expected_snapshot_id, stop, cancel),", "fix": "        args=(install_id, owner, repo_name, pr_number, expected_freshness_id, stop, cancel),"}
+{"commit": "3e3b4ab7", "was": "def _ledger_sk(finding_class: str, pr: int, reviewer: str, digest: str) -> str:", "fix": "def _ledger_sk(finding_class: str, pr: int | None, reviewer: str, digest: str) -> str:"}
+{"commit": "c6a55773", "was": "_EXTRA_REPO_FLAGS = frozenset({\"dep_watch_enabled\"})", "fix": "_EXTRA_REPO_FLAGS = frozenset({\"dep_watch_enabled\", \"reopen_watch_enabled\"})"}
+{"commit": "c6a55773", "was": "              AND data->>'dep_watch_enabled' = 'true' AND {TTL_LIVE}", "fix": "              AND data->>%s = 'true' AND {TTL_LIVE}"}
+{"commit": "c6a55773", "was": "            (_inst_pk(install_id),),", "fix": "            (_inst_pk(install_id), flag),"}
+{"commit": "6bf1f08d", "was": "        stored_ruleset_id=get_enforcement_id(install_id, repo_id),", "fix": "        stored_ruleset_id=stored_ruleset_id,"}
+{"commit": "a78e8703", "was": "                f\"Elder review degraded: {degraded_reason or 'unknown'}\"", "fix": "                f\"Elder review degraded: {degraded_reason}\""}
+{"commit": "60233746", "was": "            f\"| {severity_icon.get(f.severity, f.severity)} | {effort} | \"", "fix": "            f\"| {_severity_chip(f.severity)} | {_effort_chip(f.effort)} | \""}
+{"commit": "60233746", "was": "        f\"**{f.severity.upper()}** \u00b7 _{_md_code_span(cat)}_ \u00b7 \"", "fix": "        f\"{_severity_chip(f.severity)} | _{_md_code_span(cat)}_ | \""}
+{"commit": "60233746", "was": "        title = f\"\u26a0\ufe0f Guard eyes clouded ({evaluation.degraded_reason})\"", "fix": "        title = f\"\ud83d\udc41 Guard eyes clouded ({evaluation.degraded_reason})\""}
+{"commit": "60233746", "was": "            f\"`{evaluation.degraded_reason}`. This only counsel \u2014 merge \"", "fix": "            f\"`{evaluation.degraded_reason}`. This only counsel - merge \""}
+{"commit": "60233746", "was": "        title = \"\u2705 Guard find no evil\"", "fix": "        title = \"\ud83e\udea8 Guard find no evil\""}
+{"commit": "60233746", "was": "        f\"\u274c Guard see evil \u2014 {blocking} blocking \u00b7 \"", "fix": "        f\"\ud83d\udd25 Guard see evil - {blocking} blocking / \""}
+{"commit": "60233746", "was": "            f\"| {icon} {f.severity} | `{f.file}` | {f.line} | \"", "fix": "            f\"| {_severity_chip(f.severity)} | `{f.file}` | {f.line} | \""}
+{"commit": "8b6ecbd5", "was": "def _extract_usage_metrics(body: Any) -> dict[str, Optional[int]]:", "fix": "def _extract_usage_metrics(body: object) -> dict[str, int | float]:"}
+{"commit": "8b6ecbd5", "was": "        return {\"input_tokens\": None, \"output_tokens\": None}", "fix": "        return {}"}
+{"commit": "e97dd2a6", "was": "        if any(marker in value for marker in (\"$\", \"?\", \"(\", \")\", \"{\", \"}\", \"[\", \"]\")):", "fix": "        if _QUOTED_RUNTIME_REFERENCE_RE.fullmatch(value):"}
+{"commit": "e97dd2a6", "was": "    EXACT matched credential per `(file, kind)` (the same credential repeated in", "fix": "    EXACT matched credential per file (the same credential repeated in"}
+{"commit": "e97dd2a6", "was": "    seen: set[tuple[str, str, str]] = set()", "fix": "    seen: set[tuple[str, str]] = set()"}
+{"commit": "e97dd2a6", "was": "                key = (hunk.file_path, kind, raw)", "fix": "                key = (hunk.file_path, raw)"}
+{"commit": "cc360b8e", "was": "        if value is None:", "fix": "        if value is None or value in provider_values:"}
+{"commit": "746e6fad", "was": "            return None", "fix": "            continue"}
+{"commit": "54da92f4", "was": "    r\"\"\"['\"]?(?P<value>[^'\"\\s]+)['\"]?\"\"\"", "fix": "    r\"\"\"(?:(?P<quote>['\"])(?P<quoted>[^'\"]+)(?P=quote)|(?P<bare>[^'\"\\s]+))\"\"\""}
+{"commit": "24c0a603", "was": "from ..bot.llm_clients import query_gemini_api, query_ollama_api", "fix": "from ..bot.llm_clients import query_gemini_api, query_ollama_api, query_openrouter_api, query_poolside_api"}
+{"commit": "f00a2514", "was": "                        \"stderr\": (proc.stderr or \"\")[:200],", "fix": "                        \"stderr\": (proc.stderr or \"\")[-2000:],"}
+{"commit": "23d8fe93", "was": "        _sqs.change_message_visibility(", "fix": "        _sqs_cleanup.change_message_visibility("}
+{"commit": "23d8fe93", "was": "        args=(queue_url, receipt, message_id, stop),", "fix": "        args=(queue_url, receipt, message_id, stop, visibility_lock),"}
+{"commit": "f5060a00", "was": "            timeout_seconds=_REVIEW_TIMEOUT_SECONDS,", "fix": "            timeout_seconds=_review_llm_timeout_s(),"}
+{"commit": "f5060a00", "was": "            timeout_seconds=_REVIEW_TIMEOUT_SECONDS,", "fix": "            timeout_seconds=_review_llm_timeout_s(),"}
+{"commit": "f5060a00", "was": "        timeout_seconds=_REVIEW_TIMEOUT_SECONDS,", "fix": "        timeout_seconds=_review_llm_timeout_s(),"}
+{"commit": "3e438a7c", "was": "    stop = threading.Event()", "fix": "    stop = threading.Event() if stop is None else stop"}
+{"commit": "2161b119", "was": "        finding=finding[:300],", "fix": "        finding=redact_finding_text(finding, _kebab(header.group(\"category\")))[:300],"}
+{"commit": "2161b119", "was": "                finding=title[:300],", "fix": "                finding=redact_finding_text(title, \"review-bug\")[:300],"}
+{"commit": "2161b119", "was": "        finding=first_line[:300],", "fix": "        finding=redact_finding_text(first_line, header.group(\"category\"))[:300],"}
+{"commit": "2161b119", "was": "    def elder_has(repo: str, pr: int, path: str, line: Any) -> bool:", "fix": "    def elder_has(repo: str, pr: int, path: str, line: \"int | str | None\") -> bool:"}
+{"commit": "2161b119", "was": "    print(json.dumps(recall_report(corpus, grug), indent=2))", "fix": "    print(json.dumps(report, indent=2))"}
+{"commit": "0bdf30a0", "was": "        lambda arn: json.dumps({\"deadLetterTargetArn\": arn, \"maxReceiveCount\": 3})", "fix": "        lambda arn: json.dumps({\"deadLetterTargetArn\": arn, \"maxReceiveCount\": 5})"}
+{"commit": "14787505", "was": "    value_map = {\"grug_managed\": 1.0, \"external\": 0.5, \"none\": 0.0}", "fix": "    value_map = {\"grug_managed\": 1.0, \"external\": 0.5, \"none\": 0.0, \"error\": -1.0}"}
+{"commit": "5447a64a", "was": "_CAVE_REVIEW_REASONER_DEFAULT_MODEL = \"nemotron-3-super:120b\"", "fix": "_CAVE_REVIEW_REASONER_DEFAULT_MODEL = \"qwen3.5:122b\""}
+{"commit": "2f8fe288", "was": "            server_db = server_manager.get_server_db(server_id)", "fix": "            server_db = await run_in_threadpool(server_manager.get_server_db, server_id)"}
+{"commit": "2f8fe288", "was": "                facts = server_db.search_facts(search, k=limit)", "fix": "                facts = await run_in_threadpool(server_db.search_facts, search, limit)"}
+{"commit": "2f8fe288", "was": "                facts = server_db.get_all_facts()[:limit]", "fix": "                facts = all_facts[:limit]"}
+{"commit": "2f8fe288", "was": "                \"total_memories\": len(server_db.get_all_facts()),", "fix": "                \"total_memories\": len(all_facts),"}
+{"commit": "2f8fe288", "was": "        server_db = server_manager.get_server_db(server_id)", "fix": "        server_db = await run_in_threadpool(server_manager.get_server_db, server_id)"}
+{"commit": "2f8fe288", "was": "        success = server_db.delete_fact(content)", "fix": "        success = await run_in_threadpool(server_db.delete_fact, content)"}
+{"commit": "2af14bdf", "was": "        with self.lock:", "fix": "        with self._embedder_lock:"}
+{"commit": "c304f702", "was": "                    \"error\": last_error,", "fix": "                    \"unavailable\": last_error,"}
+{"commit": "c304f702", "was": "            kind=\"partial\" if len(successes) < 2 else \"reviewed\",", "fix": "            kind=\"reviewed\","}
+{"commit": "c6ebbc52", "was": "from voice_pack import VoiceSelection, resolve_voice", "fix": "from voice_pack import VoiceSelection, entitled_voice"}
+{"commit": "c6ebbc52", "was": "        from adapters.install_store import get_repo_config", "fix": "        from adapters.install_store import get_repo_config, is_install_allowlisted"}
+{"commit": "c6ebbc52", "was": "from typing import Literal", "fix": "from typing import Callable, Literal"}
+{"commit": "f92c4eef", "was": "def _consolidated_agent_prompt(evaluation: CodeReviewEvaluation) -> str:", "fix": "def _consolidated_agent_prompt(evaluation: CodeReviewEvaluation, voice: str = \"caveman\") -> str:"}
+{"commit": "76db55cc", "was": "        \"same source \u2014 so one dropped hole shifts every later element onto \"", "fix": "        \"same source - so one dropped hole shifts every later element onto \""}
+{"commit": "36351e31", "was": "        log.error(", "fix": "        log.exception("}
+{"commit": "a4c404e5", "was": "    external_id = f\"grug-{persona_prefix}:{owner}/{repo}#{pr_number}:{head_sha}\"", "fix": "    external_id = f\"grug-{persona_prefix}:{full_repo}#{pr_number}:{head_sha}\""}
+{"commit": "a4c404e5", "was": "                \"pr\": f\"{owner}/{repo}#{pr_number}\",", "fix": "                \"pr\": pr_ref,"}
+{"commit": "a4c404e5", "was": "            repo=f\"{owner}/{repo}\",", "fix": "            repo=full_repo,"}
+{"commit": "a4c404e5", "was": "        \"result\": \"publish_failed\" if publish_failed else success_result,", "fix": "        \"result\": _PUBLISH_FAILED_SENTINEL if publish_failed else success_result,"}
+{"commit": "bcc66393", "was": "    parts.append(_neutralize_mentions(summary[:_MAX_SUMMARY_CHARS]))", "fix": "    parts.append(_neutralize_headings(_neutralize_mentions(summary[:_MAX_SUMMARY_CHARS])))"}
+{"commit": "804ae424", "was": "    parts.append(summary[:_MAX_SUMMARY_CHARS])", "fix": "    parts.append(_neutralize_mentions(summary[:_MAX_SUMMARY_CHARS]))"}
+{"commit": "f030138d", "was": "from github_app_auth import with_install_token_retry", "fix": "from github_app_auth import get_app_id, with_install_token_retry"}
+{"commit": "ba23bd47", "was": "        files = with_install_token_retry(", "fix": "        files, files_truncated = with_install_token_retry("}
+{"commit": "ba23bd47", "was": "        head_sha=head_sha, degraded=degraded,", "fix": "        head_sha=head_sha, degraded=degraded, files_truncated=files_truncated,"}
+{"commit": "27f002a5", "was": "    while page <= 20:  # bound the scan (>2000 comments = give up, post fresh)", "fix": "    while page <= 20:  # bound the scan (>2000 comments = give up, post fresh, warn below)"}
+{"commit": "27f002a5", "was": "    except (httpx.HTTPStatusError, httpx.RequestError) as e:", "fix": "    except (httpx.HTTPStatusError, httpx.RequestError, RuntimeError) as e:"}
+{"commit": "27f002a5", "was": "    except (httpx.HTTPStatusError, httpx.RequestError) as e:", "fix": "    except (httpx.HTTPStatusError, httpx.RequestError, RuntimeError) as e:"}
+{"commit": "27f002a5", "was": "    except (httpx.HTTPStatusError, httpx.RequestError) as e:", "fix": "    except (httpx.HTTPStatusError, httpx.RequestError, RuntimeError) as e:"}
+{"commit": "bffa3ecb", "was": "        diff_text, files = with_install_token_retry(", "fix": "        diff_text = with_install_token_retry("}
+{"commit": "810dcc8c", "was": "                     summary=blurbs.get(f.path, \"\"))", "fix": "                     summary=blurbs.get(f.path))"}
+{"commit": "810dcc8c", "was": "@dataclass(frozen=True)", "fix": "@dataclass(frozen=True, slots=True)"}
+{"commit": "810dcc8c", "was": "    summary: str = \"\"", "fix": "    summary: str | None = None"}
+{"commit": "810dcc8c", "was": "        summary = f.summary[:_MAX_FILE_SUMMARY_CHARS] or \"-\"", "fix": "        summary = (f.summary or \"\")[:_MAX_FILE_SUMMARY_CHARS] or \"-\""}
+{"commit": "1344b6ec", "was": "    side: str = \"RIGHT\"", "fix": "    side: Literal[\"LEFT\", \"RIGHT\"] = \"RIGHT\""}
+{"commit": "1344b6ec", "was": "            f\"```suggestion\\n{f.suggestion.strip(chr(10) + chr(13))}\\n```\"", "fix": "            f\"```suggestion\\n{stripped_suggestion}\\n```\""}
+{"commit": "2710dd2c", "was": "            f\"`{f.rule_name}` | {f.message} |\"", "fix": "            f\"`{f.rule_name}` | {_defused(f.message)} |\""}
+{"commit": "2710dd2c", "was": "    head = f\"{chip}\\n\\n{f.message}\"", "fix": "    head = f\"{chip}\\n\\n{_defused(f.message)}\""}
+{"commit": "096ee641", "was": "            \"summary\": result.summary,", "fix": "            \"summary\": summary,"}
+{"commit": "096ee641", "was": "            f\"```suggestion\\n{f.suggestion.strip()}\\n```\"", "fix": "            f\"```suggestion\\n{f.suggestion.strip(chr(10) + chr(13))}\\n```\""}
+{"commit": "81f1ef19", "was": "    return \"\\n\".join([", "fix": "    block = \"\\n\".join(["}
+{"commit": "81f1ef19", "was": "            f\"```suggestion\\n{f.suggestion.rstrip()}\\n```\"", "fix": "            f\"```suggestion\\n{f.suggestion.strip()}\\n```\""}
+{"commit": "36fe90f6", "was": "from review_types import SEVERITIES, Severity", "fix": "from review_types import EFFORTS, SEVERITIES, Effort, Severity"}
+{"commit": "36fe90f6", "was": "    effort = raw_effort if raw_effort in EFFORTS else \"\"", "fix": "    effort = raw_effort if raw_effort in EFFORTS else None"}
+{"commit": "36fe90f6", "was": "    footer = [\"```\", \"\", \"</details>\"]", "fix": "    footer: list[str] = []"}
+{"commit": "36fe90f6", "was": "from review_types import Severity  # single source (#250)", "fix": "from review_types import Effort, Severity  # single source (#250)"}
+{"commit": "d844170b", "was": "                f\"{_sanitize(e.finding)} (PR #{e.pr})\"", "fix": "                f\"{_sanitize(redact_secrets(e.finding))} (PR #{e.pr})\""}
+{"commit": "13f9765c", "was": "    by_class: dict[str, list[LedgerRow]],", "fix": "    exemplars: list[Exemplar],"}
+{"commit": "13f9765c", "was": "        from few_shot import exemplars_block", "fix": "        from few_shot import exemplars_block, exemplars_from_rows"}
+{"commit": "13f9765c", "was": "    from few_shot import exemplars_to_dicts", "fix": "    from few_shot import exemplars_from_rows, exemplars_to_dicts"}
+{"commit": "1b924fbf", "was": "    report = score(cases, replays)", "fix": "    report = score(all_cases, replays)"}
+{"commit": "ac80c29f", "was": "                \"eval_diff_truncated case=%s original=%d kept=%d\",", "fix": "                \"eval_diff_truncated case=%s original=%d budget=%d\","}
+{"commit": "613ae90d", "was": "            WHERE pk = %s AND {TTL_LIVE}", "fix": "            WHERE pk = %s AND sk <> 'PRACTICES' AND {TTL_LIVE}"}
+{"commit": "613ae90d", "was": "        line = f\"- [{p.finding_class} x{p.hits}] {p.rule} (e.g. {refs})\"", "fix": "        line = f\"- [{_sanitize(p.finding_class)} x{p.hits}] {_sanitize(p.rule)} (e.g. {refs})\""}
+{"commit": "21987d0e", "was": "                                 str(row[\"reviewer\"]), int(seq)),", "fix": "                                 str(row[\"reviewer\"]), _ledger_digest(row)),"}
+{"commit": "1ffa3b60", "was": "    return files", "fix": "    return files[:_MAX_FILES]  # hard cap (Qodo review #535: a page could overshoot)"}
+{"commit": "4ffeefd3", "was": "_TELEMETRY_HEALTH_GAUGE = \"grug.sqs.telemetry_queues_ok\"", "fix": "_TELEMETRY_OK_GAUGE = \"grug.sqs.telemetry_queue_ok\""}
+{"commit": "4ffeefd3", "was": "    return f\"max(last_15m):max:{_QUEUE_GAUGE}{{queue:grug-rerun-jobs-dlq.fifo}} > 0\"", "fix": "    return _dlq_query(env, \"grug-rerun-jobs-dlq.fifo\")"}
+{"commit": "4ffeefd3", "was": "def all_owned_queue_queries() -> list[str]:", "fix": "def all_owned_queue_queries(env: str = \"prod\") -> list[str]:"}
+{"commit": "4ffeefd3", "was": "    telemetry_health = datadog.Monitor(", "fix": "    telemetry_health = _monitor("}
+{"commit": "4ffeefd3", "was": "            attrs = _sqs.get_queue_attributes(", "fix": "            attrs = _sqs_telemetry.get_queue_attributes("}
+{"commit": "4ffeefd3", "was": "    emit_gauge(\"grug.sqs.telemetry_queues_ok\", float(probed))", "fix": "            emit_gauge(\"grug.sqs.telemetry_queue_ok\", 0.0, {\"queue\": name})"}
+{"commit": "30b7ae83", "was": "    \"\"\"The consumer's own queues not draining for 15m - a stuck/poisoned", "fix": "    \"\"\"A consumer-consumed queue not draining for 15m - a stuck/poisoned"}
+{"commit": "30b7ae83", "was": "    emitted = 0", "fix": "    probed = 0"}
+{"commit": "30b7ae83", "was": "            emitted += 1", "fix": "            probed += 1"}
+{"commit": "30b7ae83", "was": "                extra={\"queue\": name, \"kind\": type(e).__name__},", "fix": "                extra={\"queue\": name, \"kind\": type(e).__name__, \"code\": code},"}
+{"commit": "30b7ae83", "was": "    never-raise; if this loop somehow dies anyway, the consumer-backlog", "fix": "    never-raise; if this loop somehow dies anyway, the telemetry-health"}
+{"commit": "91172385", "was": "            from adapters.install_store import list_tpm_enabled_repos", "fix": "            from adapters.install_store import get_repo_config"}
+{"commit": "91172385", "was": "                get_repo_default_branch,", "fix": "                list_installation_repos,"}
+{"commit": "91172385", "was": "                for r in rs:", "fix": "                for r in list_installation_repos(token):"}
+{"commit": "b919a550", "was": "        if os.getenv(\"AWS_ACCESS_KEY_ID\"):", "fix": "        if os.getenv(\"AWS_ACCESS_KEY_ID\") or os.getenv(\"AWS_SECRET_ACCESS_KEY\"):"}
+{"commit": "2df8a510", "was": "    secret_name = os.environ.get(\"GRUG_ROTATE_SECRET\", \"grug-secrets\")", "fix": "    secret_name = os.environ[\"GRUG_ROTATE_SECRET\"]  # required; #388 split - a silent default patched the WRONG secret class"}
+{"commit": "efc7f733", "was": "                extra={\"kind\": kind, \"error\": type(e).__name__},", "fix": "                extra={\"kind\": _KINDS.get(kind, \"other\"), \"error\": type(e).__name__},"}
+{"commit": "86d338d8", "was": "                extra={\"kind\": kind, \"resource\": name, \"error\": type(e).__name__},", "fix": "                extra={\"kind\": kind, \"error\": type(e).__name__},"}
+{"commit": "1ed69b70", "was": "    persona: str = Field(pattern=r\"^(elder|code_reviewer|chief|tpm|guard)$\")", "fix": "    persona: str = Field(pattern=r\"^(elder|code_reviewer|chief|tpm|guard|smasher)$\")"}
+{"commit": "8b9674a9", "was": "def _reap_other_processes() -> None:", "fix": "def _reap_other_processes() -> bool:"}
+{"commit": "8b9674a9", "was": "        pids = [int(p) for p in os.listdir(\"/proc\") if p.isdigit()]", "fix": "        return [int(p) for p in os.listdir(\"/proc\") if p.isdigit() and p != \"1\"]"}
+{"commit": "352b2bc5", "was": "        \"volumeMounts\": _workspace_mounts(),", "fix": "        \"volumeMounts\": mounts,"}
+{"commit": "352b2bc5", "was": "        \"volumes\": _pvc_volumes(pvc_name),", "fix": "        \"volumes\": _pvc_volumes(pvc_name) + [{\"name\": \"scratch\", \"emptyDir\": {\"sizeLimit\": \"1Gi\"}}],"}
+{"commit": "352b2bc5", "was": "        \"volumeMounts\": _workspace_mounts(),", "fix": "        \"volumeMounts\": mounts,"}
+{"commit": "352b2bc5", "was": "        \"volumes\": _pvc_volumes(pvc_name),", "fix": "        \"volumes\": _pvc_volumes(pvc_name) + [{\"name\": \"scratch\", \"emptyDir\": {\"sizeLimit\": \"1Gi\"}}],"}
+{"commit": "352b2bc5", "was": "        with _isolated_copy(ws, \"baseline\") as base_dir:", "fix": "        with _isolated_copy(ws, scratch, \"baseline\") as base_dir:"}
+{"commit": "352b2bc5", "was": "                with _isolated_copy(ws, f\"m{total}\") as mutant_dir:", "fix": "                with _isolated_copy(ws, scratch, f\"m{total}\") as mutant_dir:"}
+{"commit": "747de594", "was": "            original = file_abs.read_text()", "fix": "            original = (ws / rel_path).read_text()"}
+{"commit": "eebd1639", "was": "        except Exception:  # noqa: BLE001 \u2014 a non-unparseable mutation is dropped, never raised", "fix": "        except Exception:  # noqa: BLE001 \u2014 a bad mutation is dropped, never raised (the \"never raises\" contract)"}
+{"commit": "eebd1639", "was": "  - `build_trial_job(...)` renders the locked-down k8s Job manifest that runs", "fix": "  - `build_trial_job(...)` renders the locked-down Trial Job manifest that runs"}
+{"commit": "eebd1639", "was": "from typing import Any", "fix": "from typing import Any, Literal"}
+{"commit": "eebd1639", "was": "    status: str", "fix": "    status: TrialStatus"}
+{"commit": "eebd1639", "was": "        if not hunk.file_path.endswith(\".py\"):", "fix": "        if not hunk.file_path.endswith(\".py\") or not _is_safe_relpath(hunk.file_path):"}
+{"commit": "eebd1639", "was": "            lineno += 1", "fix": "            lineno += 1  # context line"}
+{"commit": "eebd1639", "was": "    token: str,", "fix": "    token_secret_name: str,"}
+{"commit": "eebd1639", "was": "        \"volumeMounts\": [workspace],", "fix": "        \"volumeMounts\": mounts,"}
+{"commit": "eebd1639", "was": "        \"volumeMounts\": [workspace],", "fix": "        \"volumeMounts\": mounts,"}
+{"commit": "eebd1639", "was": "        \"volumeMounts\": [workspace],", "fix": "        \"volumeMounts\": mounts,"}
+{"commit": "eebd1639", "was": "            \"namespace\": \"grug\",", "fix": "            \"namespace\": TRIAL_NAMESPACE,"}
+{"commit": "eebd1639", "was": "        return _degraded()", "fix": "        return _degraded(\"no_termination_message\")"}
+{"commit": "eebd1639", "was": "        return _degraded()", "fix": "        return _degraded(\"unparseable_termination_message\")"}
+{"commit": "eebd1639", "was": "        return int(value)", "fix": "        return max(0, int(value))"}
+{"commit": "eebd1639", "was": "        except Exception:  # noqa: BLE001 \u2014 a non-unparseable mutation is dropped, never raised", "fix": "        except Exception:  # noqa: BLE001 \u2014 a bad mutation is dropped, never raised (the \"never raises\" contract)"}
+{"commit": "eebd1639", "was": "  - `build_trial_job(...)` renders the locked-down k8s Job manifest that runs", "fix": "  - `build_trial_job(...)` renders the locked-down Trial Job manifest that runs"}
+{"commit": "eebd1639", "was": "from typing import Any", "fix": "from typing import Any, Literal"}
+{"commit": "eebd1639", "was": "    status: str", "fix": "    status: TrialStatus"}
+{"commit": "eebd1639", "was": "        if not hunk.file_path.endswith(\".py\"):", "fix": "        if not hunk.file_path.endswith(\".py\") or not _is_safe_relpath(hunk.file_path):"}
+{"commit": "eebd1639", "was": "            lineno += 1", "fix": "            lineno += 1  # context line"}
+{"commit": "eebd1639", "was": "    token: str,", "fix": "    token_secret_name: str,"}
+{"commit": "eebd1639", "was": "        \"volumeMounts\": [workspace],", "fix": "        \"volumeMounts\": mounts,"}
+{"commit": "eebd1639", "was": "        \"volumeMounts\": [workspace],", "fix": "        \"volumeMounts\": mounts,"}
+{"commit": "eebd1639", "was": "        \"volumeMounts\": [workspace],", "fix": "        \"volumeMounts\": mounts,"}
+{"commit": "eebd1639", "was": "            \"namespace\": \"grug\",", "fix": "            \"namespace\": TRIAL_NAMESPACE,"}
+{"commit": "eebd1639", "was": "        return _degraded()", "fix": "        return _degraded(\"no_termination_message\")"}
+{"commit": "eebd1639", "was": "        return _degraded()", "fix": "        return _degraded(\"unparseable_termination_message\")"}
+{"commit": "eebd1639", "was": "        return int(value)", "fix": "        return max(0, int(value))"}
+{"commit": "eebd1639", "was": "        token=token,", "fix": "        token_secret_name=secret_name,"}
+{"commit": "eebd1639", "was": "    total = killed = timed_out = errored = 0", "fix": "    total = killed = timed_out = errored = skipped_files = 0"}
+{"commit": "eb555299", "was": ") -> int:", "fix": ") -> tuple[int, int]:"}
+{"commit": "eb555299", "was": "    return filed", "fix": "    return filed, failed"}
+{"commit": "eb555299", "was": ") -> int:", "fix": ") -> tuple[int, int]:"}
+{"commit": "eb555299", "was": "    return filed", "fix": "    return filed, failed"}
+{"commit": "eb555299", "was": "            dep_reports += with_install_token_retry(", "fix": "            filed_failed = with_install_token_retry("}
+{"commit": "ba219443", "was": "from personas.code_reviewer.sca import ChangedDep, _audit, _PINNED_DEP_RE", "fix": "from personas.code_reviewer.sca import ChangedDep, _audit, _MANIFEST_RE, _PINNED_DEP_RE"}
+{"commit": "ba219443", "was": "        if _REPORT_TITLE in (issue.get(\"title\") or \"\"):", "fix": "        if _REPORT_MARKER in (issue.get(\"body\") or \"\"):"}
+{"commit": "ba219443", "was": "            for manifest in _MANIFESTS:", "fix": "            for manifest in _discover_manifests(token, owner, name):"}
+{"commit": "ba219443", "was": "from personas.code_reviewer.sca import ChangedDep, _audit, _PINNED_DEP_RE", "fix": "from personas.code_reviewer.sca import ChangedDep, _audit, _MANIFEST_RE, _PINNED_DEP_RE"}
+{"commit": "ba219443", "was": "        if _REPORT_TITLE in (issue.get(\"title\") or \"\"):", "fix": "        if _REPORT_MARKER in (issue.get(\"body\") or \"\"):"}
+{"commit": "ba219443", "was": "            for manifest in _MANIFESTS:", "fix": "            for manifest in _discover_manifests(token, owner, name):"}
+{"commit": "63748fc4", "was": "            count = _error_count(api_key, app_key, service, base, deadline)", "fix": "            count = _error_count(api_key, app_key, service, tok, deadline)"}
+{"commit": "63748fc4", "was": "                extra={\"stage\": \"query\", \"file\": base, \"kind\": type(e).__name__},", "fix": "                extra={\"stage\": \"query\", \"file\": tok, \"kind\": type(e).__name__},"}
+{"commit": "63748fc4", "was": "            log.info(\"omen_degraded\", extra={\"stage\": \"budget\", \"file\": base})", "fix": "            log.info(\"omen_degraded\", extra={\"stage\": \"budget\", \"file\": tok})"}
+{"commit": "63748fc4", "was": "        link_query = quote(f'service:{service} status:error \"{base}\"', safe=\"\")", "fix": "        link_query = quote(f'service:{service} status:error \"{tok}\"', safe=\"\")"}
+{"commit": "63748fc4", "was": "            count = _error_count(api_key, app_key, service, base, deadline)", "fix": "            count = _error_count(api_key, app_key, service, tok, deadline)"}
+{"commit": "63748fc4", "was": "                extra={\"stage\": \"query\", \"file\": base, \"kind\": type(e).__name__},", "fix": "                extra={\"stage\": \"query\", \"file\": tok, \"kind\": type(e).__name__},"}
+{"commit": "63748fc4", "was": "            log.info(\"omen_degraded\", extra={\"stage\": \"budget\", \"file\": base})", "fix": "            log.info(\"omen_degraded\", extra={\"stage\": \"budget\", \"file\": tok})"}
+{"commit": "63748fc4", "was": "        link_query = quote(f'service:{service} status:error \"{base}\"', safe=\"\")", "fix": "        link_query = quote(f'service:{service} status:error \"{tok}\"', safe=\"\")"}
+{"commit": "3801415b", "was": "from adapters.install_store import claim_pulse_nudge, get_repo_config", "fix": "from adapters.install_store import claim_pulse_nudge, get_repo_config, release_pulse_nudge"}
+{"commit": "3801415b", "was": "from adapters.install_store import claim_pulse_nudge, get_repo_config", "fix": "from adapters.install_store import claim_pulse_nudge, get_repo_config, release_pulse_nudge"}
+{"commit": "4bb2bc6b", "was": "            'OR guard_job_unhandled)\").index(\"*\")'", "fix": "            'OR guard_job_unhandled OR cave_judge_failed_secrets_suppressed)\").index(\"*\")'"}
+{"commit": "4bb2bc6b", "was": "            \"cave_judge_failed_fell_back_to_saas\",", "fix": "            \"cave_judge_failed_secrets_suppressed\","}
+{"commit": "4bb2bc6b", "was": "            \"cave_judge_failed_fell_back_to_saas\",", "fix": "            \"cave_judge_failed_secrets_suppressed\","}
+{"commit": "a371f3a6", "was": "        return _judge_batch(", "fix": "        kept, _ok = _judge_batch("}
+{"commit": "a371f3a6", "was": "    kept = _judge_batch(", "fix": "    kept, cave_ok = _judge_batch("}
+{"commit": "a371f3a6", "was": "            \"cave_judge_empty_fell_back_to_saas\",", "fix": "            \"cave_judge_failed_fell_back_to_saas\","}
+{"commit": "a371f3a6", "was": "        kept = _judge_batch(", "fix": "        kept, _ok = _judge_batch("}
+{"commit": "a371f3a6", "was": "    return kept + _judge_batch(", "fix": "    others_kept, _ok = _judge_batch("}
+{"commit": "a371f3a6", "was": ") -> tuple[Finding, ...]:", "fix": ") -> tuple[tuple[Finding, ...], bool]:"}
+{"commit": "a371f3a6", "was": "        return ()", "fix": "        return (), True"}
+{"commit": "a371f3a6", "was": "    return tuple(kept)", "fix": "    return tuple(kept), True"}
+{"commit": "a371f3a6", "was": "        return _judge_batch(", "fix": "        kept, _ok = _judge_batch("}
+{"commit": "a371f3a6", "was": "    kept = _judge_batch(", "fix": "    kept, cave_ok = _judge_batch("}
+{"commit": "a371f3a6", "was": "            \"cave_judge_empty_fell_back_to_saas\",", "fix": "            \"cave_judge_failed_fell_back_to_saas\","}
+{"commit": "a371f3a6", "was": "        kept = _judge_batch(", "fix": "        kept, _ok = _judge_batch("}
+{"commit": "a371f3a6", "was": "    return kept + _judge_batch(", "fix": "    others_kept, _ok = _judge_batch("}
+{"commit": "a371f3a6", "was": ") -> tuple[Finding, ...]:", "fix": ") -> tuple[tuple[Finding, ...], bool]:"}
+{"commit": "a371f3a6", "was": "        return ()", "fix": "        return (), True"}
+{"commit": "a371f3a6", "was": "    return tuple(kept)", "fix": "    return tuple(kept), True"}
+{"commit": "b5a0ab9b", "was": "    persona: str = Field(pattern=r\"^(elder|code_reviewer|chief|tpm)$\")", "fix": "    persona: str = Field(pattern=r\"^(elder|code_reviewer|chief|tpm|guard)$\")"}
+{"commit": "b5a0ab9b", "was": "            install_id=install_id, repo=repo, pr_number=pr_number, persona=\"elder\"", "fix": "            install_id=install_id, repo=repo, pr_number=pr_number, persona=persona"}
+{"commit": "b5a0ab9b", "was": "    if persona not in _CODE_REVIEWER:", "fix": "    if persona not in _RERUNNABLE:"}
+{"commit": "53ac76f5", "was": "_PY_DEF = re.compile(r\"^\\+\\s*def\\s+([A-Za-z_]\\w*)\\s*\\(\", re.MULTILINE)", "fix": "_PY_DEF = re.compile(r\"^\\+\\s*(?:async\\s+)?def\\s+([A-Za-z_]\\w*)\\s*\\(\", re.MULTILINE)"}
+{"commit": "53ac76f5", "was": "_PY_LINE_DEF = re.compile(r\"^\\s*def\\s+([A-Za-z_]\\w*)\\s*\\(\")", "fix": "_PY_LINE_DEF = re.compile(r\"^\\s*(?:async\\s+)?def\\s+([A-Za-z_]\\w*)\\s*\\(\")"}
+{"commit": "53ac76f5", "was": "_PY_DEF = re.compile(r\"^\\+\\s*def\\s+([A-Za-z_]\\w*)\\s*\\(\", re.MULTILINE)", "fix": "_PY_DEF = re.compile(r\"^\\+\\s*(?:async\\s+)?def\\s+([A-Za-z_]\\w*)\\s*\\(\", re.MULTILINE)"}
+{"commit": "53ac76f5", "was": "_PY_LINE_DEF = re.compile(r\"^\\s*def\\s+([A-Za-z_]\\w*)\\s*\\(\")", "fix": "_PY_LINE_DEF = re.compile(r\"^\\s*(?:async\\s+)?def\\s+([A-Za-z_]\\w*)\\s*\\(\")"}
+{"commit": "1d5f2ee2", "was": "                timeout=_SEARCH_TIMEOUT,", "fix": "                timeout=min(_SEARCH_TIMEOUT, remaining),"}
+{"commit": "1d5f2ee2", "was": "                timeout=_SEARCH_TIMEOUT,", "fix": "                timeout=min(_SEARCH_TIMEOUT, remaining),"}
+{"commit": "1d5f2ee2", "was": "                timeout=_SEARCH_TIMEOUT,", "fix": "                timeout=min(_SEARCH_TIMEOUT, remaining),"}
+{"commit": "1d5f2ee2", "was": "                timeout=_SEARCH_TIMEOUT,", "fix": "                timeout=min(_SEARCH_TIMEOUT, remaining),"}
+{"commit": "83a9fa1a", "was": "            payload=payload,", "fix": "            payload=copy.deepcopy(payload),"}
+{"commit": "43ecc397", "was": "        flag: bool(value)", "fix": "        flag: value"}
+{"commit": "43ecc397", "was": "        flag: bool(value)", "fix": "        flag: value"}
+{"commit": "f7edd96c", "was": "    \"\"\"Emit grug.enforcement.state gauge via DD Lambda Extension DogStatsD.", "fix": "    \"\"\"Emit the grug.enforcement.state gauge via DogStatsD over UDP."}
+{"commit": "f7edd96c", "was": "        logging.getLogger(\"grug.observability\").debug(", "fix": "        logging.getLogger(\"grug.observability\").warning("}
+{"commit": "f7edd96c", "was": "    \"\"\"Emit grug.enforcement.state gauge via DD Lambda Extension DogStatsD.", "fix": "    \"\"\"Emit the grug.enforcement.state gauge via DogStatsD over UDP."}
+{"commit": "f7edd96c", "was": "        logging.getLogger(\"grug.observability\").debug(", "fix": "        logging.getLogger(\"grug.observability\").warning("}
+{"commit": "f37f5720", "was": "        messages = _build_messages(hunks, \"benchmark\")", "fix": "        messages = _build_messages(hunks, _BENCH_PROMPT_VARIANT)"}
+{"commit": "f8b4192d", "was": "    secret = get_webhook_secret()", "fix": "    secret = await asyncio.to_thread(get_webhook_secret)"}
+{"commit": "df1a67e8", "was": "                reasoning=v.reasoning,", "fix": "                reasoning=reasoning,"}
+{"commit": "df1a67e8", "was": "                reasoning=v.reasoning,", "fix": "                reasoning=reasoning,"}
+{"commit": "912ab5bd", "was": "from llm_client import Hunk as LlmHunk, LlmReviewResponse, review_diff", "fix": "from llm_client import _JUDGE_MAX_FINDINGS, Hunk as LlmHunk, LlmReviewResponse, review_diff"}
+{"commit": "912ab5bd", "was": "from llm_client import Hunk, JudgeFindingRepr, PrContext, judge_findings", "fix": "from llm_client import FindingJudgement, Hunk, JudgeFindingRepr, PrContext, judge_findings"}
+{"commit": "912ab5bd", "was": "                extra={\"file\": c.file, \"line\": c.line, \"reason\": j.reasoning},", "fix": "                extra={\"file\": c.file, \"line\": c.line, \"reason\": _safe_reason(c, j)},"}
+{"commit": "912ab5bd", "was": "from .sast import Candidate", "fix": "from .sast import EXPOSED_SECRET, Candidate"}
+{"commit": "912ab5bd", "was": "EXPOSED_SECRET = \"exposed-secret\"", "fix": "__all__ = [\"EXPOSED_SECRET\", \"scan_secrets\"]"}
+{"commit": "912ab5bd", "was": "from llm_client import Hunk as LlmHunk, LlmReviewResponse, review_diff", "fix": "from llm_client import _JUDGE_MAX_FINDINGS, Hunk as LlmHunk, LlmReviewResponse, review_diff"}
+{"commit": "912ab5bd", "was": "from llm_client import Hunk, JudgeFindingRepr, PrContext, judge_findings", "fix": "from llm_client import FindingJudgement, Hunk, JudgeFindingRepr, PrContext, judge_findings"}
+{"commit": "912ab5bd", "was": "                extra={\"file\": c.file, \"line\": c.line, \"reason\": j.reasoning},", "fix": "                extra={\"file\": c.file, \"line\": c.line, \"reason\": _safe_reason(c, j)},"}
+{"commit": "912ab5bd", "was": "from .sast import Candidate", "fix": "from .sast import EXPOSED_SECRET, Candidate"}
+{"commit": "912ab5bd", "was": "EXPOSED_SECRET = \"exposed-secret\"", "fix": "__all__ = [\"EXPOSED_SECRET\", \"scan_secrets\"]"}
+{"commit": "4414e586", "was": "            return pat.kind, _mask(m.group(0))", "fix": "            return pat.kind, m.group(0), _mask(m.group(0))"}
+{"commit": "4414e586", "was": "            return f\"secret-like assignment to `{m.group('key')}`\", _mask(value)", "fix": "            return f\"secret-like assignment to `{m.group('key')}`\", value, _mask(value)"}
+{"commit": "4414e586", "was": "            return pat.kind, _mask(m.group(0))", "fix": "            return pat.kind, m.group(0), _mask(m.group(0))"}
+{"commit": "4414e586", "was": "            return f\"secret-like assignment to `{m.group('key')}`\", _mask(value)", "fix": "            return f\"secret-like assignment to `{m.group('key')}`\", value, _mask(value)"}
+{"commit": "e29efd2a", "was": "    r\"(?i)(?P<key>[A-Za-z0-9_.-]*\"", "fix": "    r\"(?i)(?P<key>[A-Za-z0-9_.-]{0,64}\""}
+{"commit": "e29efd2a", "was": "    r\"(?i)(?P<key>[A-Za-z0-9_.-]*\"", "fix": "    r\"(?i)(?P<key>[A-Za-z0-9_.-]{0,64}\""}
+{"commit": "840b5ac1", "was": "        \"message\": f\"Possible clear-text logging of a secret: {c.snippet}\",", "fix": "        \"message\": f\"Possible {_label(c.vuln_class)}: {c.snippet}\","}
+{"commit": "840b5ac1", "was": "                    f\"Clear-text logging of a secret. {j.reasoning} \"", "fix": "                    f\"{_label(c.vuln_class)}. {j.reasoning} \""}
+{"commit": "840b5ac1", "was": "        \"message\": f\"Possible clear-text logging of a secret: {c.snippet}\",", "fix": "        \"message\": f\"Possible {_label(c.vuln_class)}: {c.snippet}\","}
+{"commit": "840b5ac1", "was": "                    f\"Clear-text logging of a secret. {j.reasoning} \"", "fix": "                    f\"{_label(c.vuln_class)}. {j.reasoning} \""}
+{"commit": "bd694ce2", "was": "        return 0", "fix": "        return (0, True)"}
+{"commit": "061093c4", "was": "        tags=_common_tags(env, \"grug-webhook\"),", "fix": "        tags=_common_tags(env, \"grug\"),  # all-workload (see workload-not-ready)"}
+{"commit": "061093c4", "was": "        tags=_common_tags(env, \"grug-webhook\"),", "fix": "        tags=_common_tags(env, \"grug\"),  # all-workload (see workload-not-ready)"}
+{"commit": "dc9f5bdd", "was": "        log.debug(\"trace_writer_warmup_skipped\", exc_info=True)", "fix": "        log.warning(\"trace_writer_warmup_failed\", exc_info=True)"}
+{"commit": "66005c38", "was": "from github_app_auth import get_install_token, with_install_token_retry", "fix": "from github_app_auth import with_install_token_retry"}
+{"commit": "834071df", "was": "\"\"\"Seed an admin user row in grug-main DDB.", "fix": "\"\"\"Seed an admin user row in the grug_kv Postgres store (#354 swap)."}
+{"commit": "834071df", "was": "    AWS_PROFILE=... python3 infra/scripts/seed-admin.py \\\\", "fix": "    GRUG_DATABASE_URL=postgresql://... python3 infra/scripts/seed-admin.py \\\\"}
+{"commit": "cbdf01e6", "was": "        if request.url.path.rstrip(\"/\").lower() == LIVEZ_PATH:", "fix": "        if request.url.path.rstrip(\"/\").lower() in (LIVEZ_PATH, READYZ_PATH):"}
+{"commit": "cbdf01e6", "was": "        if request.url.path.rstrip(\"/\").lower() == LIVEZ_PATH:", "fix": "        if request.url.path.rstrip(\"/\").lower() in (LIVEZ_PATH, READYZ_PATH):"}
+{"commit": "18c0bef8", "was": "            ORDER BY data->>'created_at' DESC", "fix": "            ORDER BY data->>'created_at' COLLATE \"C\" DESC"}
+{"commit": "18c0bef8", "was": "            ORDER BY data->>'created_at' DESC", "fix": "            ORDER BY data->>'created_at' COLLATE \"C\" DESC"}
+{"commit": "7e8b3b90", "was": "                f\"https://api.github.com/repos/{owner}/{repo}/contents/{path}\",", "fix": "                f\"https://api.github.com/repos/{owner}/{repo}/contents/{quote(path, safe='/')}\","}
+{"commit": "7e8b3b90", "was": "                f\"https://api.github.com/repos/{owner}/{repo}/contents/{path}\",", "fix": "                f\"https://api.github.com/repos/{owner}/{repo}/contents/{quote(path, safe='/')}\","}
+{"commit": "a9ce59dc", "was": "        name=_discord_alerts_ssm_param,", "fix": "        name=\"/infra/discord/monitoring-alerts\","}
+{"commit": "09f84e6f", "was": "                        {\"context\": ctx, \"integration_id\": None}", "fix": "                        {\"context\": ctx}"}
+{"commit": "09f84e6f", "was": "                        {\"context\": ctx, \"integration_id\": None}", "fix": "                        {\"context\": ctx}"}
+{"commit": "3a1dbce0", "was": "            list(hunks),", "fix": "            [Hunk(path=h.file_path, body=h.body) for h in hunks],"}
+{"commit": "3a1dbce0", "was": "            list(hunks),", "fix": "            [Hunk(path=h.file_path, body=h.body) for h in hunks],"}
+{"commit": "84c72a03", "was": "        legacy_resp = httpx.get(", "fix": "        legacy_resp = _get_with_retry("}
+{"commit": "84c72a03", "was": "        legacy_resp = httpx.get(", "fix": "        legacy_resp = _get_with_retry("}
+{"commit": "45412996", "was": "        aws.iam.RolePolicy(", "fix": "        self_invoke_policy = aws.iam.RolePolicy("}
+{"commit": "b1002781", "was": "            \"elder_enqueue_failed\",", "fix": "            \"elder_enqueue_invoke_error\","}
+{"commit": "6cbe9652", "was": "        \"sum(last_15m):sum:aws.lambda.errors{functionname:grug-poller}\"", "fix": "        f\"sum(last_15m):sum:aws.lambda.errors{{functionname:grug-poller,env:{env}}}\""}
+{"commit": "f087aafb", "was": "    )", "fix": "    ))"}
+{"commit": "f087aafb", "was": "    aws.iam.RolePolicy(", "fix": "    policies.append(aws.iam.RolePolicy("}
+{"commit": "f087aafb", "was": "                        \"kms:ViaService\": \"ssm.us-east-1.amazonaws.com\",", "fix": "                        \"kms:ViaService\": f\"ssm.{region}.amazonaws.com\","}
+{"commit": "f087aafb", "was": "    )", "fix": "    ))"}
+{"commit": "f087aafb", "was": "                \"Resource\": [arn, f\"{arn}/index/*\"],", "fix": "                \"Resource\": [arn],"}
+{"commit": "0c6439ea", "was": "    name=\"/shared/datadog-api-key\",", "fix": "    name=\"/infra/datadog/api_key\","}
+{"commit": "0c6439ea", "was": "    name=\"/shared/datadog-app-key/github-grug\", with_decryption=True,", "fix": "    name=\"/infra/datadog/app_key\", with_decryption=True,"}
+{"commit": "5f1f0401", "was": "  - LLM Obs span metrics `ml_obs.span.*` (count, duration, llm.*.tokens,", "fix": "  - LLM Obs span metrics `ml_obs.span.*` (duration, llm.*.tokens,"}
+{"commit": "5f1f0401", "was": "                 \"query\": _metric_q(\"ml_obs.span.duration\", agg=\"p50\")},", "fix": "                 \"query\": _metric_q(\"ml_obs.span.duration\", env, agg=\"p50\")},"}
+{"commit": "5f1f0401", "was": "                 \"query\": _metric_q(\"ml_obs.span.duration\", agg=\"p95\")},", "fix": "                 \"query\": _metric_q(\"ml_obs.span.duration\", env, agg=\"p95\")},"}
+{"commit": "5f1f0401", "was": "            \"Token usage by model (input + output)\",", "fix": "            \"Token usage by backend (input + output)\","}
+{"commit": "5f1f0401", "was": "                 \"query\": _metric_q(\"ml_obs.span.llm.input.tokens\", agg=\"sum\")},", "fix": "                 \"query\": _metric_q(\"ml_obs.span.llm.input.tokens\", env, agg=\"sum\")},"}
+{"commit": "5f1f0401", "was": "                 \"query\": _metric_q(\"ml_obs.span.llm.output.tokens\", agg=\"sum\")},", "fix": "                 \"query\": _metric_q(\"ml_obs.span.llm.output.tokens\", env, agg=\"sum\")},"}
+{"commit": "5f1f0401", "was": "                 \"query\": _metric_q(\"ml_obs.span.llm.total.cost\", agg=\"sum\")},", "fix": "                 \"query\": _metric_q(\"ml_obs.span.llm.total.cost\", env, agg=\"sum\")},"}
+{"commit": "64f28070", "was": "    name=\"/grug/openrouter-api-key\",", "fix": "    name=\"/infra/llm/openrouter_api_key\","}
+{"commit": "64f28070", "was": "    name=\"/grug/poolside-api-key\",", "fix": "    name=\"/infra/llm/poolside_api_key\","}
+{"commit": "f4003725", "was": "        log.warning(\"judge_verdicts_unparseable\", extra={\"raw\": content[:200]})", "fix": "        log.warning(\"judge_verdicts_unparseable\", extra={\"raw\": _redact_secrets(content)[:200]})"}
+{"commit": "f4003725", "was": "        log.warning(\"judge_verdicts_envelope_not_dict\", extra={\"raw\": content[:200]})", "fix": "        log.warning(\"judge_verdicts_envelope_not_dict\", extra={\"raw\": _redact_secrets(content)[:200]})"}
+{"commit": "f4003725", "was": "        log.warning(\"judge_verdicts_not_a_list\", extra={\"raw\": content[:200]})", "fix": "        log.warning(\"judge_verdicts_not_a_list\", extra={\"raw\": _redact_secrets(content)[:200]})"}
+{"commit": "f4003725", "was": "        log.warning(\"judge_verdicts_unparseable\", extra={\"raw\": content[:200]})", "fix": "        log.warning(\"judge_verdicts_unparseable\", extra={\"raw\": _redact_secrets(content)[:200]})"}
+{"commit": "f4003725", "was": "        log.warning(\"judge_verdicts_envelope_not_dict\", extra={\"raw\": content[:200]})", "fix": "        log.warning(\"judge_verdicts_envelope_not_dict\", extra={\"raw\": _redact_secrets(content)[:200]})"}
+{"commit": "f4003725", "was": "        log.warning(\"judge_verdicts_not_a_list\", extra={\"raw\": content[:200]})", "fix": "        log.warning(\"judge_verdicts_not_a_list\", extra={\"raw\": _redact_secrets(content)[:200]})"}
+{"commit": "e7f1de58", "was": "\"\"\"pytest config for services/webhook/ tests.", "fix": "\"\"\"pytest config for services/{api,webhook}/ tests."}
+{"commit": "e7f1de58", "was": "\"\"\"pytest config for services/webhook/ tests.", "fix": "\"\"\"pytest config for services/{api,webhook}/ tests."}
+{"commit": "67a2a97d", "was": "    def _lookup(token: str) -> tuple[bool, str]:", "fix": "    def _lookup(token: str) -> tuple[bool, str, str]:"}
+{"commit": "bf9e9e74", "was": "        if e.response.status_code != 404:", "fix": "        if e.response.status_code not in (404, 403):"}
+{"commit": "bf9e9e74", "was": "        if e.response.status_code != 404:", "fix": "        if e.response.status_code not in (404, 403):"}
+{"commit": "0762d1ff", "was": "\"\"\"GitHub Repository Rulesets API client \u2014 CRUD + enforcement detection.", "fix": "\"\"\"GitHub Repository Rulesets API client \u2014 create/list/delete + enforcement detection."}
+{"commit": "0762d1ff", "was": "            f\"{_GH_API}/repos/{owner}/{repo}/branches/{branch}/protection/required_status_checks\",", "fix": "            f\"{_GH_API}/repos/{owner}/{repo}/branches/{quote(branch, safe='')}/protection/required_status_checks\","}
+{"commit": "0762d1ff", "was": "\"\"\"GitHub Repository Rulesets API client \u2014 CRUD + enforcement detection.", "fix": "\"\"\"GitHub Repository Rulesets API client \u2014 create/list/delete + enforcement detection."}
+{"commit": "0762d1ff", "was": "            f\"{_GH_API}/repos/{owner}/{repo}/branches/{branch}/protection/required_status_checks\",", "fix": "            f\"{_GH_API}/repos/{owner}/{repo}/branches/{quote(branch, safe='')}/protection/required_status_checks\","}
+{"commit": "292846cc", "was": "            else \"MISSING `## Out of scope` \u2014 recommended for L+ items to prevent scope creep\",", "fix": "            else \"MISSING `## Out of scope` \u2014 required to prevent scope creep\","}
+{"commit": "292846cc", "was": "        f\"| {'\u2705' if c.passed else ('\u26a0\ufe0f' if c.name in ('scope-fence', 'issue-link') else '\u274c')} | \"", "fix": "        f\"| {'\u2705' if c.passed else ('\u26a0\ufe0f' if c.name == 'issue-link' else '\u274c')} | \""}
+{"commit": "292846cc", "was": "    failed = [r for r in results if not r.passed]", "fix": "    blocking = [r for r in results if not r.passed and r.name not in _ADVISORY_CHECKS]"}
+{"commit": "292846cc", "was": "        passed=not failed,", "fix": "        passed=not blocking,"}
+{"commit": "292846cc", "was": "    failed = [r for r in results if not r.passed]", "fix": "    blocking = [r for r in results if not r.passed and r.name not in _ADVISORY_CHECKS]"}
+{"commit": "292846cc", "was": "        passed=not failed,", "fix": "        passed=not blocking,"}
+{"commit": "5a6b1ceb", "was": "    name=\"/shared/datadog-app-key\", with_decryption=True,", "fix": "    name=\"/shared/datadog-app-key/github-grug\", with_decryption=True,"}
+{"commit": "211802c4", "was": "log = logging.getLogger(\"grug.webhook.secrets\")", "fix": "log = logging.getLogger(f\"{os.getenv('DD_SERVICE', 'grug')}.secrets\")"}
+{"commit": "211802c4", "was": "log = logging.getLogger(\"grug.webhook.secrets\")", "fix": "log = logging.getLogger(f\"{os.getenv('DD_SERVICE', 'grug')}.secrets\")"}
+{"commit": "53635a7f", "was": "from fastapi import Body, FastAPI, Header, HTTPException, status", "fix": "from fastapi import FastAPI, Header, HTTPException, Request, status"}
+{"commit": "30990238", "was": "gha_deploy_role = oidc_role.create(", "fix": "_deploy_role_bundle = oidc_role.create("}
+{"commit": "30990238", "was": ") -> aws.iam.Role:", "fix": ") -> DeployRole:"}
+{"commit": "e924e0ac", "was": "from github_checks_client import CheckRunResult, post_check_run", "fix": "from github_checks_client import CheckConclusion, CheckRunResult, post_check_run"}
+{"commit": "e924e0ac", "was": "    conclusion = \"success\" if not failed else \"failure\"", "fix": "    conclusion: CheckConclusion = \"success\" if not failed else \"failure\""}
+{"commit": "e924e0ac", "was": "            \"passed\": overall.passed,", "fix": "            \"passed\": not failed,"}
+{"commit": "cfe8e921", "was": "                if len(body.get(\"repositories\", [])) < 100:", "fix": "                if len(body[\"repositories\"]) < 100:"}
+{"commit": "cfe8e921", "was": "                if len(body_json.get(\"repositories\", [])) < 100:", "fix": "                if len(body_json[\"repositories\"]) < 100:"}
+{"commit": "9dc2f2e4", "was": "from fastapi import FastAPI, Header, HTTPException, Request, status", "fix": "from fastapi import Body, FastAPI, Header, HTTPException, status"}
+{"commit": "2c8228b5", "was": "from github_app_auth import get_install_token", "fix": "from github_app_auth import get_install_token, with_install_token_retry"}
+{"commit": "e5b374ab", "was": "            f\"## Acceptance criteria has {len(bullets)} non-empty bullets; need \u22653\",", "fix": "            f\"## {matched_name} has {len(bullets)} non-empty bullets; need \u22653\","}
+{"commit": "e5b374ab", "was": "            f\"## Acceptance criteria has {len(bullets)} non-empty bullets; need \u22653\",", "fix": "            f\"## {matched_name} has {len(bullets)} non-empty bullets; need \u22653\","}
+{"commit": "a6f8aa0d", "was": "        oauth_refresh_token=oauth_refresh_token,", "fix": "        oauth_refresh_token=returned_refresh,"}
+{"commit": "f865578c", "was": "    target = _DASHBOARD_URL if user.allowlisted else _WAITLIST_URL", "fix": "    target = _DASHBOARD_URL  # Codex post-review #55 \u2014 see _DASHBOARD_URL note above."}
+{"commit": "f865578c", "was": "def get_install_token(installation_id: int) -> str:", "fix": "def get_install_token(installation_id: int, *, force_refresh: bool = False) -> str:"}
+{"commit": "f865578c", "was": "from github_app_auth import get_install_token", "fix": "from github_app_auth import with_install_token_retry"}
+{"commit": "f865578c", "was": "    if action in {\"created\", \"new_permissions_accepted\", \"unsuspend\"}:", "fix": "    if action == \"created\":"}
+{"commit": "f865578c", "was": "def get_install_token(installation_id: int) -> str:", "fix": "def get_install_token(installation_id: int, *, force_refresh: bool = False) -> str:"}
+{"commit": "f865578c", "was": "from github_app_auth import get_install_token", "fix": "from github_app_auth import with_install_token_retry"}
+{"commit": "562f278a", "was": "\"\"\"Grug \u2014 automated TPM for Grugboard-managed projects.", "fix": "\"\"\"Grug \u2014 automated TPM bot for GitHub PRs + iteration pulse."}

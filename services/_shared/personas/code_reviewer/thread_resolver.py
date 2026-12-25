@@ -18,9 +18,9 @@ Ownership is conservative on every axis:
     leaves it untouched, as does a comment list too long to inspect in full;
   - a reply from the PR author that starts with "Fixed in" confirms the
     fix even when the anchor did not change;
-  - "code changed" is GitHub's own `isOutdated`, which flips only when a
-    later commit changed or removed the anchored lines. A deferred-ruff
-    thread is the exception: its anchor can be a line the fix never touches,
+  - "code changed" uses GitHub's `isOutdated` corroborated by the patch
+    comparing the finding commit directly to the reviewed head (including
+    readable blobs after a rebase). A deferred-ruff thread is the exception: its anchor can be a line the fix never touches,
     so the review no longer raising it is what says it is fixed (#1477);
   - a thread whose original commit is gone (force-push) or whose original
     commit is the head under review is skipped.
@@ -32,15 +32,18 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+from difflib import SequenceMatcher
+from urllib.parse import quote
 from typing import Any
 
 import httpx
 from bot_identity import is_own_login
 from github_app_auth import TokenPurpose, with_install_token_retry
 
-from personas import board, board_client
+from personas import board, board_client, review_publish
 from personas.code_reviewer import deferred_ruff
-from personas.code_reviewer.dedup import lines_of_thread, parse_rule
+from personas.code_reviewer.dedup import lines_of_thread, listed_lines, parse_rule
 from personas.code_reviewer.persona import Finding
 
 log = logging.getLogger(
@@ -63,6 +66,7 @@ query($owner: String!, $repo: String!, $pr: Int!, $after: String,
       $perThread: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $pr) {
+      author { login }
       reviewThreads(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes {
@@ -149,14 +153,129 @@ def _fetch_threads(token: str, owner: str, repo: str, pr: int) -> list[dict]:
             "owner": owner, "repo": repo, "pr": pr, "after": after,
             "perThread": _COMMENTS_PER_THREAD,
         })
-        conn = (((data.get("repository") or {}).get("pullRequest") or {})
-                .get("reviewThreads") or {})
-        out.extend(conn.get("nodes") or [])
+        pr_data = (data.get("repository") or {}).get("pullRequest") or {}
+        conn = pr_data.get("reviewThreads") or {}
+        author = (pr_data.get("author") or {}).get("login")
+        out.extend({**thread, "prAuthor": author} if author else thread
+                   for thread in conn.get("nodes") or [])
         page = conn.get("pageInfo") or {}
         if not page.get("hasNextPage"):
             break
         after = page.get("endCursor")
     return out
+
+
+_MAX_COMPARED_HEADS = 20
+_OLD_HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@")
+
+
+def _removed_lines(patch: str) -> set[int]:
+    """Old-side line numbers deleted or replaced by a unified patch."""
+    removed: set[int] = set()
+    old_line = 0
+    for row in patch.split("\n"):
+        if match := _OLD_HUNK.match(row):
+            old_line = int(match.group(1))
+        elif old_line and row.startswith("-"):
+            removed.add(old_line)
+            old_line += 1
+        elif old_line and row.startswith(" "):
+            old_line += 1
+    return removed
+
+
+def _compare_removed_lines(token: str, owner: str, repo: str,
+                           original: str, head: str, paths: tuple[str, ...]) -> dict[str, set[int]]:
+    """Compare the original commit to the reviewed head; absent evidence stays open."""
+    response = httpx.get(
+        f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+        f"/compare/{quote(original, safe='')}...{quote(head, safe='')}",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28"},
+        params={"per_page": 1}, timeout=_TIMEOUT,
+    )
+    response.raise_for_status()
+    result = response.json()
+    if isinstance(result, dict) and result.get("status") == "diverged":
+        return _rebased_removed_lines(token, owner, repo, original, head, paths)
+    if not isinstance(result, dict) or result.get("status") != "ahead" or result.get("behind_by", 0) != 0:
+        return {}
+    files = result.get("files")
+    if not isinstance(files, list):
+        return {}
+    return {
+        str(file.get("previous_filename") or file["filename"]): _removed_lines(file["patch"])
+        for file in files
+        if isinstance(file, dict) and file.get("filename") and isinstance(file.get("patch"), str)
+    }
+
+
+def _rebased_removed_lines(token: str, owner: str, repo: str, original: str,
+                           head: str, paths: tuple[str, ...]) -> dict[str, set[int]]:
+    """Compare readable blobs directly when the compare API uses a merge base."""
+    old = review_publish.fetch_file_contents(token, owner, repo, paths, original)
+    new = review_publish.fetch_file_contents(token, owner, repo, paths, head)
+    changed = {}
+    for path in old.keys() & new.keys():
+        matcher = SequenceMatcher(None, old[path].splitlines(), new[path].splitlines(), autojunk=False)
+        changed[path] = {
+            line + 1  # SequenceMatcher's old offsets are zero-based, end exclusive.
+            for tag, start, end, _, _ in matcher.get_opcodes()
+            if tag in {"replace", "delete"}
+            for line in range(start, end)
+        }
+    return changed
+
+
+def _outdated_paths(threads: list[dict], original: str) -> tuple[str, ...]:
+    paths = set()
+    for thread in threads:
+        if not thread.get("isOutdated"):
+            continue
+        nodes = (thread.get("comments") or {}).get("nodes") or []
+        root = nodes[0] if nodes else {}
+        if not is_grug((root.get("author") or {}).get("login")):
+            continue
+        if (root.get("originalCommit") or {}).get("oid") == original and root.get("path"):
+            paths.add(root["path"])
+    return tuple(sorted(paths))
+
+
+def verify_outdated_threads(installation_id: int, owner: str, repo: str,
+                            head_sha: str, threads: list[dict]) -> list[dict]:
+    """Corroborate outdated anchors with removals from their original commit.
+
+    A listing can describe a different head from the review. Compare at most
+    twenty distinct original commits against the reviewed head, reading blobs
+    directly after a rebase. Missing, truncated or failed comparisons cannot establish a fixing change.
+    Update the shared listing in place so its consumers see the same evidence.
+    """
+    comparisons: dict[str, dict[str, set[int]]] = {}
+    for index, thread in enumerate(threads):
+        if not thread.get("isOutdated"):
+            continue
+        nodes = (thread.get("comments") or {}).get("nodes") or []
+        root = nodes[0] if nodes else {}
+        original = (root.get("originalCommit") or {}).get("oid")
+        path = root.get("path")
+        line = root.get("originalLine")
+        if not is_grug((root.get("author") or {}).get("login")):
+            continue
+        if original and original not in comparisons and len(comparisons) < _MAX_COMPARED_HEADS:
+            try:
+                comparisons[original] = with_install_token_retry(
+                    installation_id, lambda token, ref=original: _compare_removed_lines(
+                        token, owner, repo, ref, head_sha, _outdated_paths(threads, ref),
+                    ),
+                )
+            except (httpx.HTTPError, ValueError, RuntimeError) as error:
+                log.warning("elder_anchor_compare_failed", extra={"kind": type(error).__name__})
+                comparisons[original] = {}
+        original_lines = {line, *listed_lines(root.get("body") or "")}
+        changed = bool(original_lines & comparisons.get(original, {}).get(path, set()))
+        if not changed:
+            threads[index] = {**thread, "isOutdated": False}
+    return threads
 
 
 def _only_grug_comments(thread: dict, pr_author: str | None = None) -> list[dict] | None:
@@ -207,6 +326,58 @@ def _is_author_fix_reply(comment: dict, pr_author: str | None) -> bool:
     )
 
 
+
+def settlement_reply(thread: dict) -> dict | None:
+    """A visible, nonempty reply from someone other than Elder."""
+    comments = (thread.get("comments") or {}).get("nodes") or []
+    for comment in comments[1:]:
+        login = (comment.get("author") or {}).get("login")
+        if login and not is_grug(login) and (comment.get("body") or "").strip():
+            return comment
+    return None
+
+
+def _normalize_login(login: str | None) -> str:
+    """Normalize a GitHub login for comparison by stripping [bot] and lowercasing."""
+    if not login:
+        return ""
+    return str(login).strip().lower().removesuffix("[bot]")
+
+
+def _is_app_actor(actor: dict | str | None) -> bool:
+    """True when the actor is a GitHub App or Bot."""
+    if not actor:
+        return False
+    if isinstance(actor, dict):
+        typename = str(actor.get("__typename") or actor.get("type") or "").strip().lower()
+        if typename in {"bot", "app"}:
+            return True
+        login = str(actor.get("login") or "")
+    else:
+        login = str(actor)
+    login_clean = login.strip().lower()
+    return bool(login_clean.endswith("[bot]") or is_grug(login))
+
+
+def _is_pr_author(actor: dict | str | None, pr_author: str) -> bool:
+    """True when the actor matches the PR author."""
+    if not pr_author or not actor:
+        return False
+    actor_login = actor.get("login") if isinstance(actor, dict) else actor
+    norm_actor = _normalize_login(str(actor_login or ""))
+    norm_author = _normalize_login(pr_author)
+    return bool(norm_actor and norm_actor == norm_author)
+
+
+def unanswered_resolve(thread: dict, pr_author: str | None = None) -> bool:
+    """An author or App resolve of unchanged code without a reply (#2297)."""
+    resolver = thread.get("resolvedBy")
+    if not resolver or thread.get("isOutdated") or settlement_reply(thread):
+        return False
+    author = pr_author or thread.get("prAuthor") or ""
+    return _is_app_actor(resolver) or _is_pr_author(resolver, author)
+
+
 def _fixed_prefix(head_sha: str) -> str:
     return f"{_FIXED_REPLY_PREFIX}{head_sha[:7]}: this review no longer raises the finding."
 
@@ -250,8 +421,9 @@ def select_fixed_threads(
 ) -> tuple[list[str], int, int]:
     """Select prior-head Elder threads whose findings were not re-raised.
 
-    A changed anchor, an author fix reply, or a rule measured on every
-    review provides evidence of a fix. Also return skip counts.
+    The caller corroborates outdated flags against this head. A changed
+    anchor, an author fix reply, or a rule measured on every review provides
+    evidence of a fix. Also return skip counts.
     """
     picked: list[str] = []
     skipped_person = 0
@@ -382,10 +554,11 @@ def resolve_fixed_threads(
 ) -> int:
     """Resolve each qualifying Elder thread without posting a reply comment.
 
-    `threads` is an already-fetched listing (shared with the carry-forward
-    pass so a review lists once); None fetches it here. `pr_author` lets
+    `threads` is a listing whose outdated flags were verified by carry-forward.
+    None fetches and verifies it here. `pr_author` lets
     threads the PR author already answered "Fixed in" be closed.
     Closed threads are recorded on the board's findings section.
+    Successful closures update the provided listing for subsequent consumers.
     Returns the number of threads resolved. Never raises.
     """
     pr_ref = f"{owner}/{repo}#{pull_number}"
@@ -395,6 +568,7 @@ def resolve_fixed_threads(
                 installation_id,
                 lambda tok: _fetch_threads(tok, owner, repo, pull_number),
             )
+            threads = verify_outdated_threads(installation_id, owner, repo, head_sha, threads)
         targets, skipped_person, skipped_reraised = select_fixed_threads(
             threads, findings, head_sha=head_sha, pr_author=pr_author,
         )
@@ -411,6 +585,7 @@ def resolve_fixed_threads(
     collapsed = 0
     failed = 0
     closed_thread_ids: list[str] = []
+    resolved_ids: set[str] = set()
     for thread_id in targets:
         first = first_comments.get(thread_id) or {}
         comment_id = first.get("id")
@@ -422,6 +597,7 @@ def resolve_fixed_threads(
             )
             if outcome == "resolved":
                 resolved += 1
+                resolved_ids.add(thread_id)
                 closed_thread_ids.append(thread_id)
             else:
                 collapsed += 1
@@ -433,6 +609,11 @@ def resolve_fixed_threads(
                                "kind": type(e).__name__})
 
     if closed_thread_ids:
+        for thread in threads:
+            if thread.get("id") in resolved_ids:
+                thread["isResolved"] = True
+            elif thread.get("id") in closed_thread_ids:
+                first_comments[thread["id"]]["isMinimized"] = True
         try:
             with_install_token_retry(
                 installation_id,

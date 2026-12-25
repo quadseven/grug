@@ -150,7 +150,8 @@ def test_threshold_push_engages_pause_once_with_note_and_activity_row(policy):
     assert decision == "pause_engaged"
     assert store.pause_calls == ["a" * 40]
     assert len(notes) == 1
-    assert "/grug resume" in notes[0] and "/grug review" in notes[0]
+    assert "/grug resume" in notes[0]
+    assert "`/grug review` for one look now (needs a write role)" in notes[0]
     assert autopause.NOTE_MARKER in notes[0]
     assert len(rows) == 1
     row = rows[0]

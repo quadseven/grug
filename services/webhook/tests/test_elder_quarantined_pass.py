@@ -119,6 +119,7 @@ class _Harness:
             review_publish, "with_install_token_retry",
             lambda inst_id, fn: fn("fake-token"),
         )
+        monkeypatch.setattr(cr_dispatch, "list_check_runs_for_ref", lambda *a: [])
         monkeypatch.setattr(
             cr_dispatch, "fetch_file_contents",
             lambda token, owner, repo, paths, sha: {

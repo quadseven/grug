@@ -21,6 +21,9 @@ import model_availability as availability
 import provider_wire
 import review_ladder
 
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
+
 
 @pytest.fixture(autouse=True)
 def _patch_keys(monkeypatch):
@@ -1279,7 +1282,7 @@ def test_timeout_treated_as_failure(monkeypatch, caplog, review_attempt_pr) -> N
 def test_request_uses_openai_chat_completions_shape() -> None:
     captured: list = []
 
-    def capture(url, *, json, headers, timeout):
+    def capture(url, *, json, headers, timeout, **_kwargs):
         captured.append({"url": url, "json": json, "headers": headers, "timeout": timeout})
         return httpx.Response(200, json=_openai_json_response('{"findings":[]}'))
 
@@ -3710,7 +3713,7 @@ def test_classify_learning_tells_the_model_an_acceptance_is_not_durable() -> Non
     classifier restated Elder's own finding as a team preference."""
     captured: dict = {}
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, **_kwargs):
         captured["system"] = json["messages"][0]["content"]
         return httpx.Response(200, json=_openai_json_response(
             '{"durable": false, "learning": "", "scope_path": ""}'))
@@ -4742,7 +4745,7 @@ def test_opencode_go_chain_request_caps_the_default_models_reasoning(monkeypatch
     now `reasoning_effort: low`)."""
     captured: dict = {}
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, **_kwargs):
         captured["body"] = json
         return httpx.Response(
             200, json={"choices": [{"message": {"content": '{"findings": []}'}}]},
@@ -4816,7 +4819,7 @@ def test_responses_wire_sends_input_and_text_format(monkeypatch) -> None:
     opencode-go currently points at."""
     captured: dict = {}
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, **_kwargs):
         captured["url"] = url
         captured["json"] = json
         return httpx.Response(200, json={"model": "gpt-5.6-luna", "output": []})
@@ -4848,7 +4851,7 @@ def test_opencode_go_sends_session_and_user_agent_headers(monkeypatch) -> None:
     the real API. Both headers must be on every opencode-go request."""
     captured: dict = {}
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, **_kwargs):
         captured["headers"] = headers
         return httpx.Response(200, json={"model": "gpt-5.6-luna", "output": []})
 
@@ -4870,7 +4873,7 @@ def test_opencode_go_session_header_is_fresh_per_call(monkeypatch) -> None:
     shape (mirroring key_loader) exists to avoid."""
     captured: list = []
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, **_kwargs):
         captured.append(headers["x-opencode-session"])
         return httpx.Response(200, json={"model": "gpt-5.6-luna", "output": []})
 
@@ -4901,7 +4904,7 @@ def test_dynamic_headers_cannot_override_authorization(monkeypatch) -> None:
 def test_chat_wire_is_unchanged(monkeypatch) -> None:
     captured: dict = {}
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, **_kwargs):
         captured["json"] = json
         return httpx.Response(200, json={"model": "m", "choices": []})
 
@@ -5546,6 +5549,122 @@ def test_judge_truncated_at_output_cap_is_a_failure_not_a_verdict() -> None:
             installation_id=1,
             config=cave,
         ) == ()
+
+
+_JUDGED = {"rule_name": "r", "category": "c", "file": "src/x.py", "line": 1, "severity": "low", "message": "m"}
+
+
+class _JudgeClock:
+    """A clock the judge's HTTP calls and backoffs move. Like a real one it
+    never shows the same time twice: each reading moves it a hair."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        self.now += 1e-6
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def _ask_cave_judge(monkeypatch, answers):
+    """judge_findings on the in-cluster judge, over `answers`: one (seconds,
+    answer) per HTTP call. Returns its verdicts, the timeout each call got and
+    the seconds that passed. A call past its timeout ends in one."""
+    clock = _JudgeClock()
+    monkeypatch.setattr(lc.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(lc, "_RETRY_SLEEP", clock.sleep)
+    timeouts = []
+
+    def post(_url, *, timeout, **_kw):
+        seconds, answer = answers[len(timeouts)]
+        timeouts.append(timeout)
+        clock.now += min(seconds, timeout)
+        if seconds > timeout:
+            raise httpx.ReadTimeout("no answer")
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    with patch.object(httpx, "post", side_effect=post):
+        verdicts = lc.judge_findings(
+            [_JUDGED], assemble_evidence([_hunk()]), installation_id=1,
+            config=lc._cave_judge_config(),
+        )
+    return (
+        [v.is_real_bug for v in verdicts],
+        [round(t, 3) for t in timeouts],
+        round(clock.now - 1000.0, 3),
+    )
+
+
+def _judge_failure(caplog) -> str:
+    """The kind the judge logged when it gave up."""
+    (kind,) = [r.kind for r in caplog.records if r.getMessage() == "judge_backend_failed"]
+    return kind
+
+
+def _judge_verdict():
+    return httpx.Response(200, json=_openai_json_response(
+        '{"verdicts": [{"index": 0, "is_real_bug": true, "confidence": 0.9, "reasoning": "seen"}]}',
+    ))
+
+
+def test_the_cave_judge_has_180_seconds_for_one_answer(monkeypatch) -> None:
+    verdicts, timeouts, took = _ask_cave_judge(monkeypatch, [(170, _judge_verdict())])
+    assert (verdicts, timeouts, took) == ([True], [180.0], 170)
+
+
+def test_the_cave_judge_does_not_start_over_after_a_timeout(monkeypatch, caplog) -> None:
+    verdicts, timeouts, took = _ask_cave_judge(monkeypatch, [(999, None)] * 3)
+    assert (verdicts, timeouts, took) == ([], [180.0], 180)
+    assert _judge_failure(caplog) == "ReadTimeout"
+
+
+@pytest.mark.parametrize("failure", [
+    httpx.Response(429, json={}),
+    httpx.Response(503, json={}),
+    httpx.ConnectError("refused"),
+    httpx.RemoteProtocolError("closed"),
+], ids=["429", "503", "refused", "closed"])
+def test_the_cave_judge_tries_again_after_a_fast_failure(failure, monkeypatch) -> None:
+    verdicts, timeouts, took = _ask_cave_judge(
+        monkeypatch, [(1, failure), (1, failure), (20, _judge_verdict())],
+    )
+    assert verdicts == [True]
+    assert len(timeouts) == 3
+    assert took < 60
+
+
+@pytest.mark.parametrize(("slow", "calls", "total"), [
+    # 80 seconds are left for the second try, and it uses them up.
+    (100, 2, 180),
+    # Under ten seconds are left: too little to start another try.
+    (175, 1, 175),
+])
+def test_the_cave_judges_tries_share_the_180_seconds(monkeypatch, slow, calls, total) -> None:
+    busy = httpx.Response(503, json={})
+    verdicts, timeouts, took = _ask_cave_judge(monkeypatch, [(slow, busy), (170, busy), (1, _judge_verdict())])
+    assert verdicts == []
+    assert len(timeouts) == calls
+    assert total <= took <= 180
+
+
+def test_the_review_deadline_ends_the_cave_judges_call(monkeypatch, caplog) -> None:
+    """With 40 seconds left, the call gets those and not its own limit."""
+    with lc._review_deadline(1040.0):
+        verdicts, timeouts, took = _ask_cave_judge(monkeypatch, [(999, None)] * 3)
+    assert (verdicts, timeouts, took) == ([], [40.0], 40)
+    assert _judge_failure(caplog) == "ReviewDeadlineReached"
+
+
+def test_the_cave_judges_call_fits_the_review_and_the_job() -> None:
+    import consumer
+
+    review_budget = lc._staged_review_budget_s()
+    assert lc._CAVE_JUDGE_SECONDS < review_budget < consumer._MAX_REVIEW_JOB_TIMEOUT_S
 
 
 def test_cloud_judge_configs_empty_under_cave_priority(monkeypatch) -> None:
