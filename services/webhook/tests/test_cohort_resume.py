@@ -445,22 +445,34 @@ def test_a_security_pass_out_of_time_gets_one_more_pass(review, monkeypatch) -> 
     assert [posted.event for posted in reviews] == ["COMMENT"]
 
 
-def test_a_partial_review_that_blocks_posts_its_findings_and_goes_on(review, monkeypatch) -> None:
+def _blocks(down=()) -> Model:
+    """A model whose findings block, in every file but gamma/c.py."""
+    return Model(down=down, severity="critical", clean={"gamma/c.py"})
+
+
+def _paths(reviews) -> list[str]:
+    return [comment.path for posted in reviews for comment in posted.comments]
+
+
+def test_a_partial_review_that_blocks_posts_its_findings_and_goes_on(review) -> None:
     """The live run of #2345: the first pass posted a blocking finding and the
-    job ended there. Expected: the finding is posted, the check goes back to
-    pending with the marker the redelivery reads, and the next delivery posts
-    only what the first one did not. A degraded review is a comment, never a
-    verdict (ADR-0023); the pass that completes the review gives the verdict."""
-    store = Store()
-    blocking = {"severity": "critical", "clean": {"gamma/c.py"}}
-    result, checks, reviews = review(store, Model(down={"beta/b.py"}, **blocking))
+    job ended there. Expected: the finding is posted and the check goes back to
+    pending with the marker the redelivery reads. A degraded review is a
+    comment, never a verdict (ADR-0023)."""
+    result, checks, reviews = review(Store(), _blocks(down={"beta/b.py"}))
     assert [posted.event for posted in reviews] == ["COMMENT"]
-    assert [comment.path for comment in reviews[0].comments] == ["alpha/a.py"]
+    assert _paths(reviews) == ["alpha/a.py"]
     assert [check.status for check in checks] == ["completed", "in_progress"]
     assert RERUN_SCHEDULED_MARKER in checks[-1].summary
     assert "found nothing blocking" not in checks[-1].summary
-    assert result["result"] == "skipped" and result["rerun_scheduled"] == "true"
+    assert (result["result"], result["rerun_scheduled"]) == ("skipped", "true")
 
+
+def test_the_next_delivery_posts_only_what_the_first_one_did_not(review, monkeypatch) -> None:
+    """#2345: the second delivery asks for the part that is left, repeats no
+    comment, and gives the verdict of the completed review."""
+    store = Store()
+    _, _, reviews = review(store, _blocks(down={"beta/b.py"}))
     posted = [
         {"path": comment.path, "line": comment.line, "body": comment.body}
         for comment in reviews[0].comments
@@ -469,10 +481,11 @@ def test_a_partial_review_that_blocks_posts_its_findings_and_goes_on(review, mon
         200, request=httpx.Request("GET", url),
         **({"json": posted} if url.endswith("/comments") else {"text": DIFF}),
     ))
-    model = Model(**blocking)
+    model = _blocks()
     result, checks, reviews = review(store, model, delivery=2, action="rerun")
-    assert model.asked == ["beta/b.py"] and "rerun_scheduled" not in result
-    assert [comment.path for posted in reviews for comment in posted.comments] == ["beta/b.py"]
+    assert model.asked == ["beta/b.py"]
+    assert "rerun_scheduled" not in result
+    assert _paths(reviews) == ["beta/b.py"]
     assert [posted.event for posted in reviews] == ["REQUEST_CHANGES"]
     assert [(check.status, check.conclusion) for check in checks] == [("completed", "failure")]
 
