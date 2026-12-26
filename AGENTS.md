@@ -287,7 +287,7 @@ Read the live list with `gh api repos/quadseven/grug/rules/branches/main`. Rules
 
 ## Deploy
 
-Deploys run from pushes to main:
+Deploys run from pushes to main. The path filters have no exception for Markdown, so a guide added under `services/`, `k8s/` or `grugthink/` would roll those pods; keep such text in this file.
 
 - `deploy.k8s.yml` on `services/**`, `k8s/**` and its rollout scripts. It promotes the PR's `pr-<n>` image digest when ADR-0016's checks pass and rebuilds otherwise. `deploy.rollback.yml` re-applies the last good digests.
 - `iac.deploy.yml` runs `pulumi up` on stack `prod` on every push, then a smoke test.
@@ -310,17 +310,13 @@ The section `How work moves here` above is synced. These lines are where this re
 
 ## Pitfalls
 
-- Settle threads only after complete model coverage, but preserve the separate same-head approval rule for a degraded re-review with no new blocking verdict and no omitted paths (the formal-verdict regression test covers both modes).
-
-- A new thread comparison must use the existing shared listing, preserve the resolver fallback when listing fails, and mock the comparison token in dispatch fixtures; otherwise the listing identity and offline re-review tests fail (#2297).
-
-- A test fake for a compare request can catch the existing review diff ancestry request too. Match the original finding commit in the URL and return the appropriate response for each compare path (#2297).
-
-- A renamed repository returns a redirect on the open pull request list. Resolve the stored ID within the installation and scope retries to one repository so a stale name cannot stop check recovery for its neighbors.
-
-- A test path can contain prose or quoted assertions. Check the added syntax in the head file before exempting verification work (#2240).
 One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
 
+- Settle threads only after complete model coverage, but preserve the separate same-head approval rule for a degraded re-review with no new blocking verdict and no omitted paths (the formal-verdict regression test covers both modes).
+- A new thread comparison must use the existing shared listing, preserve the resolver fallback when listing fails, and mock the comparison token in dispatch fixtures; otherwise the listing identity and offline re-review tests fail (#2297).
+- A test fake for a compare request can catch the existing review diff ancestry request too. Match the original finding commit in the URL and return the appropriate response for each compare path (#2297).
+- A renamed repository returns a redirect on the open pull request list. Resolve the stored ID within the installation and scope retries to one repository so a stale name cannot stop check recovery for its neighbors.
+- A test path can contain prose or quoted assertions. Check the added syntax in the head file before exempting verification work (#2240).
 - A test whose expected value is copied from the code's own output: Elder raises `unsourced-test-oracle`; write the expected value from the ticket or the rule, and name that source in the test's docstring.
 - A ticket box proven by a command run rather than a diff hunk: Elder raises `partial-delivery`; quote the box with its `Evidence:` line under `## Ticket evidence` and answer the thread with the run link.
 - A broad `except Exception` around an HTTP read: Elder raises `broad-except-masks-bug`; catch the exceptions the call can raise, such as `httpx.HTTPError` and `ValueError`.
