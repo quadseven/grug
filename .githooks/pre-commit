@@ -8,20 +8,22 @@
 # check is the backstop for when this hook is not installed: a fresh clone, a
 # different machine, a worktree, or an agent that never ran `git config`.
 #
-# Deliberately NOT bypassed by default. If you need to commit an exemption, add
-# the marker `leak-guard-allow` to the offending line so the exemption is
-# visible in review, or use `git commit --no-verify` and expect CI to catch it.
 set -eu
 
 REPO_ROOT=$(git rev-parse --show-toplevel)
 GUARD="$REPO_ROOT/scripts/check_private_leaks.py"
+WORKFLOW="$REPO_ROOT/.github/workflows/guard.private-leaks.yml"
 
-[ -f "$GUARD" ] || exit 0   # guard removed/renamed: do not wedge commits
+# The reusable job allows the caller and its comma-separated extra refs.
+refs=$(sed -n 's/^[[:space:]]*allowed-repo-refs:[[:space:]]*//p' "$WORKFLOW")
+set -- --staged --allow-repo-ref quadseven/grug
+set -f
+IFS=','
+for ref in $refs; do
+    name=$(printf '%s' "$ref" | tr -d '[:space:]')
+    if [ -n "$name" ]; then
+        set -- "$@" --allow-repo-ref "$name"
+    fi
+done
 
-if ! python3 "$GUARD" --staged; then
-    echo "" >&2
-    echo "pre-commit: BLOCKED. Nothing was committed." >&2
-    echo "Fix the lines above, or add 'leak-guard-allow' to any line that is" >&2
-    echo "genuinely safe. This repo is public." >&2
-    exit 1
-fi
+exec python3 "$GUARD" "$@"
