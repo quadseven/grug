@@ -1506,6 +1506,19 @@ closes every open alert issue for that backend and logs
 and is tried again on a later answer. Unset the variable to turn the alert
 off.
 
+One more issue uses the same streak and the same close: `[grug] The
+self-hosted review model is on no list (<day>)` (grug#2350). It means the
+model behind the self-hosted path was swapped, and the new name is in neither
+`GRUG_CAVE_TRUSTED_EMPTY_MODELS` (one empty answer counts) nor
+`GRUG_CAVE_SECOND_LOOK_MODELS` (an empty answer counts only when a second,
+different question is empty too, in the code-only security pass, for at most
+`_SECOND_LOOK_MAX_LINES` changed lines; a larger change stays unfinished, with
+`too_many_lines` in the `two_looks` row). Until then
+no clean private pull request on a sensitive path is approved. Read the name
+in the consumer log under `llm_cave_model_not_listed`, measure how often the
+model answers empty on a planted fault, and only then add it to a list in
+`k8s/consumer-deployment.yaml` and `k8s/webhook-deployment.yaml`.
+
 ### Triage
 
 Check the open GitHub alert issues in `GRUG_OPERATOR_ALERT_REPO`

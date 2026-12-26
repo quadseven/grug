@@ -790,6 +790,41 @@ def test_an_untrusted_cave_empty_logs_which_rule_refused_it(caplog, model, token
     assert not model or row.model == model
 
 
+@pytest.mark.parametrize("empty", [True, False])
+def test_a_swapped_cave_model_raises_the_alert_on_any_answer(monkeypatch, empty) -> None:
+    """A finding from a model off the list raises too: the swap shows before
+    a clean pull request waits on it."""
+    raised, answered = [], []
+    monkeypatch.setattr(lc, "alert_backend_unusable", lambda name, status: raised.append(name))
+    monkeypatch.setattr(lc, "note_backend_answered", answered.append)
+    cave = _cave_answer("swapped-model", 900)
+    if not empty:
+        body = json.loads(_finding_body())
+        body["model"] = "swapped-model"
+        cave = json.dumps(body)
+    _walk_to_free_pool(_EMPTY_LONG, cave=cave)
+    assert raised == [lc.UNLISTED_MODEL]
+    assert lc.UNLISTED_MODEL not in answered
+
+
+@pytest.mark.parametrize("model", [review_ladder._CAVE_REVIEW_CODER_DEFAULT_MODEL, "asked-twice"])
+def test_a_listed_cave_model_ends_the_alert(monkeypatch, model) -> None:
+    monkeypatch.setenv("GRUG_CAVE_SECOND_LOOK_MODELS", "asked-twice")
+    raised, answered = [], []
+    monkeypatch.setattr(lc, "alert_backend_unusable", lambda name, status: raised.append(name))
+    monkeypatch.setattr(lc, "note_backend_answered", answered.append)
+    _walk_to_free_pool(_EMPTY_LONG, cave=_cave_answer(model, 900))
+    assert raised == []
+    assert lc.UNLISTED_MODEL in answered
+
+
+def test_a_reply_naming_no_model_says_nothing_about_the_list(monkeypatch) -> None:
+    raised = []
+    monkeypatch.setattr(lc, "alert_backend_unusable", lambda name, status: raised.append(name))
+    _walk_to_free_pool(_EMPTY_LONG, cave=_cave_answer("", 900))
+    assert raised == []
+
+
 def test_a_cave_low_confidence_answer_names_its_own_tier() -> None:
     resp = _walk_to_free_pool(_EMPTY_LONG, cave=_cave_answer("nvidia/spilled-model:free", 900))
 
@@ -844,13 +879,15 @@ def test_the_trusted_empty_list_comes_from_the_environment(monkeypatch) -> None:
 
 def test_the_workloads_ship_the_model_the_sparks_serve() -> None:
     """`spark:warm-any` hides the served name, so the code defaults never match
-    a reply; an empty list would mark every honest Cave empty untrusted."""
+    a reply; an empty list would mark every honest Cave empty untrusted. The
+    name the gateway's alias answers with is on the second-look list alone
+    (#2350); only a live reply shows a later swap, so the `UNLISTED_MODEL`
+    alert watches that."""
     root = Path(__file__).resolve().parents[3] / "k8s"
     for manifest in ("consumer-deployment.yaml", "webhook-deployment.yaml"):
-        assert (
-            'name: GRUG_CAVE_TRUSTED_EMPTY_MODELS, value: "nemotron-3.5-super-vl"'
-            in (root / manifest).read_text()
-        )
+        text = (root / manifest).read_text()
+        assert 'name: GRUG_CAVE_TRUSTED_EMPTY_MODELS, value: "nemotron-3.5-super-vl"' in text
+        assert 'name: GRUG_CAVE_SECOND_LOOK_MODELS, value: "nvidia/GLM-5.3-Flash-FP4-Local"' in text
 
 
 _PUBLIC_PR = {"repo": "quadseven/grug", "pr_number": 7, "repo_private": False}

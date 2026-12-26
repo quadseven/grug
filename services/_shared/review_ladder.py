@@ -528,7 +528,10 @@ def _is_low_confidence_empty(response: LlmReviewResponse | None) -> bool:
 
 def _cave_empty_distrust(outcome: "_ArmOutcome") -> str:
     """Why an empty Cave answer is not trusted, as a fixed code; "" when it is.
-    A reply naming no model fails closed."""
+    A reply naming no model fails closed. An answer with a finding that could
+    not be read is not empty, whoever gave it (grug#2350)."""
+    if outcome.unread:
+        return "unread_finding"
     if outcome.degenerate:
         return "short_answer"
     if outcome.model_unconfirmed:
@@ -536,6 +539,22 @@ def _cave_empty_distrust(outcome: "_ArmOutcome") -> str:
     if outcome.model not in _trusted_empty_cave_models():
         return "model_not_listed"
     return ""
+
+
+def _second_look_models() -> frozenset[str]:
+    """`GRUG_CAVE_SECOND_LOOK_MODELS` (comma-separated): models whose empty
+    answer counts only when a second, different question is empty too
+    (grug#2350). Unset means none."""
+    raw = os.getenv("GRUG_CAVE_SECOND_LOOK_MODELS", "")
+    return frozenset(m.strip() for m in raw.split(",") if m.strip())
+
+
+def _second_look_may_confirm(outcome: "_ArmOutcome") -> bool:
+    """An empty answer of real length from a named model on that list."""
+    return (
+        _cave_empty_distrust(outcome) == "model_not_listed"
+        and outcome.model in _second_look_models()
+    )
 
 
 def _cave_empty_is_trusted(outcome: "_ArmOutcome") -> bool:
