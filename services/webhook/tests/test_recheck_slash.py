@@ -536,10 +536,11 @@ def test_recheck_and_webhook_pass_when_the_ticket_has_a_parent(_tpm_only):
     assert epic.passed is True and epic.skipped is False
 
 
+_AGENT_ATTRIBUTION = "\n<!-- grug:agent-authored -->\n"
 _OPERATOR_FOOTER_NO_WHY = {
     # grug#1251: an operator session's PR - agent footer, no `## Why`.
     "body": _PR_BODY_CLOSES_7.replace("## Why\n", "## Context\n")
-    + "\nhttps://claude.ai/code/session_01Ht7JaVzv2aacJ9r6Srso9r\n",
+    + _AGENT_ATTRIBUTION,
     "user": {"login": "alice", "type": "User"},
     "author_association": "COLLABORATOR",
 }
@@ -564,17 +565,49 @@ def test_recheck_and_webhook_both_check_an_operator_agent_pr(_tpm_only):
     assert recheck_out["result"] == "fail"
 
 
-def test_recheck_and_webhook_skip_an_agent_pr_from_an_app_author(_tpm_only):
+def test_recheck_and_webhook_enforce_the_plan_for_an_app_author(_tpm_only):
     extra = {
         **_OPERATOR_FOOTER_NO_WHY,
         "user": {"login": "lane[bot]", "type": "Bot"},
         "author_association": "NONE",
     }
-    _, webhook_eval, _, recheck_eval = _run_both_paths(
-        _fake_github(pr_extra=extra), pr_extra=extra,
+    webhook_out, webhook_eval, recheck_out, recheck_eval = _run_both_paths(
+        _fake_github(issue_7="## Acceptance criteria\n- [x] done\n", pr_extra=extra),
+        pr_extra=extra,
     )
-    assert webhook_eval.conclusion == recheck_eval.conclusion == "neutral"
-    assert webhook_eval.rule == tpm_persona.RULE_SKIP_NOT_OPERATOR
+    # The Chief enforcement ticket requires both entry points to reject a missing Why on App PRs.
+    assert webhook_eval.conclusion == recheck_eval.conclusion == "failure"
+    assert webhook_eval.results == recheck_eval.results
+    assert [r.name for r in recheck_eval.results if not r.passed] == ["why"]
+    assert webhook_out["personas"][0]["result"] == recheck_out["result"] == "fail"
+
+
+@pytest.mark.parametrize(("parent", "conclusion", "published_result"), [
+    (3, "success", "pass"),
+    (None, "failure", "fail"),
+], ids=["epic-linked", "orphan"])
+def test_recheck_and_webhook_enforce_epic_membership_for_an_app_author(
+    _tpm_only, parent, conclusion, published_result,
+):
+    """The Chief enforcement ticket requires success for a complete, epic-linked App plan."""
+    body = _PR_BODY_CLOSES_7.replace("## Acceptance criteria", "## Test plan")
+    body = body.replace("Size: S\ncloses #7", "## Size\nS\n\nRefs #7")
+    extra = {
+        **_OPERATOR_FOOTER_NO_WHY,
+        "body": body + _AGENT_ATTRIBUTION,
+        "user": {"login": "lane[bot]", "type": "Bot"},
+        "author_association": "NONE",
+    }
+    webhook_out, webhook_eval, recheck_out, recheck_eval = _run_both_paths(
+        _fake_github(issue_7="## Acceptance criteria\n- [x] done\n",
+                     parent_of_7=parent, pr_extra=extra),
+        pr_extra=extra,
+    )
+    assert webhook_eval.conclusion == recheck_eval.conclusion == conclusion
+    assert webhook_eval.results == recheck_eval.results
+    epic = next(r for r in recheck_eval.results if r.name == "linked-issue-epic")
+    assert epic.passed == (parent is not None) and not epic.skipped
+    assert webhook_out["personas"][0]["result"] == recheck_out["result"] == published_result
 
 
 def test_recheck_and_webhook_check_an_outside_human_with_a_marker(_tpm_only):
@@ -602,8 +635,7 @@ def test_run_chief_recheck_evaluates_then_publishes(monkeypatch):
     monkeypatch.setattr(fetchers, "build_merged_siblings_fetcher", lambda **kw: "S")
 
     def _eval(body, fetch_issue=None, fetch_issue_facts=None, author_trusted=False,
-              fetch_changed_files=None, advisory_checks=None, fetch_siblings=None,
-              author_outsider=False):
+              fetch_changed_files=None, advisory_checks=None, fetch_siblings=None):
         seen["eval"] = (body, fetch_issue, fetch_issue_facts, fetch_changed_files,
                         advisory_checks)
         seen["siblings"] = fetch_siblings
@@ -624,7 +656,7 @@ def test_run_chief_recheck_evaluates_then_publishes(monkeypatch):
     assert body == "B" and fi == "F" and ff == "FF" and seen["siblings"] == "S"
     assert callable(fcf)  # the shared changed-files fetcher is wired through
     assert "in-scope" in ac  # advisory set passed through
-    assert seen["trusted"] is False  # default keeps the pre-#1251 skip
+    assert seen["trusted"] is False  # No operator attribution without author metadata.
     assert seen["publish"][1] == {
         "installation_id": 5, "owner": "o", "repo": "r", "head_sha": "abc",
         "pr_number": 9, "advisory_checks": ac,

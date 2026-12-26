@@ -113,12 +113,6 @@ _ISSUE_LINK_PAT = re.compile(
 # the dashboard can attribute the work later. Advisory only: the footer is
 # an audit nicety, never a merge gate.
 _LOOM_FOOTER_PAT = re.compile(r"^Loom ticket ", re.MULTILINE)
-# The lane the footer names (`Loom ticket #N, lane <name>, model ...`).
-# Chief reads it to tell an operator session (lane `operator-session`)
-# from a fleet lane (#1318).
-_LOOM_FOOTER_LANE_PAT = re.compile(
-    r"^Loom ticket [^\n]*?,\s*lane\s+([\w.-]+)", re.MULTILINE,
-)
 # The model the footer names (`..., model <name>`). Elder reads it to pick a
 # reviewer of another model family (#1437).
 _LOOM_FOOTER_MODEL_PAT = re.compile(
@@ -322,25 +316,13 @@ def check_issue_link(body: str) -> CheckResult:
 
 
 def has_loom_footer(body: str) -> bool:
-    """True when the body carries the Loom audit footer (`Loom ticket ...`
-    at the start of a line). Chief's persona uses the same predicate to tell
-    a fleet lane PR from an operator PR (grug#1251), so the two cannot
-    drift."""
+    """True when a line starts with the Loom audit footer (`Loom ticket ...`)."""
     return bool(_LOOM_FOOTER_PAT.search(body or ""))
-
-
-def loom_footer_lane(body: str) -> str | None:
-    """The lane the Loom audit footer names, or None when there is no
-    footer or it names no lane. Lives next to `has_loom_footer` so Chief's
-    persona and the footer check share one parser (#1318)."""
-    match = _LOOM_FOOTER_LANE_PAT.search(body or "")
-    # A sentence-final footer (`..., lane x.`) keeps its dot off the name.
-    return match.group(1).rstrip(".") if match else None
 
 
 def loom_footer_model(body: str) -> str | None:
     """The model the Loom audit footer names, or None when there is no footer
-    or it names no model. Same parser home as `loom_footer_lane`."""
+    or it names no model."""
     match = _LOOM_FOOTER_MODEL_PAT.search(body or "")
     return match.group(1).rstrip(".") if match else None
 

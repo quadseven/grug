@@ -227,7 +227,7 @@ The branch rules require `grug python tests`, `Grug - Chief` and
 Read [`AGENTS.md`](AGENTS.md) first: this repository is public.
 
 Grug reviews its own repo, so fill in the Hunt Plan from the
-[PR template](.github/pull_request_template.md). Chief checks it:
+[PR template](.github/pull_request_template.md). Chief applies the same checks to App-authored and human-authored pull requests. Agent attribution and lane footers never exempt the plan:
 
 | Check | Passes when | Blocks? |
 |---|---|---|
@@ -245,8 +245,7 @@ Grug reviews its own repo, so fill in the Hunt Plan from the
 
 Text inside HTML comments does not count, so an unfilled template fails.
 Write `Refs #N` rather than a closing keyword: a ticket closes once its
-boxes are ticked, not when the PR merges. Chief enforces operator holds
-even when an agent marker would otherwise let the PR skip the Hunt Plan.
+boxes are ticked, not when the PR merges. A pending operator hold blocks regardless of the author or the footer.
 
 Run the same checks before you open the PR. It exits 0 when Chief would
 pass and 1 when it would hold the PR:

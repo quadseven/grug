@@ -6,17 +6,16 @@
 Agents open PRs with `gh pr create --body`, which skips the repo's PR
 template, so the first time they learn a body fails Chief is the red check
 after the PR is up. This runs the same evaluator Chief runs
-(`personas.tpm.persona.evaluate_pull_request`), so the verdict, the advisory
-set and the agent-marker skip rule cannot drift from the gate. Only the
+(`personas.tpm.persona.evaluate_pull_request`), so the verdict and the advisory
+set cannot drift from the gate. Only the
 fetchers differ: Chief reads GitHub with its install token, this reads it
 with the caller's `gh` login, or an App installation token named by `--token-env`. `--skeleton-ticket N` quotes unticked boxes with empty slots; `--create-pr` posts only after a fully evaluated pass. The facts built here mirror
 `personas.tpm.issue_fetcher.issue_facts` field for field.
 
-The author is treated as a trusted operator: this is the check an operator
-runs on their own body, and a trusted operator's agent-marked PR is checked
-rather than skipped (grug#1251).
+The preview uses the trusted operator title for bodies with attribution.
+The same rules run for every author.
 
-Exit codes: 0 pass or neutral (a skip rule applied), 1 any blocking check
+Exit codes: 0 pass, 1 any blocking check
 failed, 2 usage error (bad flags, unreadable body file, no PR body).
 """
 from __future__ import annotations

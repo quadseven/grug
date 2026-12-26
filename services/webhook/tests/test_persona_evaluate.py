@@ -741,7 +741,7 @@ def test_every_check_has_a_display_name():
         assert persona.check_display_name(r.name) != r.name, r.name
 
 
-# --- Agent-authored PRs skip the Hunt Plan (neutral, never red) ---
+# --- Agent attribution does not exempt a PR from the Hunt Plan ---
 
 _AGENT_BODY_NO_PLAN = """Fixes the thing.
 
@@ -751,30 +751,31 @@ https://claude.ai/code/session_01Ht7JaVzv2aacJ9r6Srso9r
 _HUMAN_BODY_NO_PLAN = "Fixes the thing.\n"
 
 
-def test_agent_authored_pr_without_plan_is_neutral_not_failure():
-    """A body with no Why/acceptance/Size/scope fence fails Chief for a
-    person, but an agent-authored body (session link) concludes NEUTRAL:
-    passes the required `Grug - Chief` context without format edits."""
+def test_agent_authored_pr_without_plan_fails():
+    """The Chief enforcement ticket requires missing plan sections to block."""
     evaluation = persona.evaluate_pull_request(_AGENT_BODY_NO_PLAN)
-    assert evaluation.conclusion == "neutral"
-    assert evaluation.passed is True
-    assert all(r.skipped for r in evaluation.results)
+    assert evaluation.conclusion == "failure"
+    assert evaluation.passed is False
+    assert {"why", "acceptance", "estimate", "scope-fence"} <= {
+        r.name for r in evaluation.results if not r.passed and not r.skipped
+    }
 
 
-def test_explicit_agent_marker_is_neutral():
+def test_explicit_agent_marker_does_not_prevent_a_failure():
+    """The Chief enforcement ticket disallows body-only exemptions."""
     body = "No plan here.\n\n<!-- grug:agent-authored -->\n"
-    assert persona.evaluate_pull_request(body).conclusion == "neutral"
+    assert persona.evaluate_pull_request(body).conclusion == "failure"
 
 
-def test_agent_skip_never_fetches_linked_issues():
-    """The skip is decided on the body alone: no issue fetch is spent."""
-    def boom(*_a, **_kw):
-        raise AssertionError("fetcher must not be called on an agent PR")
+def test_agent_plan_checks_fetched_issue_boxes():
+    """Chief requires an open ticket box to block a closing reference."""
     body = _GOOD_BODY + "\nhttps://claude.ai/code/session_abc123\n"
     evaluation = persona.evaluate_pull_request(
-        body, fetch_issue=boom, fetch_issue_facts=boom,
+        body, fetch_issue=lambda _: "## Acceptance criteria\n- [ ] still open\n",
     )
-    assert evaluation.conclusion == "neutral"
+    assert evaluation.conclusion == "failure"
+    completeness = next(r for r in evaluation.results if r.name == "linked-issue-completeness")
+    assert not completeness.passed and not completeness.skipped
 
 
 def test_human_pr_without_plan_still_fails():
@@ -794,25 +795,26 @@ def test_non_session_claude_link_is_not_a_marker():
     assert persona.evaluate_pull_request(body).conclusion == "failure"
 
 
-def test_claude_code_attribution_footer_is_neutral():
+def test_attribution_footer_does_not_prevent_a_failure():
     """Claude Code's default PR attribution ends the body with
     `Generated with [Claude Code](https://claude.com/claude-code)`. A body
     carrying that footer without a session link is still agent-authored
     (mod-overseer #821: 4/7 Hunt Plan failures on such a body)."""
     body = _HUMAN_BODY_NO_PLAN + "\nGenerated with [Claude Code](https://claude.com/claude-code)\n"
     assert persona.is_agent_authored(body) is True
-    assert persona.evaluate_pull_request(body).conclusion == "neutral"
+    assert persona.evaluate_pull_request(body).conclusion == "failure"
 
 
 def test_prose_mention_of_claude_code_is_not_a_marker():
     """A human writing 'I used claude code to draft this' in prose must not
-    switch Chief off — only the template's exact markdown footer counts."""
+    be labeled as an operator's agent footer."""
     body = _HUMAN_BODY_NO_PLAN + "\nI used claude code to help draft this plan.\n"
     assert persona.is_agent_authored(body) is False
     assert persona.evaluate_pull_request(body).conclusion == "failure"
 
 
-def test_publish_agent_skip_posts_neutral_with_skip_title():
+def test_publish_incomplete_agent_plan_posts_failure_with_plan_details():
+    """The Chief enforcement ticket requires the ordinary failure verdict and details."""
     evaluation = persona.evaluate_pull_request(_AGENT_BODY_NO_PLAN)
     posted: dict = {}
     recorded: dict = {}
@@ -829,18 +831,21 @@ def test_publish_agent_skip_posts_neutral_with_skip_title():
                     evaluation, installation_id=1, owner="o", repo="r",
                     head_sha="z" * 40, pr_number=3,
                 )
-    assert result["result"] == "pass"
-    assert recorded["conclusion"] == "neutral"
-    assert recorded["findings_count"] == 0
+    assert result["result"] == "fail"
+    assert recorded["conclusion"] == "failure"
+    assert recorded["findings_count"] == 4  # Why, acceptance, size and scope fence are missing.
     check = posted["args"][3]
-    assert check.conclusion == "neutral"
-    assert check.title == "Hunt Plan skipped - agent-authored PR, author not an operator"
+    assert check.conclusion == "failure"
+    assert check.title.startswith("Hunt Plan hold - ")
+    assert "| why hunt | fail |" in check.summary
 
 
-def test_tpm_evaluation_rejects_failed_neutral():
+@pytest.mark.parametrize("passed", [True, False])
+def test_tpm_evaluation_rejects_neutral(passed):
+    """The Chief enforcement ticket retains no neutral author or body exceptions."""
     with pytest.raises(ValueError, match="incoherent"):
         persona.TpmEvaluation(
-            passed=False,
+            passed=passed,
             results=(CheckResult("why", True, "ok", skipped=True),),
             conclusion="neutral",
         )
@@ -848,9 +853,8 @@ def test_tpm_evaluation_rejects_failed_neutral():
 
 def test_pr_template_is_not_agent_authored():
     """The PR template is what a PERSON starts from in the GitHub UI. If it
-    carried an agent-authored marker, every PR opened from it would skip
-    Chief. It once ended with the Claude Code attribution footer, which the
-    detector now treats as an agent marker."""
+    carried attribution, it would label every trusted operator's PR as an
+    operator PR with an agent footer."""
     from pathlib import Path
 
     template = Path(__file__).resolve().parents[3] / ".github" / "pull_request_template.md"
@@ -915,13 +919,12 @@ def test_operator_check_uses_the_issue_fetchers():
     assert seen
 
 
-def test_loom_lane_pr_still_skips_for_an_operator_author():
-    """Fleet lane PRs open through the operator's account too; the Loom
-    audit footer is what marks them, and they keep the neutral skip."""
+def test_loom_lane_pr_fails_for_an_operator_author():
+    """The Chief enforcement ticket removes the general lane exception."""
     body = _AGENT_BODY_NO_PLAN + _LOOM_FOOTER
     evaluation = persona.evaluate_pull_request(body, author_trusted=True)
-    assert evaluation.conclusion == "neutral"
-    assert evaluation.rule == persona.RULE_SKIP_LOOM_LANE
+    assert evaluation.conclusion == "failure"
+    assert evaluation.rule == persona.RULE_OPERATOR_CHECKED
 
 
 _SESSION_LINK = "\nhttps://claude.ai/code/session_01Ht7JaVzv2aacJ9r6Srso9r\n"
@@ -952,60 +955,62 @@ def test_operator_session_footer_with_full_plan_succeeds():
     assert evaluation.rule == persona.RULE_OPERATOR_CHECKED
 
 
-def test_operator_session_footer_from_an_untrusted_author_still_skips():
-    """The lane name alone cannot turn a skip into a check: an untrusted
-    author who writes `lane operator-session` keeps the Loom-lane skip."""
+def test_operator_session_footer_from_an_untrusted_author_gets_an_ordinary_failure():
+    """The Chief enforcement ticket requires checks regardless of the footer's lane."""
     body = _AGENT_BODY_NO_PLAN + _OPERATOR_SESSION_FOOTER
     evaluation = persona.evaluate_pull_request(body, author_trusted=False)
-    assert evaluation.conclusion == "neutral"
-    assert evaluation.rule == persona.RULE_SKIP_LOOM_LANE
+    assert evaluation.conclusion == "failure"
+    assert evaluation.rule == persona.RULE_CHECKED
 
 
-def test_fleet_lane_footer_still_skips_for_an_operator_author():
+def test_fleet_lane_footer_fails_for_an_operator_author():
+    """The Chief enforcement ticket requires the full check on fleet lane bodies."""
     body = (
         _AGENT_BODY_NO_PLAN
         + "\nLoom ticket #5690, lane spark-3, model qwen3-coder.\n"
     )
     evaluation = persona.evaluate_pull_request(body, author_trusted=True)
-    assert evaluation.conclusion == "neutral"
-    assert evaluation.rule == persona.RULE_SKIP_LOOM_LANE
+    assert evaluation.conclusion == "failure"
+    assert evaluation.rule == persona.RULE_OPERATOR_CHECKED
 
 
-def test_explicit_opt_out_still_skips_for_an_operator_author():
+def test_explicit_marker_does_not_exempt_an_operator_author():
+    """The Chief enforcement ticket removes the general marker exception."""
     body = "No plan here.\n\n<!-- grug:agent-authored -->\n"
     evaluation = persona.evaluate_pull_request(body, author_trusted=True)
-    assert evaluation.conclusion == "neutral"
-    assert evaluation.rule == persona.RULE_SKIP_OPT_OUT
+    assert evaluation.conclusion == "failure"
+    assert evaluation.rule == persona.RULE_OPERATOR_CHECKED
 
 
-def test_agent_footer_from_an_untrusted_author_still_skips():
-    evaluation = persona.evaluate_pull_request(_AGENT_BODY_NO_PLAN)
-    assert evaluation.conclusion == "neutral"
-    assert evaluation.rule == persona.RULE_SKIP_NOT_OPERATOR
+def test_agent_attribution_without_author_metadata_gets_no_operator_label():
+    assert persona.evaluate_pull_request(_AGENT_BODY_NO_PLAN).rule == persona.RULE_CHECKED
 
 
-@pytest.mark.parametrize(("body", "trusted"), [
-    (_AGENT_BODY_NO_PLAN + _LOOM_FOOTER, True),
-    ("No plan here.\n\n<!-- grug:agent-authored -->\n", True),
-    (_AGENT_BODY_NO_PLAN, False),
+@pytest.mark.parametrize(("footer", "trusted"), [
+    (_SESSION_LINK + _LOOM_FOOTER, True),
+    ("\n<!-- grug:agent-authored -->\n", True),
+    (_SESSION_LINK, False),
 ])
 @pytest.mark.parametrize("hold", [
     "## Operator steps before merge\n- [ ] Confirm the maintenance window\n",
     "## Checklist\n- [ ] Do not merge until the maintenance window\n",
 ])
-def test_operator_hold_blocks_prs_that_skip_the_hunt_plan(body, trusted, hold):
+def test_operator_hold_blocks_otherwise_compliant_prs_with_agent_attribution(footer, trusted, hold):
+    """The operator-hold rule requires a pending step to be checked before merge."""
+    body = _GOOD_BODY + footer
     evaluation = persona.evaluate_pull_request(body + "\n" + hold, author_trusted=trusted)
     assert evaluation.conclusion == "failure"
-    assert [r.name for r in evaluation.results if not r.passed] == ["operator-hold"]
-    assert "maintenance window" in evaluation.results[0].detail
+    failed = [r for r in evaluation.results if not r.passed]
+    assert [r.name for r in failed] == ["operator-hold"]
+    assert "maintenance window" in failed[0].detail
 
     ticked = hold.replace("- [ ]", "- [x]")
-    assert persona.evaluate_pull_request(body + "\n" + ticked, author_trusted=trusted).conclusion == "neutral"
-    assert persona.evaluate_pull_request(body, author_trusted=trusted).conclusion == "neutral"
+    assert persona.evaluate_pull_request(body + "\n" + ticked, author_trusted=trusted).conclusion == "success"
+    assert persona.evaluate_pull_request(body, author_trusted=trusted).conclusion == "success"
 
 
 def test_loom_footer_without_agent_marker_is_still_checked():
-    """A Loom footer alone was never a skip; only footer + agent marker is."""
+    """An audit footer alone does not satisfy the required plan sections."""
     evaluation = persona.evaluate_pull_request(
         _HUMAN_BODY_NO_PLAN + _LOOM_FOOTER, author_trusted=True,
     )
@@ -1029,15 +1034,19 @@ def _publish_title(evaluation) -> str:
     return posted["args"][3].title
 
 
-@pytest.mark.parametrize(("body", "trusted", "expected"), [
-    (_AGENT_BODY_NO_PLAN + _LOOM_FOOTER, True, "Hunt Plan skipped - Loom lane PR"),
-    ("x\n<!-- grug:agent-authored -->\n", True, "Hunt Plan skipped - agent opt-out marker"),
-    (_AGENT_BODY_NO_PLAN, False,
-     "Hunt Plan skipped - agent-authored PR, author not an operator"),
+@pytest.mark.parametrize(("body", "trusted"), [
+    (_AGENT_BODY_NO_PLAN + _LOOM_FOOTER, True),
+    ("x\n<!-- grug:agent-authored -->\n", True),
+    (_AGENT_BODY_NO_PLAN, False),
 ])
-def test_skip_title_names_the_rule(body, trusted, expected):
+def test_failure_title_for_bodies_with_legacy_attribution(body, trusted):
+    """The Chief enforcement ticket requires a hold instead of a neutral skip."""
     evaluation = persona.evaluate_pull_request(body, author_trusted=trusted)
-    assert _publish_title(evaluation) == expected
+    title = _publish_title(evaluation)
+    assert title.startswith("Hunt Plan hold - ")
+    assert "see Details for which" in title
+    assert "plan first skipped" in title  # The optional Plan section is absent.
+    assert title.endswith(" - operator PR, agent footer checked") is trusted
 
 
 def test_checked_operator_title_says_it_was_checked():
@@ -1063,8 +1072,8 @@ _OUTSIDER_PRS = [
 
 
 @pytest.mark.parametrize("pr", _OUTSIDER_PRS)
-def test_outside_human_is_an_outsider(pr):
-    assert persona.is_outside_human(pr) is True
+def test_outside_human_is_not_a_trusted_operator(pr):
+    assert persona.is_trusted_operator(pr) is False
 
 
 @pytest.mark.parametrize("pr", [
@@ -1077,8 +1086,13 @@ def test_outside_human_is_an_outsider(pr):
     {},
     None,
 ])
-def test_operator_app_or_unknown_author_is_not_an_outsider(pr):
-    assert persona.is_outside_human(pr) is False
+@pytest.mark.parametrize(("body", "conclusion"), [
+    (_GOOD_BODY, "success"), (_AGENT_BODY_NO_PLAN, "failure"),
+], ids=["complete", "incomplete"])
+def test_plan_verdict_is_independent_of_author_category(pr, body, conclusion):
+    """The Chief enforcement ticket requires the same checks for every author category."""
+    result = persona.evaluate_pull_request(body, author_trusted=persona.is_trusted_operator(pr))
+    assert result.conclusion == conclusion
 
 
 @pytest.mark.parametrize("body", [
@@ -1093,22 +1107,19 @@ def test_operator_app_or_unknown_author_is_not_an_outsider(pr):
 def test_outside_human_with_any_marker_gets_the_full_check(body, pr):
     """The bypass #1629 closes: an outside contributor pasted a fake session
     link (or the opt-out, or a Loom footer) and Chief concluded neutral."""
-    assert persona.chief_rule(
-        body, author_trusted=persona.is_trusted_operator(pr),
-        author_outsider=persona.is_outside_human(pr),
-    ) == persona.RULE_CHECKED
     evaluation = persona.evaluate_pull_request(
-        body, author_trusted=False, author_outsider=True,
+        body, author_trusted=persona.is_trusted_operator(pr),
     )
     assert evaluation.rule == persona.RULE_CHECKED
-    assert evaluation.conclusion != "neutral"
+    assert evaluation.conclusion == "failure"
     assert evaluation.passed is False
 
 
-def test_app_author_with_marker_still_skips():
-    """App-authored fleet PRs keep their neutral skip (grug#1251)."""
+def test_app_author_with_marker_gets_an_ordinary_failure():
+    """The Chief enforcement ticket requires a blocking verdict for this App body."""
     pr = {"user": {"login": "lane[bot]", "type": "Bot"}, "author_association": "NONE"}
-    assert persona.chief_rule(
+    evaluation = persona.evaluate_pull_request(
         _AGENT_BODY_NO_PLAN, author_trusted=persona.is_trusted_operator(pr),
-        author_outsider=persona.is_outside_human(pr),
-    ) == persona.RULE_SKIP_NOT_OPERATOR
+    )
+    assert evaluation.rule == persona.RULE_CHECKED
+    assert evaluation.conclusion == "failure"
