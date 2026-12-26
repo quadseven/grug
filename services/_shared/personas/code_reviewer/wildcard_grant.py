@@ -3,7 +3,8 @@
 One high `wildcard-grant` finding per added line that gives:
 
 - `*` in the `verbs` or `resources` of a Kubernetes Role or ClusterRole
-  (YAML, Helm templates included), or in the `verbs` of a Terraform role;
+  (YAML, Helm templates, JSON, Python, TypeScript), or in the `verbs` of a
+  Terraform role;
 - `*`, `service:*` or a partial wildcard such as `ssm:*Parameter` in the
   actions of an IAM statement (Terraform, JSON, YAML, Python, TypeScript).
 
@@ -20,11 +21,16 @@ no comment; there a maintainer resolves the thread.
 It reads text, not a parsed document, so a Helm template that is no valid
 YAML is still read. A policy built from variables is out of its sight.
 
-Pure: hunks and file contents in; findings out.
+A file whose content the review did not fetch is read from its hunks alone.
+There a wildcard item whose key lies outside the hunk cannot be placed, so
+each such file is logged as `wildcard_grant_read_from_hunks`.
+
+Hunks and file contents in; findings out. No IO besides that log row.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterator
 
@@ -32,11 +38,15 @@ from personas.code_reviewer.diff_parser import DiffHunk, added_lines, diff_lines
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.test_paths import is_test_file
 
+log = logging.getLogger(__name__)
+
 RULE = "wildcard-grant"
 MAX_FILE_BYTES = 512_000
 MAX_FINDINGS = 20
 # How far a list or a statement is followed, so a crafted file stays cheap.
 _MAX_LIST_CHARS = 20_000
+# How near a word must be to say what a common key such as `actions` means.
+_NEAR_CHARS = 400
 
 _YAML = (".yaml", ".yml")
 _TERRAFORM = (".tf",)
@@ -44,8 +54,12 @@ _CODE = (".py", ".ts")
 _COVERED = (*_YAML, *_TERRAFORM, *_CODE, ".json")
 
 _ROLE_RE = re.compile(r"""(?m)^\s*(?:-\s+)?kind:\s*["']?(?:Cluster)?Role["']?\s*(?:#.*)?$""")
+_JSON_ROLE_RE = re.compile(r'"kind"\s*:\s*"(?:Cluster)?Role"')
 _DOC_RE = re.compile(r"(?m)^---.*$")
 _RBAC_KEY_RE = re.compile(r"""(?m)^[ \t]*(?:-[ \t]+)?["']?(verbs|resources)["']?[ \t]*:""")
+_CODE_RBAC_KEY_RE = re.compile(r"""(?<![\w.-])["']?(verbs|resources)["']?[ \t]*[:=](?!=)""")
+_VERBS_RE = re.compile(r"""\bverbs["']?\s*[:=]""")
+_IAM_SHAPE_RE = re.compile(r"""(?i)statement|\beffect\b|\bprincipals?\b""")
 _TF_VERBS_KEY_RE = re.compile(r"(?m)^[ \t]*(verbs)[ \t]*=")
 _IAM_KEY_RE = re.compile(r"""(?<![\w.-])["']?(Action|actions)["']?[ \t]*[:=](?!=)""")
 _STAR_RE = re.compile(r"""["'](\*(?:/\*)?)["']""")
@@ -134,14 +148,18 @@ def _yaml_item(text: str, pos: int) -> str:
     return "\n".join(lines[first:last])
 
 
-def _grants_nothing_new(text: str, pos: int, token: str, *, yaml: bool) -> bool:
+def _near(text: str, pos: int, wanted: re.Pattern[str]) -> bool:
+    return bool(wanted.search(text, max(0, pos - _NEAR_CHARS), pos + _NEAR_CHARS))
+
+
+def _grants_nothing_new(text: str, pos: int, wildcard: str, *, yaml: bool) -> bool:
     """True for a Deny statement and for the account root's `kms:*`."""
     block = _brace_block(text, pos)
     if block is None:
         block = _yaml_item(text, pos) if yaml else ""
     if _DENY_RE.search(block):
         return True
-    return token == "kms:*" and bool(_ACCOUNT_ROOT_RE.search(block))  # noqa: S105 - an IAM action
+    return wildcard == "kms:*" and bool(_ACCOUNT_ROOT_RE.search(block))
 
 
 def _rbac(text: str, path: str) -> Iterator[tuple[int, str, str]]:
@@ -152,10 +170,14 @@ def _rbac(text: str, path: str) -> Iterator[tuple[int, str, str]]:
         cuts = [0, *(m.end() for m in _DOC_RE.finditer(text)), len(text)]
         spans = [(a, b) for a, b in zip(cuts, cuts[1:], strict=False) if _ROLE_RE.search(text, a, b)]
         key_re = _RBAC_KEY_RE
-    else:
+    elif path.endswith(".json") and not _JSON_ROLE_RE.search(text):
         return
+    else:
+        spans, key_re = [(0, len(text))], _CODE_RBAC_KEY_RE
     for start, stop in spans:
         for key in key_re.finditer(text, start, stop):
+            if key_re is _CODE_RBAC_KEY_RE and not _near(text, key.start(1), _VERBS_RE):
+                continue  # `resources` alone is a common word in code
             end = _value_end(text, key.start(1), key.end(), yaml=path.endswith(_YAML))
             for star in _STAR_RE.finditer(text, key.end(), end):
                 yield star.start(1), key.group(1), star.group(1)
@@ -168,12 +190,13 @@ def _iam(text: str, path: str) -> Iterator[tuple[int, str, str]]:
         name = key.group(1)
         end = _value_end(text, key.start(1), key.end(), yaml=yaml)
         for wild in _IAM_WILD_RE.finditer(text, key.end(), end):
-            token = wild.group(1)
-            if token == "*" and name == "actions" and not path.endswith(_TERRAFORM):  # noqa: S105 - an IAM wildcard, not a secret
-                continue  # too common a word in code to read as IAM alone
-            if _READ_ONLY_RE.match(token) or _grants_nothing_new(text, key.start(1), token, yaml=yaml):
+            wildcard = wild.group(1)
+            common = name == "actions" and not path.endswith(_TERRAFORM)
+            if wildcard == "*" and common and not _near(text, key.start(1), _IAM_SHAPE_RE):
+                continue  # `actions` alone is a common word in code
+            if _READ_ONLY_RE.match(wildcard) or _grants_nothing_new(text, key.start(1), wildcard, yaml=yaml):
                 continue
-            yield wild.start(1), name, token
+            yield wild.start(1), name, wildcard
 
 
 def _hunk_text(hunks: list[DiffHunk]) -> str:
@@ -192,10 +215,10 @@ def _hunk_text(hunks: list[DiffHunk]) -> str:
     return "\n".join(rows.get(n, "") for n in range(1, max(rows) + 1))
 
 
-def _message(key: str, tokens: list[str]) -> str:
-    named = ", ".join(f"`{t}`" for t in tokens)
+def _message(key: str, named: list[str]) -> str:
+    listed = ", ".join(f"`{w}`" for w in named)
     return (
-        f"This line grants a wildcard in `{key}`: {named}. It permits every matching operation, "
+        f"This line grants a wildcard in `{key}`: {listed}. It permits every matching operation, "
         "those added later included. Name the ones this identity uses. If the wildcard is meant, "
         "say why on the line above as `# wildcard-ok: <reason> (repo#N)` with a ticket."
     )
@@ -207,18 +230,18 @@ def _scan_file(path: str, text: str, added: set[int]) -> Iterator[Finding]:
     by_line: dict[int, tuple[str, list[str]]] = {}
     lower = path.lower()
     for scan in (_rbac, _iam):
-        for offset, key, token in scan(code, lower):
+        for offset, key, wildcard in scan(code, lower):
             line = code.count("\n", 0, offset) + 1
             if line in added:
-                tokens = by_line.setdefault(line, (key, []))[1]
-                if token not in tokens:
-                    tokens.append(token)
-    for line, (key, tokens) in sorted(by_line.items()):
+                named = by_line.setdefault(line, (key, []))[1]
+                if wildcard not in named:
+                    named.append(wildcard)
+    for line, (key, named) in sorted(by_line.items()):
         if any(_OK_RE.search(row) for row in lines[max(0, line - 2):line]):
             continue
         yield Finding(
             file=path, line=line, severity="high", rule_name=RULE,
-            message=_message(key, tokens), suggestion=None, effort="quick-win", category="security",
+            message=_message(key, named), suggestion=None, effort="quick-win", category="security",
         )
 
 
@@ -237,8 +260,9 @@ def scan_wildcard_grants(
     out: list[Finding] = []
     for path, file_hunks in by_file.items():
         added = {n for hunk in file_hunks for n, _ in added_lines(hunk)}
-        text = file_contents.get(path) or _hunk_text(file_hunks)
-        if len(text) > MAX_FILE_BYTES:
+        text = file_contents.get(path, "")
+        if not text or len(text) > MAX_FILE_BYTES:
+            log.info("wildcard_grant_read_from_hunks", extra={"path": path, "chars": len(text)})
             text = _hunk_text(file_hunks)
         for finding in _scan_file(path, text, added):
             out.append(finding)

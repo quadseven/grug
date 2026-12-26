@@ -69,9 +69,19 @@ def test_a_wildcard_the_diff_did_not_add_is_silent():
     assert scan_wildcard_grants(parse_diff(diff), {"deploy/secrets.yaml": head}) == ()
 
 
-def test_the_hunk_is_read_when_the_file_was_not_fetched():
+def test_the_hunk_is_read_and_logged_when_the_file_was_not_fetched(caplog):
     diff = _edit("deploy/secrets.yaml", ROLE.format(verbs='["*"]'), 9, '    verbs: ["get"]')
-    assert [f.line for f in scan_wildcard_grants(parse_diff(diff), {})] == [9]
+    with caplog.at_level("INFO"):
+        assert [f.line for f in scan_wildcard_grants(parse_diff(diff), {})] == [9]
+    rows = [r for r in caplog.records if r.getMessage() == "wildcard_grant_read_from_hunks"]
+    assert [(r.path, r.chars) for r in rows] == [("deploy/secrets.yaml", 0)]
+
+
+def test_a_list_item_is_found_when_its_key_is_unchanged():
+    head = 'statement {\n  actions = [\n    "s3:GetObject",\n    "s3:*",\n  ]\n}\n'
+    diff = _edit("main.tf", head, 4, '    "s3:PutObject",')
+    for contents in ({"main.tf": head}, {}):
+        assert [f.line for f in scan_wildcard_grants(parse_diff(diff), contents)] == [4]
 
 
 @pytest.mark.parametrize(("path", "head", "lines"), [
@@ -87,6 +97,11 @@ def test_the_hunk_is_read_when_the_file_was_not_fetched():
     ("policy.json", '{"Statement": [{\n  "Effect": "Allow",\n  "Action": "*",\n  "Resource": "*"\n}]}\n', [3]),
     ("stack/__main__.py", 'p = {"Effect": "Allow",\n     "Action": ["sqs:*"]}\n', [2]),
     ("stack/index.ts", 'new Statement({\n  actions: ["dynamodb:*"],\n});\n', [2]),
+    ("stack/index.ts", 'new iam.PolicyStatement({\n  actions: ["*"],\n  resources: ["*"],\n});\n', [2]),
+    ("stack/__main__.py", 'iam.PolicyStatement(\n    actions=["*"],\n    resources=[arn],\n)\n', [2]),
+    ("role.json", '{"kind": "Role",\n "rules": [{"resources": ["*"],\n  "verbs": ["*"]}]}\n', [2, 3]),
+    ("stack/index.ts", 'const rules = [{\n  resources: ["secrets"],\n  verbs: ["*"],\n}];\n', [3]),
+    ("stack/__main__.py", 'PolicyRuleArgs(\n    resources=["*"],\n    verbs=["get"],\n)\n', [2]),
     ("cfn.yaml", "Statement:\n  - Effect: Allow\n    Action:\n      - s3:*\n    Resource: x\n", [4]),
 ])
 def test_a_new_wildcard_grant_is_found(path, head, lines):
@@ -113,6 +128,8 @@ def test_a_new_wildcard_grant_is_found(path, head, lines):
     # Code that is not a policy, and test code that names one.
     ("app/cli.py", 'parser.add_argument("--all", action="store_true")\npattern = "wait:*"\n'),
     ("stack/tests/test_synth.py", 'stmt = {"Effect": "Allow", "Action": "s3:*"}\n'),
+    ("app/menu.ts", 'const menu = {\n  actions: ["*"],\n  resources: ["*"],\n};\n'),
+    ("webhook.json", '{"kind": "ValidatingWebhookConfiguration",\n "rules": [{"resources": ["*"]}]}\n'),
     ("README.md", 'Use `"Action": "s3:*"` never.\n'),
 ])
 def test_what_grants_no_wildcard_is_silent(path, head):
