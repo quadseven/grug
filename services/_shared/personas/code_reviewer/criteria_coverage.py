@@ -804,6 +804,21 @@ def _is_live_state_criterion(text: str) -> bool:
     )
 
 
+_AFTER_DEPLOY_RE = re.compile(
+    r"\b(?:after|post)[- ]deploy(?:ment)?\b|\bon (?:the )?deployed\b",
+    re.IGNORECASE,
+)
+
+
+def is_deferred_observation(text: str) -> bool:
+    """Recognise live or future checks quoted with Proof on a partial PR (#2145)."""
+    if is_future_post_merge_observation(text):
+        return True
+    if _TEST_CRITERION_RE.search(text) or _DOC_CRITERION_RE.search(text):
+        return False
+    return bool(_LIVE_RE.match(text) or _AFTER_DEPLOY_RE.search(text) or _is_live_state_criterion(text))
+
+
 def _manages_state(production: list[DiffHunk], new_files: frozenset[str]) -> bool:
     """Any production change other than a brand-new script: an edit to an
     existing file, or new config, IaC or code the deploy picks up."""
