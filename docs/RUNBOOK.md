@@ -684,6 +684,10 @@ Repeated failures reach the rerun DLQ.
   at quiet points means the process keeps something; only `c_free_mib` high
   means the C allocator keeps freed memory. A figure that could not be read is
   null and named in `failed`.
+- `elder_cohorts_resumed` counts the cohorts a private review reused from an
+  earlier pass and those left to review (#2342).
+  `elder_cohort_store_unavailable` means the database refused, and that pass
+  reviewed every cohort.
 - **Elder fallback failed:** the cave fallback is LIVE
   (ADR-0005, #310/#316/#313). A one-cloud failure is visible as a provisional
   partial review and is retried rather than marked complete.
@@ -1501,6 +1505,19 @@ closes every open alert issue for that backend and logs
 `operator_alert_closed`. A failed write or close logs `operator_alert_failed`
 and is tried again on a later answer. Unset the variable to turn the alert
 off.
+
+One more issue uses the same streak and the same close: `[grug] The
+self-hosted review model is on no list (<day>)` (grug#2350). It means the
+model behind the self-hosted path was swapped, and the new name is in neither
+`GRUG_CAVE_TRUSTED_EMPTY_MODELS` (one empty answer counts) nor
+`GRUG_CAVE_SECOND_LOOK_MODELS` (an empty answer counts only when a second,
+different question is empty too, in the code-only security pass, for at most
+`_SECOND_LOOK_MAX_LINES` changed lines; a larger change stays unfinished, with
+`too_many_lines` in the `two_looks` row). Until then
+no clean private pull request on a sensitive path is approved. Read the name
+in the consumer log under `llm_cave_model_not_listed`, measure how often the
+model answers empty on a planted fault, and only then add it to a list in
+`k8s/consumer-deployment.yaml` and `k8s/webhook-deployment.yaml`.
 
 ### Triage
 

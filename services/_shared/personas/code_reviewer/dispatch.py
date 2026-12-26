@@ -47,6 +47,7 @@ from urllib.parse import quote
 import httpx
 
 import private_code
+from cohort_resume import CohortResume
 from activity_log import record_check_verdict
 from model_family import app_author_family, app_uses_author_footer, model_family
 from github_app_auth import (
@@ -73,6 +74,7 @@ from llm_client import (
     _MIN_DEADLINE_COHORT_SECONDS,
     _REVIEW_DEADLINE,
     _review_deadline,
+    cohort_resume_scope,
     _review_llm_timeout_s,
     _staged_review_budget_s,
     decide_deep_escalation,
@@ -85,6 +87,7 @@ from llm_client import (
 from ledger import SECOND_LINEAGE_REVIEWER
 from redact import redact_secrets
 from voice_pack import VoiceSelection, entitled_voice
+from review_ladder import unfinished_reason
 from review_evidence import ElderEvidence, assemble_evidence
 from source_parse import is_giant, mark_giant_review, too_large
 from personas.review_publish import (
@@ -219,6 +222,7 @@ from personas.code_reviewer.outage_advisory import (
     ADVISORY_TITLE, advisory_summary, classify as _classify_outage,
     observe as _observe_outage,
 )
+from personas.code_reviewer.absent_names import downgrade_absent_names
 from personas.code_reviewer.degraded_gate import (
     DEEP_TIMEOUT_MARKER, RERUN_SCHEDULED_MARKER, alert_operator_could_not_review,
     could_not_review_sentence,
@@ -241,6 +245,7 @@ from personas.code_reviewer.verify import (
     verify_findings,
 )
 from personas.tribe import CHECK_ELDER, CHECK_GUARD
+from adapters import pg_cohort_store
 from adapters.install_store import (  # type: ignore
     CommentFindingOrigin,
     put_comment_record,
@@ -3031,7 +3036,9 @@ def _review_pass(
     _record_review_lane(run, _decide_review_lane(
         run, diff_text, living, fallback_note, full_pr_diff, base_repo_config,
     ))
-    assessment = _assess_review(run, diff, voice)
+    resume = _cohort_resume(run, payload)
+    with cohort_resume_scope(resume):
+        assessment = _assess_review(run, diff, voice)
     run.timing.advance("post")
 
     # A durable review can spend minutes in inference. Share this gate
@@ -3043,10 +3050,10 @@ def _review_pass(
     if assessment.model_response.kind == "all_failed":
         _enqueue_review_fallback(run, diff.hunks)
     evaluation = assessment.evaluation
-    if rerun_pending and _hold_for_rerun(evaluation):
+    if rerun_pending and _hold_for_rerun(evaluation, resume, assessment.quarantine_gap):
         return _publish_rerun_pending(
             run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
-            str(evaluation.degraded_reason), blocking=blocking,
+            str(evaluation.degraded_reason or "partial_review"), blocking=blocking,
         )
 
     comments = _plan_review_comments(run, diff, assessment)
@@ -3081,10 +3088,36 @@ def _review_pass(
 
     if deep_rerun is not None:
         return deep_rerun
-    response = {"persona": "code_reviewer", "result": outcome.result}
-    if evaluation.degraded_reason:
-        response["degraded_reason"] = evaluation.degraded_reason
-    return response
+    return {
+        "persona": "code_reviewer", "result": outcome.result,
+        **_degraded_fields(run, evaluation, outcome, resume, rerun_pending=rerun_pending),
+    }
+
+
+def _degraded_fields(
+    run: _ReviewRun, evaluation: CodeReviewEvaluation, outcome: PublishOutcome,
+    resume: CohortResume | None, *, rerun_pending: bool,
+) -> dict[str, str]:
+    """What the queue is told about a degraded review that is on GitHub.
+
+    A partial review with a blocking finding publishes at once
+    (`_hold_for_rerun`). When its pass completed a new cohort and a delivery is
+    left, the check goes back to pending, so the redelivery reviews the rest
+    instead of settling on what is posted (#2345)."""
+    reason = evaluation.degraded_reason
+    if not reason:
+        return {}
+    fields = {"degraded_reason": reason}
+    if resume is None or reason != "partial_review" or outcome.result != "skipped":
+        return fields
+    if resume.stalled:
+        fields["resume_stalled"] = "true"
+    elif rerun_pending and resume.progressed and _post_rerun_pending(
+        run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
+        reason, blocking=run.blocking, posted=True,
+    ):
+        fields["rerun_scheduled"] = "true"
+    return fields
 
 
 def _decide_review_lane(
@@ -3190,6 +3223,17 @@ def _start_review_run(
         blocking=blocking, mode=mode, cancel_event=cancel_event, run_started_at=run_started_at,
         timing=ReviewTiming(run_started_monotonic), started_at=started_at,
         forced=payload.get("forced") is True,
+    )
+
+
+def _cohort_resume(run: _ReviewRun, payload: dict[str, Any]) -> CohortResume | None:
+    """The store a private review resumes from (#2342), None for a public
+    one: that has more than one backend to finish a pass on."""
+    if not private_code.private_or_unknown(run.pr_context):
+        return None
+    return CohortResume(
+        load=pg_cohort_store.load_cohorts, save=pg_cohort_store.save_cohort,
+        scope=f"forced:{payload.get('forced_at')}" if run.forced else "",
     )
 
 
@@ -5317,6 +5361,9 @@ class _QuarantinedPassResult:
     model_calls: int
     dropped_by_check: tuple[tuple[str, int], ...] = ()
     dropped_blocking: tuple[DroppedFinding, ...] = ()
+    # Log only: a fixed code (`unfinished_reason`) and the models that answered.
+    reason: str = ""
+    models: tuple[str, ...] = ()
 
 
 def _execute_quarantined_pass(
@@ -5342,12 +5389,15 @@ def _execute_quarantined_pass(
     findings: tuple[Finding, ...] | None = None
     graded: CodeReviewEvaluation | None = None
     model_calls = 0
+    reason = ""
+    models: tuple[str, ...] = ()
     try:
         with _review_deadline(started + _staged_review_budget_s()):
             response = review_diff(
                 quarantined, installation_id=installation_id, voice=voice,
                 cancel_event=cancel_event,
             )
+            reason, models = unfinished_reason(response), response.models_used
             coverage = response.coverage
             model_calls = coverage.total_cohorts if coverage else 1
             if response.kind == "reviewed":
@@ -5366,6 +5416,7 @@ def _execute_quarantined_pass(
                 outcome = "partial" if response.error else "reviewed"
                 model_calls += _adjudication_calls(response)
     except Exception as e:  # noqa: BLE001 - additive; the normal review stands
+        reason = "error"
         log.warning(
             "elder_quarantined_pass_failed",
             extra={"pr": pr, "kind": type(e).__name__}, exc_info=True,
@@ -5373,6 +5424,8 @@ def _execute_quarantined_pass(
     return _QuarantinedPassResult(
         findings=findings,
         outcome=outcome,
+        reason=reason,
+        models=models,
         sensitive_paths=len(paths),
         model_calls=model_calls,
         dropped_by_check=graded.dropped_by_check if graded and findings is not None else (),
@@ -5387,14 +5440,14 @@ def _merge_quarantined_pass(
     installation_id: int,
     pr: str,
 ) -> tuple[CodeReviewEvaluation, str]:
-    outcome = result.outcome
+    outcome, reason = result.outcome, result.reason
     merged = None
     if result.findings is not None:
         try:
             merged = merge_by_fingerprint(evaluation.findings, result.findings)
         except Exception as e:  # noqa: BLE001 - additive; the normal review stands
             merged = None
-            outcome = "unavailable"
+            outcome, reason = "unavailable", "error"
             log.warning(
                 "elder_quarantined_pass_failed",
                 extra={"pr": pr, "kind": type(e).__name__}, exc_info=True,
@@ -5405,6 +5458,8 @@ def _merge_quarantined_pass(
             "installation_id": installation_id,
             "pr": pr,
             "outcome": outcome,
+            "reason": reason,
+            "models": list(result.models),
             "sensitive_paths": result.sensitive_paths,
             "model_calls": result.model_calls,
             "added": merged.added if merged else 0,
@@ -5922,7 +5977,8 @@ def _apply_bound_name_downgrade(
     code sits elsewhere in its file on a diff line moves there, one whose
     cited code names something the file never uses is held back (#2068),
     and one none of whose quoted code is at its anchor becomes an
-    unverified note."""
+    unverified note. So does one that says a name is still in its file when it
+    is not (#2348)."""
     findings, downgraded = downgrade_bound_names(
         evaluation.findings, file_contents or {},
     )
@@ -5931,8 +5987,7 @@ def _apply_bound_name_downgrade(
     )
     # #2077: after re-anchoring, so a moved finding is judged at its new line.
     findings, directions = check_direction_claims(findings, file_contents or {})
-    if not downgraded and not unanchored and not directions:
-        return evaluation
+    findings, absent = downgrade_absent_names(findings, file_contents or {})
     reasons = {
         "downgraded": "unanchored_quote",
         "reanchored": "cited_code_reanchored",
@@ -5943,6 +5998,9 @@ def _apply_bound_name_downgrade(
     rows += [
         (d.finding, f"direction_claim_{d.action}", list(d.spans)) for d in directions
     ]
+    rows += [(a.finding, "absent_name", list(a.names)) for a in absent]
+    if not rows:
+        return evaluation
     for finding, reason, names in rows:
         log.info(
             "code_review_verification_downgraded",
@@ -7721,7 +7779,10 @@ def _async_deep_append_if_needed(
     return combined
 
 
-def _hold_for_rerun(evaluation: CodeReviewEvaluation) -> bool:
+def _hold_for_rerun(
+    evaluation: CodeReviewEvaluation, resume: CohortResume | None = None,
+    quarantine_gap: str = "",
+) -> bool:
     """Should this degraded review leave the check pending for the scheduled
     re-run instead of publishing now?
 
@@ -7734,19 +7795,34 @@ def _hold_for_rerun(evaluation: CodeReviewEvaluation) -> bool:
     A partial review (a cohort failed or was never walked) and a
     low-confidence review publish real findings, and wait only when the
     pass found nothing blocking: a blocking finding is a real verdict,
-    which a full review would publish too, so it fails now and nothing is
-    re-run. Publishable degradations wait in both modes only when
+    which a full review would publish too, so it fails now. Publishable degradations wait in both modes only when
     `outage_advisory.classify` returns `"outage"`, the transient backend
     failure case a re-run can repair; a partial review of a diff too big
     for the budget or capped is not transient, so it publishes at once
     (failing closed in BLOCK mode per ADR-0023, neutral in WARN mode).
+
+    A partial review that keeps its cohorts (`resume`, #2342) decides by
+    progress instead: it waits when this pass completed a cohort no earlier
+    pass had, since the next one has less to do, and publishes when it
+    completed none. So does a review whose cohorts are all done but whose
+    code-only security pass is not (`quarantine_gap`): that pass runs last,
+    and the kept cohorts leave it the next one's time. With a blocking finding
+    a partial review publishes first and then goes on by the same rule
+    (`_degraded_fields`, #2345).
     Either way the degraded notice goes out once, on the last scheduled
     delivery, never ahead of a re-run that is still owed (grug#818)."""
     reason = evaluation.degraded_reason
     if reason in RETRIED_DEGRADATIONS:
         return True
+    if not reason and quarantine_gap and evaluation.conclusion != "failure":
+        return resume is not None and resume.progressed
     if reason not in PUBLISHABLE_DEGRADATIONS or evaluation.conclusion == "failure":
         return False
+    if reason == "partial_review" and resume is not None:
+        if resume.progressed:
+            return True
+        if resume.stalled:
+            return False
     return _classify_outage(reason, evaluation.coverage) == "outage"
 
 
@@ -7790,9 +7866,16 @@ def _hold_deep_for_rerun(
     )
 
 
-def _rerun_pending_summary(reason: str, *, blocking: bool, deep: bool = False) -> str:
+def _rerun_pending_summary(
+    reason: str, *, blocking: bool, deep: bool = False, posted: bool = False,
+) -> str:
     """What the pending check says about the pass that is being re-run."""
-    if deep:
+    if posted:
+        what = (
+            f"Elder posted the findings of the parts reviewed so far "
+            f"(`{reason}`), blocking ones among them, and goes on with the rest."
+        )
+    elif deep:
         what = (
             f"Tier-1 completed, but the deep reasoner arm did not run "
             f"(`{reason}`), so this is not a full review yet."
@@ -7839,10 +7922,10 @@ def _rerun_scheduled_result(reason: str) -> dict[str, str]:
 def _post_rerun_pending(
     installation_id: int, owner: str, repo_name: str, pull_number: int,
     head_sha: str, reason: str, *, blocking: bool, deep: bool = False,
-    deep_timeout: bool = False,
+    deep_timeout: bool = False, posted: bool = False,
 ) -> bool:
     """Post the pending re-run check; True only when it landed."""
-    summary = _rerun_pending_summary(reason, blocking=blocking, deep=deep)
+    summary = _rerun_pending_summary(reason, blocking=blocking, deep=deep, posted=posted)
     if deep_timeout:
         summary += f"\n{DEEP_TIMEOUT_MARKER}"
     try:

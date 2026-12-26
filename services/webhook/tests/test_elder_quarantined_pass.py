@@ -411,6 +411,52 @@ def test_pass_failure_keeps_the_review_and_names_the_gap(monkeypatch, caplog):
     assert "code-only security pass did not finish" in checks[-1].summary
 
 
+_MARKER = "MARKER-only-in-the-reviewed-code"
+
+
+@pytest.mark.parametrize(("second", "outcome", "reason"), [
+    (LlmReviewResponse(
+        kind="reviewed", error=f"low confidence: cave served-x {_MARKER}",
+        models_used=("served-x",),
+    ), "partial", "untrusted_empty"),
+    (LlmReviewResponse(
+        kind="reviewed", error=f"partial review: {_MARKER}", models_used=("served-x",),
+    ), "partial", "partial_review"),
+    (LlmReviewResponse(
+        kind="reviewed", error="partial review: provider held after repeated usage limit refusals",
+        models_used=("served-x",),
+    ), "partial", "provider_held"),
+    (LlmReviewResponse(
+        kind="reviewed", error=_MARKER, models_used=("served-x",),
+    ), "partial", "other"),
+    (LlmReviewResponse(kind="all_failed", error="cave: ReviewDeadlineReached"), "unavailable", "deadline"),
+    (LlmReviewResponse(kind="all_failed", error=_MARKER), "unavailable", "all_failed"),
+    (LlmReviewResponse(kind="parse_failed", error=_MARKER), "unavailable", "parse_failed"),
+    (RuntimeError(_MARKER), "unavailable", "error"),
+])
+def test_an_unfinished_pass_logs_why_and_never_the_text(monkeypatch, caplog, second, outcome, reason):
+    monkeypatch.setenv("GRUG_QUARANTINED_SECURITY_PASS", "1")
+    harness = _Harness(monkeypatch)
+    primary = harness._review
+
+    def _second_call(evidence, installation_id, voice="caveman", cancel_event=None):
+        if not harness.calls:
+            return primary(evidence, installation_id, voice, cancel_event)
+        harness.calls.append(evidence)
+        if isinstance(second, Exception):
+            raise second
+        return second
+
+    monkeypatch.setattr(cr_dispatch, "review_diff", _second_call)
+    with caplog.at_level(logging.INFO):
+        _run(harness, diff=_DIFF.replace("check = token == expected", f"check = '{_MARKER}'"))
+
+    row = next(r for r in caplog.records if r.getMessage() == "elder_quarantined_pass")
+    assert (row.outcome, row.reason) == (outcome, reason)
+    assert row.models == list(getattr(second, "models_used", ()))
+    assert _MARKER not in repr(vars(row))
+
+
 def test_pass_reports_calls_per_pr(monkeypatch, caplog):
     monkeypatch.setenv("GRUG_QUARANTINED_SECURITY_PASS", "1")
     harness = _Harness(monkeypatch)
@@ -420,6 +466,7 @@ def test_pass_reports_calls_per_pr(monkeypatch, caplog):
 
     row = next(r for r in caplog.records if r.getMessage() == "elder_quarantined_pass")
     assert row.outcome == "reviewed"
+    assert row.reason == ""
     # One review call, one judge batch, one refute batch.
     assert row.model_calls == 3
     assert row.added == 1

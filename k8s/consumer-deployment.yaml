@@ -326,6 +326,10 @@ spec:
             # The one model the Sparks serve. Its empty answers are trusted; the route
             # spills to free models while the Sparks are away, and theirs are not.
             - {name: GRUG_CAVE_TRUSTED_EMPTY_MODELS, value: "nemotron-3.5-super-vl"}
+            # The name the gateway's alias answers with. On planted faults its empty answer was
+            # wrong once, so in the code-only security pass it counts only when a second,
+            # different question is empty too (#2350). Measure a new model before it goes here.
+            - {name: GRUG_CAVE_SECOND_LOOK_MODELS, value: "nvidia/GLM-5.3-Flash-FP4-Local"}
             # The model the Sparks serve, by name: warm-any spills to free models that garble
             # (2026-11-01), which stops the walk; a named model answers 503 at once while the
             # Sparks are away, and the walk goes on to the lane.

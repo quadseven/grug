@@ -526,14 +526,60 @@ def _is_low_confidence_empty(response: LlmReviewResponse | None) -> bool:
     )
 
 
-def _cave_empty_is_trusted(outcome: "_ArmOutcome") -> bool:
-    """A named, listed model that took a real look. A reply naming no model
-    fails closed."""
+def _cave_empty_distrust(outcome: "_ArmOutcome") -> str:
+    """Why an empty Cave answer is not trusted, as a fixed code; "" when it is.
+    A reply naming no model fails closed. An answer with a finding that could
+    not be read is not empty, whoever gave it (grug#2350)."""
+    if outcome.unread:
+        return "unread_finding"
+    if outcome.degenerate:
+        return "short_answer"
+    if outcome.model_unconfirmed:
+        return "model_unnamed"
+    if outcome.model not in _trusted_empty_cave_models():
+        return "model_not_listed"
+    return ""
+
+
+def _second_look_models() -> frozenset[str]:
+    """`GRUG_CAVE_SECOND_LOOK_MODELS` (comma-separated): models whose empty
+    answer counts only when a second, different question is empty too
+    (grug#2350). Unset means none."""
+    raw = os.getenv("GRUG_CAVE_SECOND_LOOK_MODELS", "")
+    return frozenset(m.strip() for m in raw.split(",") if m.strip())
+
+
+def _second_look_may_confirm(outcome: "_ArmOutcome") -> bool:
+    """An empty answer of real length from a named model on that list."""
     return (
-        not outcome.degenerate
-        and not outcome.model_unconfirmed
-        and outcome.model in _trusted_empty_cave_models()
+        _cave_empty_distrust(outcome) == "model_not_listed"
+        and outcome.model in _second_look_models()
     )
+
+
+def _cave_empty_is_trusted(outcome: "_ArmOutcome") -> bool:
+    """A named, listed model that took a real look."""
+    return not _cave_empty_distrust(outcome)
+
+
+def unfinished_reason(response: LlmReviewResponse) -> str:
+    """Why `response` is no finished review, as a fixed code for the log; ""
+    when it is finished. `error` can quote a provider, so its text never
+    leaves here."""
+    error = response.error
+    if response.kind == "reviewed" and not error:
+        return ""
+    if "ReviewDeadlineReached" in error:
+        return "deadline"
+    if response.kind != "reviewed":
+        return response.kind
+    if error.startswith(_LOW_CONFIDENCE_PREFIX):
+        return "untrusted_empty"
+    if error.startswith("partial review: provider held"):
+        return "provider_held"
+    if error.startswith("partial review:"):
+        return "partial_review"
+    return "other"
 
 
 @dataclass(slots=True)

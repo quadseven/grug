@@ -33,6 +33,12 @@ And the alert closes its own issue:
   backend and frees the day's claim, so a real failure later the same day
   opens a new one. A failed close is retried on a later good answer.
 
+The same streak, issue and close serve one more alert, `UNLISTED_MODEL`
+(grug#2350): the self-hosted path is answered by a model that is on neither
+`GRUG_CAVE_TRUSTED_EMPTY_MODELS` nor `GRUG_CAVE_SECOND_LOOK_MODELS`. Its empty
+answers then never count, so a clean private pull request on a sensitive path
+is never approved. A reply from a listed model closes it.
+
 - Unset `GRUG_OPERATOR_ALERT_REPO` turns the alert off; the log line stays.
 - Later events that day refresh the same issue, at most once per
   `_REFRESH_SECONDS` per process.
@@ -59,6 +65,8 @@ log = logging.getLogger("grug.operator_alert")
 
 ALERT_REPO_ENV = "GRUG_OPERATOR_ALERT_REPO"
 ALERT_LABEL = "loom:factory"
+# Stands where a backend name does; no backend has this name.
+UNLISTED_MODEL = "self-hosted-model-not-listed"
 _GH_API = "https://api.github.com"
 _TIMEOUT = 10
 _REFRESH_SECONDS = 3600
@@ -88,11 +96,21 @@ def _claim_key(backend: str, day: str) -> str:
 
 
 def _title(backend: str, day: str) -> str:
+    if backend == UNLISTED_MODEL:
+        return f"[grug] The self-hosted review model is on no list ({day})"
     return f"[grug] LLM backend unusable: {backend} ({day})"
 
 
 def _body(backend: str, status: int, day: str, last_seen: str, streak: dict[str, Any]) -> str:
     since = datetime.fromtimestamp(streak["since"], timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+    if backend == UNLISTED_MODEL:
+        return "\n".join([
+            f"Every self-hosted review answer since {since} ({streak['count']} in a row, last seen {last_seen}) names a model that is on neither `GRUG_CAVE_TRUSTED_EMPTY_MODELS` nor `GRUG_CAVE_SECOND_LOOK_MODELS`. Its empty answers never count, so a clean private pull request on a sensitive path cannot be approved.",
+            "",
+            "Measure how often the model answers empty on a real fault before its name goes on a list (#2350). The name is in the consumer log under `llm_cave_model_not_listed`; it is not copied here. Grug closes this issue when a listed model answers again.",
+            "",
+            _marker(backend, day),
+        ])
     return "\n".join([
         f"Grug's `{backend}` LLM backend has given only unusable answers (HTTP 401, 402, 403 or 404: key, billing or model removed) since {since}, with no good answer in between.",
         "",
