@@ -101,7 +101,9 @@ on the rest, so
 its plan is not cut to `GRUG_REVIEW_MAX_COHORTS`. The verdict still needs every
 cohort. A pass that completes a new cohort waits for the next queue delivery,
 one that completes none publishes and ends the re-runs, and the queue's
-delivery limit stays the upper bound. A forced review reuses only its own
+delivery limit stays the upper bound. A partial review with a blocking finding
+posts its findings at once, and its check then goes back to pending while the
+same rule gives it another pass (#2345). A forced review reuses only its own
 passes. If the store fails, the pass reviews every cohort. A row holds the
 findings and the model names, never the prompt or the diff.
 
