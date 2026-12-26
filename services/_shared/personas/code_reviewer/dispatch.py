@@ -3086,12 +3086,36 @@ def _review_pass(
 
     if deep_rerun is not None:
         return deep_rerun
-    response = {"persona": "code_reviewer", "result": outcome.result}
-    if evaluation.degraded_reason:
-        response["degraded_reason"] = evaluation.degraded_reason
-        if resume is not None and resume.stalled:
-            response["resume_stalled"] = "true"
-    return response
+    return {
+        "persona": "code_reviewer", "result": outcome.result,
+        **_degraded_fields(run, evaluation, outcome, resume, rerun_pending=rerun_pending),
+    }
+
+
+def _degraded_fields(
+    run: _ReviewRun, evaluation: CodeReviewEvaluation, outcome: PublishOutcome,
+    resume: CohortResume | None, *, rerun_pending: bool,
+) -> dict[str, str]:
+    """What the queue is told about a degraded review that is on GitHub.
+
+    A partial review with a blocking finding publishes at once
+    (`_hold_for_rerun`). When its pass completed a new cohort and a delivery is
+    left, the check goes back to pending, so the redelivery reviews the rest
+    instead of settling on what is posted (#2345)."""
+    reason = evaluation.degraded_reason
+    if not reason:
+        return {}
+    fields = {"degraded_reason": reason}
+    if resume is None or reason != "partial_review" or outcome.result != "skipped":
+        return fields
+    if resume.stalled:
+        fields["resume_stalled"] = "true"
+    elif rerun_pending and resume.progressed and _post_rerun_pending(
+        run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
+        reason, blocking=run.blocking, posted=True,
+    ):
+        fields["rerun_scheduled"] = "true"
+    return fields
 
 
 def _decide_review_lane(
@@ -7755,8 +7779,7 @@ def _hold_for_rerun(
     A partial review (a cohort failed or was never walked) and a
     low-confidence review publish real findings, and wait only when the
     pass found nothing blocking: a blocking finding is a real verdict,
-    which a full review would publish too, so it fails now and nothing is
-    re-run. Publishable degradations wait in both modes only when
+    which a full review would publish too, so it fails now. Publishable degradations wait in both modes only when
     `outage_advisory.classify` returns `"outage"`, the transient backend
     failure case a re-run can repair; a partial review of a diff too big
     for the budget or capped is not transient, so it publishes at once
@@ -7767,7 +7790,9 @@ def _hold_for_rerun(
     pass had, since the next one has less to do, and publishes when it
     completed none. So does a review whose cohorts are all done but whose
     code-only security pass is not (`quarantine_gap`): that pass runs last,
-    and the kept cohorts leave it the next one's time.
+    and the kept cohorts leave it the next one's time. With a blocking finding
+    a partial review publishes first and then goes on by the same rule
+    (`_degraded_fields`, #2345).
     Either way the degraded notice goes out once, on the last scheduled
     delivery, never ahead of a re-run that is still owed (grug#818)."""
     reason = evaluation.degraded_reason
@@ -7825,9 +7850,16 @@ def _hold_deep_for_rerun(
     )
 
 
-def _rerun_pending_summary(reason: str, *, blocking: bool, deep: bool = False) -> str:
+def _rerun_pending_summary(
+    reason: str, *, blocking: bool, deep: bool = False, posted: bool = False,
+) -> str:
     """What the pending check says about the pass that is being re-run."""
-    if deep:
+    if posted:
+        what = (
+            f"Elder posted the findings of the parts reviewed so far "
+            f"(`{reason}`), blocking ones among them, and goes on with the rest."
+        )
+    elif deep:
         what = (
             f"Tier-1 completed, but the deep reasoner arm did not run "
             f"(`{reason}`), so this is not a full review yet."
@@ -7874,10 +7906,10 @@ def _rerun_scheduled_result(reason: str) -> dict[str, str]:
 def _post_rerun_pending(
     installation_id: int, owner: str, repo_name: str, pull_number: int,
     head_sha: str, reason: str, *, blocking: bool, deep: bool = False,
-    deep_timeout: bool = False,
+    deep_timeout: bool = False, posted: bool = False,
 ) -> bool:
     """Post the pending re-run check; True only when it landed."""
-    summary = _rerun_pending_summary(reason, blocking=blocking, deep=deep)
+    summary = _rerun_pending_summary(reason, blocking=blocking, deep=deep, posted=posted)
     if deep_timeout:
         summary += f"\n{DEEP_TIMEOUT_MARKER}"
     try:

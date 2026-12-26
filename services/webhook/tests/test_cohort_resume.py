@@ -22,6 +22,7 @@ from cohort_resume import CohortResume
 from llm_client import Hunk, cohort_resume_scope, review_diff
 from personas import review_publish
 from personas.code_reviewer import dispatch as cr_dispatch
+from personas.code_reviewer.degraded_gate import RERUN_SCHEDULED_MARKER
 from personas.code_reviewer.judge import RefuteOutcome
 from review_evidence import assemble_evidence
 from review_lifecycle import ReviewResult, rerun_pending
@@ -442,6 +443,85 @@ def test_a_security_pass_out_of_time_gets_one_more_pass(review, monkeypatch) -> 
     result, _, reviews = review(store, model, delivery=2)
     assert model.asked == [] and "rerun_scheduled" not in result
     assert [posted.event for posted in reviews] == ["COMMENT"]
+
+
+def _blocks(down=()) -> Model:
+    """A model whose findings block, in every file but gamma/c.py."""
+    return Model(down=down, severity="critical", clean={"gamma/c.py"})
+
+
+def _paths(reviews) -> list[str]:
+    return [comment.path for posted in reviews for comment in posted.comments]
+
+
+def test_a_partial_review_that_blocks_posts_its_findings_and_goes_on(review) -> None:
+    """The live run of #2345: the first pass posted a blocking finding and the
+    job ended there. Expected: the finding is posted and the check goes back to
+    pending with the marker the redelivery reads. A degraded review is a
+    comment, never a verdict (ADR-0023)."""
+    result, checks, reviews = review(Store(), _blocks(down={"beta/b.py"}))
+    assert [posted.event for posted in reviews] == ["COMMENT"]
+    assert _paths(reviews) == ["alpha/a.py"]
+    assert [check.status for check in checks] == ["completed", "in_progress"]
+    assert RERUN_SCHEDULED_MARKER in checks[-1].summary
+    assert "found nothing blocking" not in checks[-1].summary
+    assert (result["result"], result["rerun_scheduled"]) == ("skipped", "true")
+
+
+def test_the_next_delivery_posts_only_what_the_first_one_did_not(review, monkeypatch) -> None:
+    """#2345: the second delivery asks for the part that is left, repeats no
+    comment, and gives the verdict of the completed review."""
+    store = Store()
+    _, _, reviews = review(store, _blocks(down={"beta/b.py"}))
+    posted = [
+        {"path": comment.path, "line": comment.line, "body": comment.body}
+        for comment in reviews[0].comments
+    ]
+    monkeypatch.setattr(httpx, "get", lambda url, **_kw: httpx.Response(
+        200, request=httpx.Request("GET", url),
+        **({"json": posted} if url.endswith("/comments") else {"text": DIFF}),
+    ))
+    model = _blocks()
+    result, checks, reviews = review(store, model, delivery=2, action="rerun")
+    assert model.asked == ["beta/b.py"]
+    assert "rerun_scheduled" not in result
+    assert _paths(reviews) == ["beta/b.py"]
+    assert [posted.event for posted in reviews] == ["REQUEST_CHANGES"]
+    assert [(check.status, check.conclusion) for check in checks] == [("completed", "failure")]
+
+
+@pytest.mark.parametrize(("delivery", "first"), [(2, {"beta/b.py"}), (4, set(FILES))], ids=["stalled", "last"])
+def test_a_partial_review_that_blocks_ends_without_progress_or_deliveries(review, delivery, first) -> None:
+    """`first` is what the first pass could not finish: with only beta/b.py
+    left, the second pass adds nothing. The fourth delivery is the queue's
+    last, so it ends even with progress."""
+    store = Store()
+    review(store, Model(down=first, severity="critical"))
+    result, checks, _ = review(store, Model(down={"beta/b.py"}, severity="critical"), delivery=delivery)
+    assert result["degraded_reason"] == "partial_review" and "rerun_scheduled" not in result
+    assert not ReviewResult.from_dispatch(result, rerun_ahead=delivery < 4).rerun_scheduled
+    assert [(check.status, check.conclusion) for check in checks] == [("completed", "failure")]
+
+
+def test_a_partial_review_that_blocks_ends_when_the_store_is_away(review) -> None:
+    """Nothing was kept, so another pass would start from zero and post the
+    same findings: the published review ends the run, as before #2342."""
+    class Away(Store):
+        def load(self, keys):
+            raise CohortStoreUnavailable("read")
+
+    result, checks, _ = review(Away(), Model(down={"beta/b.py"}, severity="critical"))
+    assert "rerun_scheduled" not in result and "resume_stalled" not in result
+    assert [(check.status, check.conclusion) for check in checks] == [("completed", "failure")]
+
+
+def test_a_check_that_cannot_go_back_to_pending_ends_the_run(review, monkeypatch) -> None:
+    """The redelivery reads the pending check. Without it the published review
+    is this job's answer, so no re-run may be promised."""
+    monkeypatch.setattr(cr_dispatch, "_post_rerun_pending", lambda *_a, **_kw: False)
+    result, _, reviews = review(Store(), Model(down={"beta/b.py"}, severity="critical"))
+    assert [posted.event for posted in reviews] == ["COMMENT"]
+    assert "rerun_scheduled" not in result
 
 
 def test_a_store_that_fails_never_approves_a_partial_review(review) -> None:
