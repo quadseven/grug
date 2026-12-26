@@ -27,6 +27,11 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from personas.code_reviewer.criteria_coverage import (
+    is_future_post_merge_observation,
+    is_live_run_criterion,
+    is_live_state_criterion,
+)
 from personas.tpm.ticket_compliance import strip_code_spans
 from personas.tpm.in_scope import check_in_scope
 from personas.tpm.sibling_evidence import SiblingFetcher, delivered_criteria
@@ -898,6 +903,8 @@ def check_operator_hold(body: str) -> CheckResult:
 #       Evidence: <test name and its pass line, or a command and its output>
 #     - [ ] <a live box>
 #       Proof: `<read-only command to run after deploy>`
+#     - [ ] <a box this slice leaves to another>
+#       Deferred: <which slice delivers it>
 #
 # On merge, the shared ticket evidence workflow (infra-public
 # ticket-evidence.yml) ticks each quoted box that carries evidence and closes
@@ -906,8 +913,22 @@ def check_operator_hold(body: str) -> CheckResult:
 # links are slices: they may quote the boxes they prove and are not required
 # to. Epics are skipped: they close when their children do.
 #
-# A closing keyword claims the whole ticket, so its boxes all need evidence: a
-# box still waiting on a `Proof:` line makes the link `Refs` (#2302).
+# `Proof:` and `Deferred:` are the shared marker Chief and Elder both read
+# (grug#2145). `Proof:` quotes a box this diff cannot meet before deploy
+# (a post-deploy or live check). `Deferred:` quotes a box left to another
+# slice, including a code box. A `Proof:` line on a box the diff can meet
+# ("the parser rejects an empty name" / `Proof: echo ok`) leaves the box
+# in both checks. A closing keyword claims the whole ticket, so its boxes
+# all need evidence: a box still waiting on a `Proof:` or `Deferred:` line
+# makes the link `Refs` (#2302).
+
+# Words that place the check after deploy, when the box does not already
+# match the live-criterion readers. "phone check after deploy" and
+# "the guard runs on the deployed runner" are this shape.
+_AFTER_DEPLOY_RE = re.compile(
+    r"\b(?:after|post)[- ]deploy(?:ment)?\b|\bdeployed\b",
+    re.IGNORECASE,
+)
 
 TICKET_EVIDENCE = "ticket-evidence"
 _EVIDENCE_LINK_PAT = re.compile(
@@ -922,7 +943,9 @@ _EVIDENCE_CLOSING_PAT = re.compile(
 )
 _EVIDENCE_TICKET_LINE_PAT = re.compile(r"^(?:#{3,6}\s+)?(?:ticket\s+)?#(\d+)\b[^\[]*$", re.IGNORECASE)
 _EVIDENCE_BOX_PAT = re.compile(r"^[-*]\s+\[([ xX])\]\s+(.*)$")
-_EVIDENCE_FIELD_PAT = re.compile(r"^(evidence|proof)\s*:\s*\S", re.IGNORECASE)
+_EVIDENCE_FIELD_PAT = re.compile(
+    r"^(evidence|proof|deferred)\s*:\s*\S", re.IGNORECASE,
+)
 
 
 def _norm_box(text: str) -> str:
@@ -931,9 +954,9 @@ def _norm_box(text: str) -> str:
 
 def ticket_evidence_quotes(body: str) -> dict[int | None, dict[str, str]]:
     """The `## Ticket evidence` section's quotes: ticket number (None before
-    any ticket line) -> normalised box text -> "evidence", "proof", or the
-    reason the quote proves nothing ("ticked with no Evidence line",
-    "unticked with no Proof line")."""
+    any ticket line) -> normalised box text -> "evidence", "proof",
+    "deferred", or the reason the quote proves nothing ("ticked with no
+    Evidence line", "unticked with no Proof line")."""
     out: dict[int | None, dict[str, str]] = {}
     inside = fenced = False
     ticket: int | None = None
@@ -973,6 +996,60 @@ def ticket_evidence_quotes(body: str) -> dict[int | None, dict[str, str]]:
     return out
 
 
+def ticket_box_key(text: str) -> str:
+    """The key `## Ticket evidence` uses for one box."""
+    return _norm_box(text)
+
+
+def _cannot_meet_before_deploy(text: str) -> bool:
+    """A post-deploy or live check: no diff can meet this box before deploy.
+
+    `Proof:` defers only this kind of box (grug#2145). A code box stays
+    in the check. The live readers live in criteria coverage; the deploy
+    words cover a box that names the deploy without a `Live:` prefix.
+    """
+    return bool(
+        is_live_run_criterion(text)
+        or is_live_state_criterion(text)
+        or is_future_post_merge_observation(text)
+        or _AFTER_DEPLOY_RE.search(text or "")
+    )
+
+
+def _quote_defers(verdict: str, text: str) -> bool:
+    """Whether this quote takes the box out of Chief and Elder.
+
+    `Deferred:` does, for any box left to another slice. `Proof:` does
+    only when the box cannot be met before deploy.
+    """
+    if verdict == "deferred":
+        return True
+    return verdict == "proof" and _cannot_meet_before_deploy(text)
+
+
+def deferred_box_texts(body: str) -> frozenset[tuple[int, str]]:
+    """Boxes quoted as not delivered by this PR (grug#2145).
+
+    An unticked box under `## Ticket evidence` with a `Proof:` line when
+    the box cannot be met before deploy, or a `Deferred:` line (left to
+    another slice, including a code box). Chief accepts these on a `Refs`
+    link. Elder must not treat the quote as a claim that this diff
+    delivers the box. `Proof: echo ok` on a code box is not in this set.
+
+    Each item is `(ticket, ticket_box_key)`. The ticket is the one
+    `_quotes_by_ticket` assigns the quote to. The same words on another
+    ticket stay in scope.
+    """
+    keys: set[tuple[int, str]] = set()
+    for num, quotes in _quotes_by_ticket(body or "").items():
+        keys.update(
+            (num, key)
+            for key, verdict in quotes.items()
+            if _quote_defers(verdict, key)
+        )
+    return frozenset(keys)
+
+
 def _quotes_by_ticket(body: str) -> dict[int, dict[str, str]]:
     """The quotes that count for each `Refs` or closing-keyword ticket, by
     ascending number. Quotes above any `#N` line belong to a lone ticket."""
@@ -994,14 +1071,22 @@ def _closing_links(clean: str) -> tuple[set[int], list[str]]:
 
 
 def _unproven_boxes(open_items: list[str], quotes: dict[str, str], *, closing: bool) -> list[str]:
-    """The boxes the quotes leave unproven, each with the reason. A `Proof:`
-    line is enough for a `Refs` ticket and not for a closing one."""
+    """The boxes the quotes leave unproven, each with the reason.
+
+    On a `Refs` ticket, `Deferred:` is enough for any box, and `Proof:` is
+    enough only when the box cannot be met before deploy. A closing keyword
+    accepts neither (#2302)."""
     out: list[str] = []
     for item in open_items:
         verdict = quotes.get(_norm_box(item))
-        if verdict == "evidence" or (verdict == "proof" and not closing):
+        if verdict == "evidence" or (_quote_defers(verdict or "", item) and not closing):
             continue
-        why = "only a Proof line" if verdict == "proof" else verdict or "not quoted"
+        if verdict == "proof":
+            why = "only a Proof line"
+        elif verdict == "deferred":
+            why = "only a Deferred line"
+        else:
+            why = verdict or "not quoted"
         out.append(f"{item[:100]} ({why})")
     return out
 
@@ -1012,8 +1097,8 @@ def _evidence_failure(missing: list[str], undelivered: dict[int, list[str]]) -> 
     parts = [
         f"a closing keyword claims all of #{num}, but ## Ticket evidence leaves "
         + "; ".join(f"#{num}: {box}" for box in boxes)
-        + f". Switch to `Refs #{num}`, which also takes `- [ ] <box>` with a `Proof:` line, "
-        "or quote each box `- [x] <box>` with an `Evidence:` line"
+        + f". Switch to `Refs #{num}`, which also takes `- [ ] <box>` with a `Proof:` "
+        "or `Deferred:` line, or quote each box `- [x] <box>` with an `Evidence:` line"
         for num, boxes in undelivered.items()
     ]
     if missing:
@@ -1021,7 +1106,8 @@ def _evidence_failure(missing: list[str], undelivered: dict[int, list[str]]) -> 
             "ticket box(es) without proof in ## Ticket evidence: " + "; ".join(missing)
             + ". Quote each box word for word under its `#N` line: `- [x] <box>` with an "
             "`Evidence:` line (test and pass line, or command and output), or `- [ ] <box>` "
-            "with a `Proof:` line (read-only command run after deploy)"
+            "with a `Proof:` line (read-only command run after deploy) or a `Deferred:` "
+            "line (left to another slice)"
         )
     return ". ".join(parts)
 
