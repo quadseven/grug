@@ -221,6 +221,7 @@ from personas.code_reviewer.outage_advisory import (
     ADVISORY_TITLE, advisory_summary, classify as _classify_outage,
     observe as _observe_outage,
 )
+from personas.code_reviewer.absent_names import downgrade_absent_names
 from personas.code_reviewer.degraded_gate import (
     DEEP_TIMEOUT_MARKER, RERUN_SCHEDULED_MARKER, alert_operator_could_not_review,
     could_not_review_sentence,
@@ -5940,7 +5941,8 @@ def _apply_bound_name_downgrade(
     code sits elsewhere in its file on a diff line moves there, one whose
     cited code names something the file never uses is held back (#2068),
     and one none of whose quoted code is at its anchor becomes an
-    unverified note."""
+    unverified note. So does one that says a name is still in its file when it
+    is not (#2348)."""
     findings, downgraded = downgrade_bound_names(
         evaluation.findings, file_contents or {},
     )
@@ -5949,8 +5951,7 @@ def _apply_bound_name_downgrade(
     )
     # #2077: after re-anchoring, so a moved finding is judged at its new line.
     findings, directions = check_direction_claims(findings, file_contents or {})
-    if not downgraded and not unanchored and not directions:
-        return evaluation
+    findings, absent = downgrade_absent_names(findings, file_contents or {})
     reasons = {
         "downgraded": "unanchored_quote",
         "reanchored": "cited_code_reanchored",
@@ -5961,6 +5962,9 @@ def _apply_bound_name_downgrade(
     rows += [
         (d.finding, f"direction_claim_{d.action}", list(d.spans)) for d in directions
     ]
+    rows += [(a.finding, "absent_name", list(a.names)) for a in absent]
+    if not rows:
+        return evaluation
     for finding, reason, names in rows:
         log.info(
             "code_review_verification_downgraded",
