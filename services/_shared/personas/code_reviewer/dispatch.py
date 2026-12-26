@@ -87,7 +87,7 @@ from llm_client import (
 from ledger import SECOND_LINEAGE_REVIEWER
 from redact import redact_secrets
 from voice_pack import VoiceSelection, entitled_voice
-from review_evidence import ElderEvidence, assemble_evidence
+from review_evidence import ElderEvidence, assemble_evidence, masked_keys_note
 from source_parse import is_giant, mark_giant_review, too_large
 from personas.review_publish import (
     DIFF_FETCH_TIMEOUT, PARTIAL_COVERAGE, PUBLISHABLE_DEGRADATIONS, PublishOutcome, ReviewMode,
@@ -2832,6 +2832,7 @@ class _ReviewAssessment:
     review_threads: list[dict[str, Any]] | None
     quarantine_gap: str
     config_note: str
+    masked_note: str
     lock_check: LockCheck
     deletion_note: str
     ruff_policy_dropped: list[int]
@@ -3066,7 +3067,7 @@ def _review_pass(
             review_result = _with_body_note(_with_hold_note(
                 markings.review, plan.hold_note,
                 head_sha=run.head_sha, run_started_at=run.run_started_at,
-            ), plan.carried_note)
+            ), "\n\n".join(filter(None, (plan.carried_note, assessment.masked_note))))
         except ValueError as e:
             markings, review_result = _fallback_tier1_markings(run, plan, e)
         review = _post_tier1_review(run, review_result)
@@ -4259,6 +4260,8 @@ def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) 
     evaluation, quarantine_gap, config_note = _review_additional_lineages(
         run, diff, inputs.evidence, voice, model_response, funnel.evaluation,
     )
+    masked_note = masked_keys_note(inputs.evidence)
+    config_note += f"\n\n{masked_note}" if masked_note else ""
     run.timing.advance("analyzers", completed=model_response.kind == "reviewed")
 
     # Deterministic evidence is added after the model finding funnel.
@@ -4312,7 +4315,8 @@ def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) 
     return _ReviewAssessment(
         inputs=inputs, model_response=model_response, funnel=funnel,
         evaluation=evaluation, review_threads=review_threads, quarantine_gap=quarantine_gap,
-        config_note=config_note, lock_check=lock_check, deletion_note=deletion_note,
+        config_note=config_note, masked_note=masked_note,
+        lock_check=lock_check, deletion_note=deletion_note,
         ruff_policy_dropped=ruff_policy_dropped, analyzer_skips=analyzer_skips,
     )
 
