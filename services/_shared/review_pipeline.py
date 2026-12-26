@@ -127,7 +127,7 @@ class ReviewCoverage:
     # capped review read "2/2 cohorts completed" and still failed as partial
     # with no cause shown.
     capped_cohorts: tuple[int, ...] = ()
-    # #2342: completed cohorts an earlier pass on this head reviewed.
+    # #2342: completed cohorts an earlier pass reviewed.
     reused_cohorts: int = 0
 
     @property
