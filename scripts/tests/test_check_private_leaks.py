@@ -16,6 +16,7 @@ nothing. 91 of the first 99 hits on the existing tree were prose like
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -24,9 +25,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import check_private_leaks as guard  # noqa: E402
-from check_private_leaks import (  # noqa: E402
-    compiled,
+from check_private_leaks import guard  # noqa: E402
+from shared_leak_guard import (  # noqa: E402
+    build_patterns,
     deny_rule,
     load_ssm_deny_list,
     parse_deny_list,
@@ -35,7 +36,7 @@ from check_private_leaks import (  # noqa: E402
 
 
 def _hits(text: str, diff: bool = False) -> list[str]:
-    return scan(text, compiled(), label="t", diff_mode=diff)
+    return scan(text, build_patterns(), label="t", diff_mode=diff)
 
 
 def _names(text: str, diff: bool = False) -> set[str]:
@@ -213,7 +214,7 @@ def test_deny_list_hit_is_reported_but_never_echoed():
 
 def test_generic_shape_hits_are_still_shown_verbatim():
     """Only layer 2 is redacted - a shape hit is self-describing and public."""
-    hits = scan("router at 192.168.1.1", compiled(), label="t")  # leak-guard-allow: RFC1918 doc address
+    hits = scan("router at 192.168.1.1", build_patterns(), label="t")  # leak-guard-allow: RFC1918 doc address
     assert "192.168.1.1" in hits[0]  # leak-guard-allow: RFC1918 doc address
 
 
@@ -342,4 +343,63 @@ def test_cli_says_out_loud_when_layer_2_is_off(tmp_path):
         capture_output=True, text=True, check=False,
     )
     assert out.returncode == 0, out.stderr
-    assert "deny-list NOT CONFIGURED" in out.stdout
+    assert "deny-list not configured" in out.stdout
+
+
+def test_hook_scanner_matches_ci():
+    """#2177 requires the offline copy to track the reusable job's scanner."""
+    import hashlib
+    import os
+    from urllib.request import urlopen
+
+    import yaml
+
+    job = yaml.safe_load(GUARD_WORKFLOW.read_text())["jobs"]["leak-scan"]
+    # This reusable defaults scanner-ref to main. Review the default on a job bump.
+    assert job["uses"].endswith("@aff7db398cbfba6dd8c48916dc28679eb7d36492")
+    ref = job["with"].get("scanner-ref", "main")
+    assert ref == "main", "Update the offline scanner and its digest for the new ref"
+    scanner = (REPO_ROOT / "scripts" / "shared_leak_guard.py").read_bytes()
+    # Offline snapshot of the public scanner at 8b7e75477d319c5fe4fd8f77daa2f666614f50e0.
+    assert hashlib.sha256(scanner).hexdigest() == "0aab8e13347a286a471094a06a4327d6222c5c394fd49e9ecdbd12b9e69c99b6"
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        url = f"https://raw.githubusercontent.com/quadseven/infra-public/{ref}/.github/scripts/check_private_leaks.py"
+        with urlopen(url, timeout=15) as response:
+            assert scanner == response.read()
+
+
+EXAMPLE_FIELD = "host=example"
+
+
+@pytest.mark.parametrize(("line", "rule"), [
+    ("example/infra-public" + "#42", "private-issue-ref"),
+    ("<!-- fleet:sig v1 " + EXAMPLE_FIELD + " -->", "private-provenance"),
+    ("infra-public" + "#42", None),
+    ("quadseven/grug" + "#42", None),
+    ("ASIA" + "7Q4F", "aws-key-id-fragment"),
+])
+def test_hook_scans_staged_lines(tmp_path, monkeypatch, line, rule):
+    """#2177 and #1637 require the real hook to check the index offline."""
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GITHUB_REPOSITORY"):
+        monkeypatch.delenv(key, raising=False)
+    for folder in ("scripts", ".githooks", ".github/workflows"):
+        (tmp_path / folder).mkdir(parents=True)
+    for path in (
+        GUARD_WORKFLOW,
+        REPO_ROOT / ".githooks/pre-commit",
+        REPO_ROOT / "scripts/check_private_leaks.py",
+        REPO_ROOT / "scripts/shared_leak_guard.py",
+    ):
+        shutil.copy(path, tmp_path / path.relative_to(REPO_ROOT))
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True, timeout=10)
+    fixture = tmp_path / "note"
+    fixture.write_text(line + "\n")
+    subprocess.run(["git", "add", "note"], cwd=tmp_path, check=True, timeout=10)
+    fixture.write_text("unstaged\n")
+    result = subprocess.run(
+        [".githooks/pre-commit"], cwd=tmp_path,
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert result.returncode == (1 if rule else 0), result.stderr
+    if rule:
+        assert f"[{rule}]" in result.stderr
