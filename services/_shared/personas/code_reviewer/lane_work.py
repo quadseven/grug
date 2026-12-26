@@ -36,6 +36,9 @@ and the offline corpus runner call exactly the same code:
 - state and concurrency race (#2150): a read of shared state, an await or a
   yield, then a write that depends on the read. Medium and advisory, in
   TypeScript, Rust, Swift and Kotlin only (`state_race`).
+- wildcard grants (#2352): a `*` the diff adds to the verbs or resources of
+  a Kubernetes role, or to the actions of an IAM statement. High, and
+  decided by code alone (`wildcard_grant`).
 
 Pure: diff text, parsed hunks, file contents and PR text in; findings out.
 """
@@ -67,6 +70,8 @@ from personas.code_reviewer.unbacked_claim import MESSAGE_PREFIX as UNBACKED_PRE
 from personas.code_reviewer.unbacked_claim import RULE as UNBACKED_RULE
 from personas.code_reviewer.unbacked_claim import scan_unbacked_claims
 from personas.code_reviewer.weakened_verification import scan_weakened_verification
+from personas.code_reviewer.wildcard_grant import RULE as WILDCARD_GRANT
+from personas.code_reviewer.wildcard_grant import scan_wildcard_grants
 from personas.code_reviewer.wrong_target import scan_wrong_target
 from personas.tpm.ticket_compliance import closes_refs
 
@@ -259,6 +264,7 @@ def lane_work_findings(
     run("fabricated-results", lambda: scan_fabricated_results(changes, hunks))
     run("ha-bar", lambda: scan_ha_bar(hunks, file_contents, repo=repo))
     run(STATE_RACE, lambda: scan_state_races(hunks, file_contents))
+    run(WILDCARD_GRANT, lambda: scan_wildcard_grants(hunks, file_contents))
     run(UNBACKED_CLAIMS, lambda: scan_unbacked_claims(
         pr_body, criteria=criteria, hunks=hunks,
     ))
