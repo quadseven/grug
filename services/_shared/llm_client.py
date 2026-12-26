@@ -969,7 +969,7 @@ class LlmReviewResponse:
     # grug#1437: author and reviewer families of a finished review of a pull
     # request whose footer names a known family. None otherwise.
     families: ReviewFamilies | None = None
-    # #2342: an earlier pass on this head completed this cohort.
+    # #2342: an earlier pass completed this cohort.
     reused: bool = False
 
 
@@ -5134,7 +5134,7 @@ class _Tier1Review:
     cancel_event: threading.Event | None
     started_at: float = field(default_factory=time.monotonic)
     spark_times: _SparkTimes = field(default_factory=_SparkTimes)
-    # #2342: the cohorts earlier passes on this head completed, or None for a
+    # #2342: the cohorts earlier passes completed, or None for a
     # review that keeps none.
     resume: CohortResume | None = None
 
@@ -5198,18 +5198,36 @@ class _Tier1Review:
         return self.evidence.scoped_to(cohort.paths, [source[i] for i in cohort.hunk_indexes])
 
     def _keys(
-        self, cohorts: Sequence[ReviewCohort], review_map: str,
-        hunks: Sequence[Hunk] | None = None,
+        self, cohorts: Sequence[ReviewCohort], hunks: Sequence[Hunk] | None = None,
     ) -> tuple[str, ...]:
-        """Each cohort's identity in the resume store; none without a store."""
+        """Each cohort's identity in the resume store; none without a store.
+
+        It is the prompt the cohort would get, less what cannot decide its
+        answer (#2344), so a push costs only the cohorts it can change:
+
+        - the base and head sha: the content they name is in the prompt.
+        - the CI block: check names and counts that change while CI runs. No
+          rule of the prompt reads it, and a red required check is read fresh
+          before an approval.
+        - the review map's numbering and grouping. The changed files it names
+          stay, because a cohort is asked to reason about them.
+
+        A new prompt section is part of the identity unless it is left out
+        here."""
         if self.resume is None:
             return ()
         config = _cave_review_config(Backend.CAVE)
         model = f"{_review_depth()}:{config.model if config is not None else ''}"
+        pr_context = self.evidence.pr_context or {}
+        without_shas = cast(PrContext, {**pr_context, "base_sha": "", "head_sha": ""})
+        changed_files = "\n".join(sorted({hunk.path for hunk in self.evidence.hunks}))
         return tuple(
-            self.resume.key(self.evidence.pr_context or {}, model, _review_messages(
-                self._scoped_evidence(cohort, hunks), self.installation_id, self.voice,
-                review_map, log_composition=False,
+            self.resume.key(pr_context, model, _review_messages(
+                replace(
+                    self._scoped_evidence(cohort, hunks),
+                    pr_context=without_shas, ci_context=None,
+                ),
+                self.installation_id, self.voice, changed_files, log_composition=False,
             )[1])
             for cohort in cohorts
         )
@@ -5375,7 +5393,7 @@ class _Tier1Review:
         )
         count = len(plan.cohorts)
         with self._deadline():
-            keys = self._keys(plan.cohorts, review_map)
+            keys = self._keys(plan.cohorts)
             responses = self._schedule(
                 plan.cohorts,
                 lambda index, chunk: self._run_cohort(
@@ -5482,8 +5500,8 @@ class _Tier1Review:
             if parent in windowed:
                 continuations.update(range(len(flat) + 1, len(flat) + len(group)))
             flat.extend(group)
-        # Which cohorts get split depends on what failed in this pass. The map
-        # of the whole plan does not, so a chunk keeps its identity (#2342).
+        # A chunk another pass may reuse is told about the whole pull request,
+        # not only about the cohorts that failed in this pass (#2342).
         review_map = render_review_map(
             plan if self.resume is not None and plan.staged
             else ReviewPlan(cohorts=tuple(flat), total_diff_chars=sum(c.diff_chars for c in flat)),
@@ -5505,7 +5523,7 @@ class _Tier1Review:
                 flat[index], index, len(flat), review_map, chunk, hunks=pool,
             ),
             budget,
-            keys=self._keys(flat, review_map, pool),
+            keys=self._keys(flat, pool),
             window_continuations=frozenset(continuations),
         )
         if len(sub_responses) != len(flat):
@@ -5548,8 +5566,8 @@ def review_diff(
     Optional and unused by every other caller (the judge, the walkthrough
     summary) - this is scoped to the durable per-PR review path only.
 
-    Inside `cohort_resume_scope` (#2342) the cohorts earlier passes on this
-    head completed are reused. The plan is then not cut to what one pass can
+    Inside `cohort_resume_scope` (#2342) the cohorts earlier passes completed
+    are reused. The plan is then not cut to what one pass can
     run, because the next pass takes the cohorts this one does not reach.
     """
     if not evidence.hunks:

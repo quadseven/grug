@@ -89,14 +89,17 @@ def _self_hosted(monkeypatch):
 
 @pytest.fixture
 def run(monkeypatch):
-    """One pass: `run(store, model, **context)` -> (response, resume)."""
-    def _run(store, model, *, body="+value = call()", scope="", **context):
+    """One pass: `run(store, model, **context)` -> (response, resume).
+    `bodies` gives a file its own hunk, `evidence` the whole-file, cross-file,
+    CI and docs sections."""
+    def _run(store, model, *, body="+value = call()", scope="", bodies=None, evidence=None, **context):
         monkeypatch.setattr(httpx, "post", model)
         resume = CohortResume(load=store.load, save=store.save, scope=scope)
-        hunks = [Hunk(path=path, body=f"@@ -1 +1 @@\n{body}") for path in FILES]
+        hunks = [Hunk(path=path, body=f"@@ -1 +1 @@\n{(bodies or {}).get(path, body)}") for path in FILES]
         with cohort_resume_scope(resume):
             out = review_diff(
-                assemble_evidence(hunks, pr_context={**CONTEXT, **context}), installation_id=2,
+                assemble_evidence(hunks, pr_context={**CONTEXT, **context}, **(evidence or {})),
+                installation_id=2,
             )
         return out, resume
     return _run
@@ -136,17 +139,59 @@ def test_a_review_with_every_cohort_kept_asks_no_model(run) -> None:
 
 
 @pytest.mark.parametrize("change", [
-    {"head_sha": "c" * 40}, {"base_sha": "c" * 40}, {"repo": "o/other"}, {"pr_number": 8},
-    {"installation_id": 3}, {"body": "another description"}, {"scope": "forced:1.0"},
-], ids=lambda change: next(iter(change)))
-def test_any_difference_in_what_was_asked_is_a_miss(run, change) -> None:
-    """The ticket's key: repo, PR, head, base and the content the cohort saw,
-    plus a forced review's own scope (#2268). Expected: every file is asked."""
+    {"repo": "o/other"}, {"pr_number": 8}, {"installation_id": 3}, {"scope": "forced:1.0"},
+    {"title": "another title"}, {"body": "another description"},
+    {"linked_issue_context": "### LINKED ISSUE\nanother box"},
+    {"evidence": {"cross_file_contents": {"lib/caller.py": "1: call()"}}},
+    {"evidence": {"repo_docs_context": "another rule"}},
+    {"evidence": {"runtime_context": "12 errors"}},
+], ids=lambda change: next(iter(change.get("evidence") or change)))
+def test_any_difference_that_can_decide_the_answer_is_a_miss(run, change) -> None:
+    """The ticket's list (#2344): whose pull request it is and every section
+    of the prompt that is evidence, plus a forced review's own scope (#2268).
+    Expected: every file is asked."""
     store = Store()
     run(store, Model())
     model = Model()
     out, _ = run(store, model, **change)
     assert sorted(model.asked) == sorted(FILES) and out.coverage.reused_cohorts == 0
+
+
+def test_the_shas_alone_do_not_cost_a_part(run) -> None:
+    """A sha names the content; the content itself is in the key (#2344)."""
+    store = Store()
+    run(store, Model())
+    model = Model()
+    out, _ = run(store, model, head_sha="c" * 40, base_sha="d" * 40, pr_base_sha="d" * 40)
+    assert model.asked == [] and out.coverage.reused_cohorts == len(FILES)
+
+
+def test_a_push_costs_only_the_part_it_touches(run) -> None:
+    store = Store()
+    run(store, Model())
+    model = Model()
+    out, _ = run(store, model, head_sha="c" * 40, bodies={"beta/b.py": "+value = fixed()"})
+    assert model.asked == ["beta/b.py"] and out.coverage.reused_cohorts == 2
+
+
+def test_a_whole_file_change_costs_only_the_part_that_shows_it(run) -> None:
+    store = Store()
+    run(store, Model(), evidence={"file_contents": {"beta/b.py": "value = call()\n", "gamma/c.py": "x = 1\n"}})
+    model = Model()
+    run(store, model, evidence={"file_contents": {"beta/b.py": "value = call()\ny = 2\n", "gamma/c.py": "x = 1\n"}})
+    assert model.asked == ["beta/b.py"]
+
+
+def test_another_changed_file_costs_every_part(run, monkeypatch) -> None:
+    """The review map tells each part which files the pull request changes, and
+    the part is asked to reason about them."""
+    store = Store()
+    run(store, Model())
+    files = (*FILES, "delta/d.py")
+    monkeypatch.setattr(sys.modules[__name__], "FILES", files)
+    model = Model()
+    run(store, model)
+    assert sorted(model.asked) == sorted(files)
 
 
 def test_a_changed_diff_a_changed_rule_or_another_model_is_a_miss(run, monkeypatch) -> None:
@@ -327,7 +372,21 @@ def test_a_partial_pass_waits_for_the_next_which_approves_with_every_cohort(revi
     result, checks, reviews = review(store, model, delivery=2)
     assert model.asked == ["beta/b.py"] and result["result"] == "pass"
     assert [posted.event for posted in reviews] == ["APPROVE"]
-    assert "3/3 cohorts completed; reused from an earlier pass on this commit: 2." in checks[-1].summary
+    assert "3/3 cohorts completed; reused from an earlier pass: 2." in checks[-1].summary
+
+
+def test_checks_that_finish_between_two_passes_cost_no_part(review, monkeypatch) -> None:
+    """The live run of #2344: the CI block grew between two passes on one head
+    and every finished part was reviewed again."""
+    store = Store()
+    review(store, Model(down={"beta/b.py"}, clean=FILES))
+    monkeypatch.setattr(cr_dispatch, "list_check_runs_for_ref", lambda *_a: [
+        {"name": "tests", "status": "completed", "conclusion": "success"},
+        {"name": "lint", "status": "completed", "conclusion": "failure"},
+    ])
+    model = Model(clean=FILES)
+    review(store, model, delivery=2)
+    assert model.asked == ["beta/b.py"]
 
 
 def test_a_pass_the_budget_cut_short_waits_when_it_made_progress(review, monkeypatch) -> None:

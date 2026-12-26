@@ -1,14 +1,14 @@
-"""Keep each finished cohort of a private review, so a re-run on the same head
-reviews only what is left (#2342).
+"""Keep each finished cohort of a private review, so the next pass on the pull
+request reviews only what is left or changed (#2342, #2344).
 
 A private review runs on one self-hosted model and a large pull request does
 not fit one pass. Every pass used to start from zero, so it never finished.
 
 `llm_client` asks a `CohortResume` for finished cohorts before it schedules any
 and hands it each cohort as it completes. The key is a hash of everything that
-decides the answer: the pull request, its head and base, the requested model
-and the exact messages sent, which hold the diff, the context and the rules.
-Any difference is a miss.
+can decide the answer: the pull request, the requested model and the messages
+`_Tier1Review._keys` builds, which hold the diff, the context and the rules but
+no sha and no CI state. Any difference is a miss.
 
 It only ever saves model calls. A cohort is stored when it ended a full review,
 the verdict still needs every cohort, and a store that fails turns itself off
@@ -103,7 +103,7 @@ class CohortResume:
         """The identity of one cohort's review."""
         where = [
             pr_context.get(name)
-            for name in ("installation_id", "repo", "pr_number", "head_sha", "base_sha", "pr_base_sha")
+            for name in ("installation_id", "repo", "pr_number")
         ]
         material = json.dumps([_FORMAT, self._scope, where, model, list(messages)], sort_keys=True)
         return hashlib.sha256(material.encode("utf-8")).hexdigest()

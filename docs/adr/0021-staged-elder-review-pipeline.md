@@ -91,8 +91,13 @@ append keeps the full-timeout reserve.
 Amendment (#2342, 2026-12-26). A private review has one self-hosted model and
 may need more than one pass. Each cohort or file chunk that ends a full review
 is kept for 24 hours in the `grug_kv` table under a hash of the repository,
-pull request, head, base, requested model and the exact messages sent. A later
-pass on the same head reuses what matches and spends its budget on the rest, so
+pull request, requested model and the messages sent, less what cannot decide
+the answer (#2344): the base and head sha, the CI block and the grouping of the
+review map. So a push costs the cohorts whose own hunks or files it changes. It
+costs every cohort when it changes something all of them see: the set of
+changed files, the cross-file snippets, the title, the body, the linked ticket,
+the docs or the rules. A later pass reuses what matches and spends its budget
+on the rest, so
 its plan is not cut to `GRUG_REVIEW_MAX_COHORTS`. The verdict still needs every
 cohort. A pass that completes a new cohort waits for the next queue delivery,
 one that completes none publishes and ends the re-runs, and the queue's

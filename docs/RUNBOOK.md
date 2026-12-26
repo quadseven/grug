@@ -685,7 +685,7 @@ Repeated failures reach the rerun DLQ.
   means the C allocator keeps freed memory. A figure that could not be read is
   null and named in `failed`.
 - `elder_cohorts_resumed` counts the cohorts a private review reused from an
-  earlier pass on the same head and those left to review (#2342).
+  earlier pass and those left to review (#2342).
   `elder_cohort_store_unavailable` means the database refused, and that pass
   reviewed every cohort.
 - **Elder fallback failed:** the cave fallback is LIVE
