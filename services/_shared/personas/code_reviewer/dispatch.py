@@ -87,6 +87,7 @@ from llm_client import (
 from ledger import SECOND_LINEAGE_REVIEWER
 from redact import redact_secrets
 from voice_pack import VoiceSelection, entitled_voice
+from review_ladder import unfinished_reason
 from review_evidence import ElderEvidence, assemble_evidence
 from source_parse import is_giant, mark_giant_review, too_large
 from personas.review_publish import (
@@ -5360,6 +5361,9 @@ class _QuarantinedPassResult:
     model_calls: int
     dropped_by_check: tuple[tuple[str, int], ...] = ()
     dropped_blocking: tuple[DroppedFinding, ...] = ()
+    # Log only: a fixed code (`unfinished_reason`) and the models that answered.
+    reason: str = ""
+    models: tuple[str, ...] = ()
 
 
 def _execute_quarantined_pass(
@@ -5385,12 +5389,15 @@ def _execute_quarantined_pass(
     findings: tuple[Finding, ...] | None = None
     graded: CodeReviewEvaluation | None = None
     model_calls = 0
+    reason = ""
+    models: tuple[str, ...] = ()
     try:
         with _review_deadline(started + _staged_review_budget_s()):
             response = review_diff(
                 quarantined, installation_id=installation_id, voice=voice,
                 cancel_event=cancel_event,
             )
+            reason, models = unfinished_reason(response), response.models_used
             coverage = response.coverage
             model_calls = coverage.total_cohorts if coverage else 1
             if response.kind == "reviewed":
@@ -5409,6 +5416,7 @@ def _execute_quarantined_pass(
                 outcome = "partial" if response.error else "reviewed"
                 model_calls += _adjudication_calls(response)
     except Exception as e:  # noqa: BLE001 - additive; the normal review stands
+        reason = "error"
         log.warning(
             "elder_quarantined_pass_failed",
             extra={"pr": pr, "kind": type(e).__name__}, exc_info=True,
@@ -5416,6 +5424,8 @@ def _execute_quarantined_pass(
     return _QuarantinedPassResult(
         findings=findings,
         outcome=outcome,
+        reason=reason,
+        models=models,
         sensitive_paths=len(paths),
         model_calls=model_calls,
         dropped_by_check=graded.dropped_by_check if graded and findings is not None else (),
@@ -5430,14 +5440,14 @@ def _merge_quarantined_pass(
     installation_id: int,
     pr: str,
 ) -> tuple[CodeReviewEvaluation, str]:
-    outcome = result.outcome
+    outcome, reason = result.outcome, result.reason
     merged = None
     if result.findings is not None:
         try:
             merged = merge_by_fingerprint(evaluation.findings, result.findings)
         except Exception as e:  # noqa: BLE001 - additive; the normal review stands
             merged = None
-            outcome = "unavailable"
+            outcome, reason = "unavailable", "error"
             log.warning(
                 "elder_quarantined_pass_failed",
                 extra={"pr": pr, "kind": type(e).__name__}, exc_info=True,
@@ -5448,6 +5458,8 @@ def _merge_quarantined_pass(
             "installation_id": installation_id,
             "pr": pr,
             "outcome": outcome,
+            "reason": reason,
+            "models": list(result.models),
             "sensitive_paths": result.sensitive_paths,
             "model_calls": result.model_calls,
             "added": merged.added if merged else 0,

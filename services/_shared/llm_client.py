@@ -105,7 +105,7 @@ from review_ladder import (
     _DEGENERATE_MAX_OUTPUT_TOKENS,
     _DEGENERATE_MIN_DIFF_CHARS,
     _LOW_CONFIDENCE_PREFIX,
-    _cave_empty_is_trusted,
+    _cave_empty_distrust,
     _empty_answers_agree,
     _empty_confirms_nothing,
     _free_empty_may_confirm,
@@ -7518,7 +7518,14 @@ def _review_cave_primary(
             # kinds leave it None.
             assert outcome.model is not None
             resolved_model = outcome.model
-            if not outcome.findings and not _cave_empty_is_trusted(outcome):
+            if not outcome.findings and (distrust := _cave_empty_distrust(outcome)):
+                log.info(
+                    "llm_cave_empty_untrusted",
+                    extra={
+                        "reason": distrust, "model": resolved_model,
+                        **_review_attempt_log_context(pr_tags),
+                    },
+                )
                 last_error = f"{backend.value}: untrusted empty review"
                 if cave_low_confidence is None:
                     cave_low_confidence = _untrusted_empty_review(

@@ -776,6 +776,20 @@ def test_the_cave_trusts_an_empty_only_from_its_own_models() -> None:
     )
 
 
+@pytest.mark.parametrize(("model", "tokens", "reason"), [
+    ("nvidia/spilled-model:free", 900, "model_not_listed"),
+    (review_ladder._CAVE_REVIEW_CODER_DEFAULT_MODEL, 7, "short_answer"),
+    ("", 900, "model_unnamed"),
+])
+def test_an_untrusted_cave_empty_logs_which_rule_refused_it(caplog, model, tokens, reason) -> None:
+    with caplog.at_level("INFO"):
+        _walk_to_free_pool(_EMPTY_LONG, cave=_cave_answer(model, tokens))
+
+    row = next(r for r in caplog.records if r.getMessage() == "llm_cave_empty_untrusted")
+    assert row.reason == reason
+    assert not model or row.model == model
+
+
 def test_a_cave_low_confidence_answer_names_its_own_tier() -> None:
     resp = _walk_to_free_pool(_EMPTY_LONG, cave=_cave_answer("nvidia/spilled-model:free", 900))
 
