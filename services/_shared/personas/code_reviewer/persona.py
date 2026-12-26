@@ -234,6 +234,9 @@ class CodeReviewEvaluation:
     # exact omit form. `evaluate_diff` is pure, so dispatch logs them with
     # the head.
     omit_dropped_rules: tuple[str, ...] = ()
+    # Rule, path and line of every dropped candidate. The summary names them,
+    # so a real fault that ends in a withdrawal of its other half is not lost.
+    withdrawn_places: tuple[tuple[str, str, int], ...] = ()
     # #2338: how many findings each check dropped before publication, as
     # (check, count) sorted by check, over every pass merged into this one.
     dropped_by_check: tuple[tuple[str, int], ...] = ()
@@ -345,6 +348,7 @@ def with_extra_findings(
         dropped_hallucinations=evaluation.dropped_hallucinations,
         dropped_withdrawn=evaluation.dropped_withdrawn,
         omit_dropped_rules=evaluation.omit_dropped_rules,
+        withdrawn_places=evaluation.withdrawn_places,
         dropped_by_check=evaluation.dropped_by_check,
         dropped_blocking=evaluation.dropped_blocking,
         degraded_reason=evaluation.degraded_reason,
@@ -370,6 +374,7 @@ def with_findings(
         dropped_hallucinations=evaluation.dropped_hallucinations,
         dropped_withdrawn=evaluation.dropped_withdrawn,
         omit_dropped_rules=evaluation.omit_dropped_rules,
+        withdrawn_places=evaluation.withdrawn_places,
         dropped_by_check=evaluation.dropped_by_check,
         dropped_blocking=evaluation.dropped_blocking,
         degraded_reason=evaluation.degraded_reason,
@@ -421,6 +426,7 @@ def with_degradation(
         dropped_hallucinations=evaluation.dropped_hallucinations,
         dropped_withdrawn=evaluation.dropped_withdrawn,
         omit_dropped_rules=evaluation.omit_dropped_rules,
+        withdrawn_places=evaluation.withdrawn_places,
         dropped_by_check=evaluation.dropped_by_check,
         dropped_blocking=evaluation.dropped_blocking,
         degraded_reason=other.degraded_reason,
@@ -497,13 +503,13 @@ def evaluate_diff(
     cross_file = cross_file_contents or {}
     kept: list[Finding] = []
     dropped = 0
-    withdrawn = 0
+    withdrawn: list[tuple[str, str, int]] = []
     omit_dropped: list[str] = []
     for raw in llm_response.findings:
         # grug#1397: the reviewer ruled this candidate out itself. It must
         # not become a thread or move the verdict; count it and move on.
         if is_withdrawn_finding(raw):
-            withdrawn += 1
+            withdrawn.append((raw.rule, raw.path, raw.line))
             # A merge of two omit candidates carries the flag, so the text
             # decides the log, not the flag.
             if concludes_omit(raw):
@@ -593,7 +599,8 @@ def evaluate_diff(
             else _derive_conclusion(kept_findings, degraded_reason)
         ),
         dropped_hallucinations=dropped,
-        dropped_withdrawn=withdrawn,
+        dropped_withdrawn=len(withdrawn),
+        withdrawn_places=tuple(withdrawn),
         omit_dropped_rules=tuple(omit_dropped),
         degraded_reason=degraded_reason,
         coverage=llm_response.coverage,
