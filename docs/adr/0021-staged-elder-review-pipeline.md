@@ -88,6 +88,18 @@ never attempted. A deadline-cut call does not feed the slow bench, and a cohort
 the deadline cut is reported as never attempted. The post-publish reasoner
 append keeps the full-timeout reserve.
 
+Amendment (#2342, 2026-12-26). A private review has one self-hosted model and
+may need more than one pass. Each cohort or file chunk that ends a full review
+is kept for 24 hours in the `grug_kv` table under a hash of the repository,
+pull request, head, base, requested model and the exact messages sent. A later
+pass on the same head reuses what matches and spends its budget on the rest, so
+its plan is not cut to `GRUG_REVIEW_MAX_COHORTS`. The verdict still needs every
+cohort. A pass that completes a new cohort waits for the next queue delivery,
+one that completes none publishes and ends the re-runs, and the queue's
+delivery limit stays the upper bound. A forced review reuses only its own
+passes. If the store fails, the pass reviews every cohort. A row holds the
+findings and the model names, never the prompt or the diff.
+
 The post-publish reasoner append uses the same cohort plan when invoked
 directly. Tiered reviews that already required staging do not start that second
 discovery pass inside the same durable job: their findings still receive the

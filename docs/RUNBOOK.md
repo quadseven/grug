@@ -684,6 +684,10 @@ Repeated failures reach the rerun DLQ.
   at quiet points means the process keeps something; only `c_free_mib` high
   means the C allocator keeps freed memory. A figure that could not be read is
   null and named in `failed`.
+- `elder_cohorts_resumed` counts the cohorts a private review reused from an
+  earlier pass on the same head and those left to review (#2342).
+  `elder_cohort_store_unavailable` means the database refused, and that pass
+  reviewed every cohort.
 - **Elder fallback failed:** the cave fallback is LIVE
   (ADR-0005, #310/#316/#313). A one-cloud failure is visible as a provisional
   partial review and is retried rather than marked complete.

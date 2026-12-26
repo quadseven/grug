@@ -1,0 +1,416 @@
+"""A re-run of a private review on the same head carries on where the last
+pass stopped (#2342).
+
+Seams: `review_diff` with the model provider replaced at `httpx.post` and an
+in-memory store in place of Postgres, then the rendered check summary and the
+queue's lifecycle decision. The Postgres store has its own tests against a real
+database in `services/api/tests/test_pg_stores.py`.
+"""
+from __future__ import annotations
+
+import json
+import sys
+
+import httpx
+import pytest
+
+import llm_client as lc
+import model_availability as availability
+from adapters import pg_cohort_store
+from adapters.pg_cohort_store import CohortStoreUnavailable
+from cohort_resume import CohortResume
+from llm_client import Hunk, cohort_resume_scope, review_diff
+from personas import review_publish
+from personas.code_reviewer import dispatch as cr_dispatch
+from personas.code_reviewer.judge import RefuteOutcome
+from review_evidence import assemble_evidence
+from review_lifecycle import ReviewResult, rerun_pending
+
+FILES = ("alpha/a.py", "beta/b.py", "gamma/c.py")
+CONTEXT = {
+    "repo": "o/r", "pr_number": 7, "repo_private": True, "title": "t", "body": "b",
+    "head_sha": "h" * 40, "base_sha": "b" * 40, "pr_base_sha": "b" * 40,
+}
+
+
+class Store:
+    """The store's contract: rows by key, last write wins."""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, dict] = {}
+
+    def load(self, keys):
+        return {key: json.loads(json.dumps(self.rows[key])) for key in keys if key in self.rows}
+
+    def save(self, key, data) -> None:
+        self.rows[key] = data
+
+
+class Model:
+    """The self-hosted model. A prompt whose diff holds a path in `down`
+    fails; any other gets one finding per path, or none for `clean` paths."""
+
+    def __init__(self, down=(), clean=(), severity="low") -> None:
+        self.down, self.clean, self.severity = set(down), set(clean), severity
+        self.asked: list[str] = []
+
+    def __call__(self, _url, **kwargs):
+        prompt = kwargs["json"]["messages"][1]["content"]
+        paths = [path for path in FILES if f"### {path}\n" in prompt]
+        self.asked.extend(paths)
+        if self.down.intersection(paths):
+            return httpx.Response(500, text="down")
+        findings = [
+            {"path": path, "line": 1, "rule": "lost-error", "severity": self.severity,
+             "message": f"The error in {path} is lost."}
+            for path in paths if path not in self.clean
+        ]
+        return httpx.Response(200, json={
+            "model": "served-model",
+            "choices": [{"message": {"role": "assistant", "content": json.dumps({"findings": findings})}}],
+            "usage": {"prompt_tokens": 9_000, "completion_tokens": 400},
+        })
+
+
+@pytest.fixture(autouse=True)
+def _self_hosted(monkeypatch):
+    for name in (
+        "_repo_learnings_block", "_repo_guidelines_block", "_team_practices_block", "_few_shot_block",
+    ):
+        monkeypatch.setattr(lc, name, lambda *_a, **_kw: "")
+    monkeypatch.setattr(lc, "_RETRY_SLEEP", lambda _s: None)
+    monkeypatch.setattr(availability, "_bench_state", {}, raising=False)
+    monkeypatch.setattr(availability, "_slow_bench_state", {}, raising=False)
+    monkeypatch.setenv("GRUG_CAVE_GATEWAY_URL", "http://gateway.test:8080")
+    monkeypatch.setenv("GRUG_CAVE_REVIEW_MODEL", "model-a")
+    monkeypatch.setenv("GRUG_REVIEW_DEPTH", "tiered")
+    monkeypatch.setenv("GRUG_REVIEW_COHORT_FILES", "1")
+
+
+@pytest.fixture
+def run(monkeypatch):
+    """One pass: `run(store, model, **context)` -> (response, resume)."""
+    def _run(store, model, *, body="+value = call()", scope="", **context):
+        monkeypatch.setattr(httpx, "post", model)
+        resume = CohortResume(load=store.load, save=store.save, scope=scope)
+        hunks = [Hunk(path=path, body=f"@@ -1 +1 @@\n{body}") for path in FILES]
+        with cohort_resume_scope(resume):
+            out = review_diff(
+                assemble_evidence(hunks, pr_context={**CONTEXT, **context}), installation_id=2,
+            )
+        return out, resume
+    return _run
+
+
+def test_a_second_pass_asks_only_for_the_cohorts_the_first_did_not_complete(run) -> None:
+    store = Store()
+    first, _ = run(store, Model(down={"beta/b.py"}))
+    assert first.error.startswith("partial review:")
+
+    second_model = Model()
+    second, _ = run(store, second_model)
+
+    assert second_model.asked == ["beta/b.py"]
+    assert second.kind == "reviewed" and second.error == ""
+    assert second.coverage.complete and second.coverage.reused_cohorts == 2
+    assert {finding.path for finding in second.findings} == set(FILES)
+
+
+def test_a_finding_survives_the_store_whole(run) -> None:
+    """Expected: the finding the first pass returned, as the judge and the
+    verdict read every field of it."""
+    store = Store()
+    first, _ = run(store, Model(severity="high"))
+    second, _ = run(store, Model())
+    assert first.findings and second.findings == first.findings
+    assert (second.backend_used, second.models_used) == (first.backend_used, first.models_used)
+
+
+def test_a_review_with_every_cohort_kept_asks_no_model(run) -> None:
+    store = Store()
+    run(store, Model())
+    model = Model()
+    out, resume = run(store, model)
+    assert model.asked == [] and out.coverage.reused_cohorts == len(FILES)
+    assert resume.stalled
+
+
+@pytest.mark.parametrize("change", [
+    {"head_sha": "c" * 40}, {"base_sha": "c" * 40}, {"repo": "o/other"}, {"pr_number": 8},
+    {"installation_id": 3}, {"body": "another description"}, {"scope": "forced:1.0"},
+], ids=lambda change: next(iter(change)))
+def test_any_difference_in_what_was_asked_is_a_miss(run, change) -> None:
+    """The ticket's key: repo, PR, head, base and the content the cohort saw,
+    plus a forced review's own scope (#2268). Expected: every file is asked."""
+    store = Store()
+    run(store, Model())
+    model = Model()
+    out, _ = run(store, model, **change)
+    assert sorted(model.asked) == sorted(FILES) and out.coverage.reused_cohorts == 0
+
+
+def test_a_changed_diff_a_changed_rule_or_another_model_is_a_miss(run, monkeypatch) -> None:
+    store = Store()
+    run(store, Model())
+    model = Model()
+    run(store, model, body="+value = other()")
+    assert sorted(model.asked) == sorted(FILES)
+
+    monkeypatch.setattr(lc, "_team_practices_block", lambda *_a: "A new team rule.")
+    model = Model()
+    run(store, model)
+    assert sorted(model.asked) == sorted(FILES)
+
+    monkeypatch.setenv("GRUG_CAVE_REVIEW_MODEL", "model-b")
+    model = Model()
+    run(store, model)
+    assert sorted(model.asked) == sorted(FILES)
+
+
+def test_a_store_that_fails_means_a_full_pass(run) -> None:
+    class Broken(Store):
+        calls = 0
+
+        def load(self, keys):
+            self.calls += 1
+            raise CohortStoreUnavailable("read")
+
+        def save(self, key, data):
+            raise AssertionError("a store that failed is not asked again in this pass")
+
+    store, model = Broken(), Model(down={"beta/b.py"})
+    out, resume = run(store, model)
+    assert set(model.asked) == set(FILES) and store.calls == 1
+    assert out.error.startswith("partial review:")
+    assert not resume.progressed and not resume.stalled
+
+
+def test_a_store_that_cannot_write_does_not_count_as_progress(run) -> None:
+    class ReadOnly(Store):
+        def save(self, key, data):
+            raise CohortStoreUnavailable("write")
+
+    out, resume = run(ReadOnly(), Model())
+    assert out.kind == "reviewed" and out.error == ""
+    assert not resume.progressed and not resume.stalled
+
+
+def test_an_unreadable_row_is_reviewed_again(run) -> None:
+    store = Store()
+    run(store, Model())
+    broken = next(iter(store.rows))
+    store.rows[broken] = {"findings": "text"}
+    model = Model()
+    out, _ = run(store, model)
+    assert len(model.asked) == 1 and out.error == "" and out.coverage.reused_cohorts == 2
+
+
+def test_a_pass_that_completes_nothing_new_is_stalled_and_still_partial(run) -> None:
+    store, down = Store(), {"beta/b.py"}
+    _, first = run(store, Model(down=down))
+    out, second = run(store, Model(down=down))
+    assert first.progressed and not first.stalled
+    assert second.stalled and not second.progressed
+    assert out.error.startswith("partial review:") and not out.coverage.complete
+
+
+def test_the_file_split_keeps_its_finished_chunks(run, monkeypatch) -> None:
+    """Two cohorts of two files fail whole and are reviewed file by file. The
+    next pass splits only the second one, asks only for the file that failed,
+    and the pass after that asks for nothing."""
+    files = ("alpha/a.py", "alpha/b.py", "beta/c.py", "beta/d.py")
+    monkeypatch.setattr(sys.modules[__name__], "FILES", files)
+    monkeypatch.setenv("GRUG_REVIEW_COHORT_FILES", "2")
+
+    class WholeFails(Model):
+        def __call__(self, url, **kwargs):
+            prompt = kwargs["json"]["messages"][1]["content"]
+            paths = tuple(path for path in files if f"### {path}\n" in prompt)
+            if len(paths) > 1:
+                self.asked.append(paths)
+                return httpx.Response(500, text="too large")
+            return super().__call__(url, **kwargs)
+
+    store = Store()
+    first, _ = run(store, WholeFails(down={"beta/d.py"}))
+    assert first.error.startswith("partial review:")
+    model = WholeFails()
+    second, _ = run(store, model)
+    assert set(model.asked) == {("beta/c.py", "beta/d.py"), "beta/d.py"}
+    assert second.error == "" and {finding.path for finding in second.findings} == set(files)
+
+    model = WholeFails()
+    third, _ = run(store, model)
+    assert model.asked == [] and third.error == ""
+
+
+def test_a_resumed_review_plans_every_cohort(run, monkeypatch) -> None:
+    """The cap on cohorts is what one pass can run. Expected: three files, one
+    per cohort, all planned, though the cap says two."""
+    monkeypatch.setenv("GRUG_REVIEW_MAX_COHORTS", "2")
+    out, _ = run(Store(), Model())
+    assert out.coverage.total_cohorts == 3 and out.coverage.complete
+
+
+def test_a_private_cohort_holds_no_time_back_for_the_lane(monkeypatch) -> None:
+    """Fifteen cohorts share the 700 second budget: 46.7 seconds each. The
+    lane's 60 second reserve cut every one to the 30 second minimum, though a
+    private review never asks the lane. The floor is the 60 seconds a cohort
+    must have left to start."""
+    monkeypatch.setattr(lc, "_subscription_lane_can_answer", lambda: True)
+    now = 1_000.0
+    monkeypatch.setattr(lc.time, "monotonic", lambda: now)
+
+    def rung(**options) -> float:
+        with lc._review_deadline(now + 700), lc._cohort_share(0, 15, **options):
+            return lc._RUNG_DEADLINE.get() - now
+
+    assert rung() == 30.0
+    assert rung(lane_asked=False) == pytest.approx(700 / 15)
+    assert rung(lane_asked=False, floor_seconds=60.0) == 60.0
+
+
+# --- the dispatch: publish, wait or approve ---------------------------------
+
+HEAD, BASE = "h" * 40, "b" * 40
+DIFF = "".join(
+    f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old = call()\n+value = call()\n"
+    for path in FILES
+)
+
+
+@pytest.fixture
+def review(monkeypatch):
+    """One delivery of a private pull request's review through the dispatch.
+    GitHub is replaced at the publish calls and the judge keeps every finding.
+    `review(store, model, delivery=N)` -> (result, checks, reviews)."""
+    for module in (cr_dispatch, review_publish):
+        monkeypatch.setattr(module, "with_install_token_retry", lambda _inst, fn: fn("token"))
+    monkeypatch.setattr(cr_dispatch, "list_check_runs_for_ref", lambda *_a: [])
+    monkeypatch.setattr(cr_dispatch, "grade_findings", lambda *_a, **_kw: ())
+    monkeypatch.setattr(cr_dispatch, "refute_with_outcome", lambda *_a: RefuteOutcome((), frozenset()))
+    monkeypatch.setattr(
+        httpx, "get", lambda *_a, **_kw: httpx.Response(200, text=DIFF, request=httpx.Request("GET", "http://t")),
+    )
+
+    def _review(store, model, *, delivery=1, **payload):
+        checks, reviews = [], []
+        monkeypatch.setattr(httpx, "post", model)
+        monkeypatch.setattr(pg_cohort_store, "load_cohorts", store.load)
+        monkeypatch.setattr(pg_cohort_store, "save_cohort", store.save)
+        monkeypatch.setattr(
+            cr_dispatch, "post_check_run",
+            lambda *_a, result=None, **_kw: checks.append(result or _a[3]) or {"id": 1},
+        )
+        monkeypatch.setattr(
+            cr_dispatch, "post_review", lambda *_a, result, **_kw: reviews.append(result) or {"id": 2},
+        )
+        result = cr_dispatch.dispatch_code_review({
+            "action": "opened", "installation": {"id": 11},
+            "repository": {"id": 22, "name": "r", "owner": {"login": "o"}, "private": True},
+            "pull_request": {
+                "number": 7, "head": {"sha": HEAD}, "base": {"sha": BASE},
+                "title": "t", "body": "b", "user": {"login": "alice"},
+            },
+            **payload,
+        }, blocking=True, rerun_pending=rerun_pending(delivery))
+        return result, checks, reviews
+    return _review
+
+
+def test_a_partial_pass_waits_for_the_next_which_approves_with_every_cohort(review) -> None:
+    store, clean = Store(), FILES
+    result, _, reviews = review(store, Model(down={"beta/b.py"}, clean=clean))
+    assert result["rerun_scheduled"] == "true" and reviews == []
+
+    model = Model(clean=clean)
+    result, checks, reviews = review(store, model, delivery=2)
+    assert model.asked == ["beta/b.py"] and result["result"] == "pass"
+    assert [posted.event for posted in reviews] == ["APPROVE"]
+    assert "3/3 cohorts completed; reused from an earlier pass on this commit: 2." in checks[-1].summary
+
+
+def test_a_pass_the_budget_cut_short_waits_when_it_made_progress(review, monkeypatch) -> None:
+    """No model failed, so this is not an outage: it used to publish the
+    partial review and end the asked-for re-run there."""
+    monkeypatch.setattr(lc, "_remaining_staged_budget_s", lambda *_a: 0.0)
+    model = Model(clean=FILES)
+    result, _, reviews = review(Store(), model)
+    assert model.asked == ["alpha/a.py"]
+    assert result["rerun_scheduled"] == "true" and reviews == []
+
+
+def test_a_pass_that_adds_nothing_publishes_and_ends_the_re_runs(review) -> None:
+    store, down = Store(), {"beta/b.py"}
+    review(store, Model(down=down, clean=FILES))
+    result, checks, reviews = review(store, Model(down=down, clean=FILES), delivery=2)
+    assert result["degraded_reason"] == "partial_review" and "rerun_scheduled" not in result
+    assert not ReviewResult.from_dispatch(result, rerun_ahead=True).rerun_scheduled
+    assert checks[-1].conclusion == "failure"
+    assert "APPROVE" not in [posted.event for posted in reviews]
+
+
+def test_the_last_delivery_publishes_the_partial_review_it_has(review) -> None:
+    """The queue's own bound, four deliveries, ends the re-runs even when a
+    pass still makes progress."""
+    result, checks, reviews = review(Store(), Model(down={"beta/b.py"}, clean=FILES), delivery=4)
+    assert result["degraded_reason"] == "partial_review" and "rerun_scheduled" not in result
+    assert checks[-1].conclusion == "failure"
+    assert "APPROVE" not in [posted.event for posted in reviews]
+
+
+def test_a_blocking_finding_from_an_earlier_pass_still_blocks(review) -> None:
+    store = Store()
+    review(store, Model(down={"beta/b.py"}, clean={"gamma/c.py"}, severity="critical"))
+    result, checks, reviews = review(store, Model(clean=FILES), delivery=2)
+    assert "degraded_reason" not in result and checks[-1].conclusion == "failure"
+    assert [posted.event for posted in reviews] == ["REQUEST_CHANGES"]
+    assert [comment.path for comment in reviews[0].comments] == ["alpha/a.py"]
+
+
+def test_a_security_pass_out_of_time_gets_one_more_pass(review, monkeypatch) -> None:
+    """The code-only pass runs after every cohort and an unfinished one is
+    never approved. The pass that completes the cohorts earns a re-run; one
+    that completes none publishes, so an unanswered security pass ends."""
+    monkeypatch.setattr(
+        cr_dispatch, "_review_additional_lineages",
+        lambda _run, _diff, _evidence, _voice, _response, evaluation: (evaluation, "security pass unfinished", ""),
+    )
+    store = Store()
+    result, _, reviews = review(store, Model(clean=FILES))
+    assert result["rerun_scheduled"] == "true" and reviews == []
+    model = Model(clean=FILES)
+    result, _, reviews = review(store, model, delivery=2)
+    assert model.asked == [] and "rerun_scheduled" not in result
+    assert [posted.event for posted in reviews] == ["COMMENT"]
+
+
+def test_a_store_that_fails_never_approves_a_partial_review(review) -> None:
+    class Down(Store):
+        def load(self, keys):
+            raise CohortStoreUnavailable("read")
+
+    model = Model(down={"beta/b.py"}, clean=FILES)
+    _, _, reviews = review(Down(), model, delivery=4)
+    assert set(model.asked) == set(FILES)
+    assert "APPROVE" not in [posted.event for posted in reviews]
+
+
+def test_a_forced_review_resumes_only_its_own_passes(review) -> None:
+    store = Store()
+    review(store, Model(clean=FILES))
+    forced = {"forced": True, "forced_at": 5.0}
+    first = Model(down={"beta/b.py"}, clean=FILES)
+    review(store, first, **forced)
+    assert set(first.asked) == set(FILES)
+    second = Model(clean=FILES)
+    review(store, second, delivery=2, **forced)
+    assert second.asked == ["beta/b.py"]
+
+
+def test_a_public_review_keeps_nothing(review) -> None:
+    store = Store()
+    review(store, Model(clean=FILES), repository={
+        "id": 22, "name": "r", "owner": {"login": "o"}, "private": False,
+    })
+    assert store.rows == {}

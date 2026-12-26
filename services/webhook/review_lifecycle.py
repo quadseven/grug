@@ -171,13 +171,16 @@ class ReviewResult:
     ) -> ReviewResult:
         """`rerun_ahead` is `rerun_pending(delivery_count)`: with a re-run
         still scheduled, a `RETRIED_FAIL_OPEN_REASONS` skip counts as
-        `rerun_scheduled` even though dispatch did not mark it."""
+        `rerun_scheduled` even though dispatch did not mark it. Not when it
+        says `resume_stalled` (#2342): the review keeps its finished cohorts
+        between passes and this pass finished none, so another would not."""
         reason = str(result.get("degraded_reason", "") or "")
         return cls(
             result=result.get("result"),
             degraded_reason=reason,
             rerun_scheduled=bool(result.get("rerun_scheduled")) or (
                 rerun_ahead and reason in RETRIED_FAIL_OPEN_REASONS
+                and not (reason == "partial_review" and result.get("resume_stalled"))
             ),
         )
 

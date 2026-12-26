@@ -121,6 +121,8 @@ def _coverage_lines(coverage) -> str:
     capped = coverage.capped_cohorts
     if capped:
         parts += f"; hit the token cap: {', '.join(str(i) for i in capped)}"
+    if coverage.reused_cohorts:
+        parts += f"; reused from an earlier pass on this commit: {coverage.reused_cohorts}"
     lines = (
         f"\n\nCoverage: {coverage.completed_cohorts}/{coverage.total_cohorts} "
         f"cohorts completed{parts}."
