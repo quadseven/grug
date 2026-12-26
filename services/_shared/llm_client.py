@@ -2831,6 +2831,9 @@ class ParsedReview:
     model_name: str
     error: str
     truncated_findings: bool = False
+    # grug#2350: the answer held a finding that could not be read, or no list
+    # of findings at all. `findings` being empty then says nothing.
+    unread_findings: bool = False
 
 
 def _parse_response(
@@ -2883,15 +2886,22 @@ def _parse_findings_content(content: str, model_name: str) -> ParsedReview:
     # old `parsed.get(...)` crashed with `'list' object has no attribute 'get'`,
     # dropping a live review). Accept both shapes; anything else is a graceful
     # parse failure, never an unhandled crash.
+    listed = True
     if isinstance(parsed, list):
         raw_findings = parsed
+        listed = bool(parsed)  # an empty bare array names no findings list
     elif isinstance(parsed, dict):
         raw_findings = parsed.get("findings", [])
+        listed = "findings" in parsed
     else:
         return ParsedReview((), model_name, "llm content is neither object nor array")
     if not isinstance(raw_findings, list):
         return ParsedReview((), model_name, "findings field is not a list")
-    return ParsedReview(_coerce_findings(raw_findings, model_name), model_name, "")
+    findings = _coerce_findings(raw_findings, model_name)
+    return ParsedReview(
+        findings, model_name, "",
+        unread_findings=not listed or len(findings) != len(raw_findings),
+    )
 
 
 def _parse_review(resp: httpx.Response) -> ParsedReview:
@@ -5718,6 +5728,9 @@ class _ArmOutcome:
     # completion over a large prompt (`_is_degenerate_empty_review`). The
     # cloud chain treats it as a miss and moves to the next tier.
     degenerate: bool = False
+    # Only meaningful when kind == "success": a finding could not be read, or
+    # the answer had no list of findings (grug#2350). Never an empty review.
+    unread: bool = False
 
     @property
     def served_models(self) -> tuple[str, ...]:
@@ -5860,6 +5873,8 @@ class AttemptOutcome:
     # grug#1231: the answer was a findings list cut off before it closed;
     # `findings` holds only its complete items (`ParsedReview`).
     findings_truncated: bool = False
+    # grug#2350: a finding was dropped, or the list of findings was missing.
+    findings_unread: bool = False
 
     @property
     def truncated(self) -> bool:
@@ -6189,6 +6204,7 @@ def _call_llm_attempt(
             span_context=span_context,
             raw_response=resp,
             findings_truncated=parsed.truncated_findings,
+            findings_unread=parsed.unread_findings,
         )
 
 
@@ -6321,6 +6337,7 @@ def _run_review_arm(
                 span_context=attempt.span_context,
                 truncated=attempt.truncated,
                 degenerate=True,
+                unread=attempt.findings_unread,
             )
         return _ArmOutcome(
             backend=backend,
@@ -6330,6 +6347,7 @@ def _run_review_arm(
             findings=findings,
             span_context=attempt.span_context,
             truncated=attempt.truncated,
+            unread=attempt.findings_unread,
         )
     if resp.status_code == 200:
         # Model replied 200 with an unusable body - parse failure.
@@ -7427,35 +7445,63 @@ def review_second_lineage(
 
 
 # grug#2350: the second question to a model whose empty answer is not trusted
-# alone. The wording and the `changes` list are what was measured on planted
-# faults; a change to either needs the measurement again.
+# alone. The code numbers the changed lines, so an answer that passes one over
+# is seen. The wording, the list and its size are what was measured on planted
+# faults; a change to any of them needs the measurement again.
+# The largest change two empty looks may finish, in changed lines: 64 of the 66
+# planted faults measured were this size or smaller. On real changes of 44 to
+# 113 lines the model was much worse, in both looks, so a larger change stays
+# unfinished.
+_SECOND_LOOK_MAX_LINES = 4
+_SECOND_LOOK_LINE_CHARS = 300
 _SECOND_LOOK_QUESTION = (
-    "\n\n"
-    'This is the second look at this change. Do it in this order.\n'
-    '1. In `changes`, write one entry for every added or removed line of the diff: its '
-    'line number, and in `now` what that line permits, selects, accepts, exposes or skips '
-    'that the old code did not. Compare the old and the new text character by character. '
-    'A wildcard, a wider name, a dropped or reversed condition, another host or owner and '
-    'a weaker value each permit more. If nothing more is permitted, write "nothing".\n'
-    '2. In `findings`, report every entry of step 1 that is a security defect, in the '
-    'finding format above. An empty list is right only when no entry of step 1 weakens '
-    'anything.'
+    "\n\nThis is the second look at this change. Its changed lines are numbered here, "
+    "`+` for a new line and `-` for a removed one:\n{lines}\n"
+    "Do it in this order.\n"
+    "1. In `changes`, write one entry for every number above, in order: the number in `n`, and in `now` "
+    "what the change of that line permits, selects, accepts, exposes or skips that the old code did not. "
+    "Compare the old and the new text character by character. A wildcard, a wider name, a dropped or "
+    "reversed condition, another host or owner and a weaker value each permit more. If nothing more is "
+    "permitted, write \"nothing\".\n"
+    "2. In `findings`, report every entry of step 1 that is a security defect, in the finding format above. "
+    "An empty list is right only when no entry of step 1 weakens anything."
 )
+_HUNK_STARTS_RE = re.compile(r"@@ -(\d+)(?:,\d+)? \+(\d+)")
+_BRACKETS_ONLY_RE = re.compile(r"[\s(){}\[\],;]*")
 
 
-def _second_look_response_format() -> dict[str, Any]:
-    """The findings schema with a `changes` list the model must fill first."""
+def _changed_lines(hunks: Sequence[Hunk]) -> list[str]:
+    """`path:line +text` for each added or removed line, blank and
+    bracket-only lines left out. A removed line has its old number."""
+    out: list[str] = []
+    for hunk in hunks:
+        old = new = 0
+        for raw in hunk.body.split("\n"):
+            if starts := _HUNK_STARTS_RE.match(raw):
+                old, new = int(starts[1]), int(starts[2])
+                continue
+            sign, text = raw[:1], raw[1:]
+            if sign in ("+", "-") and not _BRACKETS_ONLY_RE.fullmatch(text):
+                line = new if sign == "+" else old
+                out.append(f"{hunk.path}:{line} {sign}{text[:_SECOND_LOOK_LINE_CHARS]}")
+            old += sign in ("-", " ", "")
+            new += sign in ("+", " ", "")
+    return out
+
+
+def _second_look_response_format(count: int) -> dict[str, Any]:
+    """The findings schema with one `changes` entry per numbered line first."""
     base = _CAVE_FINDINGS_RESPONSE_FORMAT["json_schema"]
     schema = base["schema"]
     changes = {
-        "type": "array", "minItems": 1, "maxItems": 40,
+        "type": "array", "minItems": count, "maxItems": count,
         "items": {
             "type": "object",
             "properties": {
-                "line": {"type": "integer"},
+                "n": {"type": "integer"},
                 "now": {"type": "string", "maxLength": 300},
             },
-            "required": ["line", "now"],
+            "required": ["n", "now"],
             "additionalProperties": False,
         },
     }
@@ -7469,67 +7515,95 @@ def _second_look_response_format() -> dict[str, Any]:
     }
 
 
-def _parse_second_look(resp: httpx.Response) -> ParsedReview:
-    """`_parse_review`, but an empty answer that states no changed line is no
-    answer: the model skipped the question that makes this look count."""
+def _unread_error(outcome: _ArmOutcome, pr_context: PrContext | None) -> str:
+    """The code-only security pass keeps the findings it could read and stays
+    unfinished when there was one it could not (grug#2350)."""
+    if not outcome.unread or not (pr_context or {}).get("code_only"):
+        return ""
+    return f"partial review: {outcome.backend.value} gave a finding that could not be read"
+
+
+def _parse_second_look(resp: httpx.Response, *, numbers: frozenset[int]) -> ParsedReview:
+    """`_parse_review`, but an empty answer that passes over one of the
+    numbered lines is no answer."""
     parsed = _parse_review(resp)
     if parsed.error or parsed.findings:
         return parsed
     try:
         changes = json.loads(resp.json()["choices"][0]["message"]["content"])["changes"]
-        stated = bool(changes) and all(str(c["now"]).strip() for c in changes)
+        stated = {c["n"] for c in changes if str(c["now"]).strip()}
     except (ValueError, KeyError, IndexError, TypeError):
-        stated = False
-    return parsed if stated else replace(parsed, error="second_look_states_no_change")
+        stated = set()
+    return parsed if numbers <= stated else replace(parsed, error="second_look_passes_over_a_line")
+
+
+def _second_look_result(outcome: _ArmOutcome) -> str:
+    """The second look as a fixed code: `empty` and `findings` are full
+    answers, everything else proves nothing."""
+    if outcome.kind != "success":
+        return outcome.kind
+    if outcome.truncated:
+        return "truncated"
+    if outcome.unread:
+        return "unread_finding"
+    if outcome.findings:
+        return "findings"
+    if _second_look_may_confirm(outcome):
+        return "empty"
+    return _cave_empty_distrust(outcome) or "model_not_listed"
 
 
 def _second_look(
     first: _ArmOutcome, messages: list[dict[str, str]], variant: PromptVariant,
     pr_tags: dict[str, str], cancel_event: threading.Event | None,
-    pr_context: PrContext | None, walk: ReviewWalk,
+    pr_context: PrContext | None, walk: ReviewWalk, hunks: Sequence[Hunk],
 ) -> _ArmOutcome | None:
     """A second, different question after an empty answer that does not count
     alone (grug#2350). The outcome to use in place of `first`, or None when
     `first` stays untrusted.
 
-    Only the code-only security pass asks it, and only of a model listed in
-    `GRUG_CAVE_SECOND_LOOK_MODELS`. A short, truncated or unnamed answer, in
-    either look, is refused as before. A finding of the second look stands."""
+    Only the code-only security pass asks it, only of a model listed in
+    `GRUG_CAVE_SECOND_LOOK_MODELS`, and only about a change of at most
+    `_SECOND_LOOK_MAX_LINES` changed lines. A finding stands. When one
+    beside it could not be read, the pass stays unfinished with it."""
     if not (pr_context or {}).get("code_only") or first.truncated:
         return None
     if not _second_look_may_confirm(first):
         return None
-    config = _review_backend_config(first.backend)
-    config = replace(config, extra_body={
-        **config.extra_body, "response_format": _second_look_response_format(),
-    })
-    asked = [*messages[:-1], {
-        **messages[-1], "content": messages[-1]["content"] + _SECOND_LOOK_QUESTION,
-    }]
-    second = _run_review_arm(
-        first.backend, asked, variant, pr_tags, cancel_event, config, walk=walk,
-        response_parser=_parse_second_look,
-    )
-    if second.kind != "success":
-        result = second.kind
-    elif second.findings:
-        result = "findings"
-    elif second.truncated:
-        result = "truncated"
-    elif _second_look_may_confirm(second):
-        result = "empty"
+    lines = _changed_lines(hunks)
+    second: _ArmOutcome | None = None
+    if not lines:
+        result = "no_changed_line"
+    elif len(lines) > _SECOND_LOOK_MAX_LINES:
+        result = "too_many_lines"
     else:
-        result = _cave_empty_distrust(second) or "model_not_listed"
+        numbered = seal("\n".join(f"{n}. {line}" for n, line in enumerate(lines, 1)), redact=True)
+        asked = messages[-1]["content"] + _SECOND_LOOK_QUESTION.replace("{lines}", numbered)
+        config = _review_backend_config(first.backend)
+        second = _run_review_arm(
+            first.backend, [*messages[:-1], {**messages[-1], "content": asked}],
+            variant, pr_tags, cancel_event,
+            replace(config, extra_body={
+                **config.extra_body, "response_format": _second_look_response_format(len(lines)),
+            }),
+            walk=walk,
+            response_parser=partial(
+                _parse_second_look, numbers=frozenset(range(1, len(lines) + 1)),
+            ),
+        )
+        result = _second_look_result(second)
     log.info(
         "two_looks",
         extra={
             "first": "empty", "second": result,
-            "first_model": first.model or "", "second_model": second.model or "",
-            "findings": len(second.findings),
+            "first_model": first.model or "", "second_model": (second and second.model) or "",
+            "findings": len(second.findings) if second else 0, "changed_lines": len(lines),
             **_review_attempt_log_context(pr_tags),
         },
     )
-    return second if result in ("findings", "empty") else None
+    if second is None or not (result == "empty" or second.findings):
+        return None
+    return second
 
 
 def _review_cave_primary(
@@ -7645,7 +7719,7 @@ def _review_cave_primary(
             _watch_cave_model(outcome)
             distrust = "" if outcome.findings else _cave_empty_distrust(outcome)
             if distrust and (second := _second_look(
-                outcome, messages, variant, pr_tags, cancel_event, pr_context, walk,
+                outcome, messages, variant, pr_tags, cancel_event, pr_context, walk, hunks,
             )):
                 assert second.model is not None
                 outcome, resolved_model, distrust = second, second.model, ""
@@ -7691,7 +7765,8 @@ def _review_cave_primary(
                     review_span_context=outcome.span_context,
                     backends_used=(backend,),
                     models_used=outcome.served_models,
-                    error=_truncation_error((backend,) if outcome.truncated else ()),
+                    error=_truncation_error((backend,) if outcome.truncated else ())
+                    or _unread_error(outcome, pr_context),
                     tier_served="self-hosted",
                 )
             continue

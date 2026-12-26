@@ -528,7 +528,10 @@ def _is_low_confidence_empty(response: LlmReviewResponse | None) -> bool:
 
 def _cave_empty_distrust(outcome: "_ArmOutcome") -> str:
     """Why an empty Cave answer is not trusted, as a fixed code; "" when it is.
-    A reply naming no model fails closed."""
+    A reply naming no model fails closed. An answer with a finding that could
+    not be read is not empty, whoever gave it (grug#2350)."""
+    if outcome.unread:
+        return "unread_finding"
     if outcome.degenerate:
         return "short_answer"
     if outcome.model_unconfirmed:

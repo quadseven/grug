@@ -1511,7 +1511,9 @@ self-hosted review model is on no list (<day>)` (grug#2350). It means the
 model behind the self-hosted path was swapped, and the new name is in neither
 `GRUG_CAVE_TRUSTED_EMPTY_MODELS` (one empty answer counts) nor
 `GRUG_CAVE_SECOND_LOOK_MODELS` (an empty answer counts only when a second,
-different question is empty too, in the code-only security pass). Until then
+different question is empty too, in the code-only security pass, for at most
+`_SECOND_LOOK_MAX_LINES` changed lines; a larger change stays unfinished, with
+`too_many_lines` in the `two_looks` row). Until then
 no clean private pull request on a sensitive path is approved. Read the name
 in the consumer log under `llm_cave_model_not_listed`, measure how often the
 model answers empty on a planted fault, and only then add it to a list in
