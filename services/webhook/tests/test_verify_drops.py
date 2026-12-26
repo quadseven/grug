@@ -143,6 +143,52 @@ def test_a_quoted_address_answers_only_an_injection_claim(rule, message, dropped
     assert reasons == (["mitigation_present"] if dropped else [])
 
 
+# `mitigation_present` reads the name of the call that wraps a value, not the
+# code around it. The standard library's `urllib.parse.quote` leaves `/`
+# unescaped unless it is given `safe=''` (its default is `safe='/'`):
+# `quote('../admin')` is `'../admin'`, and only `quote('../admin', safe='')`
+# is `'..%2Fadmin'`.
+_UNESCAPED = {
+    "quote without safe": "quote(name)",
+    "quote with safe='/'": "quote(name, safe='/')",
+    "quote with a safe that is a name": "quote(name, safe=SAFE)",
+    "quote_from_bytes without safe": "quote_from_bytes(name)",
+    "urllib.parse.quote without safe": "urllib.parse.quote(name)",
+    "escape for HTML": "escape(name)",
+    "shlex.quote for a shell": "shlex.quote(name)",
+    "quote or a fallback": "quote(name, safe='') or fallback",
+    "quote, then the slash put back": "quote(name, safe='').replace('%2F', '/')",
+    "quote on one branch only": "quote(name, safe='') if name else fallback",
+    "a sanitizer in a format spec": "name:{quote(width)}",
+}
+_ESCAPED = {
+    "quote with safe=''": "quote(name, safe='')",
+    "quote with safe='' by position": "quote(name, '')",
+    "urllib.parse.quote with safe=''": "urllib.parse.quote(name, safe='')",
+    "quote_plus": "quote_plus(name)",
+    "urlencode": "urlencode(name)",
+}
+
+
+def _ssrf_on(call: str) -> tuple[str, Finding]:
+    source = 'def f(name, fallback, SAFE, width):\n    return get(f"https://h.test/user/{' + call + '}")\n'
+    return source, _finding(rule_name="ssrf", message="the value reaches the path unchecked", severity="high")
+
+
+@pytest.mark.parametrize("call", _UNESCAPED.values(), ids=_UNESCAPED.keys())
+def test_a_sanitizer_by_name_only_keeps_the_finding(call) -> None:
+    """Every line below still interpolates a value that can hold `/`, although
+    the name of a sanitizer stands on it."""
+    source, finding = _ssrf_on(call)
+    assert _reasons(source, finding) == []
+
+
+@pytest.mark.parametrize("call", _ESCAPED.values(), ids=_ESCAPED.keys())
+def test_a_sanitizer_that_escapes_the_slash_still_drops_the_finding(call) -> None:
+    source, finding = _ssrf_on(call)
+    assert _reasons(source, finding) == ["mitigation_present"]
+
+
 # --- a high finding goes on to the refute gate ------------------------------
 
 _SOURCE = "def f(session, moment):\n    if session.expires > moment:\n        return session.user()\n"
