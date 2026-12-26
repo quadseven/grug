@@ -1399,7 +1399,12 @@ def _run_one(
         started_at = _now()
         # Elder re-run: the `grug:reviewing` label rides it (grug#1270).
         result = _dispatch_elder_rerun(
-            {**payload, **retry_context, "forced": forced},
+            {
+                **payload, **retry_context, "forced": forced,
+                # #2342: a requeued copy keeps this time, so every pass of one
+                # forced review shares its finished cohorts.
+                "forced_at": float(job.get("queued_at", 0) or 0),
+            },
             install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, pr=pr, cfg=cfg,
             receive_count=receive_count,

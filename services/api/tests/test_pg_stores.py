@@ -2582,3 +2582,44 @@ def test_grug_kv_targeted_indexes_exist_and_avoid_seq_scans(pg):
             )
             assert "Seq Scan" not in plan, f"Unexpected Seq Scan:\n{plan}"
 
+
+# ---------------------------------------------------------------------------
+# finished review cohorts (#2342)
+# ---------------------------------------------------------------------------
+
+
+def test_a_finished_cohort_is_read_back_until_a_day_has_passed(pg) -> None:
+    """The ticket's lifetime: 24 hours, 86,400 seconds."""
+    from adapters.pg_cohort_store import COHORT_PK, load_cohorts, save_cohort
+
+    before = int(time.time())
+    save_cohort("k1", {"findings": [{"message": "old"}]})
+    save_cohort("k1", {"findings": [{"message": "it's | & (fine)"}]})
+    save_cohort("k2", {"findings": []})
+    assert load_cohorts(["k1", "k2", "missing"]) == {
+        "k1": {"findings": [{"message": "it's | & (fine)"}]}, "k2": {"findings": []},
+    }
+    with pg.get_pool().connection() as conn:
+        (ttl,) = conn.execute(
+            "SELECT ttl FROM grug_kv WHERE pk = %s AND sk = 'k1'", (COHORT_PK,),
+        ).fetchone()
+        assert before + 86_400 <= ttl <= int(time.time()) + 86_400
+        conn.execute("UPDATE grug_kv SET ttl = %s WHERE sk = 'k1'", (before - 1,))
+    assert load_cohorts(["k1", "k2"]) == {"k2": {"findings": []}}
+
+
+def test_a_database_that_is_away_is_reported_as_the_cohort_stores_own_error(pg, monkeypatch) -> None:
+    """`cohort_resume` catches only `CohortStoreUnavailable`."""
+    import psycopg
+
+    from adapters import pg_cohort_store
+    from adapters.pg_cohort_store import CohortStoreUnavailable
+
+    def away():
+        raise psycopg.OperationalError("connection refused")
+
+    monkeypatch.setattr(pg_cohort_store, "get_pool", away)
+    with pytest.raises(CohortStoreUnavailable):
+        pg_cohort_store.load_cohorts(["k1"])
+    with pytest.raises(CohortStoreUnavailable):
+        pg_cohort_store.save_cohort("k1", {"findings": []})

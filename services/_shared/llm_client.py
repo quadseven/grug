@@ -47,7 +47,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import (
-    Any, Callable, Iterator, Literal, NotRequired, Optional, Sequence, TypedDict, cast,
+    TYPE_CHECKING, Any, Callable, Iterator, Literal, NotRequired, Optional, Sequence, TypedDict, cast,
     get_args,
 )
 
@@ -123,6 +123,9 @@ from secrets_loader import (
     get_subscription_lane_token,
     get_prompt_experiment_mode,
 )
+
+if TYPE_CHECKING:  # cohort_resume builds this module's responses
+    from cohort_resume import CohortResume
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.llm_client")
 
@@ -561,6 +564,23 @@ def _spark_job_scope(pr_context: PrContext | None) -> Iterator[None]:
         _SPARK_JOB.reset(token)
 
 
+# #2342: the finished cohorts the reviews in this block read and add to. The
+# code-only security pass runs its own `review_diff` inside the same block.
+_COHORT_RESUME: contextvars.ContextVar[CohortResume | None] = contextvars.ContextVar(
+    "cohort_resume", default=None,
+)
+
+
+@contextlib.contextmanager
+def cohort_resume_scope(resume: CohortResume | None) -> Iterator[None]:
+    """Run the block's `review_diff` calls against `resume`."""
+    token = _COHORT_RESUME.set(resume)
+    try:
+        yield
+    finally:
+        _COHORT_RESUME.reset(token)
+
+
 def _spark_job_header() -> str | None:
     job = _SPARK_JOB.get()
     return job.job if job is not None else None
@@ -582,8 +602,13 @@ _CAVE_JOB_HEADERS: dict[str, Callable[[], str | None]] = {
 @contextlib.contextmanager
 def _cohort_share(
     index: int, count: int, *, retry_deadline: float | None = None,
+    lane_asked: bool = True, floor_seconds: float = 0.0,
 ) -> Iterator[None]:
     """Run one cohort under its fair share of the time left, less any lane reserve.
+
+    `lane_asked=False` is a review that never asks the subscription lane, so no
+    time is held back for it. `floor_seconds` is the least a cohort gets when
+    a later pass can still take the ones this pass does not reach (#2342).
 
     Time a fast cohort leaves unspent rolls on to the rest. When the
     subscription lane cannot answer, no lane reserve is held, but the fair
@@ -593,12 +618,14 @@ def _cohort_share(
         yield
         return
     now = time.monotonic()
-    end = deadline if index == count - 1 else now + (deadline - now) / (count - index)
+    fair = max((deadline - now) / (count - index), floor_seconds)
+    end = deadline if index == count - 1 else min(deadline, now + fair)
     if retry_deadline is not None:
         end = min(end, retry_deadline)
     share = end - now
     lane_reserve = (
-        _SUBSCRIPTION_RESERVE_SECONDS if _subscription_lane_can_answer() else 0.0
+        _SUBSCRIPTION_RESERVE_SECONDS
+        if lane_asked and _subscription_lane_can_answer() else 0.0
     )
     rungs_get = max(share - lane_reserve, _MIN_RUNG_SECONDS)
     cohort_token = _COHORT_DEADLINE.set(end)
@@ -942,6 +969,8 @@ class LlmReviewResponse:
     # grug#1437: author and reviewer families of a finished review of a pull
     # request whose footer names a known family. None otherwise.
     families: ReviewFamilies | None = None
+    # #2342: an earlier pass on this head completed this cohort.
+    reused: bool = False
 
 
 # grug#1196: one failed model call inside a chunk's ladder walk.
@@ -2186,6 +2215,7 @@ def _build_messages(
     guidelines: str = "",
     voice: VoiceSelection = "caveman",
     review_map: str = "",
+    log_composition: bool = True,
 ) -> list[dict[str, str]]:
     """Build reviewer messages from the shared, bounded evidence object."""
     view = evidence.reviewer_view(review_map)
@@ -2209,15 +2239,16 @@ def _build_messages(
             "For caller-not-updated, put the caller or test location in this field. "
             "Describe the breakage in the message without repeating the citation."
         )
-    _log_prompt_composition(prompt_composition(
-        system,
-        base=(_SYSTEM_PROMPTS_SAGE if voice == "sage" else _SYSTEM_PROMPTS)[variant],
-        system_blocks={
-            "practices": team_practices, "few_shot": few_shot_examples,
-            "learnings": learnings, "guidelines": guidelines,
-        },
-        user=evidence.reviewer_composition(review_map),
-    ), evidence.pr_context)
+    if log_composition:
+        _log_prompt_composition(prompt_composition(
+            system,
+            base=(_SYSTEM_PROMPTS_SAGE if voice == "sage" else _SYSTEM_PROMPTS)[variant],
+            system_blocks={
+                "practices": team_practices, "few_shot": few_shot_examples,
+                "learnings": learnings, "guidelines": guidelines,
+            },
+            user=evidence.reviewer_composition(review_map),
+        ), evidence.pr_context)
     # The review prompt is redacted on EVERY backend, Cave included (#438):
     # a PR diff can carry a committed credential, and the Elder reviews code
     # structure, not the literal secret value, so masking does not cost
@@ -4015,6 +4046,7 @@ def _cohort_coverage(
             for index, response in enumerate(responses, start=1)
             if _hit_token_cap(response)
         ),
+        reused_cohorts=sum(response.reused for response in responses),
     )
 
 
@@ -5102,6 +5134,9 @@ class _Tier1Review:
     cancel_event: threading.Event | None
     started_at: float = field(default_factory=time.monotonic)
     spark_times: _SparkTimes = field(default_factory=_SparkTimes)
+    # #2342: the cohorts earlier passes on this head completed, or None for a
+    # review that keeps none.
+    resume: CohortResume | None = None
 
     @staticmethod
     def reserve_s() -> float:
@@ -5145,19 +5180,38 @@ class _Tier1Review:
         )
         if oversized is not None:
             return oversized
-        evidence = self.evidence
-        source = evidence.hunks if hunks is None else hunks
         return self._dispatch(
             replace(
-                evidence.scoped_to(
-                    cohort.paths, [source[i] for i in cohort.hunk_indexes],
-                ),
+                self._scoped_evidence(cohort, hunks),
                 pr_context=_cohort_pr_context(
-                    evidence.pr_context, phase="tier1", index=index + 1, count=count,
+                    self.evidence.pr_context, phase="tier1", index=index + 1, count=count,
                 ),
             ),
             review_map,
             chunk=chunk,
+        )
+
+    def _scoped_evidence(
+        self, cohort: ReviewCohort, hunks: Sequence[Hunk] | None = None,
+    ) -> ElderEvidence:
+        source = self.evidence.hunks if hunks is None else hunks
+        return self.evidence.scoped_to(cohort.paths, [source[i] for i in cohort.hunk_indexes])
+
+    def _keys(
+        self, cohorts: Sequence[ReviewCohort], review_map: str,
+        hunks: Sequence[Hunk] | None = None,
+    ) -> tuple[str, ...]:
+        """Each cohort's identity in the resume store; none without a store."""
+        if self.resume is None:
+            return ()
+        config = _cave_review_config(Backend.CAVE)
+        model = f"{_review_depth()}:{config.model if config is not None else ''}"
+        return tuple(
+            self.resume.key(self.evidence.pr_context or {}, model, _review_messages(
+                self._scoped_evidence(cohort, hunks), self.installation_id, self.voice,
+                review_map, log_composition=False,
+            )[1])
+            for cohort in cohorts
         )
 
     def _schedule(
@@ -5166,34 +5220,83 @@ class _Tier1Review:
         run_chunk: Callable[[int, ChunkAttempt], LlmReviewResponse],
         budget_seconds: float,
         *,
+        keys: Sequence[str] = (),
         window_continuations: frozenset[int] = frozenset(),
     ) -> list[LlmReviewResponse]:
+        """Every cohort's response, in order. The ones an earlier pass
+        completed come from the store, and the rest share the whole budget."""
+        kept = self.resume.load(keys) if self.resume is not None else {}
+        if not kept:
+            return self._run_cohorts(
+                range(len(cohorts)), run_chunk, budget_seconds, keys=keys,
+                window_continuations=window_continuations,
+            )
+        left = [index for index, key in enumerate(keys) if key not in kept]
+        ctx = self.evidence.pr_context or {}
+        log.info(
+            "elder_cohorts_resumed",
+            extra={
+                "reused": len(cohorts) - len(left),
+                "left": len(left),
+                "head_sha": str(ctx.get("head_sha") or "")[:8],
+                "repo": ctx.get("repo"),
+                "pr_number": ctx.get("pr_number"),
+            },
+        )
+        ran = iter(self._run_cohorts(
+            left, run_chunk, budget_seconds, keys=keys,
+            # A window waits only for an earlier window that runs in this pass.
+            window_continuations=frozenset(
+                slot for slot, index in enumerate(left)
+                if index in window_continuations and slot and left[slot - 1] == index - 1
+            ),
+        ))
+        return [kept[key] if key in kept else next(ran) for key in keys]
+
+    def _run_cohorts(
+        self,
+        indexes: Sequence[int],
+        run_chunk: Callable[[int, ChunkAttempt], LlmReviewResponse],
+        budget_seconds: float,
+        *,
+        keys: Sequence[str],
+        window_continuations: frozenset[int],
+    ) -> list[LlmReviewResponse]:
+        count = len(indexes)
+        lane_asked = not _engine_private(self.evidence.pr_context)
+        floor = self.reserve_s() if self.resume is not None else 0.0
         ladder = _ChunkLadder(_RETRY_SLEEP)
         pace = _SparkPace(
-            len(cohorts), budget_seconds, _RerunStart.of(self.evidence.pr_context),
+            count, budget_seconds, _RerunStart.of(self.evidence.pr_context),
             self.spark_times,
         )
 
         # A retry belongs to the same cohort and cannot buy another share.
         deadlines: dict[int, float | None] = {}
 
-        def run_in_share(index: int) -> LlmReviewResponse:
+        def run_in_share(slot: int) -> LlmReviewResponse:
             routed: list[ChunkAttempt] = []
+            index = indexes[slot]
 
             def call(chunk: ChunkAttempt) -> LlmReviewResponse:
-                routed.append(pace.route(index, chunk))
+                routed.append(pace.route(slot, chunk))
                 return run_chunk(index, chunk)
 
             started = time.monotonic()
-            with _cohort_share(index, len(cohorts), retry_deadline=deadlines.get(index)):
-                deadlines[index] = _COHORT_DEADLINE.get()
+            with _cohort_share(
+                slot, count, retry_deadline=deadlines.get(slot),
+                lane_asked=lane_asked, floor_seconds=floor,
+            ):
+                deadlines[slot] = _COHORT_DEADLINE.get()
                 response = ladder.run(index, call)
             if routed:
                 pace.note(routed[-1], time.monotonic() - started)
+            if self.resume is not None and _complete_window(response):
+                self.resume.save(keys[index], response)
             return response
 
         return _run_staged_cohorts(
-            cohort_count=len(cohorts),
+            cohort_count=count,
             run_cohort=run_in_share,
             budget_seconds=budget_seconds,
             reserve_seconds=self.reserve_s(),
@@ -5272,19 +5375,21 @@ class _Tier1Review:
         )
         count = len(plan.cohorts)
         with self._deadline():
+            keys = self._keys(plan.cohorts, review_map)
             responses = self._schedule(
                 plan.cohorts,
                 lambda index, chunk: self._run_cohort(
                     plan.cohorts[index], index, count, review_map, chunk,
                 ),
                 self._remaining_budget_s(),
+                keys=keys,
             )
-            return self._split_and_merge(plan, responses)
+            return self._split_and_merge(plan, responses, keys)
 
     def _split_and_merge(
-        self, plan: ReviewPlan, responses: list[LlmReviewResponse],
+        self, plan: ReviewPlan, responses: list[LlmReviewResponse], keys: Sequence[str] = (),
     ) -> LlmReviewResponse:
-        plan, responses = self._file_split(plan, responses)
+        plan, responses = self._file_split(plan, responses, keys)
         return _merge_cohort_responses(
             responses, self.installation_id, self.evidence.pr_context, plan,
         )
@@ -5296,8 +5401,29 @@ class _Tier1Review:
         remaining = self._remaining_budget_s()
         return remaining if remaining > self.reserve_s() else None
 
+    def _keep_split_cohorts(
+        self, chunks: dict[int, tuple[ReviewCohort, ...]],
+        sub_responses: Sequence[LlmReviewResponse],
+        responses: Sequence[LlmReviewResponse], keys: Sequence[str],
+    ) -> None:
+        """Store a cohort its file chunks finished under the cohort's own key,
+        so the next pass does not ask for the whole cohort again."""
+        if self.resume is None or not keys:
+            return
+        results = iter(sub_responses)
+        for index, group in chunks.items():
+            answers = [next(results) for _ in group]
+            # A capped cohort's own findings are merged in later, not here.
+            if _hit_token_cap(responses[index]) or not all(map(_complete_window, answers)):
+                continue
+            whole = _merge_cohort_responses(
+                answers, self.installation_id, self.evidence.pr_context,
+                ReviewPlan(cohorts=group, total_diff_chars=sum(c.diff_chars for c in group)),
+            )
+            self.resume.save(keys[index], whole, new_work=False)
+
     def _file_split(
-        self, plan: ReviewPlan, responses: list[LlmReviewResponse],
+        self, plan: ReviewPlan, responses: list[LlmReviewResponse], keys: Sequence[str] = (),
     ) -> tuple[ReviewPlan, list[LlmReviewResponse]]:
         targets = _file_split_targets(plan, responses)
         if not targets:
@@ -5356,8 +5482,11 @@ class _Tier1Review:
             if parent in windowed:
                 continuations.update(range(len(flat) + 1, len(flat) + len(group)))
             flat.extend(group)
+        # Which cohorts get split depends on what failed in this pass. The map
+        # of the whole plan does not, so a chunk keeps its identity (#2342).
         review_map = render_review_map(
-            ReviewPlan(cohorts=tuple(flat), total_diff_chars=sum(c.diff_chars for c in flat)),
+            plan if self.resume is not None and plan.staged
+            else ReviewPlan(cohorts=tuple(flat), total_diff_chars=sum(c.diff_chars for c in flat)),
         )
         log.info(
             "llm_review_file_split",
@@ -5376,10 +5505,12 @@ class _Tier1Review:
                 flat[index], index, len(flat), review_map, chunk, hunks=pool,
             ),
             budget,
+            keys=self._keys(flat, review_map, pool),
             window_continuations=frozenset(continuations),
         )
         if len(sub_responses) != len(flat):
             return plan, responses
+        self._keep_split_cohorts(chunks, sub_responses, responses, keys)
         return _splice_file_chunks(
             plan, responses, chunks, sub_responses, frozenset(windowed),
         )
@@ -5416,10 +5547,16 @@ def review_diff(
     background, not truly killed (see `_call_backend`'s docstring for why).
     Optional and unused by every other caller (the judge, the walkthrough
     summary) - this is scoped to the durable per-PR review path only.
+
+    Inside `cohort_resume_scope` (#2342) the cohorts earlier passes on this
+    head completed are reused. The plan is then not cut to what one pass can
+    run, because the next pass takes the cohorts this one does not reach.
     """
     if not evidence.hunks:
         return LlmReviewResponse(kind="no_diff")
 
+    resume = _COHORT_RESUME.get()
+    max_cohorts = _review_max_cohorts() if resume is None else _MAX_REVIEW_COHORTS
     # Deterministic reviewability assessment produced BEFORE any model
     # review. It never refuses to review - it only surfaces a policy-driven
     # verdict and feeds the planner so high-risk cohorts run first.
@@ -5427,7 +5564,7 @@ def review_diff(
         evidence.hunks,
         max_cohort_chars=_review_cohort_chars(),
         max_cohort_paths=_review_cohort_paths(),
-        max_cohorts=_review_max_cohorts(),
+        max_cohorts=max_cohorts,
         policy=_reviewability_policy(),
     )
     ctx = evidence.pr_context or {}
@@ -5454,7 +5591,7 @@ def review_diff(
         evidence.hunks,
         max_cohort_chars=_review_cohort_chars(),
         max_cohort_paths=_review_cohort_paths(),
-        max_cohorts=_review_max_cohorts(),
+        max_cohorts=max_cohorts,
         order_key=cohort_risk_key,
     )
     # Feed review planning: high-risk cohorts receive context and budget
@@ -5477,6 +5614,7 @@ def review_diff(
         installation_id=installation_id,
         voice=voice,
         cancel_event=cancel_event,
+        resume=resume,
     )
     if not plan.staged:
         result = review.run_whole_diff(plan)
@@ -6690,6 +6828,28 @@ def _review_diff_dispatch(
     )
 
 
+def _review_messages(
+    evidence: ElderEvidence, installation_id: int, voice: VoiceSelection, review_map: str,
+    *, log_composition: bool = True,
+) -> tuple[PromptVariant, list[dict[str, str]]]:
+    """The Tier-1 prompt for one chunk, as every tier of its walk sends it."""
+    # Recall-oriented v2 for tiered + deep; fast keeps the SSM experiment.
+    variant: PromptVariant = (
+        "v2" if _review_depth() != "fast" else select_prompt_variant(installation_id)
+    )
+    pr_context = evidence.pr_context
+    return variant, _build_messages(
+        evidence, variant,
+        team_practices=_team_practices_block(pr_context),
+        few_shot_examples=_few_shot_block(pr_context),
+        learnings=_repo_learnings_block(pr_context),
+        guidelines=_repo_guidelines_block(pr_context),
+        voice=voice,
+        review_map=review_map,
+        log_composition=log_composition,
+    )
+
+
 def _review_cloud_primary(
     evidence: ElderEvidence,
     installation_id: int,
@@ -6703,18 +6863,7 @@ def _review_cloud_primary(
     pr_context = evidence.pr_context
     held_empty: tuple[Backend, str] | None = None
     depth = _review_depth()
-    variant: PromptVariant = (
-        "v2" if depth != "fast" else select_prompt_variant(installation_id)
-    )
-    messages = _build_messages(
-        evidence, variant,
-        team_practices=_team_practices_block(pr_context),
-        few_shot_examples=_few_shot_block(pr_context),
-        learnings=_repo_learnings_block(pr_context),
-        guidelines=_repo_guidelines_block(pr_context),
-        voice=voice,
-        review_map=review_map,
-    )
+    variant, messages = _review_messages(evidence, installation_id, voice, review_map)
     pr_tags = _llmobs_tags(pr_context)
     if walk.lane_first:
         # The operator's plans review first; the lane paces itself against
@@ -7258,25 +7407,13 @@ def _review_cave_primary(
     # OpenRouter/Poolside step in below as a bounded last resort - see
     # _saas_overload_fallback_config.
     depth = _review_depth()
-    # Recall-oriented v2 for tiered + deep; fast keeps the SSM experiment.
-    variant: PromptVariant = (
-        "v2" if depth != "fast" else select_prompt_variant(installation_id)
-    )
     hunks = list(evidence.hunks)
     pr_context = evidence.pr_context
     # An `engine:private` review walks the Spark arms and then the family
     # rule's Nemotron fallback, never the cloud rungs below (box 3 of
     # quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work).
     private = _engine_private(pr_context)
-    messages = _build_messages(
-        evidence, variant,
-        team_practices=_team_practices_block(pr_context),
-        few_shot_examples=_few_shot_block(pr_context),
-        learnings=_repo_learnings_block(pr_context),
-        guidelines=_repo_guidelines_block(pr_context),
-        voice=voice,
-        review_map=review_map,
-    )
+    variant, messages = _review_messages(evidence, installation_id, voice, review_map)
     pr_tags = _llmobs_tags(pr_context)
 
     last_error = ""

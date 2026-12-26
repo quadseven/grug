@@ -411,9 +411,9 @@ def test_tier1_review_honors_inherited_outer_deadline(monkeypatch) -> None:
     seen_budgets: list[float] = []
     real_schedule = lc._Tier1Review._schedule
 
-    def spy_schedule(self, cohorts, run_chunk, budget_seconds):
+    def spy_schedule(self, cohorts, run_chunk, budget_seconds, **options):
         seen_budgets.append(budget_seconds)
-        return real_schedule(self, cohorts, run_chunk, budget_seconds)
+        return real_schedule(self, cohorts, run_chunk, budget_seconds, **options)
 
     monkeypatch.setattr(lc._Tier1Review, "_schedule", spy_schedule)
 

@@ -47,6 +47,7 @@ from urllib.parse import quote
 import httpx
 
 import private_code
+from cohort_resume import CohortResume
 from activity_log import record_check_verdict
 from model_family import app_author_family, app_uses_author_footer, model_family
 from github_app_auth import (
@@ -73,6 +74,7 @@ from llm_client import (
     _MIN_DEADLINE_COHORT_SECONDS,
     _REVIEW_DEADLINE,
     _review_deadline,
+    cohort_resume_scope,
     _review_llm_timeout_s,
     _staged_review_budget_s,
     decide_deep_escalation,
@@ -241,6 +243,7 @@ from personas.code_reviewer.verify import (
     verify_findings,
 )
 from personas.tribe import CHECK_ELDER, CHECK_GUARD
+from adapters import pg_cohort_store
 from adapters.install_store import (  # type: ignore
     CommentFindingOrigin,
     put_comment_record,
@@ -3031,7 +3034,9 @@ def _review_pass(
     _record_review_lane(run, _decide_review_lane(
         run, diff_text, living, fallback_note, full_pr_diff, base_repo_config,
     ))
-    assessment = _assess_review(run, diff, voice)
+    resume = _cohort_resume(run, payload)
+    with cohort_resume_scope(resume):
+        assessment = _assess_review(run, diff, voice)
     run.timing.advance("post")
 
     # A durable review can spend minutes in inference. Share this gate
@@ -3043,10 +3048,10 @@ def _review_pass(
     if assessment.model_response.kind == "all_failed":
         _enqueue_review_fallback(run, diff.hunks)
     evaluation = assessment.evaluation
-    if rerun_pending and _hold_for_rerun(evaluation):
+    if rerun_pending and _hold_for_rerun(evaluation, resume, assessment.quarantine_gap):
         return _publish_rerun_pending(
             run.installation_id, run.owner, run.repo_name, run.pull_number, run.head_sha,
-            str(evaluation.degraded_reason), blocking=blocking,
+            str(evaluation.degraded_reason or "partial_review"), blocking=blocking,
         )
 
     comments = _plan_review_comments(run, diff, assessment)
@@ -3084,6 +3089,8 @@ def _review_pass(
     response = {"persona": "code_reviewer", "result": outcome.result}
     if evaluation.degraded_reason:
         response["degraded_reason"] = evaluation.degraded_reason
+        if resume is not None and resume.stalled:
+            response["resume_stalled"] = "true"
     return response
 
 
@@ -3190,6 +3197,17 @@ def _start_review_run(
         blocking=blocking, mode=mode, cancel_event=cancel_event, run_started_at=run_started_at,
         timing=ReviewTiming(run_started_monotonic), started_at=started_at,
         forced=payload.get("forced") is True,
+    )
+
+
+def _cohort_resume(run: _ReviewRun, payload: dict[str, Any]) -> CohortResume | None:
+    """The store a private review resumes from (#2342), None for a public
+    one: that has more than one backend to finish a pass on."""
+    if not private_code.private_or_unknown(run.pr_context):
+        return None
+    return CohortResume(
+        load=pg_cohort_store.load_cohorts, save=pg_cohort_store.save_cohort,
+        scope=f"forced:{payload.get('forced_at')}" if run.forced else "",
     )
 
 
@@ -7721,7 +7739,10 @@ def _async_deep_append_if_needed(
     return combined
 
 
-def _hold_for_rerun(evaluation: CodeReviewEvaluation) -> bool:
+def _hold_for_rerun(
+    evaluation: CodeReviewEvaluation, resume: CohortResume | None = None,
+    quarantine_gap: str = "",
+) -> bool:
     """Should this degraded review leave the check pending for the scheduled
     re-run instead of publishing now?
 
@@ -7740,13 +7761,27 @@ def _hold_for_rerun(evaluation: CodeReviewEvaluation) -> bool:
     failure case a re-run can repair; a partial review of a diff too big
     for the budget or capped is not transient, so it publishes at once
     (failing closed in BLOCK mode per ADR-0023, neutral in WARN mode).
+
+    A partial review that keeps its cohorts (`resume`, #2342) decides by
+    progress instead: it waits when this pass completed a cohort no earlier
+    pass had, since the next one has less to do, and publishes when it
+    completed none. So does a review whose cohorts are all done but whose
+    code-only security pass is not (`quarantine_gap`): that pass runs last,
+    and the kept cohorts leave it the next one's time.
     Either way the degraded notice goes out once, on the last scheduled
     delivery, never ahead of a re-run that is still owed (grug#818)."""
     reason = evaluation.degraded_reason
     if reason in RETRIED_DEGRADATIONS:
         return True
+    if not reason and quarantine_gap and evaluation.conclusion != "failure":
+        return resume is not None and resume.progressed
     if reason not in PUBLISHABLE_DEGRADATIONS or evaluation.conclusion == "failure":
         return False
+    if reason == "partial_review" and resume is not None:
+        if resume.progressed:
+            return True
+        if resume.stalled:
+            return False
     return _classify_outage(reason, evaluation.coverage) == "outage"
 
 
