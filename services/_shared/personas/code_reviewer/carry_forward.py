@@ -324,9 +324,11 @@ def reverify_carried(
     (`verify.downgrade_unresolved_symbols`) now judges the carried one: when
     a name it claims exists resolves in no head, base or cross-file text and
     none of its names is in its anchored file, it is carried as a low
-    severity note naming those identifiers. Anything else, including an
+    severity note naming those identifiers. So is one that says a name is still
+    in its file when the file does not hold it (#2348). Anything else, including an
     anchored file the head text lacks, is carried unchanged. The thread
     itself is not touched. Never raises."""
+    from personas.code_reviewer.absent_names import downgrade_absent_names
     from personas.code_reviewer.verify import downgrade_unresolved_symbols
 
     candidates = {
@@ -344,6 +346,8 @@ def reverify_carried(
             _, downgraded = downgrade_unresolved_symbols(
                 (probe,), head or {}, base or {}, cross or {},
             )
+            if not downgraded:
+                _, downgraded = downgrade_absent_names((probe,), head or {})
         except Exception as e:  # noqa: BLE001 - re-verification never aborts a review
             log.warning("elder_carry_reverify_failed", extra={"kind": type(e).__name__})
             continue
@@ -603,8 +607,8 @@ def _reverified_note(c: CarriedFinding) -> str:
         return ""
     names = ", ".join(f"`{n.replace('`', '')}`" for n in c.reverified)
     return (
-        f" (was blocking; re-checked against this head: {names} appear nowhere "
-        "in it, so it no longer blocks)"
+        f" (was blocking; re-checked against this head: {names} not found "
+        "where it says, so it no longer blocks)"
     )
 
 
