@@ -663,6 +663,17 @@ def test_elder_shutdown_sweep_releases_real_claim(pg):
     lease.close()
 
 
+def test_a_released_delivery_can_be_claimed_again(pg):
+    from adapters import pg_install_store as store
+
+    assert store.claim_delivery("answer-1", ttl_seconds=600) is True
+    assert store.claim_delivery("answer-2") is True
+    assert store.claim_delivery("answer-1", ttl_seconds=600) is False
+    store.release_delivery("answer-1")
+    assert store.claim_delivery("answer-1", ttl_seconds=600) is True
+    assert store.claim_delivery("answer-2") is False
+
+
 def test_claim_delivery_concurrent_exactly_one_winner(pg):
     """The reason this suite needs REAL Postgres: N racing claimants,
     exactly one True."""
@@ -2030,7 +2041,11 @@ def test_elder_command_run_keeps_the_latest_start_per_pr(pg):
     assert store.get_elder_command_run(**pr) is None
     store.record_elder_command_run(**pr, head_sha="sha-a", started_at=100.5)
     store.record_elder_command_run(**pr, head_sha="sha-b", started_at=200.0)
-    assert store.get_elder_command_run(**pr) == {"head_sha": "sha-b", "started_at": 200.0}
+    assert store.get_elder_command_run(**pr) == {
+        "head_sha": "sha-b", "started_at": 200.0, "forced": False}
+    store.record_elder_command_run(**pr, head_sha="sha-b", started_at=300.0, forced=True)
+    assert store.get_elder_command_run(**pr) == {
+        "head_sha": "sha-b", "started_at": 300.0, "forced": True}
     # another PR and another install see nothing
     assert store.get_elder_command_run(install_id=7, repo="o/r", pr_number=4) is None
     assert store.get_elder_command_run(install_id=8, repo="o/r", pr_number=3) is None
@@ -2567,3 +2582,44 @@ def test_grug_kv_targeted_indexes_exist_and_avoid_seq_scans(pg):
             )
             assert "Seq Scan" not in plan, f"Unexpected Seq Scan:\n{plan}"
 
+
+# ---------------------------------------------------------------------------
+# finished review cohorts (#2342)
+# ---------------------------------------------------------------------------
+
+
+def test_a_finished_cohort_is_read_back_until_a_day_has_passed(pg) -> None:
+    """The ticket's lifetime: 24 hours, 86,400 seconds."""
+    from adapters.pg_cohort_store import COHORT_PK, load_cohorts, save_cohort
+
+    before = int(time.time())
+    save_cohort("k1", {"findings": [{"message": "old"}]})
+    save_cohort("k1", {"findings": [{"message": "it's | & (fine)"}]})
+    save_cohort("k2", {"findings": []})
+    assert load_cohorts(["k1", "k2", "missing"]) == {
+        "k1": {"findings": [{"message": "it's | & (fine)"}]}, "k2": {"findings": []},
+    }
+    with pg.get_pool().connection() as conn:
+        (ttl,) = conn.execute(
+            "SELECT ttl FROM grug_kv WHERE pk = %s AND sk = 'k1'", (COHORT_PK,),
+        ).fetchone()
+        assert before + 86_400 <= ttl <= int(time.time()) + 86_400
+        conn.execute("UPDATE grug_kv SET ttl = %s WHERE sk = 'k1'", (before - 1,))
+    assert load_cohorts(["k1", "k2"]) == {"k2": {"findings": []}}
+
+
+def test_a_database_that_is_away_is_reported_as_the_cohort_stores_own_error(pg, monkeypatch) -> None:
+    """`cohort_resume` catches only `CohortStoreUnavailable`."""
+    import psycopg
+
+    from adapters import pg_cohort_store
+    from adapters.pg_cohort_store import CohortStoreUnavailable
+
+    def away():
+        raise psycopg.OperationalError("connection refused")
+
+    monkeypatch.setattr(pg_cohort_store, "get_pool", away)
+    with pytest.raises(CohortStoreUnavailable):
+        pg_cohort_store.load_cohorts(["k1"])
+    with pytest.raises(CohortStoreUnavailable):
+        pg_cohort_store.save_cohort("k1", {"findings": []})

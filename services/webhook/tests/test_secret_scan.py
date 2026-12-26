@@ -295,7 +295,11 @@ def _base_payload():
 
 
 def _wire_common(monkeypatch, posted_check, posted_review):
+    # Secret candidates are judged in the cluster only; the judge itself is
+    # replaced by each test.
+    monkeypatch.setenv("GRUG_CAVE_GATEWAY_URL", "http://judge.test")
     monkeypatch.setattr(guard_dispatch, "with_install_token_retry", lambda iid, fn: fn("tok"))
+    monkeypatch.setattr(guard_dispatch, "withdraw_approvals_awaiting_judge", lambda *a: 0)
     monkeypatch.setattr(guard_dispatch, "scan_candidates", lambda *a, **kw: ())
     monkeypatch.setattr(guard_dispatch, "scan_dependencies", lambda hunks: ())
     monkeypatch.setattr(guard_dispatch, "post_check_run", lambda t, o, r, result, external_id=None: posted_check.append(result) or {"id": 1})
@@ -403,18 +407,17 @@ def test_secret_candidates_survive_truncation(monkeypatch):
     )
     monkeypatch.setattr(guard_dispatch, "scan_candidates", lambda *a, **kw: sast_flood)
     monkeypatch.setattr(guard_dispatch, "scan_secrets", lambda hunks: secrets)
-    captured = {}
+    calls: list[list[str]] = []
     monkeypatch.setattr(
         "personas.code_reviewer.sast.judge_findings",
-        lambda reprs, *a, **kw: captured.update(reprs=list(reprs)) or (),
+        lambda reprs, *a, **kw: calls.append([r["rule_name"] for r in reprs]) or (),
     )
     r = MagicMock(); r.status_code = 200; r.raise_for_status = MagicMock()
     r.text = _diff("app.py", "x = 1")
     with patch("httpx.get", return_value=r):
         guard_dispatch.dispatch_guard_review(_base_payload(), blocking=True)
-    classes = [rp["rule_name"] for rp in captured["reprs"]]
-    assert len(classes) <= _JUDGE_MAX_FINDINGS
-    assert classes.count(EXPOSED_SECRET) == 2, "both secrets survived truncation"
+    assert all(len(classes) <= _JUDGE_MAX_FINDINGS for classes in calls)
+    assert calls[0] == [EXPOSED_SECRET] * 2, "both secrets survived truncation"
 
 
 def test_dispatch_survives_secret_scan_failure(monkeypatch):

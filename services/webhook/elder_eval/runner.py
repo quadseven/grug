@@ -584,6 +584,7 @@ def run_production_case(
                 "repo": case.repo,
                 "pr_number": case.pr,
                 "review_phase": "eval-production",
+                "repo_private": False,  # the corpus ships in this public repo
             },
         )
         response = review(evidence, installation_id=0)

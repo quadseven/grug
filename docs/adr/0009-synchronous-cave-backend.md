@@ -7,6 +7,8 @@ airlock): its "no third topology" premise is obsolete now that grug runs on the
 operator's own cluster. Does NOT retire the airlock — the async fallback stays.
 Enables the first synchronous flow (the exposed-secret judge, #439) and a
 future Cave-primary backend.
+The exposed-secret judge has no fallback: without its verdict the finding
+waits, and Elder gives no approval on that head (`secret_wait.py`).
 
 ## Context
 

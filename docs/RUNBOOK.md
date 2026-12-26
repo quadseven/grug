@@ -111,7 +111,7 @@ certificate - see the Roles Anywhere section below.
 | An async deep review never appeared after a GitHub brownout | the deep `post_review` failed after the reasoner call finished | self-heals: the review was stored (`elder_deep_publish_retry_queued`) and the `grug-poller` CronJob retries it every 15m with backoff, never posting it twice (ADR-0025). `elder_deep_publish_retry_abandoned` means it gave up after 8 retries; the row stays in `grug_kv` under pk `PUBLISH_RETRY` until its 7-day TTL |
 | A PR still carries the `grug:reviewing` label hours after the review ended | a removal path was missed (the run crashed, the head moved) | self-heals: the consumer's sweep removes any `grug:reviewing` label whose head has no in-progress Elder check, every ~10 min; the label is only a sign - the Elder check run is the truth |
 | `/grug improve` answered "Grug's GitHub budget is spent" | the installation's hourly GitHub budget was exhausted | the command was KEPT: it re-runs when the budget resets (`not_before` = the reset epoch). Nothing is dropped - check `interactive_elder_rerun_deferred` in the webhook log for the reset time. If the queue itself refuses the deferred job, the command answers "Comment `/grug improve` again" instead of vanishing |
-| `/grug resume` or `/grug review` answered "Elder is already reviewing <sha>. Grug queued this command" (or `/grug improve` got only an `eyes` reaction with no reply) | a review was already in flight on that head | the command is queued behind it (#1430): `/grug improve` acknowledges with an `eyes` reaction only (no queued comment reply), while `/grug resume` and `/grug review` post the queued reply comment. The consumer logs `rerun_command_held_behind_review` every 60s until the check ends, then runs it; a run in progress past the stuck-run cutoff (60 min, #1447) is closed as abandoned (`rerun_command_superseded_abandoned_run`) and the command runs at once; a hold that reaches the same cap is answered on the PR as not run (`rerun_command_hold_cap_reached`); or logs `rerun_command_coalesced` when a later command-triggered run of the same head already served it |
+| `/grug resume` or `/grug review` answered "Elder is already reviewing <sha>. Grug queued this command" (or `/grug improve` got only an `eyes` reaction with no reply) | a review was already in flight on that head | the command is queued behind it (#1430): `/grug improve` acknowledges with an `eyes` reaction only (no queued comment reply), while `/grug resume` and `/grug review` post the queued reply comment. The consumer logs `rerun_command_held_behind_review` every 60s until the check ends, then runs it; a run in progress past the stuck-run cutoff (60 min, #1447) is closed as abandoned (`rerun_command_superseded_abandoned_run`) and the command runs at once; a hold that reaches the same cap is answered on the PR as not run (`rerun_command_hold_cap_reached`); or logs `rerun_command_coalesced` when a later command-triggered run of the same head already served it (a `/grug review` counts only another `/grug review`, #2268) |
 | `/grug improve` answered "Grug could not queue this command" or "could not read this PR" | the rerun queue send or the PR fetch failed | nothing was queued; comment the command again. Check `interactive_enqueue_failed` / `recheck_pr_fetch_failed` in the webhook logs |
 
 ### GitHub API error rate
@@ -684,6 +684,10 @@ Repeated failures reach the rerun DLQ.
   at quiet points means the process keeps something; only `c_free_mib` high
   means the C allocator keeps freed memory. A figure that could not be read is
   null and named in `failed`.
+- `elder_cohorts_resumed` counts the cohorts a private review reused from an
+  earlier pass and those left to review (#2342).
+  `elder_cohort_store_unavailable` means the database refused, and that pass
+  reviewed every cohort.
 - **Elder fallback failed:** the cave fallback is LIVE
   (ADR-0005, #310/#316/#313). A one-cloud failure is visible as a provisional
   partial review and is retried rather than marked complete.
@@ -1313,6 +1317,29 @@ backends and since when. It is not an `Elder clear`, and nothing was reviewed.
 - Find advisories: check runs titled `Elder advisory: review backends down`.
   After the outage, re-run any PR that merged on one.
 
+- Private and public work keep separate streaks (ADR-0030). The private one is
+  the key `elder-private`.
+
+## Private repositories (ADR-0030)
+
+Reviews of private repositories run on self-hosted models only. A repository
+whose visibility is unknown counts as private.
+
+- `private_code_refused_outside_address` in the logs means a caller sent
+  private work towards an address off the short list, and the bar stopped it.
+  Expect none. Each one is a caller to fix; nothing was sent.
+- A public repository treated as private still gets its review, from the
+  self-hosted models. Look for a caller that does not pass `repo_private`.
+- Tracing of model calls, the lookup of file names in the log service and the
+  weekly dependency watch stay off for private work until a later change covers
+  them. The switches are `GRUG_DATADOG_ENABLED` for the first two and a
+  repository's `dep_watch_enabled` for the third.
+- The deep arm's address (`GRUG_DEEP_SHADOW_URL`) must be a self-hosted machine;
+  the short list takes it from the setting as it is.
+- Before rolling an Elder image back, add `opencode-go` and `subscription` to
+  `GRUG_DISABLED_BACKENDS` on the Elder workloads. All reviews, public ones too,
+  then run on self-hosted models whatever the image.
+
 ## Elder fast lane (ADR-0029)
 
 - A low-risk PR (docs only, tests only, or at most 50 changed lines across at
@@ -1478,6 +1505,19 @@ closes every open alert issue for that backend and logs
 `operator_alert_closed`. A failed write or close logs `operator_alert_failed`
 and is tried again on a later answer. Unset the variable to turn the alert
 off.
+
+One more issue uses the same streak and the same close: `[grug] The
+self-hosted review model is on no list (<day>)` (grug#2350). It means the
+model behind the self-hosted path was swapped, and the new name is in neither
+`GRUG_CAVE_TRUSTED_EMPTY_MODELS` (one empty answer counts) nor
+`GRUG_CAVE_SECOND_LOOK_MODELS` (an empty answer counts only when a second,
+different question is empty too, in the code-only security pass, for at most
+`_SECOND_LOOK_MAX_LINES` changed lines; a larger change stays unfinished, with
+`too_many_lines` in the `two_looks` row). Until then
+no clean private pull request on a sensitive path is approved. Read the name
+in the consumer log under `llm_cave_model_not_listed`, measure how often the
+model answers empty on a planted fault, and only then add it to a list in
+`k8s/consumer-deployment.yaml` and `k8s/webhook-deployment.yaml`.
 
 ### Triage
 

@@ -25,6 +25,11 @@ _DIFF = """diff --git a/src/x.py b/src/x.py
 """
 
 
+# These tests are about grading, so they name a public repo: without that the
+# code counts as private and only the self-hosted judge is asked (ADR-0030).
+_PUBLIC = {"repo": "o/r", "repo_private": False}
+
+
 def _wire(diff_hunks) -> list[Hunk]:
     """Parser DiffHunks -> the wire hunks dispatch assembles into evidence."""
     return [Hunk(path=h.file_path, body=h.body) for h in diff_hunks]
@@ -68,7 +73,7 @@ def test_run_judge_submits_one_eval_per_finding(monkeypatch):
 
     cr_judge.run_judge(
         evaluation,
-        assemble_evidence(_wire(parse_diff(_DIFF)), pr_context={"repo": "o/r"}),
+        assemble_evidence(_wire(parse_diff(_DIFF)), pr_context=_PUBLIC),
         installation_id=1,
         review_span_context=review.review_span_context,
     )
@@ -93,7 +98,7 @@ def test_run_judge_skips_when_no_findings(monkeypatch):
 
     cr_judge.run_judge(
         evaluation,
-        assemble_evidence(_wire(parse_diff(_DIFF))),
+        assemble_evidence(_wire(parse_diff(_DIFF)), pr_context=_PUBLIC),
         installation_id=1,
         review_span_context={"span_id": "s"},
     )
@@ -116,7 +121,7 @@ def test_run_judge_skips_when_no_review_span_context(monkeypatch):
 
     cr_judge.run_judge(
         evaluation,
-        assemble_evidence(_wire(parse_diff(_DIFF))),
+        assemble_evidence(_wire(parse_diff(_DIFF)), pr_context=_PUBLIC),
         installation_id=1,
         review_span_context=None,
     )
@@ -145,7 +150,7 @@ def test_run_judge_tolerates_verdict_index_gaps(monkeypatch):
 
     cr_judge.run_judge(
         evaluation,
-        assemble_evidence(_wire(parse_diff(_DIFF))),
+        assemble_evidence(_wire(parse_diff(_DIFF)), pr_context=_PUBLIC),
         installation_id=1,
         review_span_context={"span_id": "s"},
     )
@@ -170,7 +175,7 @@ def test_run_judge_ignores_out_of_range_verdict_index(monkeypatch):
     )
     cr_judge.run_judge(
         evaluation,
-        assemble_evidence(_wire(parse_diff(_DIFF))),
+        assemble_evidence(_wire(parse_diff(_DIFF)), pr_context=_PUBLIC),
         installation_id=1,
         review_span_context={"span_id": "s"},
     )
@@ -200,7 +205,7 @@ def test_run_judge_dedupes_duplicate_verdict_indices(monkeypatch):
     )
     cr_judge.run_judge(
         evaluation,
-        assemble_evidence(_wire(parse_diff(_DIFF))),
+        assemble_evidence(_wire(parse_diff(_DIFF)), pr_context=_PUBLIC),
         installation_id=1,
         review_span_context={"span_id": "s"},
     )
@@ -231,7 +236,7 @@ def test_run_judge_never_raises_on_submit_failure(monkeypatch):
     # Must not raise.
     cr_judge.run_judge(
         evaluation,
-        assemble_evidence(_wire(parse_diff(_DIFF))),
+        assemble_evidence(_wire(parse_diff(_DIFF)), pr_context=_PUBLIC),
         installation_id=1,
         review_span_context={"span_id": "s"},
     )
@@ -318,7 +323,7 @@ def test_grade_findings_fail_open_on_llm_error(monkeypatch):
     monkeypatch.setattr(cr_judge, "judge_findings", _boom)
     verdicts = cr_judge.grade_findings(
         evaluation,
-        assemble_evidence(_wire(parse_diff(_DIFF))),
+        assemble_evidence(_wire(parse_diff(_DIFF)), pr_context=_PUBLIC),
         installation_id=1,
     )
     assert verdicts == ()
@@ -328,6 +333,6 @@ def test_grade_findings_empty_when_no_findings():
     evaluation = CodeReviewEvaluation(findings=(), conclusion="success")
     assert cr_judge.grade_findings(
         evaluation,
-        assemble_evidence(_wire(parse_diff(_DIFF))),
+        assemble_evidence(_wire(parse_diff(_DIFF)), pr_context=_PUBLIC),
         installation_id=1,
     ) == ()

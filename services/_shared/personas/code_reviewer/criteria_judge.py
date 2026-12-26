@@ -26,6 +26,7 @@ from collections.abc import Iterable
 
 import httpx
 import llm_client
+import private_code
 from llm_client import (
     BackendConfig,
     PrContext,
@@ -144,7 +145,8 @@ def judge_criteria(
     cave = _cave_judge_config()
     # An `engine:private` review's criteria judge never leaves the house
     # (box 3 of quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work): the owned Cave arm only.
-    private = bool((pr_context or {}).get("engine_private"))
+    # Private code, or code whose visibility is unknown, is judged the same way.
+    private = private_code.private_or_unknown(pr_context)
     attempts = (
         ([] if private else [(c, True) for c in cloud_judge_configs()])
         + ([(cave, False)] if cave else [])

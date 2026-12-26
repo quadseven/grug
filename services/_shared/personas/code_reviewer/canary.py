@@ -189,7 +189,8 @@ def run_canary(timeout_s: float = 240.0) -> list[CanaryResult]:
         try:
             slot["resp"] = review_diff(
                 assemble_evidence(
-                    hunks, pr_context={"repo": CANARY_REPO, "pr_number": 0},
+                    # The two cases are this module's own text, not a repo's code.
+                    hunks, pr_context={"repo": CANARY_REPO, "pr_number": 0, "repo_private": False},
                 ),
                 0,
                 cancel_event=cancel,

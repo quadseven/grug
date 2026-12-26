@@ -1300,10 +1300,11 @@ def _elder_command_run_sk(repo: str, pr_number: int) -> str:
 
 def record_elder_command_run(
     *, install_id: int, repo: str, pr_number: int, head_sha: str,
-    started_at: float,
+    started_at: float, forced: bool = False,
 ) -> None:
     """Record that a command-triggered Elder run of `head_sha` started at
-    `started_at` (epoch seconds). Raises on a database error; the caller
+    `started_at` (epoch seconds), and whether it was `forced` (#2268: only
+    such a run serves another forced command). Raises on a database error; the caller
     treats the record as best-effort (a missing row only costs a repeat
     review, never a lost one)."""
     if not head_sha:
@@ -1311,7 +1312,7 @@ def record_elder_command_run(
     ttl = int(datetime.now(timezone.utc).timestamp() + _ELDER_COMMAND_RUN_TTL_SECONDS)
     attrs = {
         "repo": repo, "pr_number": int(pr_number), "head_sha": head_sha,
-        "started_at": float(started_at),
+        "started_at": float(started_at), "forced": bool(forced),
     }
     with get_pool().connection() as conn:
         conn.execute(
@@ -1334,13 +1335,14 @@ def get_elder_command_run(
     *, install_id: int, repo: str, pr_number: int,
 ) -> dict[str, Any] | None:
     """The latest command-triggered Elder run on this PR as
-    {"head_sha", "started_at"}, or None. Raises on a database error."""
+    {"head_sha", "started_at", "forced"}, or None. Raises on a database error."""
     item = _get_item(_inst_pk(install_id), _elder_command_run_sk(repo, pr_number))
     if not item or not item.get("head_sha"):
         return None
     return {
         "head_sha": str(item["head_sha"]),
         "started_at": float(item.get("started_at") or 0),
+        "forced": item.get("forced") is True,
     }
 
 
@@ -2522,7 +2524,7 @@ def _delivery_pk(delivery_id: str) -> str:
     return f"DELIVERY#{delivery_id}"
 
 
-def claim_delivery(delivery_id: str) -> bool:
+def claim_delivery(delivery_id: str, *, ttl_seconds: int = _DELIVERY_CLAIM_TTL_HOURS * 3600) -> bool:
     """Win-once idempotency claim. True = this caller won; False = the
     delivery was already claimed (redelivery / async retry -> SKIP).
 
@@ -2532,12 +2534,12 @@ def claim_delivery(delivery_id: str) -> bool:
     Fails OPEN on empty delivery_id (same reasoning as the DDB adapter:
     a possible double-review beats a silently-skipped one). Any other
     database error propagates - callers degrade explicitly, we never
-    swallow into a false 'claimed'.
+    swallow into a false 'claimed'. `ttl_seconds` is how long the claim holds.
     """
     if not delivery_id:
         return True
     pg_base.maybe_purge_expired()
-    ttl = int(datetime.now(timezone.utc).timestamp() + _DELIVERY_CLAIM_TTL_HOURS * 3600)
+    ttl = int(datetime.now(timezone.utc).timestamp() + ttl_seconds)
     with get_pool().connection() as conn:
         row = conn.execute(
             """
@@ -2556,6 +2558,16 @@ def claim_delivery(delivery_id: str) -> bool:
             },
         ).fetchone()
     return row is not None
+
+
+def release_delivery(delivery_id: str) -> None:
+    """Give a `claim_delivery` claim back, for a caller whose claimed write
+    did not land. Raises on a database error."""
+    with get_pool().connection() as conn:
+        conn.execute(
+            "DELETE FROM grug_kv WHERE pk = %s AND sk = %s",
+            (_delivery_pk(delivery_id), "META"),
+        )
 
 
 _PULSE_NUDGE_TTL_DAYS = 7

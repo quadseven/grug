@@ -172,6 +172,20 @@ def _read_branch(
     return base_sha, head_sha, diff
 
 
+def _repo_private(token: str, owner: str, name: str) -> bool | None:
+    """The repo's visibility, or None when it cannot be read, which the
+    review counts as private."""
+    try:
+        private = _get(
+            token, f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}",
+            "application/vnd.github+json",
+        ).json().get("private")
+    except (httpx.HTTPError, ValueError, AttributeError) as e:
+        log.warning("pre_pr_review_visibility_unreadable", extra={"kind": type(e).__name__})
+        return None
+    return private if isinstance(private, bool) else None
+
+
 def _review(
     *, install_id: int, repo: str, token: str, base_sha: str, head_sha: str,
     diff: str,
@@ -199,6 +213,9 @@ def _review(
         "base_sha": base_sha,
         "pr_base_sha": base_sha,
     }
+    private = _repo_private(token, owner, name)
+    if private is not None:
+        pr_context["repo_private"] = private
     evidence = assemble_evidence(
         [Hunk(path=h.file_path, body=h.body) for h in hunks],
         pr_context=pr_context,

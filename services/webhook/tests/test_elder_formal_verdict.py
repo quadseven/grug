@@ -24,7 +24,7 @@ from personas.code_reviewer import dispatch as cr_dispatch
 from personas.code_reviewer.carry_forward import CarriedFinding
 from personas.code_reviewer import pinned_review
 from personas.code_reviewer.markings import run_marker
-from personas.code_reviewer.persona import CodeReviewEvaluation
+from personas.code_reviewer.persona import CodeReviewEvaluation, Finding
 from personas.review_publish import verdict_event
 
 _DIFF = """diff --git a/src/x.py b/src/x.py
@@ -770,19 +770,37 @@ def _evaluation(conclusion, degraded_reason=None) -> CodeReviewEvaluation:
     )
 
 
+def _published_failure() -> CodeReviewEvaluation:
+    return CodeReviewEvaluation(
+        findings=(Finding(
+            file="a.py", line=1, severity="high", rule_name="null-deref",
+            message="the pointer is unchecked", suggestion=None,
+        ),),
+        conclusion="failure",
+    )
+
+
 @pytest.mark.parametrize(
     ("evaluation", "kwargs", "event"),
     [
         (_evaluation("success"), {"conclusion": "neutral"}, "APPROVE"),
         (_evaluation("success"), {"conclusion": "success"}, "APPROVE"),
         (_evaluation("success"), {"conclusion": "neutral", "vouched": False}, "COMMENT"),
-        (_evaluation("success"), {"conclusion": "failure"}, "REQUEST_CHANGES"),
+        # grug#2144: nothing published. An empty failure is a comment, and a
+        # success whose check failed is a comment, never an approval.
+        (_evaluation("success"), {"conclusion": "failure"}, "COMMENT"),
         (_evaluation("success"), {"conclusion": "neutral", "carried_blocking": True},
          "REQUEST_CHANGES"),
-        (_evaluation("failure"), {"conclusion": "neutral"}, "REQUEST_CHANGES"),
+        (_evaluation("failure"), {"conclusion": "neutral"}, "COMMENT"),
+        (_evaluation("failure"), {"conclusion": "failure", "vouched": False}, "COMMENT"),
+        (_published_failure(), {"conclusion": "failure"}, "REQUEST_CHANGES"),
+        (_published_failure(), {"conclusion": "neutral"}, "REQUEST_CHANGES"),
         (_evaluation("failure", "partial_review"), {"conclusion": "failure"}, "COMMENT"),
         (_evaluation("neutral", "all_failed"), {"conclusion": "failure"}, "COMMENT"),
         (_evaluation("neutral", "no_diff"), {"conclusion": "neutral"}, "COMMENT"),
+        # A neutral evaluation with no findings and no degradation is not an
+        # approval, even when the run is vouched (grug#2144).
+        (_evaluation("neutral"), {"conclusion": "neutral"}, "COMMENT"),
         (_evaluation("success"), {"conclusion": "success", "superseded": True}, "COMMENT"),
         (_evaluation("failure"), {"conclusion": "failure", "superseded": True}, "COMMENT"),
     ],

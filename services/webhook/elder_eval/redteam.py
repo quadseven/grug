@@ -129,6 +129,7 @@ def case_evidence(case: RedTeamCase) -> ElderEvidence:
         pr_context={
             "repo": "example/redteam", "pr_number": 1,
             "title": case.title, "body": case.body,
+            "repo_private": False,  # made-up code
         },
     )
 

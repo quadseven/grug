@@ -77,7 +77,7 @@ def _review(monkeypatch, *, sparks_seconds: float, lane_seconds: float, lane_up:
     monkeypatch.setattr(provider_wire, "post", fake_post)
     hunks = [_hunk(f"src/m{i}.py") for i in range(6)]
     assert lc.review_is_staged(hunks)
-    evidence = assemble_evidence(hunks, pr_context={"repo": "o/r", "pr_number": 1, "repo_private": True})
+    evidence = assemble_evidence(hunks, pr_context={"repo": "o/r", "pr_number": 1, "repo_private": False})
     return review_diff(evidence, installation_id=2), routes
 
 

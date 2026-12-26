@@ -19,6 +19,9 @@ from review_evidence import assemble_evidence
 import model_availability as availability
 import review_ladder
 
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
+
 _GO_URL = "opencode.ai"
 _OR_URL = "openrouter.ai"
 _POOLSIDE_URL = "poolside.ai"
@@ -208,7 +211,7 @@ def test_the_free_pool_sends_a_private_repo_only_to_private_safe_providers(monke
     public = {"repo": "o/r", "pr_number": 1, "repo_private": False}
     with lc._spark_job_scope(public):
         assert lc._free_pool_chain_config().url == "http://cave.test/free-public/v1/chat/completions"
-    for ctx in ({"repo": "o/r", "pr_number": 1, "repo_private": True}, {}, None):
+    for ctx in ({"repo": "o/r", "pr_number": 1, "repo_private": True}, {**public, "engine_private": True}):
         with lc._spark_job_scope(ctx):
             assert lc._free_pool_chain_config().url == "http://cave.test/free/v1/chat/completions"
 
@@ -220,14 +223,14 @@ def test_the_free_pool_answers_before_any_spark_is_asked(monkeypatch) -> None:
     fake = _Recorder({
         _OR_URL: httpx.ConnectTimeout("openrouter down"),
         _POOLSIDE_URL: httpx.ConnectTimeout("poolside down"),
-        "cave.test/free/": _finding_response(),
+        "cave.test/free-public/": _finding_response(),
     })
     with patch.object(httpx, "post", side_effect=fake):
         out = review_diff(assemble_evidence([_hunk()]), installation_id=1)
     assert out.kind == "reviewed"
     assert out.backend_used == Backend.FREE_POOL
     assert [u for u in fake.urls if "cave.test" in u] == [
-        "http://cave.test/free/v1/chat/completions"
+        "http://cave.test/free-public/v1/chat/completions"
     ]
 
 
@@ -253,7 +256,7 @@ def test_free_tier_empties_never_pass_a_pr_the_sparks_review_it(monkeypatch) -> 
     fake = _Recorder({
         _OR_URL: _lazy_empty(),
         _POOLSIDE_URL: _lazy_empty(),
-        "cave.test/free/": _lazy_empty(),
+        "cave.test/free-public/": _lazy_empty(),
         _CAVE_URL: _finding_response(),
     })
     with patch.object(httpx, "post", side_effect=fake):

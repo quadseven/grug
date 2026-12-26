@@ -10,11 +10,15 @@ Both were HIGH severity and sailed through the plausibility judge.
 
 from __future__ import annotations
 
+import pytest
 from personas.code_reviewer import judge as judge_mod
 from personas.code_reviewer.judge import partition_refuted, refute_findings
 from personas.code_reviewer.persona import Finding
 from llm_client import FindingJudgement
 from review_evidence import assemble_evidence
+
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
 
 
 def _finding(**kw) -> Finding:

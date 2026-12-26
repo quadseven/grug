@@ -83,12 +83,11 @@ spec:
                 # Elder canary (personas/code_reviewer/canary.py): the hourly
                 # review-quality check must run the SAME chain production
                 # reviews use, so these mirror consumer-deployment.yaml.
-                # The lane reviews public repos first. Private repos start at Go: both lane plans
-                # are consumer plans, whose training terms turn on an account setting no code here
-                # can read (ChatGPT "Improve the model for everyone"; Claude "Model Improvement").
+                # The lane reviews public repos first. Private repos never reach it or any other
+                # cloud tier: they run on self-hosted models only (ADR-0030).
                 - {name: GRUG_REVIEW_BACKEND_PRIORITY, value: subscription}
                 - {name: GRUG_OPENCODE_GO_API_KEY_SSM, value: /infra/llm/opencode_go_api_key}
-                # grug#2031: the fallback names the private-safe primary, so the chain collapses
+                # #2031: the fallback names the primary, so the chain collapses
                 # to one Go tier. Beam Free is retired and its successor, Beam Contributor, trains
                 # on request data; discovery may still use it for known-public repos only.
                 - {name: GRUG_OPENCODE_GO_FALLBACK_MODEL, value: "deepseek-v4.1-flash"}
@@ -107,7 +106,7 @@ spec:
                 - {name: GRUG_OPENCODE_GO_FREE_DISCOVERY, value: "true"}
                 # Poolside stays off while it answers 400 on review calls: 3 of 1112 calls
                 # succeeded over 24h on 2026-11-01. The OpenRouter free chain tier is unset: its
-                # model left the catalogue, and that tier has no private-code data-terms gate.
+                # model left the catalogue.
                 # The free pool stays off until the Elder walk trusts its empties; it times out or
                 # garbles while the Sparks are away. The Cave stays on: secrets are judged there.
                 - {name: GRUG_DISABLED_BACKENDS, value: "openrouter,poolside,free-pool"}

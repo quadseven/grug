@@ -2,9 +2,8 @@
 
 The exposed-secret class routes to the in-cluster spark-gateway (raw
 value never leaves the boundary); remaining classes go to the SaaS judge
-with REDACTED input. Everything fail-opens to today's behavior when the
-gateway is unconfigured, and a Cave outage falls back to SaaS so secret
-DETECTION never regresses.
+with REDACTED input. Without a verdict from the Cave (an outage, or no
+gateway configured) a secret candidate waits; see test_secret_wait.py.
 """
 from __future__ import annotations
 
@@ -107,27 +106,6 @@ def test_secrets_route_to_cave_others_to_redacted_saas(monkeypatch):
     assert cave_calls[0]["redact"] is False  # Cave needs the raw value
     assert len(saas_calls) == 1 and saas_calls[0]["rules"] == ["sql-injection"]
     assert saas_calls[0]["redact"] is True  # 2d: SaaS classes redacted
-
-
-def test_unconfigured_cave_keeps_single_saas_call_unredacted_with_secrets(monkeypatch):
-    monkeypatch.delenv("GRUG_CAVE_GATEWAY_URL", raising=False)
-    calls = []
-
-    def fake_judge(reprs, hunks, installation_id, pr_context=None,
-                   file_contents=None, *, config=None, redact=False):
-        calls.append({"n": len(reprs), "config": config, "redact": redact})
-        return tuple(FindingJudgement(i, True, "r", 0.9) for i in range(len(reprs)))
-
-    monkeypatch.setattr(sast, "judge_findings", fake_judge)
-    cands = (
-        Candidate(EXPOSED_SECRET, ".env", 1, "AWS key (masked)"),
-        Candidate("sql-injection", "a.py", 2, "s"),
-    )
-    kept = judge_candidates(cands, _hunks(), 1)
-    # Parity with today: ONE call, default backend, unredacted (the secret
-    # candidate still needs its raw value on the SaaS path).
-    assert len(kept) == 2 and len(calls) == 1
-    assert calls[0]["config"] is None and calls[0]["redact"] is False
 
 
 def test_no_secrets_saas_call_is_redacted(monkeypatch):

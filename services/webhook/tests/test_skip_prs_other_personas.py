@@ -78,6 +78,7 @@ def test_dispatch_loop_still_runs_chief_and_guard_on_a_skipped_pr():
 def test_guard_worker_still_publishes_on_a_skipped_pr(monkeypatch):
     checks: list = []
     monkeypatch.setattr(guard_dispatch, "with_install_token_retry", lambda i, fn: fn("tok"))
+    monkeypatch.setattr(guard_dispatch, "withdraw_approvals_awaiting_judge", lambda *a: 0)
     monkeypatch.setattr(guard_dispatch, "scan_candidates", lambda *a, **kw: ())
     monkeypatch.setattr(guard_dispatch, "scan_dependencies", lambda hunks: ())
     monkeypatch.setattr(

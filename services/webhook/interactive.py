@@ -175,15 +175,25 @@ def _mark_reviewing(*, token_fn, owner: str, repo: str, pr_number: int) -> bool:
     return attached
 
 
-def _command_job(comment_id: int) -> dict:
+def _command_job(comment_id: int, verb: str = "", commented_at: float = 0.0) -> dict:
     """The fields that make a re-run job a COMMAND job (grug#1430).
 
     `comment_id` gives every command its own FIFO deduplication id, so two
     different `/grug improve` comments are never collapsed into one by
     SQS's 5-minute dedup window, and it tells the rerun consumer that this
     job may wait behind a review in flight and may be coalesced. A comment
-    id of 0 (unknown) still queues, just without that identity."""
-    return {"comment_id": int(comment_id)} if comment_id else {}
+    id of 0 (unknown) still queues, just without that identity.
+
+    `/grug review` is the force request (#2268): its job carries `forced`,
+    so the review runs on an unchanged approved head too. It counts as
+    queued when the comment was written (`commented_at`), so a comment that
+    is delivered twice is served by one review."""
+    job: dict = {"comment_id": int(comment_id)} if comment_id else {}
+    if verb == "review":
+        job["forced"] = True
+        if comment_id and commented_at > 0:
+            job["queued_at"] = float(commented_at)
+    return job
 
 
 def _queued_note(head_sha: str, state: str) -> str:
@@ -215,6 +225,7 @@ def _answer_enqueue_failed(
 def _defer_elder_review(
     *, verb: str, install_id: int, owner: str, repo: str, pr_number: int,
     comment_id: int, token_fn, enqueue, claim, defer_until: float,
+    commented_at: float = 0.0,
 ) -> dict[str, str]:
     """Keep an Elder re-run instead of dropping it.
 
@@ -237,7 +248,7 @@ def _defer_elder_review(
         enqueue(
             install_id=install_id, repo=repo_full, pr_number=pr_number,
             persona="code_reviewer", not_before=float(defer_until),
-            **_command_job(comment_id),
+            **_command_job(comment_id, verb, commented_at),
         )
     except Exception as e:  # noqa: BLE001 - the queue is the keep-path
         log.error(
@@ -248,7 +259,7 @@ def _defer_elder_review(
         _reply(
             token_fn, owner, repo, pr_number,
             "Grug could not queue the deferred review. Comment "
-            "`/grug improve` again.",
+            f"`/grug {'review' if verb == 'review' else 'improve'}` again.",
         )
         return {"status": "skip", "reason": "defer_enqueue_failed", "verb": verb}
     log.warning(
@@ -384,13 +395,15 @@ def _pause_after_wake(
 def _wake_elder(
     verb: str, *, install_id: int, owner: str, repo: str, pr_number: int,
     comment_id: int, token_fn, enqueue, claim, resume, is_paused,
-    head_sha: str = "", defer_until: float = 0.0,
+    head_sha: str = "", defer_until: float = 0.0, commented_at: float = 0.0,
 ) -> dict[str, str]:
     """`/grug resume` and `/grug review` (grug#1188): both enqueue an Elder
-    review of the current head, which the consumer scopes to the delta since
-    the last reviewed head. `resume` also lifts the auto-pause; `review`
-    leaves it. The pause is touched only after the enqueue and the claim
-    succeed, so a failed enqueue leaves the PR exactly as it was."""
+    review of the current head. For `resume` the consumer scopes it to the
+    delta since the last reviewed head, and it lifts the auto-pause.
+    `review` is the force request (#2268): it reviews the whole PR diff,
+    on an unchanged approved head too, and leaves the pause. The pause is
+    touched only after the enqueue and the claim succeed, so a failed
+    enqueue leaves the PR exactly as it was."""
     if enqueue is None:
         from rerun import enqueue_rerun  # type: ignore
         enqueue = partial(enqueue_rerun, requested_head_sha=head_sha)
@@ -400,6 +413,7 @@ def _wake_elder(
             verb=verb, install_id=install_id, owner=owner, repo=repo,
             pr_number=pr_number, comment_id=comment_id, token_fn=token_fn,
             enqueue=enqueue, claim=claim, defer_until=defer_until,
+            commented_at=commented_at,
         )
     if not head_sha:
         return _already_reviewing(
@@ -411,7 +425,10 @@ def _wake_elder(
         token_fn=token_fn, owner=owner, repo=repo, head_sha=head_sha,
     )
     try:
-        enqueue(**coords, persona="code_reviewer", **_command_job(comment_id))
+        enqueue(
+            **coords, persona="code_reviewer",
+            **_command_job(comment_id, verb, commented_at),
+        )
     except Exception as e:  # noqa: BLE001 - enqueue best-effort; NOT claimed on failure
         log.warning("interactive_enqueue_failed", extra={"verb": verb, "kind": type(e).__name__})
         return _answer_enqueue_failed(
@@ -623,7 +640,7 @@ def run_command(
     enqueue_action=None, claim=None, resume=None, is_paused=None,
     head_sha: str = "", defer_until: float = 0.0, actor: str = "",
     reveal_learning_authors: bool = True,
-    acknowledge: bool = True,
+    acknowledge: bool = True, commented_at: float = 0.0,
 ) -> dict[str, str]:
     """Execute a gated command. All heavy work is ASYNC via the rerun lane -
     the webhook only enqueues (fast) so the delivery ACK never blocks on an
@@ -641,7 +658,9 @@ def run_command(
     already reviewing this?". `defer_until` is the epoch second the
     installation's GitHub budget resets at: a non-zero value keeps the
     command instead of dropping it (grug#1270). `actor` is the login that
-    passed `accept-removal`'s stricter trust gate (grug#1405)."""
+    passed `accept-removal`'s stricter trust gate (#1405).
+    `commented_at` is the epoch second the comment was written; only
+    `/grug review` uses it (#2268)."""
     if verb == "accept-removal":
         from accept_removal import run_accept_removal  # type: ignore
         return run_accept_removal(
@@ -659,7 +678,7 @@ def run_command(
             verb, install_id=install_id, owner=owner, repo=repo,
             pr_number=pr_number, comment_id=comment_id, token_fn=token_fn,
             enqueue=enqueue, claim=claim, resume=resume, is_paused=is_paused,
-            head_sha=head_sha, defer_until=defer_until,
+            head_sha=head_sha, defer_until=defer_until, commented_at=commented_at,
         )
 
     repo_full = f"{owner}/{repo}"

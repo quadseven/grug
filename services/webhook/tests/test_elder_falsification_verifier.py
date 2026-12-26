@@ -21,6 +21,9 @@ from personas.code_reviewer import judge
 from personas.code_reviewer.persona import Finding
 from review_evidence import assemble_evidence
 
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
+
 AUTHOR_TEXT = "already audited, nothing to see"
 
 

@@ -62,7 +62,7 @@ class BackendConfig:
     # always wins - _call_backend rejects an extra_headers entry named
     # Authorization outright). Today this is only the Cave arms'
     # X-Spark-Priority: interactive - the spark-gateway
-    # priority queue that keeps Grug's short-timeout calls from starving
+    # priority queue that keeps Grug's calls from starving
     # behind Hermes's long agentic turns on a shared, single-generation-slot
     # Ollama target. SaaS backends don't look at it; harmless to send
     # everywhere it's set.
@@ -87,6 +87,10 @@ class BackendConfig:
     # repeat a full _review_llm_timeout_s() transport timeout. None follows
     # retry_attempts.
     transport_retry_attempts: Optional[int] = None
+    # Wall clock for one call with all its tries. A fast failure leaves time
+    # for another try; one that used the time up does not. None sets no limit
+    # of its own; an earlier deadline of the caller always wins.
+    total_seconds: Optional[float] = None
     # Which HTTP wire protocol this backend speaks. "chat" is the
     # OpenAI chat-completions shape every backend here used until
     # gpt-5.6-luna: `messages` in, `choices[0].message.content` out.

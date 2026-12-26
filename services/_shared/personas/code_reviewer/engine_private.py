@@ -27,6 +27,7 @@ import os
 import re
 import time
 from collections.abc import Callable, Sequence
+from typing import Any
 
 from personas.code_reviewer.linked_issue import linked_issue_numbers
 from personas.tpm.dor_checks import IssueFacts
@@ -37,6 +38,16 @@ log = logging.getLogger(
 )
 
 ENGINE_PRIVATE_LABEL = "engine:private"
+
+
+def engine_private_labels(pr: dict[str, Any]) -> list[dict[str, str]]:
+    """The `labels` a queued job keeps of a pull request: this one, if set."""
+    names = {
+        str(label.get("name") or "").strip().lower()
+        for label in (pr.get("labels") or []) if isinstance(label, dict)
+    }
+    return [{"name": ENGINE_PRIVATE_LABEL}] if ENGINE_PRIVATE_LABEL in names else []
+
 
 # One review reads at most this many linked tickets, each with at most two
 # reads (the ticket and its parent), so a long ref list cannot drain the
@@ -172,6 +183,17 @@ def pr_is_engine_private(
     if not refs:
         return False
     return chain_marked(refs, fetch_facts)
+
+
+def pull_request_is_private(
+    pr: dict[str, Any], *, installation_id: int, owner: str, repo: str,
+) -> bool:
+    """`pr_is_engine_private` for a payload's `pull_request`."""
+    return pr_is_engine_private(
+        str(pr.get("body") or ""), owner=owner, repo=repo,
+        fetch_facts=build_facts_fetcher(installation_id=installation_id),
+        pr_labels=[label["name"] for label in engine_private_labels(pr)],
+    )
 
 
 def build_facts_fetcher(*, installation_id: int) -> FactsFetcher:

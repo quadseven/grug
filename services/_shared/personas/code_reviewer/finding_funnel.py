@@ -39,6 +39,7 @@ from personas.code_reviewer.persona import (
     BROAD_EXCEPT_RULE,
     CodeReviewEvaluation,
     Finding,
+    with_dropped_since,
     with_findings,
 )
 from personas.code_reviewer.repo_config import _SEVERITY_RANK
@@ -213,6 +214,14 @@ def is_fixture_data_path(path: str) -> bool:
     except ValueError:
         return False
 
+
+def _counted(
+    check: str, before: CodeReviewEvaluation, after: CodeReviewEvaluation,
+) -> CodeReviewEvaluation:
+    """`after`, with what `check` took out of `before` in its counts (#2338)."""
+    return with_dropped_since(after, check, before.findings)
+
+
 def filter_findings(
     evaluation: CodeReviewEvaluation, file_contents: Mapping[str, str],
     pr_context: Mapping[str, Any], *, installation_id: int = 0, pr: str = "",
@@ -221,16 +230,18 @@ def filter_findings(
     correctness-only scope drops non-correctness rules: the quarantined
     pass's security scope has its own merge rule (#1569)."""
     if pr_context.get("review_scope") == CORRECTNESS_ONLY_SCOPE:
-        evaluation = drop_non_correctness_findings(evaluation)
+        evaluation = _counted(
+            "correctness_only_scope", evaluation, drop_non_correctness_findings(evaluation),
+        )
     evaluation, defensive_dropped = drop_unreachable_defensive_findings(evaluation)
-    evaluation = filter_checked_shell_commands(
+    evaluation = _counted("shell_status_checked", evaluation, filter_checked_shell_commands(
         evaluation, file_contents, installation_id=installation_id, pr=pr,
-    )
-    evaluation = filter_leak_route(
+    ))
+    evaluation = _counted("no_leak_route", evaluation, filter_leak_route(
         evaluation, file_contents, installation_id=installation_id, pr=pr,
-    )
+    ))
     # Drop shape findings on fixture data files.
-    evaluation = with_findings(
+    evaluation = _counted("fixture_data", evaluation, with_findings(
         evaluation,
         tuple(
             f for f in evaluation.findings
@@ -239,10 +250,10 @@ def filter_findings(
                 and is_fixture_data_path(f.file)
             )
         ),
-    )
-    evaluation = filter_intent_mismatches(
+    ))
+    evaluation = _counted("intent_not_claimed", evaluation, filter_intent_mismatches(
         evaluation, pr_context, installation_id=installation_id, pr=pr,
-    )
+    ))
     return FilteredFindings(evaluation, defensive_dropped)
 
 
@@ -276,9 +287,11 @@ def publish_funnel(
         evaluation = with_findings(evaluation, kept)
     evaluation = verify(evaluation)
     surviving = falsify(evaluation.findings, graded, verdicts)
+    verified = evaluation.findings
     ranked = rank_by_defect_value(surviving)
     if ranked != evaluation.findings:
         evaluation = with_findings(evaluation, ranked)
+    evaluation = with_dropped_since(evaluation, "refuted", verified)
     return FunnelResult(
         evaluation, graded, verdicts, tuple(suppressed), filtered.defensive_dropped,
     )

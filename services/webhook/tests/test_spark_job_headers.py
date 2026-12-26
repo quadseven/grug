@@ -177,18 +177,18 @@ def test_the_cave_judge_names_the_job() -> None:
     ids=["public", "private", "base-repo", "null", "string", "absent"],
 )
 def test_elder_reads_repo_visibility_from_the_payload(payload, expected) -> None:
-    from personas.code_reviewer.dispatch import _repo_private
+    from private_code import repo_private
 
-    assert _repo_private(payload) is expected
+    assert repo_private(payload) is expected
 
 
 def test_rerun_payload_carries_repo_visibility() -> None:
     """The rerun and `/grug improve` paths rebuild the payload from the
     fetched PR; its base repo says whether the repo is private."""
-    from personas.code_reviewer.dispatch import _repo_private
+    from private_code import repo_private
 
     pr = {"head": {"sha": "h"}, "base": {"sha": "b", "repo": {"id": 1, "private": False}}}
     payload = rerun._review_payload(
         install_id=1, owner="quadseven", repo_name="grug", pr_number=7, pr=pr,
     )
-    assert _repo_private(payload) is False
+    assert repo_private(payload) is False

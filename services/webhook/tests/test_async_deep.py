@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
@@ -516,6 +517,23 @@ def test_sustained_outage_advisory_is_not_held_for_a_deep_rerun(monkeypatch):
     assert out[0].get("rerun_scheduled") is None
 
 
+@pytest.mark.parametrize("private", [False, True])
+def test_the_deep_pass_reads_the_streak_of_the_code_it_read(monkeypatch, private):
+    """ADR-0030: private and public work keep separate outage streaks."""
+    asked: list = []
+    monkeypatch.setattr(
+        cr_dispatch, "observe_outage",
+        lambda *a, record=True, private=None, **kw: asked.append((record, private)) or OutageVerdict(False),
+    )
+    payload = _payload()
+    payload["repository"]["private"] = private
+    _run_escalated_review(
+        monkeypatch, deep=LlmReviewResponse(kind="all_failed", error="backend down"),
+        payload=payload,
+    )
+    assert (False, private) in asked and {p for _, p in asked} == {private}
+
+
 def test_async_deep_arm_failure_stays_neutral_in_warn_mode(monkeypatch):
     """WARN mode is unchanged by grug#1212: the failed deep arm completes
     its check `neutral`, still led by the degraded line."""
@@ -553,6 +571,32 @@ def test_async_deep_arm_ran_clean_still_publishes_success(monkeypatch):
     assert "did not run" not in deep[-1]["title"]
     assert "did not run" not in deep[-1]["summary"]
     assert "appended after Tier-1 completed" in deep[-1]["summary"]
+
+
+def test_the_deep_append_says_what_its_checks_dropped(monkeypatch):
+    """The counts of both passes, and the place of a high finding (#2338)."""
+    from llm_client import Finding as LlmFinding
+
+    def ran(*rules):
+        return replace(_clean_tier1(), findings=tuple(
+            LlmFinding(path="src/auth.py", line=2, rule=rule, severity=severity,
+                       message="`other_client.fetch_all(everything)` never ends")
+            for rule, severity in rules
+        ))
+
+    monkeypatch.setattr(cr_dispatch, "grade_findings", lambda *a, **kw: ())
+    monkeypatch.setattr(
+        cr_dispatch, "fetch_file_contents",
+        lambda *a, **kw: {"src/auth.py": "context\nnew1\nnew2\n"},
+    )
+    posted = _run_escalated_review(
+        monkeypatch, deep=ran(("lost-error", "critical")),
+        tier1=lambda *a, **kw: ran(("race-condition", "high")),
+    )
+    summary = _deep_checks(posted)[-1]["summary"]
+    assert "dropped 2 finding(s): `cited_code_not_in_file` 2." in summary
+    assert "`lost-error` (critical) at `src/auth.py:2`" in summary
+    assert "`race-condition` (high) at `src/auth.py:2`" in summary
 
 
 def test_async_deep_clean_advisory_pass_says_why_it_is_neutral(monkeypatch):

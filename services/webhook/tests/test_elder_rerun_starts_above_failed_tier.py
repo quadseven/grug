@@ -24,10 +24,13 @@ import pytest
 from llm_client import Hunk, review_diff
 from review_evidence import assemble_evidence
 
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
+
 _BASE = "https://cave.test"
 _SELF_HOSTED = f"{_BASE}/v1/chat/completions"
 _LANE = f"{_BASE}/subscription/v1/chat/completions"
-_FREE_POOL = f"{_BASE}/free/v1/chat/completions"
+_FREE_POOL = f"{_BASE}/free-public/v1/chat/completions"
 _FINDING = {
     "path": "src/m0.py", "line": 1, "rule": "unhandled-error",
     "severity": "high", "message": "Check the return value.",
@@ -59,7 +62,7 @@ def _route(url: str) -> str:
 
 
 def _pass(monkeypatch, *, prior: int, lane_up: bool = True, self_hosted_up: bool = False):
-    """One Elder pass over a small private-repo diff. The self-hosted tier
+    """One Elder pass over a small public-repo diff. The self-hosted tier
     times out unless `self_hosted_up`."""
     routes: list[str] = []
 
@@ -79,7 +82,7 @@ def _pass(monkeypatch, *, prior: int, lane_up: bool = True, self_hosted_up: bool
 
     monkeypatch.setattr(provider_wire, "post", fake_post)
     hunks = [Hunk(path="src/m0.py", body="@@ -1 +1 @@\n" + "\n".join(f"+line {i}" for i in range(40)))]
-    pr_context = {"repo": "o/r", "pr_number": 1, "repo_private": True}
+    pr_context = {"repo": "o/r", "pr_number": 1, "repo_private": False}
     if prior:
         pr_context["prior_degraded_passes"] = prior
     out = review_diff(assemble_evidence(hunks, pr_context=pr_context), installation_id=2)
@@ -135,8 +138,8 @@ def test_repeated_degraded_passes_ask_the_lane_before_the_free_pool(monkeypatch)
 def test_the_strongest_threshold_is_configurable(monkeypatch) -> None:
     monkeypatch.setenv("GRUG_ELDER_RERUN_STRONGEST_AFTER", "3")
     assert lc._rerun_strongest_after() == 3
-    assert lc._RerunStart.of({"prior_degraded_passes": 2}).strongest_first is False
-    assert lc._RerunStart.of({"prior_degraded_passes": 3}).strongest_first is True
+    assert lc._RerunStart.of({"prior_degraded_passes": 2, "repo_private": False}).strongest_first is False
+    assert lc._RerunStart.of({"prior_degraded_passes": 3, "repo_private": False}).strongest_first is True
     monkeypatch.setenv("GRUG_ELDER_RERUN_STRONGEST_AFTER", "junk")
     assert lc._rerun_strongest_after() == 2
     assert lc._RerunStart.of({}) == lc._RerunStart()

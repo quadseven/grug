@@ -18,7 +18,7 @@ import httpx
 
 from github_app_auth import with_install_token_retry
 from personas.code_reviewer.living_review import sync_pr as _sync_living_review
-from rerun import _GH_API, _gh_post, enqueue_learn
+from rerun import _GH_API, _gh_post, enqueue_learn, read_repo_private
 from rerun_queue import JobNotDue
 
 # The rerun logger, kept so the learn lines land where they always have.
@@ -246,6 +246,7 @@ def _run_learn(
                 pr_context={
                     "installation_id": install_id, "repo": repo_full,
                     "pr_number": pr_number,
+                    "repo_private": read_repo_private(install_id, repo_full),
                 },
             )
         except LearnClassifierUnusable as e:

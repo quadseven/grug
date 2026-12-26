@@ -47,7 +47,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import (
-    Any, Callable, Iterator, Literal, NotRequired, Optional, Sequence, TypedDict, cast,
+    TYPE_CHECKING, Any, Callable, Iterator, Literal, NotRequired, Optional, Sequence, TypedDict, cast,
     get_args,
 )
 
@@ -56,7 +56,7 @@ import httpx
 from code_review_prompt import _RULE_NAME_RE, PromptVariant, build_system_prompt
 from direction_claims import DIRECTION_GUIDANCE, is_direction_claim
 from openrouter_free_limiter import is_free_tier_model
-from operator_alert import alert_backend_unusable, note_backend_answered
+from operator_alert import UNLISTED_MODEL, alert_backend_unusable, note_backend_answered
 from llm_backend import Backend as Backend, BackendConfig as BackendConfig
 from llm_backend import _TIMEOUT_SECONDS
 from model_availability import (
@@ -89,6 +89,7 @@ from reviewability import (
 )
 from review_evidence import ElderEvidence, Hunk, seal
 from model_family import ReviewFamilies, model_family, review_families
+import private_code
 from datadog_switch import datadog_enabled
 from personas.code_reviewer.diff_parser import split_hunk_text
 import call_report
@@ -104,13 +105,16 @@ from review_ladder import (
     _DEGENERATE_MAX_OUTPUT_TOKENS,
     _DEGENERATE_MIN_DIFF_CHARS,
     _LOW_CONFIDENCE_PREFIX,
-    _cave_empty_is_trusted,
+    _cave_empty_distrust,
+    _second_look_may_confirm,
+    _second_look_models,
     _empty_answers_agree,
     _empty_confirms_nothing,
     _free_empty_may_confirm,
     _free_tier_found_nothing,
     _gateway_outage_order,
     _is_degenerate_empty_review,
+    _trusted_empty_cave_models,
 )
 import model_availability as availability
 import provider_wire
@@ -122,6 +126,9 @@ from secrets_loader import (
     get_subscription_lane_token,
     get_prompt_experiment_mode,
 )
+
+if TYPE_CHECKING:  # cohort_resume builds this module's responses
+    from cohort_resume import CohortResume
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.llm_client")
 
@@ -315,8 +322,8 @@ class PrContext(TypedDict, total=False):
     # label — or the read failed closed. Written only by dispatch, and only
     # an explicit True restricts: the walk then runs the Spark arms first,
     # falls back to the Nemotron family rather than a cloud family, and the
-    # judges make no cloud call. Unset (direct callers, canaries) keeps
-    # today's arm order.
+    # judges make no cloud call. It adds to `repo_private` and never lifts it
+    # (`private_code.private_or_unknown`).
     engine_private: bool
     # How many earlier passes of this review message did not settle, from the
     # queue's delivery count (grug#2119). Unset or 0 is a first pass.
@@ -524,7 +531,7 @@ class _SparkJob:
     """What the spark-gateway is told about the review a Cave call serves."""
 
     job: str | None  # "owner/repo#N", or None when either part is unknown
-    public: bool  # True only when the repo is known to be public
+    public: bool  # True only for `private_code`'s known-public work
 
 
 # The review's job and data class (grug#1269), set beside the deadline so the
@@ -547,7 +554,7 @@ def _spark_job(pr_context: PrContext | None) -> _SparkJob:
         and type(number) is int and number > 0
     ):
         job = f"{repo}#{number}"
-    return _SparkJob(job=job, public=ctx.get("repo_private") is False)
+    return _SparkJob(job=job, public=not private_code.private_or_unknown(ctx))
 
 
 @contextlib.contextmanager
@@ -558,6 +565,23 @@ def _spark_job_scope(pr_context: PrContext | None) -> Iterator[None]:
         yield
     finally:
         _SPARK_JOB.reset(token)
+
+
+# #2342: the finished cohorts the reviews in this block read and add to. The
+# code-only security pass runs its own `review_diff` inside the same block.
+_COHORT_RESUME: contextvars.ContextVar[CohortResume | None] = contextvars.ContextVar(
+    "cohort_resume", default=None,
+)
+
+
+@contextlib.contextmanager
+def cohort_resume_scope(resume: CohortResume | None) -> Iterator[None]:
+    """Run the block's `review_diff` calls against `resume`."""
+    token = _COHORT_RESUME.set(resume)
+    try:
+        yield
+    finally:
+        _COHORT_RESUME.reset(token)
 
 
 def _spark_job_header() -> str | None:
@@ -581,8 +605,13 @@ _CAVE_JOB_HEADERS: dict[str, Callable[[], str | None]] = {
 @contextlib.contextmanager
 def _cohort_share(
     index: int, count: int, *, retry_deadline: float | None = None,
+    lane_asked: bool = True, floor_seconds: float = 0.0,
 ) -> Iterator[None]:
     """Run one cohort under its fair share of the time left, less any lane reserve.
+
+    `lane_asked=False` is a review that never asks the subscription lane, so no
+    time is held back for it. `floor_seconds` is the least a cohort gets when
+    a later pass can still take the ones this pass does not reach (#2342).
 
     Time a fast cohort leaves unspent rolls on to the rest. When the
     subscription lane cannot answer, no lane reserve is held, but the fair
@@ -592,12 +621,14 @@ def _cohort_share(
         yield
         return
     now = time.monotonic()
-    end = deadline if index == count - 1 else now + (deadline - now) / (count - index)
+    fair = max((deadline - now) / (count - index), floor_seconds)
+    end = deadline if index == count - 1 else min(deadline, now + fair)
     if retry_deadline is not None:
         end = min(end, retry_deadline)
     share = end - now
     lane_reserve = (
-        _SUBSCRIPTION_RESERVE_SECONDS if _subscription_lane_can_answer() else 0.0
+        _SUBSCRIPTION_RESERVE_SECONDS
+        if lane_asked and _subscription_lane_can_answer() else 0.0
     )
     rungs_get = max(share - lane_reserve, _MIN_RUNG_SECONDS)
     cohort_token = _COHORT_DEADLINE.set(end)
@@ -941,6 +972,8 @@ class LlmReviewResponse:
     # grug#1437: author and reviewer families of a finished review of a pull
     # request whose footer names a known family. None otherwise.
     families: ReviewFamilies | None = None
+    # #2342: an earlier pass completed this cohort.
+    reused: bool = False
 
 
 # grug#1196: one failed model call inside a chunk's ladder walk.
@@ -1478,12 +1511,18 @@ _CAVE_THINKING_OFF: dict = {
     "reasoning_effort": "none",
 }
 _CAVE_JUDGE_DEFAULT_MODEL = "qwen3.5:122b"
+# The judge's time for one call, all tries together. The answer arrives in
+# one piece, so a try that starts over after a timeout starts from nothing: the
+# first try may use all of it. A refused connection or a quick 429/503 is tried
+# again in the time that is left. The caller's deadline still ends the call
+# when less time is left.
+_CAVE_JUDGE_SECONDS = 180.0
 
 
 def _cave_judge_config() -> "BackendConfig | None":
     """BackendConfig for the in-cluster spark-gateway judge (#439,
-    ADR-0009), or None when unconfigured (fail-open: callers fall back to
-    today's SaaS judge). The base URL arrives via env - on the shared OKE
+    ADR-0009), or None when unconfigured. Without it a secret finding has no
+    judge and waits (`secret_wait`). The base URL arrives via env - on the shared OKE
     cluster the manifests set the non-secret in-cluster Service DNS
     (`spark-gateway.spark-gateway.svc`, named in ADR-0009); a tailnet URL
     would come via SSM instead, never a repo literal. The gateway is an
@@ -1505,8 +1544,6 @@ def _cave_judge_config() -> "BackendConfig | None":
             **_CAVE_THINKING_OFF,
             "max_tokens": 4_096,
         },
-        # Short client timeout (_review_llm_timeout_s()) - must not queue
-        # behind a long-running agentic turn on a shared Ollama target.
         # X-Spark-Caller (2026-07-14 fix - grug Elder was the one production
         # caller with NO caller attribution at all, despite being the
         # highest-volume consumer; the gateway's dashboard/metrics `source`
@@ -1514,6 +1551,8 @@ def _cave_judge_config() -> "BackendConfig | None":
         extra_headers={"X-Spark-Priority": "interactive", "X-Spark-Caller": "grug-elder-judge"},
         # X-Spark-Job and X-Spark-Data-Class (grug#1269), from `_SPARK_JOB`.
         dynamic_headers=dict(_CAVE_JOB_HEADERS),
+        timeout_seconds=_CAVE_JUDGE_SECONDS,
+        total_seconds=_CAVE_JUDGE_SECONDS,
     )
 
 
@@ -2179,6 +2218,7 @@ def _build_messages(
     guidelines: str = "",
     voice: VoiceSelection = "caveman",
     review_map: str = "",
+    log_composition: bool = True,
 ) -> list[dict[str, str]]:
     """Build reviewer messages from the shared, bounded evidence object."""
     view = evidence.reviewer_view(review_map)
@@ -2202,15 +2242,16 @@ def _build_messages(
             "For caller-not-updated, put the caller or test location in this field. "
             "Describe the breakage in the message without repeating the citation."
         )
-    _log_prompt_composition(prompt_composition(
-        system,
-        base=(_SYSTEM_PROMPTS_SAGE if voice == "sage" else _SYSTEM_PROMPTS)[variant],
-        system_blocks={
-            "practices": team_practices, "few_shot": few_shot_examples,
-            "learnings": learnings, "guidelines": guidelines,
-        },
-        user=evidence.reviewer_composition(review_map),
-    ), evidence.pr_context)
+    if log_composition:
+        _log_prompt_composition(prompt_composition(
+            system,
+            base=(_SYSTEM_PROMPTS_SAGE if voice == "sage" else _SYSTEM_PROMPTS)[variant],
+            system_blocks={
+                "practices": team_practices, "few_shot": few_shot_examples,
+                "learnings": learnings, "guidelines": guidelines,
+            },
+            user=evidence.reviewer_composition(review_map),
+        ), evidence.pr_context)
     # The review prompt is redacted on EVERY backend, Cave included (#438):
     # a PR diff can carry a committed credential, and the Elder reviews code
     # structure, not the literal secret value, so masking does not cost
@@ -2307,14 +2348,77 @@ def _call_backend(
     config: BackendConfig, messages: list[dict[str, str]],
     cancel_event: threading.Event | None = None,
 ) -> httpx.Response:
-    deadline = _call_deadline(config.backend)
+    if config.total_seconds is not None:
+        return _call_within_total(config, messages, cancel_event)
+    return _call_until(config, messages, cancel_event, _call_deadline(config.backend))
+
+
+def _call_within_total(
+    config: BackendConfig, messages: list[dict[str, str]],
+    cancel_event: threading.Event | None,
+) -> httpx.Response:
+    """One call whose tries together have `config.total_seconds`. An earlier
+    deadline of the caller wins, and the error says which of the two ended
+    the call: `ReviewDeadlineReached` for the caller's, a timeout for the
+    call's own."""
+    callers = _call_deadline(config.backend)
+    own = time.monotonic() + config.total_seconds
+    if callers is not None and callers <= own:
+        return _call_until(config, messages, cancel_event, callers)
+    try:
+        return _call_until(config, messages, cancel_event, own)
+    except ReviewDeadlineReached as e:
+        raise httpx.ReadTimeout(
+            f"no answer within the call's {config.total_seconds:.0f} seconds"
+        ) from e
+
+
+def _BUSY_SLEEP(seconds: float, cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None:
+        cancel_event.wait(seconds)
+    else:
+        time.sleep(seconds)
+
+
+def _call_private_until(
+    config: BackendConfig, messages: list[dict[str, str]],
+    cancel_event: threading.Event | None, deadline: float | None,
+) -> httpx.Response:
+    """A call for private work. While the self-hosted models say they are busy
+    it waits as told and asks the same address again: there is no other one.
+    `deadline` bounds that; when the next wait does not fit, or no deadline is
+    set, the busy answer stands and the caller ends without a review."""
+    while True:
+        resp = provider_wire.call(
+            config, messages, cancel_event, deadline=deadline, public=False,
+            sleep=_RETRY_SLEEP,
+        )
+        wait = private_code.busy_wait_seconds(resp)
+        if wait is None or deadline is None or (
+            deadline - time.monotonic() < wait + provider_wire._DEADLINE_CALL_FLOOR_SECONDS
+        ):
+            return resp
+        log.info(
+            "llm_private_waits_for_self_hosted",
+            extra={"backend": config.backend.value, "wait_s": wait},
+        )
+        _BUSY_SLEEP(wait, cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            raise httpx.RequestError("cancelled before retry")
+
+
+def _call_until(
+    config: BackendConfig, messages: list[dict[str, str]],
+    cancel_event: threading.Event | None, deadline: float | None,
+) -> httpx.Response:
     if config.backend == Backend.SUBSCRIPTION:
         resp = _call_subscription_riding_flaps(config, messages, cancel_event, deadline)
-    else:
+    elif _spark_data_class_header() == "public":
         resp = provider_wire.call(
-            config, messages, cancel_event, deadline=deadline,
-            public=_spark_data_class_header() == "public", sleep=_RETRY_SLEEP,
+            config, messages, cancel_event, deadline=deadline, public=True, sleep=_RETRY_SLEEP,
         )
+    else:
+        resp = _call_private_until(config, messages, cancel_event, deadline)
     if resp.is_success:
         # Ends the backend's failure streak and closes its alert (grug#2301).
         note_backend_answered(config.backend.value)
@@ -2727,6 +2831,9 @@ class ParsedReview:
     model_name: str
     error: str
     truncated_findings: bool = False
+    # grug#2350: the answer held a finding that could not be read, or no list
+    # of findings at all. `findings` being empty then says nothing.
+    unread_findings: bool = False
 
 
 def _parse_response(
@@ -2779,15 +2886,22 @@ def _parse_findings_content(content: str, model_name: str) -> ParsedReview:
     # old `parsed.get(...)` crashed with `'list' object has no attribute 'get'`,
     # dropping a live review). Accept both shapes; anything else is a graceful
     # parse failure, never an unhandled crash.
+    listed = True
     if isinstance(parsed, list):
         raw_findings = parsed
+        listed = bool(parsed)  # an empty bare array names no findings list
     elif isinstance(parsed, dict):
         raw_findings = parsed.get("findings", [])
+        listed = "findings" in parsed
     else:
         return ParsedReview((), model_name, "llm content is neither object nor array")
     if not isinstance(raw_findings, list):
         return ParsedReview((), model_name, "findings field is not a list")
-    return ParsedReview(_coerce_findings(raw_findings, model_name), model_name, "")
+    findings = _coerce_findings(raw_findings, model_name)
+    return ParsedReview(
+        findings, model_name, "",
+        unread_findings=not listed or len(findings) != len(raw_findings),
+    )
 
 
 def _parse_review(resp: httpx.Response) -> ParsedReview:
@@ -2947,6 +3061,15 @@ def _interactive_tags(
     return tags
 
 
+def _interactive_refused(call: str, pr_context: Optional[PrContext]) -> bool:
+    """Teller, /grug ask and the learn classifier have cloud backends only,
+    so private code gets their "no answer" result and no call is made."""
+    if not private_code.private_or_unknown(pr_context):
+        return False
+    log.info("llm_interactive_not_available_for_private_code", extra={"call": call})
+    return True
+
+
 def _choices_content(body: Any) -> str:
     """Assistant text from an OpenAI-compatible response body ('' if absent).
     A Responses-API reply (opencode Go on the "responses" wire) is normalised
@@ -3037,7 +3160,10 @@ def summarize_pr(
 
     Emits one `teller_walkthrough` LLMObs span per backend attempt so DD
     can filter walkthrough latency/quality separately from Elder review.
-    Optional `pr_context` attaches repo/pr_number/head_sha tags."""
+    `pr_context` attaches repo/pr_number/head_sha tags and says whether the
+    repo is public; without that there is no summary."""
+    if _interactive_refused("teller", pr_context):
+        return None
     diff_text = _redact_secrets(diff_text)[:24000]
     paths_block = "\n".join(file_paths[:200])
     messages = [
@@ -3060,13 +3186,14 @@ def summarize_pr(
     pr_tags = _interactive_tags(installation_id, pr_context)
     for backend in _interactive_backend_order(installation_id):
         config = _BACKEND_CONFIGS[backend]
-        attempt = _run_llm_attempt(
-            backend=backend, config=config, messages=messages, variant="default",
-            pr_tags=pr_tags, span_name=_LLMOBS_TELLER_NAME,
-            success_kind="summarized",
-            response_parser=lambda resp: _parse_interactive_attempt(resp, "summary"),
-            report_direct_call=False,
-        )
+        with _spark_job_scope(pr_context):
+            attempt = _run_llm_attempt(
+                backend=backend, config=config, messages=messages, variant="default",
+                pr_tags=pr_tags, span_name=_LLMOBS_TELLER_NAME,
+                success_kind="summarized",
+                response_parser=lambda resp: _parse_interactive_attempt(resp, "summary"),
+                report_direct_call=False,
+            )
         if attempt.error_kind is not None:
             continue
         data = _interactive_payload(attempt.content, "summary")
@@ -3096,8 +3223,11 @@ def answer_pr_question(
     answer text, or None on any backend/parse failure (the caller posts a
     graceful fallback). Read-only: it reasons over the diff, never mutates.
 
-    Emits one `grug_ask` LLMObs span per backend attempt. Optional
-    `pr_context` attaches repo/pr_number tags for DD filtering."""
+    Emits one `grug_ask` LLMObs span per backend attempt. `pr_context`
+    attaches repo/pr_number tags for DD filtering and says whether the repo
+    is public; without that there is no answer."""
+    if _interactive_refused("ask", pr_context):
+        return None
     diff_text = _redact_secrets(diff_text)[:24000]  # bound the context + scrub secrets
     system = (
         "You are Grug, a caveman code reviewer with a plain, terse voice. "
@@ -3124,13 +3254,14 @@ def answer_pr_question(
     pr_tags = _interactive_tags(installation_id, pr_context)
     for backend in _interactive_backend_order(installation_id):
         config = _BACKEND_CONFIGS[backend]
-        attempt = _run_llm_attempt(
-            backend=backend, config=config, messages=messages, variant="default",
-            pr_tags=pr_tags, span_name=_LLMOBS_ASK_NAME,
-            success_kind="answered",
-            response_parser=lambda resp: _parse_interactive_attempt(resp, "answer"),
-            report_direct_call=False,
-        )
+        with _spark_job_scope(pr_context):
+            attempt = _run_llm_attempt(
+                backend=backend, config=config, messages=messages, variant="default",
+                pr_tags=pr_tags, span_name=_LLMOBS_ASK_NAME,
+                success_kind="answered",
+                response_parser=lambda resp: _parse_interactive_attempt(resp, "answer"),
+                report_direct_call=False,
+            )
         if attempt.error_kind is not None:
             continue
         data = _interactive_payload(attempt.content, "answer")
@@ -3290,7 +3421,12 @@ def classify_learning(
 
     When durable, `learning` is the reply restated as a short self-instructive
     rule Grug can apply verbatim, and `scope_path` is an optional glob (e.g.
-    `**/middleware/*.py`) or "" for repo-wide. Emits a `grug_learn` span."""
+    `**/middleware/*.py`) or "" for repo-wide. Emits a `grug_learn` span.
+
+    Private code, or a repo whose visibility is unknown, raises
+    LearnClassifierUnusable at once: no retry finds a backend for it."""
+    if _interactive_refused("learn", pr_context):
+        raise LearnClassifierUnusable(("private_code",))
     rule = finding_tags.get("rule_name", "")
     reply = _redact_secrets(reply_text)[:4000]
     finding = _redact_secrets(finding_text)[:2000]
@@ -3342,7 +3478,8 @@ def classify_learning(
             name=_LLMOBS_LEARN_NAME,
         ) as span:
             try:
-                resp = _call_backend(config, messages)
+                with _spark_job_scope(pr_context):
+                    resp = _call_backend(config, messages)
             except (_BackendConfigError, httpx.RequestError, httpx.TimeoutException) as e:
                 # Not counted as unusable: _BackendConfigError also wraps a
                 # transient SSM failure loading the key, which a retry clears.
@@ -3922,6 +4059,7 @@ def _cohort_coverage(
             for index, response in enumerate(responses, start=1)
             if _hit_token_cap(response)
         ),
+        reused_cohorts=sum(response.reused for response in responses),
     )
 
 
@@ -4393,7 +4531,10 @@ def review_reasoner_diff(
         order_key=cohort_risk_key,
     )
     if not plan.staged:
-        with _review_deadline(time.monotonic() + _staged_review_budget_s()):
+        with (
+            _review_deadline(time.monotonic() + _staged_review_budget_s()),
+            _spark_job_scope(pr_context),
+        ):
             return _review_reasoner_diff_once(
                 evidence, installation_id, voice, cancel_event,
             )
@@ -4885,7 +5026,8 @@ class _RerunStart:
             prior = int((pr_context or {}).get("prior_degraded_passes") or 0)
         except (TypeError, ValueError):
             prior = 0
-        if prior < 1:
+        # A private review has no tier above the self-hosted one to start at.
+        if prior < 1 or private_code.private_or_unknown(pr_context):
             return cls()
         start = cls(skip_self_hosted=True, strongest_first=prior >= _rerun_strongest_after())
         log.warning(
@@ -5005,6 +5147,9 @@ class _Tier1Review:
     cancel_event: threading.Event | None
     started_at: float = field(default_factory=time.monotonic)
     spark_times: _SparkTimes = field(default_factory=_SparkTimes)
+    # #2342: the cohorts earlier passes completed, or None for a
+    # review that keeps none.
+    resume: CohortResume | None = None
 
     @staticmethod
     def reserve_s() -> float:
@@ -5048,19 +5193,56 @@ class _Tier1Review:
         )
         if oversized is not None:
             return oversized
-        evidence = self.evidence
-        source = evidence.hunks if hunks is None else hunks
         return self._dispatch(
             replace(
-                evidence.scoped_to(
-                    cohort.paths, [source[i] for i in cohort.hunk_indexes],
-                ),
+                self._scoped_evidence(cohort, hunks),
                 pr_context=_cohort_pr_context(
-                    evidence.pr_context, phase="tier1", index=index + 1, count=count,
+                    self.evidence.pr_context, phase="tier1", index=index + 1, count=count,
                 ),
             ),
             review_map,
             chunk=chunk,
+        )
+
+    def _scoped_evidence(
+        self, cohort: ReviewCohort, hunks: Sequence[Hunk] | None = None,
+    ) -> ElderEvidence:
+        source = self.evidence.hunks if hunks is None else hunks
+        return self.evidence.scoped_to(cohort.paths, [source[i] for i in cohort.hunk_indexes])
+
+    def _keys(
+        self, cohorts: Sequence[ReviewCohort], hunks: Sequence[Hunk] | None = None,
+    ) -> tuple[str, ...]:
+        """Each cohort's identity in the resume store; none without a store.
+
+        It is the prompt the cohort would get, less what cannot decide its
+        answer (#2344), so a push costs only the cohorts it can change:
+
+        - the base and head sha: the content they name is in the prompt.
+        - the CI block: check names and counts that change while CI runs. No
+          rule of the prompt reads it, and a red required check is read fresh
+          before an approval.
+        - the review map's numbering and grouping. The changed files it names
+          stay, because a cohort is asked to reason about them.
+
+        A new prompt section is part of the identity unless it is left out
+        here."""
+        if self.resume is None:
+            return ()
+        config = _cave_review_config(Backend.CAVE)
+        model = f"{_review_depth()}:{config.model if config is not None else ''}"
+        pr_context = self.evidence.pr_context or {}
+        without_shas = cast(PrContext, {**pr_context, "base_sha": "", "head_sha": ""})
+        changed_files = "\n".join(sorted({hunk.path for hunk in self.evidence.hunks}))
+        return tuple(
+            self.resume.key(pr_context, model, _review_messages(
+                replace(
+                    self._scoped_evidence(cohort, hunks),
+                    pr_context=without_shas, ci_context=None,
+                ),
+                self.installation_id, self.voice, changed_files, log_composition=False,
+            )[1])
+            for cohort in cohorts
         )
 
     def _schedule(
@@ -5069,34 +5251,83 @@ class _Tier1Review:
         run_chunk: Callable[[int, ChunkAttempt], LlmReviewResponse],
         budget_seconds: float,
         *,
+        keys: Sequence[str] = (),
         window_continuations: frozenset[int] = frozenset(),
     ) -> list[LlmReviewResponse]:
+        """Every cohort's response, in order. The ones an earlier pass
+        completed come from the store, and the rest share the whole budget."""
+        kept = self.resume.load(keys) if self.resume is not None else {}
+        if not kept:
+            return self._run_cohorts(
+                range(len(cohorts)), run_chunk, budget_seconds, keys=keys,
+                window_continuations=window_continuations,
+            )
+        left = [index for index, key in enumerate(keys) if key not in kept]
+        ctx = self.evidence.pr_context or {}
+        log.info(
+            "elder_cohorts_resumed",
+            extra={
+                "reused": len(cohorts) - len(left),
+                "left": len(left),
+                "head_sha": str(ctx.get("head_sha") or "")[:8],
+                "repo": ctx.get("repo"),
+                "pr_number": ctx.get("pr_number"),
+            },
+        )
+        ran = iter(self._run_cohorts(
+            left, run_chunk, budget_seconds, keys=keys,
+            # A window waits only for an earlier window that runs in this pass.
+            window_continuations=frozenset(
+                slot for slot, index in enumerate(left)
+                if index in window_continuations and slot and left[slot - 1] == index - 1
+            ),
+        ))
+        return [kept[key] if key in kept else next(ran) for key in keys]
+
+    def _run_cohorts(
+        self,
+        indexes: Sequence[int],
+        run_chunk: Callable[[int, ChunkAttempt], LlmReviewResponse],
+        budget_seconds: float,
+        *,
+        keys: Sequence[str],
+        window_continuations: frozenset[int],
+    ) -> list[LlmReviewResponse]:
+        count = len(indexes)
+        lane_asked = not _engine_private(self.evidence.pr_context)
+        floor = self.reserve_s() if self.resume is not None else 0.0
         ladder = _ChunkLadder(_RETRY_SLEEP)
         pace = _SparkPace(
-            len(cohorts), budget_seconds, _RerunStart.of(self.evidence.pr_context),
+            count, budget_seconds, _RerunStart.of(self.evidence.pr_context),
             self.spark_times,
         )
 
         # A retry belongs to the same cohort and cannot buy another share.
         deadlines: dict[int, float | None] = {}
 
-        def run_in_share(index: int) -> LlmReviewResponse:
+        def run_in_share(slot: int) -> LlmReviewResponse:
             routed: list[ChunkAttempt] = []
+            index = indexes[slot]
 
             def call(chunk: ChunkAttempt) -> LlmReviewResponse:
-                routed.append(pace.route(index, chunk))
+                routed.append(pace.route(slot, chunk))
                 return run_chunk(index, chunk)
 
             started = time.monotonic()
-            with _cohort_share(index, len(cohorts), retry_deadline=deadlines.get(index)):
-                deadlines[index] = _COHORT_DEADLINE.get()
+            with _cohort_share(
+                slot, count, retry_deadline=deadlines.get(slot),
+                lane_asked=lane_asked, floor_seconds=floor,
+            ):
+                deadlines[slot] = _COHORT_DEADLINE.get()
                 response = ladder.run(index, call)
             if routed:
                 pace.note(routed[-1], time.monotonic() - started)
+            if self.resume is not None and _complete_window(response):
+                self.resume.save(keys[index], response)
             return response
 
         return _run_staged_cohorts(
-            cohort_count=len(cohorts),
+            cohort_count=count,
             run_cohort=run_in_share,
             budget_seconds=budget_seconds,
             reserve_seconds=self.reserve_s(),
@@ -5175,19 +5406,21 @@ class _Tier1Review:
         )
         count = len(plan.cohorts)
         with self._deadline():
+            keys = self._keys(plan.cohorts)
             responses = self._schedule(
                 plan.cohorts,
                 lambda index, chunk: self._run_cohort(
                     plan.cohorts[index], index, count, review_map, chunk,
                 ),
                 self._remaining_budget_s(),
+                keys=keys,
             )
-            return self._split_and_merge(plan, responses)
+            return self._split_and_merge(plan, responses, keys)
 
     def _split_and_merge(
-        self, plan: ReviewPlan, responses: list[LlmReviewResponse],
+        self, plan: ReviewPlan, responses: list[LlmReviewResponse], keys: Sequence[str] = (),
     ) -> LlmReviewResponse:
-        plan, responses = self._file_split(plan, responses)
+        plan, responses = self._file_split(plan, responses, keys)
         return _merge_cohort_responses(
             responses, self.installation_id, self.evidence.pr_context, plan,
         )
@@ -5199,8 +5432,29 @@ class _Tier1Review:
         remaining = self._remaining_budget_s()
         return remaining if remaining > self.reserve_s() else None
 
+    def _keep_split_cohorts(
+        self, chunks: dict[int, tuple[ReviewCohort, ...]],
+        sub_responses: Sequence[LlmReviewResponse],
+        responses: Sequence[LlmReviewResponse], keys: Sequence[str],
+    ) -> None:
+        """Store a cohort its file chunks finished under the cohort's own key,
+        so the next pass does not ask for the whole cohort again."""
+        if self.resume is None or not keys:
+            return
+        results = iter(sub_responses)
+        for index, group in chunks.items():
+            answers = [next(results) for _ in group]
+            # A capped cohort's own findings are merged in later, not here.
+            if _hit_token_cap(responses[index]) or not all(map(_complete_window, answers)):
+                continue
+            whole = _merge_cohort_responses(
+                answers, self.installation_id, self.evidence.pr_context,
+                ReviewPlan(cohorts=group, total_diff_chars=sum(c.diff_chars for c in group)),
+            )
+            self.resume.save(keys[index], whole, new_work=False)
+
     def _file_split(
-        self, plan: ReviewPlan, responses: list[LlmReviewResponse],
+        self, plan: ReviewPlan, responses: list[LlmReviewResponse], keys: Sequence[str] = (),
     ) -> tuple[ReviewPlan, list[LlmReviewResponse]]:
         targets = _file_split_targets(plan, responses)
         if not targets:
@@ -5259,8 +5513,11 @@ class _Tier1Review:
             if parent in windowed:
                 continuations.update(range(len(flat) + 1, len(flat) + len(group)))
             flat.extend(group)
+        # A chunk another pass may reuse is told about the whole pull request,
+        # not only about the cohorts that failed in this pass (#2342).
         review_map = render_review_map(
-            ReviewPlan(cohorts=tuple(flat), total_diff_chars=sum(c.diff_chars for c in flat)),
+            plan if self.resume is not None and plan.staged
+            else ReviewPlan(cohorts=tuple(flat), total_diff_chars=sum(c.diff_chars for c in flat)),
         )
         log.info(
             "llm_review_file_split",
@@ -5279,10 +5536,12 @@ class _Tier1Review:
                 flat[index], index, len(flat), review_map, chunk, hunks=pool,
             ),
             budget,
+            keys=self._keys(flat, pool),
             window_continuations=frozenset(continuations),
         )
         if len(sub_responses) != len(flat):
             return plan, responses
+        self._keep_split_cohorts(chunks, sub_responses, responses, keys)
         return _splice_file_chunks(
             plan, responses, chunks, sub_responses, frozenset(windowed),
         )
@@ -5319,10 +5578,16 @@ def review_diff(
     background, not truly killed (see `_call_backend`'s docstring for why).
     Optional and unused by every other caller (the judge, the walkthrough
     summary) - this is scoped to the durable per-PR review path only.
+
+    Inside `cohort_resume_scope` (#2342) the cohorts earlier passes completed
+    are reused. The plan is then not cut to what one pass can
+    run, because the next pass takes the cohorts this one does not reach.
     """
     if not evidence.hunks:
         return LlmReviewResponse(kind="no_diff")
 
+    resume = _COHORT_RESUME.get()
+    max_cohorts = _review_max_cohorts() if resume is None else _MAX_REVIEW_COHORTS
     # Deterministic reviewability assessment produced BEFORE any model
     # review. It never refuses to review - it only surfaces a policy-driven
     # verdict and feeds the planner so high-risk cohorts run first.
@@ -5330,7 +5595,7 @@ def review_diff(
         evidence.hunks,
         max_cohort_chars=_review_cohort_chars(),
         max_cohort_paths=_review_cohort_paths(),
-        max_cohorts=_review_max_cohorts(),
+        max_cohorts=max_cohorts,
         policy=_reviewability_policy(),
     )
     ctx = evidence.pr_context or {}
@@ -5357,7 +5622,7 @@ def review_diff(
         evidence.hunks,
         max_cohort_chars=_review_cohort_chars(),
         max_cohort_paths=_review_cohort_paths(),
-        max_cohorts=_review_max_cohorts(),
+        max_cohorts=max_cohorts,
         order_key=cohort_risk_key,
     )
     # Feed review planning: high-risk cohorts receive context and budget
@@ -5380,6 +5645,7 @@ def review_diff(
         installation_id=installation_id,
         voice=voice,
         cancel_event=cancel_event,
+        resume=resume,
     )
     if not plan.staged:
         result = review.run_whole_diff(plan)
@@ -5462,6 +5728,9 @@ class _ArmOutcome:
     # completion over a large prompt (`_is_degenerate_empty_review`). The
     # cloud chain treats it as a miss and moves to the next tier.
     degenerate: bool = False
+    # Only meaningful when kind == "success": a finding could not be read, or
+    # the answer had no list of findings (grug#2350). Never an empty review.
+    unread: bool = False
 
     @property
     def served_models(self) -> tuple[str, ...]:
@@ -5604,6 +5873,8 @@ class AttemptOutcome:
     # grug#1231: the answer was a findings list cut off before it closed;
     # `findings` holds only its complete items (`ParsedReview`).
     findings_truncated: bool = False
+    # grug#2350: a finding was dropped, or the list of findings was missing.
+    findings_unread: bool = False
 
     @property
     def truncated(self) -> bool:
@@ -5933,6 +6204,7 @@ def _call_llm_attempt(
             span_context=span_context,
             raw_response=resp,
             findings_truncated=parsed.truncated_findings,
+            findings_unread=parsed.unread_findings,
         )
 
 
@@ -5944,6 +6216,7 @@ def _run_review_arm(
     cancel_event: threading.Event | None = None,
     config_override: "BackendConfig | None" = None,
     *, walk: ReviewWalk | None = None,
+    response_parser: Callable[[httpx.Response], ParsedReview] = _parse_review,
 ) -> _ArmOutcome:
     """Run one review arm: resolve config, call the backend, parse, annotate
     the LLM-Obs span. Extracted verbatim from the original sequential loop
@@ -6010,6 +6283,7 @@ def _run_review_arm(
         pr_tags=pr_tags,
         cancel_event=cancel_event,
         walk=walk,
+        response_parser=response_parser,
     )
     err = attempt.error_text or ""
     if attempt.error_kind == "config":
@@ -6063,6 +6337,7 @@ def _run_review_arm(
                 span_context=attempt.span_context,
                 truncated=attempt.truncated,
                 degenerate=True,
+                unread=attempt.findings_unread,
             )
         return _ArmOutcome(
             backend=backend,
@@ -6072,6 +6347,7 @@ def _run_review_arm(
             findings=findings,
             span_context=attempt.span_context,
             truncated=attempt.truncated,
+            unread=attempt.findings_unread,
         )
     if resp.status_code == 200:
         # Model replied 200 with an unusable body - parse failure.
@@ -6319,11 +6595,10 @@ def _fast_lane(pr_context: PrContext | None) -> bool:
 
 
 def _engine_private(pr_context: PrContext | None) -> bool:
-    """Whether this review must stay inside the house: the dispatch read
-    the `engine:private` label (on the PR's linked ticket or its parent
-    epic) and it was there, or the read failed closed. Only an explicit
-    True restricts — an unset key is a caller that never asked."""
-    return bool((pr_context or {}).get("engine_private"))
+    """Whether this review stays on self-hosted models: the repository is
+    private or its visibility is unknown, or the review carries the
+    `engine:private` mark (`private_code.private_or_unknown`)."""
+    return private_code.private_or_unknown(pr_context)
 
 
 def _review_backend_priority() -> str:
@@ -6381,6 +6656,19 @@ def _cloud_tier_success(
         error=_truncation_error((backend,) if outcome.truncated else ()),
         tier_served=tier,
     )
+
+
+def _watch_cave_model(outcome: "_ArmOutcome") -> None:
+    """Tell the operator alert whether a listed model answered (grug#2350).
+    Every named reply counts, not only an empty one, so a swapped model shows
+    before a clean pull request waits on it."""
+    if outcome.model_unconfirmed or not outcome.model:
+        return
+    if outcome.model in _trusted_empty_cave_models() | _second_look_models():
+        note_backend_answered(UNLISTED_MODEL)
+        return
+    log.warning("llm_cave_model_not_listed", extra={"model": outcome.model})
+    alert_backend_unusable(UNLISTED_MODEL, 0)
 
 
 def _untrusted_empty_review(
@@ -6586,12 +6874,33 @@ def _review_diff_dispatch(
         chunk=chunk,
         cancel_event=cancel_event,
         priority="cave" if private else _review_backend_priority(),
-        repo_public=(pr_context or {}).get("repo_private") is False,
+        repo_public=not private,
         cloud=partial(_review_cloud_primary, evidence, installation_id, voice, cancel_event, review_map),
         cave=partial(_review_cave_primary, evidence, installation_id, voice, cancel_event, review_map),
         pr_context=pr_context,
         engine_private=private,
-        repo_private=(pr_context or {}).get("repo_private") is True,
+    )
+
+
+def _review_messages(
+    evidence: ElderEvidence, installation_id: int, voice: VoiceSelection, review_map: str,
+    *, log_composition: bool = True,
+) -> tuple[PromptVariant, list[dict[str, str]]]:
+    """The Tier-1 prompt for one chunk, as every tier of its walk sends it."""
+    # Recall-oriented v2 for tiered + deep; fast keeps the SSM experiment.
+    variant: PromptVariant = (
+        "v2" if _review_depth() != "fast" else select_prompt_variant(installation_id)
+    )
+    pr_context = evidence.pr_context
+    return variant, _build_messages(
+        evidence, variant,
+        team_practices=_team_practices_block(pr_context),
+        few_shot_examples=_few_shot_block(pr_context),
+        learnings=_repo_learnings_block(pr_context),
+        guidelines=_repo_guidelines_block(pr_context),
+        voice=voice,
+        review_map=review_map,
+        log_composition=log_composition,
     )
 
 
@@ -6608,18 +6917,7 @@ def _review_cloud_primary(
     pr_context = evidence.pr_context
     held_empty: tuple[Backend, str] | None = None
     depth = _review_depth()
-    variant: PromptVariant = (
-        "v2" if depth != "fast" else select_prompt_variant(installation_id)
-    )
-    messages = _build_messages(
-        evidence, variant,
-        team_practices=_team_practices_block(pr_context),
-        few_shot_examples=_few_shot_block(pr_context),
-        learnings=_repo_learnings_block(pr_context),
-        guidelines=_repo_guidelines_block(pr_context),
-        voice=voice,
-        review_map=review_map,
-    )
+    variant, messages = _review_messages(evidence, installation_id, voice, review_map)
     pr_tags = _llmobs_tags(pr_context)
     if walk.lane_first:
         # The operator's plans review first; the lane paces itself against
@@ -7008,19 +7306,19 @@ def _go_last_resort_enabled() -> bool:
 
 def _go_last_resort_config() -> BackendConfig | None:
     """The OpenCode Go model the last-resort tier calls, or None when the tier
-    is off, the model is not one of the Go models approved for private code,
+    is off, the model is not one of the Go models whose terms were read,
     the model is a free one (the free pool already covers those), or the Go
     breaker is open. It rides the existing key and the existing pace gate
     (`GRUG_OPENCODE_GO_DAILY_FLOOR`), so it adds no spend of its own.
 
     The name comes from the environment, so it is checked against the
-    approved list (`_OPENCODE_GO_PRIVATE_SAFE_MODELS`) before anything is
+    vetted list (`_OPENCODE_GO_VETTED_MODELS`) before anything is
     built from it: a misspelled or unvetted name turns the tier off with one
     warning rather than calling an unknown model on the paid key."""
     if not _go_last_resort_enabled():
         return None
     model = os.getenv("GRUG_ELDER_GO_LAST_RESORT_MODEL", "").strip() or _OPENCODE_GO_MODEL
-    if model not in availability._OPENCODE_GO_PRIVATE_SAFE_MODELS:
+    if model not in availability._OPENCODE_GO_VETTED_MODELS:
         log.warning("elder_go_last_resort_model_not_approved", extra={"model": model[:80]})
         return None
     if availability._opencode_go_model_is_free(model):
@@ -7135,14 +7433,177 @@ def review_second_lineage(
         mechanical_diff=is_mechanical_diff([hunk.body for hunk in evidence.hunks]),
         author_family=avoid or None,
     )
-    response = _run_subscription_fallback(
-        messages, "v2", _llmobs_tags(pr_context), list(evidence.hunks),
-        pr_context, installation_id, walk=walk,
-        **({"cancel_event": cancel_event} if cancel_event is not None else {}),
-    )
+    with _spark_job_scope(pr_context):
+        response = _run_subscription_fallback(
+            messages, "v2", _llmobs_tags(pr_context), list(evidence.hunks),
+            pr_context, installation_id, walk=walk,
+            **({"cancel_event": cancel_event} if cancel_event is not None else {}),
+        )
     if response is None:
         return LlmReviewResponse(kind="all_failed", error="subscription lane unavailable")
     return response
+
+
+# grug#2350: the second question to a model whose empty answer is not trusted
+# alone. The code numbers the changed lines, so an answer that passes one over
+# is seen. The wording, the list and its size are what was measured on planted
+# faults; a change to any of them needs the measurement again.
+# The largest change two empty looks may finish, in changed lines: 64 of the 66
+# planted faults measured were this size or smaller. On real changes of 44 to
+# 113 lines the model was much worse, in both looks, so a larger change stays
+# unfinished.
+_SECOND_LOOK_MAX_LINES = 4
+_SECOND_LOOK_LINE_CHARS = 300
+_SECOND_LOOK_QUESTION = (
+    "\n\nThis is the second look at this change. Its changed lines are numbered here, "
+    "`+` for a new line and `-` for a removed one:\n{lines}\n"
+    "Do it in this order.\n"
+    "1. In `changes`, write one entry for every number above, in order: the number in `n`, and in `now` "
+    "what the change of that line permits, selects, accepts, exposes or skips that the old code did not. "
+    "Compare the old and the new text character by character. A wildcard, a wider name, a dropped or "
+    "reversed condition, another host or owner and a weaker value each permit more. If nothing more is "
+    "permitted, write \"nothing\".\n"
+    "2. In `findings`, report every entry of step 1 that is a security defect, in the finding format above. "
+    "An empty list is right only when no entry of step 1 weakens anything."
+)
+_HUNK_STARTS_RE = re.compile(r"@@ -(\d+)(?:,\d+)? \+(\d+)")
+_BRACKETS_ONLY_RE = re.compile(r"[\s(){}\[\],;]*")
+
+
+def _changed_lines(hunks: Sequence[Hunk]) -> list[str]:
+    """`path:line +text` for each added or removed line, blank and
+    bracket-only lines left out. A removed line has its old number."""
+    out: list[str] = []
+    for hunk in hunks:
+        old = new = 0
+        for raw in hunk.body.split("\n"):
+            if starts := _HUNK_STARTS_RE.match(raw):
+                old, new = int(starts[1]), int(starts[2])
+                continue
+            sign, text = raw[:1], raw[1:]
+            if sign in ("+", "-") and not _BRACKETS_ONLY_RE.fullmatch(text):
+                line = new if sign == "+" else old
+                out.append(f"{hunk.path}:{line} {sign}{text[:_SECOND_LOOK_LINE_CHARS]}")
+            old += sign in ("-", " ", "")
+            new += sign in ("+", " ", "")
+    return out
+
+
+def _second_look_response_format(count: int) -> dict[str, Any]:
+    """The findings schema with one `changes` entry per numbered line first."""
+    base = _CAVE_FINDINGS_RESPONSE_FORMAT["json_schema"]
+    schema = base["schema"]
+    changes = {
+        "type": "array", "minItems": count, "maxItems": count,
+        "items": {
+            "type": "object",
+            "properties": {
+                "n": {"type": "integer"},
+                "now": {"type": "string", "maxLength": 300},
+            },
+            "required": ["n", "now"],
+            "additionalProperties": False,
+        },
+    }
+    return {
+        **_CAVE_FINDINGS_RESPONSE_FORMAT,
+        "json_schema": {**base, "schema": {
+            **schema,
+            "properties": {"changes": changes, **schema["properties"]},
+            "required": ["changes", "findings"],
+        }},
+    }
+
+
+def _unread_error(outcome: _ArmOutcome, pr_context: PrContext | None) -> str:
+    """The code-only security pass keeps the findings it could read and stays
+    unfinished when there was one it could not (grug#2350)."""
+    if not outcome.unread or not (pr_context or {}).get("code_only"):
+        return ""
+    return f"partial review: {outcome.backend.value} gave a finding that could not be read"
+
+
+def _parse_second_look(resp: httpx.Response, *, numbers: frozenset[int]) -> ParsedReview:
+    """`_parse_review`, but an empty answer that passes over one of the
+    numbered lines is no answer."""
+    parsed = _parse_review(resp)
+    if parsed.error or parsed.findings:
+        return parsed
+    try:
+        changes = json.loads(resp.json()["choices"][0]["message"]["content"])["changes"]
+        stated = {c["n"] for c in changes if str(c["now"]).strip()}
+    except (ValueError, KeyError, IndexError, TypeError):
+        stated = set()
+    return parsed if numbers <= stated else replace(parsed, error="second_look_passes_over_a_line")
+
+
+def _second_look_result(outcome: _ArmOutcome) -> str:
+    """The second look as a fixed code: `empty` and `findings` are full
+    answers, everything else proves nothing."""
+    if outcome.kind != "success":
+        return outcome.kind
+    if outcome.truncated:
+        return "truncated"
+    if outcome.unread:
+        return "unread_finding"
+    if outcome.findings:
+        return "findings"
+    if _second_look_may_confirm(outcome):
+        return "empty"
+    return _cave_empty_distrust(outcome) or "model_not_listed"
+
+
+def _second_look(
+    first: _ArmOutcome, messages: list[dict[str, str]], variant: PromptVariant,
+    pr_tags: dict[str, str], cancel_event: threading.Event | None,
+    pr_context: PrContext | None, walk: ReviewWalk, hunks: Sequence[Hunk],
+) -> _ArmOutcome | None:
+    """A second, different question after an empty answer that does not count
+    alone (grug#2350). The outcome to use in place of `first`, or None when
+    `first` stays untrusted.
+
+    Only the code-only security pass asks it, only of a model listed in
+    `GRUG_CAVE_SECOND_LOOK_MODELS`, and only about a change of at most
+    `_SECOND_LOOK_MAX_LINES` changed lines. A finding stands. When one
+    beside it could not be read, the pass stays unfinished with it."""
+    if not (pr_context or {}).get("code_only") or first.truncated:
+        return None
+    if not _second_look_may_confirm(first):
+        return None
+    lines = _changed_lines(hunks)
+    second: _ArmOutcome | None = None
+    if not lines:
+        result = "no_changed_line"
+    elif len(lines) > _SECOND_LOOK_MAX_LINES:
+        result = "too_many_lines"
+    else:
+        numbered = seal("\n".join(f"{n}. {line}" for n, line in enumerate(lines, 1)), redact=True)
+        asked = messages[-1]["content"] + _SECOND_LOOK_QUESTION.replace("{lines}", numbered)
+        config = _review_backend_config(first.backend)
+        second = _run_review_arm(
+            first.backend, [*messages[:-1], {**messages[-1], "content": asked}],
+            variant, pr_tags, cancel_event,
+            replace(config, extra_body={
+                **config.extra_body, "response_format": _second_look_response_format(len(lines)),
+            }),
+            walk=walk,
+            response_parser=partial(
+                _parse_second_look, numbers=frozenset(range(1, len(lines) + 1)),
+            ),
+        )
+        result = _second_look_result(second)
+    log.info(
+        "two_looks",
+        extra={
+            "first": "empty", "second": result,
+            "first_model": first.model or "", "second_model": (second and second.model) or "",
+            "findings": len(second.findings) if second else 0, "changed_lines": len(lines),
+            **_review_attempt_log_context(pr_tags),
+        },
+    )
+    if second is None or not (result == "empty" or second.findings):
+        return None
+    return second
 
 
 def _review_cave_primary(
@@ -7162,25 +7623,13 @@ def _review_cave_primary(
     # OpenRouter/Poolside step in below as a bounded last resort - see
     # _saas_overload_fallback_config.
     depth = _review_depth()
-    # Recall-oriented v2 for tiered + deep; fast keeps the SSM experiment.
-    variant: PromptVariant = (
-        "v2" if depth != "fast" else select_prompt_variant(installation_id)
-    )
     hunks = list(evidence.hunks)
     pr_context = evidence.pr_context
     # An `engine:private` review walks the Spark arms and then the family
     # rule's Nemotron fallback, never the cloud rungs below (box 3 of
     # quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work).
     private = _engine_private(pr_context)
-    messages = _build_messages(
-        evidence, variant,
-        team_practices=_team_practices_block(pr_context),
-        few_shot_examples=_few_shot_block(pr_context),
-        learnings=_repo_learnings_block(pr_context),
-        guidelines=_repo_guidelines_block(pr_context),
-        voice=voice,
-        review_map=review_map,
-    )
+    variant, messages = _review_messages(evidence, installation_id, voice, review_map)
     pr_tags = _llmobs_tags(pr_context)
 
     last_error = ""
@@ -7267,7 +7716,21 @@ def _review_cave_primary(
             # kinds leave it None.
             assert outcome.model is not None
             resolved_model = outcome.model
-            if not outcome.findings and not _cave_empty_is_trusted(outcome):
+            _watch_cave_model(outcome)
+            distrust = "" if outcome.findings else _cave_empty_distrust(outcome)
+            if distrust and (second := _second_look(
+                outcome, messages, variant, pr_tags, cancel_event, pr_context, walk, hunks,
+            )):
+                assert second.model is not None
+                outcome, resolved_model, distrust = second, second.model, ""
+            if distrust:
+                log.info(
+                    "llm_cave_empty_untrusted",
+                    extra={
+                        "reason": distrust, "model": resolved_model,
+                        **_review_attempt_log_context(pr_tags),
+                    },
+                )
                 last_error = f"{backend.value}: untrusted empty review"
                 if cave_low_confidence is None:
                     cave_low_confidence = _untrusted_empty_review(
@@ -7302,7 +7765,8 @@ def _review_cave_primary(
                     review_span_context=outcome.span_context,
                     backends_used=(backend,),
                     models_used=outcome.served_models,
-                    error=_truncation_error((backend,) if outcome.truncated else ()),
+                    error=_truncation_error((backend,) if outcome.truncated else ())
+                    or _unread_error(outcome, pr_context),
                     tier_served="self-hosted",
                 )
             continue
@@ -7984,8 +8448,8 @@ def judge_findings(
         name=_LLMOBS_JUDGE_NAME,
     ) as span:
         try:
-            # The judge runs outside the review's deadline, so it sets the
-            # Cave job itself.
+            # The judge runs under its caller's deadline but outside the
+            # review's Cave job scope, so it sets the job itself.
             with _spark_job_scope(pr_context):
                 resp = (
                     _call_backend(config, messages, cancel_event)

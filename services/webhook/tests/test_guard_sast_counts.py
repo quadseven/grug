@@ -91,7 +91,7 @@ def test_a_completed_all_suppressed_verdict_is_a_real_zero():
 
 def test_judge_status_seam_reports_a_failed_batch(monkeypatch):
     monkeypatch.setattr(sast, "_cave_judge_config", lambda: None)
-    monkeypatch.setattr(sast, "_judge_batch", lambda *args, **kwargs: ((), False))
+    monkeypatch.setattr(sast, "_judge_batch", lambda *args, **kwargs: ((), False, 1))
     status = []
     result = sast.judge_candidates(
         (sast.Candidate("sample", "api/query.py", 1, "sample"),),

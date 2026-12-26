@@ -184,6 +184,7 @@ def test_suggested_fix_already_on_anchored_line_is_killed():
     f = _finding(
         file="services/auth.py",
         line=5,
+        severity="medium",  # a high one goes on to the refute gate (#2338)
         rule_name="moderate-string-comparison-failure",
         message="app ID compared unstripped; whitespace breaks comparison",
         suggestion="apply .strip() to the raw SSM value",

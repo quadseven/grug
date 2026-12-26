@@ -98,7 +98,7 @@ def _review(monkeypatch):
     hunks = [_hunk("src/first.py"), *(_hunk(p) for p in _SPLIT_PATHS)]
     assert lc.review_is_staged(hunks)
     evidence = assemble_evidence(
-        hunks, pr_context={"repo": "o/r", "pr_number": 1, "repo_private": True},
+        hunks, pr_context={"repo": "o/r", "pr_number": 1, "repo_private": False},
     )
     return review_diff(evidence, installation_id=2), calls
 

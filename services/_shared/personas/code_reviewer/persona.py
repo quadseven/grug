@@ -23,7 +23,9 @@ publisher (next slice) has a stable place to read the fix hint.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
 from typing import get_args
 
 from code_review_prompt import COMPLEXITY_CORRECTNESS_MARKER
@@ -173,6 +175,18 @@ class Finding:
         )
 
 
+@dataclass(frozen=True, slots=True, order=True)
+class DroppedFinding:
+    """Where a finding stood that a check dropped, and which check (#2338).
+    Its message stays out: the check says it does not hold."""
+
+    file: str
+    line: int
+    rule_name: str
+    severity: str
+    check: str
+
+
 @dataclass(frozen=True, slots=True)
 class CodeReviewEvaluation:
     """Aggregate verdict from one Elder review pass.
@@ -220,6 +234,11 @@ class CodeReviewEvaluation:
     # exact omit form. `evaluate_diff` is pure, so dispatch logs them with
     # the head.
     omit_dropped_rules: tuple[str, ...] = ()
+    # #2338: how many findings each check dropped before publication, as
+    # (check, count) sorted by check, over every pass merged into this one.
+    dropped_by_check: tuple[tuple[str, int], ...] = ()
+    # The high and critical ones among them, so a reader can look.
+    dropped_blocking: tuple[DroppedFinding, ...] = ()
     tier_served: str | None = None
     # The models that answered, as their replies named them. Empty when no
     # reply did. Travels with `tier_served`, which it qualifies.
@@ -262,6 +281,52 @@ def _derive_conclusion(
     return "success"
 
 
+def with_dropped(
+    evaluation: CodeReviewEvaluation, checks: Iterable[tuple[str, int]],
+    blocking: Iterable[DroppedFinding] = (),
+) -> CodeReviewEvaluation:
+    """Add (check, count) pairs, and the high and critical findings among
+    them, to what the evaluation says its checks dropped (#2338)."""
+    total = Counter(dict(evaluation.dropped_by_check))
+    for check, count in checks:
+        total[check] += count
+    counts = tuple(sorted((c, n) for c, n in total.items() if n))
+    named = tuple(sorted({*evaluation.dropped_blocking, *blocking}))
+    if (counts, named) == (evaluation.dropped_by_check, evaluation.dropped_blocking):
+        return evaluation
+    return replace(evaluation, dropped_by_check=counts, dropped_blocking=named)
+
+
+def with_dropped_findings(
+    evaluation: CodeReviewEvaluation, dropped: Iterable[tuple[str, Finding]],
+) -> CodeReviewEvaluation:
+    """`with_dropped` for (check, finding) pairs."""
+    dropped = tuple(dropped)
+    return with_dropped(
+        evaluation, Counter(check for check, _ in dropped).items(),
+        [
+            DroppedFinding(f.file, f.line, f.rule_name, f.severity, check)
+            for check, f in dropped if f.severity in _BLOCKING_SEVERITIES
+        ],
+    )
+
+
+def with_dropped_since(
+    evaluation: CodeReviewEvaluation, check: str, before: tuple[Finding, ...],
+) -> CodeReviewEvaluation:
+    """`with_dropped` for what `check` took out of `before`. A finding it only
+    changed keeps its place and rule, and is not one of them."""
+    kept = Counter((f.file, f.line, f.rule_name) for f in evaluation.findings)
+    gone = []
+    for finding in before:
+        place = (finding.file, finding.line, finding.rule_name)
+        if kept[place]:
+            kept[place] -= 1
+        else:
+            gone.append((check, finding))
+    return with_dropped_findings(evaluation, gone)
+
+
 def with_extra_findings(
     evaluation: CodeReviewEvaluation, extra: tuple[Finding, ...]
 ) -> CodeReviewEvaluation:
@@ -280,6 +345,8 @@ def with_extra_findings(
         dropped_hallucinations=evaluation.dropped_hallucinations,
         dropped_withdrawn=evaluation.dropped_withdrawn,
         omit_dropped_rules=evaluation.omit_dropped_rules,
+        dropped_by_check=evaluation.dropped_by_check,
+        dropped_blocking=evaluation.dropped_blocking,
         degraded_reason=evaluation.degraded_reason,
         coverage=evaluation.coverage,
         tier_served=evaluation.tier_served,
@@ -303,6 +370,8 @@ def with_findings(
         dropped_hallucinations=evaluation.dropped_hallucinations,
         dropped_withdrawn=evaluation.dropped_withdrawn,
         omit_dropped_rules=evaluation.omit_dropped_rules,
+        dropped_by_check=evaluation.dropped_by_check,
+        dropped_blocking=evaluation.dropped_blocking,
         degraded_reason=evaluation.degraded_reason,
         coverage=evaluation.coverage,
         tier_served=evaluation.tier_served,
@@ -352,6 +421,8 @@ def with_degradation(
         dropped_hallucinations=evaluation.dropped_hallucinations,
         dropped_withdrawn=evaluation.dropped_withdrawn,
         omit_dropped_rules=evaluation.omit_dropped_rules,
+        dropped_by_check=evaluation.dropped_by_check,
+        dropped_blocking=evaluation.dropped_blocking,
         degraded_reason=other.degraded_reason,
         coverage=other.coverage,
         tier_served=served.tier_served,

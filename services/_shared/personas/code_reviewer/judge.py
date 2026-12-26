@@ -28,6 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Callable, Optional, TypeVar, cast
 
+import private_code
 from llm_client import (
     BackendConfig,
     FindingJudgement,
@@ -188,7 +189,8 @@ def _judge_evidence_packet(
 
     # An `engine:private` review's judge never leaves the house (box 3 of
     # quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work): the owned Cave arm only, no cloud judge list.
-    private = bool((getattr(evidence, "pr_context", None) or {}).get("engine_private"))
+    # Private code, or code whose visibility is unknown, is judged the same way.
+    private = private_code.private_or_unknown(getattr(evidence, "pr_context", None))
     cave_config: BackendConfig | None = _cave_judge_config()
     cloud_configs = (
         [] if private

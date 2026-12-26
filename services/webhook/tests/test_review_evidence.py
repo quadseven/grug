@@ -9,6 +9,7 @@ is redacted, the in-cluster Cave call gets the raw evidence).
 
 from __future__ import annotations
 
+import pytest
 import inspect
 import json
 from dataclasses import replace
@@ -18,6 +19,9 @@ import llm_client as lc
 import review_evidence as ev
 from llm_client import Hunk
 from personas.code_reviewer import judge
+
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
 
 _SECRET = "AKIAIOSFODNN7EXAMPLE"
 _FINDINGS = [{"rule_name": "exposed-secret", "file": "src/a.py", "line": 1,

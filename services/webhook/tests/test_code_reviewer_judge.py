@@ -7,11 +7,15 @@ Best-effort — a judge failure never affects the (already-published)
 review."""
 from __future__ import annotations
 
+import pytest
 from llm_client import Backend, FindingJudgement, Hunk, FindingOrigin, LlmReviewResponse
 from personas.code_reviewer import judge as cr_judge
 from personas.code_reviewer.diff_parser import parse_diff
 from personas.code_reviewer.persona import CodeReviewEvaluation, Finding
 from review_evidence import assemble_evidence
+
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
 
 
 _DIFF = """diff --git a/src/x.py b/src/x.py

@@ -25,6 +25,9 @@ from review_pipeline import ReviewCoverage
 from review_evidence import assemble_evidence
 import model_availability as availability
 
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
+
 
 @pytest.fixture(autouse=True)
 def _owned_ladder(monkeypatch):

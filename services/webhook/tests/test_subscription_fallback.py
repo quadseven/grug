@@ -37,8 +37,11 @@ import model_availability as availability
 import provider_wire
 import review_ladder
 
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
+
 _CAVE_URL = "http://cave.test/v1/chat/completions"
-_FREE_GATEWAY_URL = "http://cave.test/free/v1/chat/completions"
+_FREE_GATEWAY_URL = "http://cave.test/free-public/v1/chat/completions"
 _POOLSIDE_URL = "https://inference.poolside.ai/v1/chat/completions"
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 _SUBSCRIPTION_URL = "http://cave.test/subscription/v1/chat/completions"
@@ -773,6 +776,55 @@ def test_the_cave_trusts_an_empty_only_from_its_own_models() -> None:
     )
 
 
+@pytest.mark.parametrize(("model", "tokens", "reason"), [
+    ("nvidia/spilled-model:free", 900, "model_not_listed"),
+    (review_ladder._CAVE_REVIEW_CODER_DEFAULT_MODEL, 7, "short_answer"),
+    ("", 900, "model_unnamed"),
+])
+def test_an_untrusted_cave_empty_logs_which_rule_refused_it(caplog, model, tokens, reason) -> None:
+    with caplog.at_level("INFO"):
+        _walk_to_free_pool(_EMPTY_LONG, cave=_cave_answer(model, tokens))
+
+    row = next(r for r in caplog.records if r.getMessage() == "llm_cave_empty_untrusted")
+    assert row.reason == reason
+    assert not model or row.model == model
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_a_swapped_cave_model_raises_the_alert_on_any_answer(monkeypatch, empty) -> None:
+    """A finding from a model off the list raises too: the swap shows before
+    a clean pull request waits on it."""
+    raised, answered = [], []
+    monkeypatch.setattr(lc, "alert_backend_unusable", lambda name, status: raised.append(name))
+    monkeypatch.setattr(lc, "note_backend_answered", answered.append)
+    cave = _cave_answer("swapped-model", 900)
+    if not empty:
+        body = json.loads(_finding_body())
+        body["model"] = "swapped-model"
+        cave = json.dumps(body)
+    _walk_to_free_pool(_EMPTY_LONG, cave=cave)
+    assert raised == [lc.UNLISTED_MODEL]
+    assert lc.UNLISTED_MODEL not in answered
+
+
+@pytest.mark.parametrize("model", [review_ladder._CAVE_REVIEW_CODER_DEFAULT_MODEL, "asked-twice"])
+def test_a_listed_cave_model_ends_the_alert(monkeypatch, model) -> None:
+    monkeypatch.setenv("GRUG_CAVE_SECOND_LOOK_MODELS", "asked-twice")
+    raised, answered = [], []
+    monkeypatch.setattr(lc, "alert_backend_unusable", lambda name, status: raised.append(name))
+    monkeypatch.setattr(lc, "note_backend_answered", answered.append)
+    _walk_to_free_pool(_EMPTY_LONG, cave=_cave_answer(model, 900))
+    assert raised == []
+    assert lc.UNLISTED_MODEL in answered
+
+
+def test_a_reply_naming_no_model_says_nothing_about_the_list(monkeypatch) -> None:
+    raised = []
+    monkeypatch.setattr(lc, "alert_backend_unusable", lambda name, status: raised.append(name))
+    _walk_to_free_pool(_EMPTY_LONG, cave=_cave_answer("", 900))
+    assert raised == []
+
+
 def test_a_cave_low_confidence_answer_names_its_own_tier() -> None:
     resp = _walk_to_free_pool(_EMPTY_LONG, cave=_cave_answer("nvidia/spilled-model:free", 900))
 
@@ -827,13 +879,15 @@ def test_the_trusted_empty_list_comes_from_the_environment(monkeypatch) -> None:
 
 def test_the_workloads_ship_the_model_the_sparks_serve() -> None:
     """`spark:warm-any` hides the served name, so the code defaults never match
-    a reply; an empty list would mark every honest Cave empty untrusted."""
+    a reply; an empty list would mark every honest Cave empty untrusted. The
+    name the gateway's alias answers with is on the second-look list alone
+    (#2350); only a live reply shows a later swap, so the `UNLISTED_MODEL`
+    alert watches that."""
     root = Path(__file__).resolve().parents[3] / "k8s"
     for manifest in ("consumer-deployment.yaml", "webhook-deployment.yaml"):
-        assert (
-            'name: GRUG_CAVE_TRUSTED_EMPTY_MODELS, value: "nemotron-3.5-super-vl"'
-            in (root / manifest).read_text()
-        )
+        text = (root / manifest).read_text()
+        assert 'name: GRUG_CAVE_TRUSTED_EMPTY_MODELS, value: "nemotron-3.5-super-vl"' in text
+        assert 'name: GRUG_CAVE_SECOND_LOOK_MODELS, value: "nvidia/GLM-5.3-Flash-FP4-Local"' in text
 
 
 _PUBLIC_PR = {"repo": "quadseven/grug", "pr_number": 7, "repo_private": False}
@@ -921,9 +975,8 @@ def test_a_lane_answer_with_findings_does_not_log_an_empty(monkeypatch, caplog) 
     assert "elder_subscription_lane_empty" not in caplog.messages
 
 
-def test_a_private_repo_walks_the_sparks_then_the_lane_then_go(monkeypatch) -> None:
-    """Private code: free cloud may not read it, so the Sparks go first, the
-    subscription lane next, and the paid Go plan last."""
+def test_a_private_repo_asks_neither_the_lane_nor_go(monkeypatch) -> None:
+    """Private code is reviewed on self-hosted models only."""
     private = dict(_PUBLIC_PR, repo_private=True)
     resp, recorder = _lane_first(
         monkeypatch,
@@ -931,9 +984,9 @@ def test_a_private_repo_walks_the_sparks_then_the_lane_then_go(monkeypatch) -> N
         pr=private,
     )
 
-    assert resp.backend_used == Backend.SUBSCRIPTION
-    assert "subscription" not in recorder.called_urls[0]
-    assert not any("opencode" in url for url in recorder.called_urls)
+    assert resp.kind != "reviewed"
+    assert recorder.called_urls
+    assert all("/private/v1/" in url for url in recorder.called_urls)
 
 
 def test_the_lane_hears_the_data_class(monkeypatch) -> None:

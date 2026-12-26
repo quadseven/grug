@@ -21,10 +21,13 @@ evidence contradicts:
   (sync-io-in-async, event-loop) whose anchored line sits inside a
   plain ``def`` in a module containing zero async constructs - nothing
   in-file can put that line on an event loop.
-- ``fix_already_present``: every code-ish token (call/attr forms only)
-  of the finding's own ``suggestion`` already appears verbatim on the
-  anchored line itself - the marking describes a fix that is already
-  in the code under review.
+- ``fix_already_present``: the finding's own ``suggestion`` IS the anchored
+  line, apart from spaces, or it only asks for a call the line already ends
+  with ("apply .strip() to the raw value") - applying it changes nothing.
+  Shared names prove nothing (#2338): ``if a.end <= now:`` proposed for
+  ``if a.end > now:`` names the same attribute and is a real fix. Neither
+  this check nor ``fix_block_present`` drops a high or critical finding;
+  those go on to the refute gate.
 - ``mitigation_present``: an interpolation-injection claim (ssrf, url,
   injection, traversal) whose anchored line is an f-string in which EVERY
   interpolation is already wrapped in a canonical sanitizer. This is the
@@ -996,6 +999,75 @@ def _enclosing_chain_is_sync(source: str, line: int) -> bool | None:
     return not any(isinstance(n, ast.AsyncFunctionDef) for n in chain)
 
 
+def _indent(line: str) -> int:
+    line = line.expandtabs()
+    return len(line) - len(line.lstrip())
+
+
+def _same_lines(want: list[str], have: list[str]) -> bool:
+    """The same code lines, spacing between words aside.
+
+    Indentation counts where the suggestion shows any: moving a line out of
+    a loop changes nothing else. A first line quoted without its indentation
+    is taken as trimmed."""
+    if not want or [" ".join(w.split()) for w in want] != [" ".join(h.split()) for h in have]:
+        return False
+    shifts = {_indent(h) - _indent(w) for w, h in zip(want[1:], have[1:], strict=True)}
+    if _indent(want[0]):
+        shifts.add(_indent(have[0]) - _indent(want[0]))
+    return len(shifts) <= 1 and (len(want) > 1 or shifts <= {0})
+
+
+# "apply .strip() to the raw value": a suggestion in words that asks for one
+# call and nothing else.
+_ASKED_CALL_RE = re.compile(
+    r"(?:apply|add|call|use)\s+`?(\.[A-Za-z_]\w*\([^()]*\))`?"
+    r"(?:\s+(?:to|on)\s+([A-Za-z ]+))?\.?",
+    re.IGNORECASE,
+)
+# Words that make the target more than the one value on the line.
+_MORE_THAN_ONE_VALUE = frozenset({
+    "and", "or", "not", "both", "each", "every", "all", "before", "after",
+    "other", "instead", "first", "then",
+})
+
+
+def _asked_call_is_applied(suggestion: str, line: str) -> bool:
+    """The one call the suggestion asks for is the last thing the line does
+    to the value it returns or assigns. A target the line itself names keeps
+    the finding: the call may sit on another value."""
+    asked = _ASKED_CALL_RE.fullmatch(suggestion.strip())
+    if asked is None:
+        return False
+    target = set((asked.group(2) or "").split())
+    if target & set(_IDENT_RE.findall(line)) or {t.lower() for t in target} & _MORE_THAN_ONE_VALUE:
+        return False
+    try:
+        statement = ast.parse(line.strip()).body[0]
+        call = ast.unparse(ast.parse(f"x{asked.group(1)}"))[1:]
+    except (SyntaxError, ValueError, IndexError):
+        return False
+    value = getattr(statement, "value", None)
+    return (
+        isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+        and ast.unparse(value) == ast.unparse(value.func.value) + call
+    )
+
+
+def _kills_as_fix_already_present(finding: "Finding", source: str) -> bool:
+    """The suggested code itself already stands on the anchored line (#2338).
+
+    Reads the anchored line only (FLINT on PR #710): a neighbouring
+    ``.strip()`` proves nothing about the flagged line."""
+    suggestion = finding.suggestion or ""
+    line = _anchor_window(source, finding.line, radius=0)
+    tokens = _suggestion_tokens(suggestion)
+    if not tokens or not all(t in line for t in tokens):
+        return False
+    want = [row for row in suggestion.splitlines() if row.strip()]
+    return _same_lines(want, [line]) or _asked_call_is_applied(suggestion, line)
+
+
 def _suggestion_tokens(suggestion: str) -> tuple[str, ...]:
     return tuple({m.group(0).strip() for m in _CODE_TOKEN_RE.finditer(suggestion)})
 
@@ -1028,8 +1100,8 @@ def _anchor_window(source: str, line: int, radius: int = 2) -> str:
 _MIN_FIX_BLOCK_LINES = 3
 
 
-def _normalized_nonblank(text: str) -> list[str]:
-    return [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+def _nonblank(text: str) -> list[str]:
+    return [line for line in text.splitlines() if line.strip()]
 
 
 def _enclosing_def_span(source: str, line: int) -> tuple[int, int] | None:
@@ -1050,7 +1122,7 @@ def _enclosing_def_span(source: str, line: int) -> tuple[int, int] | None:
 
 def _kills_as_fix_block_present(finding: "Finding", source: str) -> bool:
     """The model's whole multi-line suggested block already sits, verbatim
-    modulo whitespace, inside the function it flagged - applying the "fix"
+    apart from spacing and with the same nesting, inside the function it flagged - applying the "fix"
     changes nothing, so the claimed defect contradicts the code.
 
     Complements `fix_already_present`, which is anchor-line-only and so
@@ -1063,15 +1135,15 @@ def _kills_as_fix_block_present(finding: "Finding", source: str) -> bool:
     """
     if not finding.suggestion or not finding.file.endswith(".py"):
         return False
-    want = _normalized_nonblank(finding.suggestion)
+    want = _nonblank(finding.suggestion)
     if len(want) < _MIN_FIX_BLOCK_LINES:
         return False
     span = _enclosing_def_span(source, finding.line)
     if span is None:
         return False
-    body = _normalized_nonblank("\n".join(source.splitlines()[span[0] - 1:span[1]]))
+    body = _nonblank("\n".join(source.splitlines()[span[0] - 1:span[1]]))
     width = len(want)
-    return any(body[i:i + width] == want for i in range(len(body) - width + 1))
+    return any(_same_lines(want, body[i:i + width]) for i in range(len(body) - width + 1))
 
 
 def _kills_as_non_code_file(finding: "Finding") -> bool:
@@ -1116,13 +1188,13 @@ def _kills_as_mitigation_present(finding: "Finding", source: str) -> bool:
     already wrapped in a canonical sanitizer - the mitigation is present in a
     different form than the suggestion named, which is why
     `fix_already_present` cannot see it (PR #766's three ssrf markings).
+
+    The RULE must be of that family (#2338). A message that only mentions a
+    URL can be about a missing timeout or a wrong path on the same line.
     """
     if _is_prose_file(finding.file):
         return False
-    if not (
-        _rule_matches(finding.rule_name, _INTERPOLATION_INJECTION_MARKERS)
-        or _rule_matches(finding.message, _INTERPOLATION_INJECTION_MARKERS)
-    ):
+    if not _rule_matches(finding.rule_name, _INTERPOLATION_INJECTION_MARKERS):
         return False
     window = _anchor_window(source, finding.line, radius=0)
     return _all_interpolations_sanitized(window) is True
@@ -1165,15 +1237,11 @@ def _verify_one(
     if _kills_as_sync_context(finding, source):
         return "sync_context"
 
-    if finding.suggestion:
-        tokens = _suggestion_tokens(finding.suggestion)
-        if tokens:
-            # Anchor line ONLY (radius 0, FLINT on PR #710): a wider
-            # window let an unrelated neighboring `.strip()` prove the
-            # wrong claim.
-            window = _anchor_window(source, finding.line, radius=0)
-            if all(t in window for t in tokens):
-                return "fix_already_present"
+    # The two fix-present checks never drop a high or critical finding on
+    # their own (#2338): it goes on to the refute gate.
+    if finding.suggestion and finding.severity not in _BLOCKING:
+        if _kills_as_fix_already_present(finding, source):
+            return "fix_already_present"
         if _kills_as_fix_block_present(finding, source):
             return "fix_block_present"
 

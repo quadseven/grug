@@ -22,6 +22,9 @@ from personas.tpm.dor_checks import loom_footer_model
 from review_evidence import assemble_evidence
 import model_availability as availability
 
+# Routing tests: a review here that does not name its repo's visibility is public.
+pytestmark = pytest.mark.usefixtures("unstated_repo_is_public")
+
 _CLAUDE = "claude-haiku-4.5"
 _LAGUNA = "poolside/laguna-s-2.1"
 _DEEPSEEK = "deepseek-v4.1-flash"
