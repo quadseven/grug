@@ -56,7 +56,7 @@ import httpx
 from code_review_prompt import _RULE_NAME_RE, PromptVariant, build_system_prompt
 from direction_claims import DIRECTION_GUIDANCE, is_direction_claim
 from openrouter_free_limiter import is_free_tier_model
-from operator_alert import alert_backend_unusable, note_backend_answered
+from operator_alert import UNLISTED_MODEL, alert_backend_unusable, note_backend_answered
 from llm_backend import Backend as Backend, BackendConfig as BackendConfig
 from llm_backend import _TIMEOUT_SECONDS
 from model_availability import (
@@ -106,12 +106,15 @@ from review_ladder import (
     _DEGENERATE_MIN_DIFF_CHARS,
     _LOW_CONFIDENCE_PREFIX,
     _cave_empty_distrust,
+    _second_look_may_confirm,
+    _second_look_models,
     _empty_answers_agree,
     _empty_confirms_nothing,
     _free_empty_may_confirm,
     _free_tier_found_nothing,
     _gateway_outage_order,
     _is_degenerate_empty_review,
+    _trusted_empty_cave_models,
 )
 import model_availability as availability
 import provider_wire
@@ -6197,6 +6200,7 @@ def _run_review_arm(
     cancel_event: threading.Event | None = None,
     config_override: "BackendConfig | None" = None,
     *, walk: ReviewWalk | None = None,
+    response_parser: Callable[[httpx.Response], ParsedReview] = _parse_review,
 ) -> _ArmOutcome:
     """Run one review arm: resolve config, call the backend, parse, annotate
     the LLM-Obs span. Extracted verbatim from the original sequential loop
@@ -6263,6 +6267,7 @@ def _run_review_arm(
         pr_tags=pr_tags,
         cancel_event=cancel_event,
         walk=walk,
+        response_parser=response_parser,
     )
     err = attempt.error_text or ""
     if attempt.error_kind == "config":
@@ -6633,6 +6638,19 @@ def _cloud_tier_success(
         error=_truncation_error((backend,) if outcome.truncated else ()),
         tier_served=tier,
     )
+
+
+def _watch_cave_model(outcome: "_ArmOutcome") -> None:
+    """Tell the operator alert whether a listed model answered (grug#2350).
+    Every named reply counts, not only an empty one, so a swapped model shows
+    before a clean pull request waits on it."""
+    if outcome.model_unconfirmed or not outcome.model:
+        return
+    if outcome.model in _trusted_empty_cave_models() | _second_look_models():
+        note_backend_answered(UNLISTED_MODEL)
+        return
+    log.warning("llm_cave_model_not_listed", extra={"model": outcome.model})
+    alert_backend_unusable(UNLISTED_MODEL, 0)
 
 
 def _untrusted_empty_review(
@@ -7408,6 +7426,112 @@ def review_second_lineage(
     return response
 
 
+# grug#2350: the second question to a model whose empty answer is not trusted
+# alone. The wording and the `changes` list are what was measured on planted
+# faults; a change to either needs the measurement again.
+_SECOND_LOOK_QUESTION = (
+    "\n\n"
+    'This is the second look at this change. Do it in this order.\n'
+    '1. In `changes`, write one entry for every added or removed line of the diff: its '
+    'line number, and in `now` what that line permits, selects, accepts, exposes or skips '
+    'that the old code did not. Compare the old and the new text character by character. '
+    'A wildcard, a wider name, a dropped or reversed condition, another host or owner and '
+    'a weaker value each permit more. If nothing more is permitted, write "nothing".\n'
+    '2. In `findings`, report every entry of step 1 that is a security defect, in the '
+    'finding format above. An empty list is right only when no entry of step 1 weakens '
+    'anything.'
+)
+
+
+def _second_look_response_format() -> dict[str, Any]:
+    """The findings schema with a `changes` list the model must fill first."""
+    base = _CAVE_FINDINGS_RESPONSE_FORMAT["json_schema"]
+    schema = base["schema"]
+    changes = {
+        "type": "array", "minItems": 1, "maxItems": 40,
+        "items": {
+            "type": "object",
+            "properties": {
+                "line": {"type": "integer"},
+                "now": {"type": "string", "maxLength": 300},
+            },
+            "required": ["line", "now"],
+            "additionalProperties": False,
+        },
+    }
+    return {
+        **_CAVE_FINDINGS_RESPONSE_FORMAT,
+        "json_schema": {**base, "schema": {
+            **schema,
+            "properties": {"changes": changes, **schema["properties"]},
+            "required": ["changes", "findings"],
+        }},
+    }
+
+
+def _parse_second_look(resp: httpx.Response) -> ParsedReview:
+    """`_parse_review`, but an empty answer that states no changed line is no
+    answer: the model skipped the question that makes this look count."""
+    parsed = _parse_review(resp)
+    if parsed.error or parsed.findings:
+        return parsed
+    try:
+        changes = json.loads(resp.json()["choices"][0]["message"]["content"])["changes"]
+        stated = bool(changes) and all(str(c["now"]).strip() for c in changes)
+    except (ValueError, KeyError, IndexError, TypeError):
+        stated = False
+    return parsed if stated else replace(parsed, error="second_look_states_no_change")
+
+
+def _second_look(
+    first: _ArmOutcome, messages: list[dict[str, str]], variant: PromptVariant,
+    pr_tags: dict[str, str], cancel_event: threading.Event | None,
+    pr_context: PrContext | None, walk: ReviewWalk,
+) -> _ArmOutcome | None:
+    """A second, different question after an empty answer that does not count
+    alone (grug#2350). The outcome to use in place of `first`, or None when
+    `first` stays untrusted.
+
+    Only the code-only security pass asks it, and only of a model listed in
+    `GRUG_CAVE_SECOND_LOOK_MODELS`. A short, truncated or unnamed answer, in
+    either look, is refused as before. A finding of the second look stands."""
+    if not (pr_context or {}).get("code_only") or first.truncated:
+        return None
+    if not _second_look_may_confirm(first):
+        return None
+    config = _review_backend_config(first.backend)
+    config = replace(config, extra_body={
+        **config.extra_body, "response_format": _second_look_response_format(),
+    })
+    asked = [*messages[:-1], {
+        **messages[-1], "content": messages[-1]["content"] + _SECOND_LOOK_QUESTION,
+    }]
+    second = _run_review_arm(
+        first.backend, asked, variant, pr_tags, cancel_event, config, walk=walk,
+        response_parser=_parse_second_look,
+    )
+    if second.kind != "success":
+        result = second.kind
+    elif second.findings:
+        result = "findings"
+    elif second.truncated:
+        result = "truncated"
+    elif _second_look_may_confirm(second):
+        result = "empty"
+    else:
+        result = _cave_empty_distrust(second) or "model_not_listed"
+    log.info(
+        "two_looks",
+        extra={
+            "first": "empty", "second": result,
+            "first_model": first.model or "", "second_model": second.model or "",
+            "findings": len(second.findings),
+            **_review_attempt_log_context(pr_tags),
+        },
+    )
+    return second if result in ("findings", "empty") else None
+
+
 def _review_cave_primary(
     evidence: ElderEvidence,
     installation_id: int,
@@ -7518,7 +7642,14 @@ def _review_cave_primary(
             # kinds leave it None.
             assert outcome.model is not None
             resolved_model = outcome.model
-            if not outcome.findings and (distrust := _cave_empty_distrust(outcome)):
+            _watch_cave_model(outcome)
+            distrust = "" if outcome.findings else _cave_empty_distrust(outcome)
+            if distrust and (second := _second_look(
+                outcome, messages, variant, pr_tags, cancel_event, pr_context, walk,
+            )):
+                assert second.model is not None
+                outcome, resolved_model, distrust = second, second.model, ""
+            if distrust:
                 log.info(
                     "llm_cave_empty_untrusted",
                     extra={

@@ -538,6 +538,22 @@ def _cave_empty_distrust(outcome: "_ArmOutcome") -> str:
     return ""
 
 
+def _second_look_models() -> frozenset[str]:
+    """`GRUG_CAVE_SECOND_LOOK_MODELS` (comma-separated): models whose empty
+    answer counts only when a second, different question is empty too
+    (grug#2350). Unset means none."""
+    raw = os.getenv("GRUG_CAVE_SECOND_LOOK_MODELS", "")
+    return frozenset(m.strip() for m in raw.split(",") if m.strip())
+
+
+def _second_look_may_confirm(outcome: "_ArmOutcome") -> bool:
+    """An empty answer of real length from a named model on that list."""
+    return (
+        _cave_empty_distrust(outcome) == "model_not_listed"
+        and outcome.model in _second_look_models()
+    )
+
+
 def _cave_empty_is_trusted(outcome: "_ArmOutcome") -> bool:
     """A named, listed model that took a real look."""
     return not _cave_empty_distrust(outcome)
