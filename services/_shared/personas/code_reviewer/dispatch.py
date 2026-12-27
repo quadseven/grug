@@ -104,7 +104,7 @@ from personas.code_reviewer.dedup import (
 from personas.code_reviewer.diff_parser import (
     REVIEW_LEDGER_PATH,
     added_lines,
-    DiffHunk, DiffParseError, file_changes, is_tree_copy_candidate, new_file_blob_ids,
+    DiffHunk, DiffParseError, FileChange, file_changes, is_tree_copy_candidate, new_file_blob_ids,
     fit_hunks_to_cohorts, parse_diff, split_duplicate_hunks,
     split_reviewable_hunks, split_tree_copy_hunks,
 )
@@ -164,7 +164,7 @@ from personas.code_reviewer.merge_hold import (
     MAX_HOLDS, MAX_ISSUE_READS, find_holds, hold_findings,
 )
 from personas.code_reviewer.engine_private import (
-    build_facts_fetcher, pr_is_engine_private,
+    ENGINE_PRIVATE_LABEL, build_facts_fetcher, marked_ticket_refs, pr_is_engine_private,
 )
 from personas.code_reviewer.linked_issue import (
     IssueDetailsFetcher, build_linked_issue_context, linked_issue_numbers,
@@ -2625,9 +2625,43 @@ class _LaneWorkInputs:
     base_contents: dict[str, str]
 
 
+class _ParsedDiffCache:
+    """Pass-scoped cache for `file_changes` and `parse_diff` keyed by diff text."""
+
+    def __init__(self) -> None:
+        self._changes: dict[str, tuple[FileChange, ...]] = {}
+        self._hunks: dict[str, tuple[DiffHunk, ...]] = {}
+
+    def file_changes(self, diff_text: str) -> tuple[FileChange, ...]:
+        cached = self._changes.get(diff_text)
+        if cached is None:
+            cached = file_changes(diff_text)
+            self._changes[diff_text] = cached
+        return cached
+
+    def parse_diff(self, diff_text: str) -> tuple[DiffHunk, ...]:
+        cached = self._hunks.get(diff_text)
+        if cached is None:
+            cached = parse_diff(diff_text)
+            self._hunks[diff_text] = cached
+        return cached
+
+
+@dataclass(frozen=True)
+class _PassMetadataSnapshot:
+    """Pass-scoped snapshot of PR metadata read before model inference."""
+
+    body: str
+    linked_attached: bool
+    labels: frozenset[str]
+
+
 def _full_pr_lane_work_inputs(
     installation_id: int, owner: str, repo_name: str, pull_number: int, *,
     base_sha: str, head_sha: str, known_contents: dict[str, str],
+    full_pr_diff: Callable[[], str] | None = None,
+    cached_file_changes: tuple[FileChange, ...] | None = None,
+    diff_cache: _ParsedDiffCache | None = None,
 ) -> _LaneWorkInputs | None:
     """The full PR diff (merge base..head) and its file texts, for a delta
     review's lane-work checks (#1343). The model still reviews only the
@@ -2635,14 +2669,20 @@ def _full_pr_lane_work_inputs(
     full diff cannot be fetched: the checks then skip this pass, logged,
     as they did before."""
     try:
-        diff_text = with_install_token_retry(
-            installation_id,
-            lambda token: fetch_pr_diff(
-                token, owner, repo_name, pull_number,
-                base_sha=base_sha, head_sha=head_sha,
-            ),
+        if full_pr_diff is not None:
+            diff_text = full_pr_diff()
+        else:
+            diff_text = with_install_token_retry(
+                installation_id,
+                lambda token: fetch_pr_diff(
+                    token, owner, repo_name, pull_number,
+                    base_sha=base_sha, head_sha=head_sha,
+                ),
+            )
+        hunks = (
+            diff_cache.parse_diff(diff_text) if diff_cache is not None
+            else parse_diff(diff_text)
         )
-        hunks = parse_diff(diff_text)
     except (httpx.HTTPStatusError, httpx.RequestError, DiffParseError) as e:
         log.info(
             "code_review_lane_work_full_diff_unavailable",
@@ -2665,8 +2705,13 @@ def _full_pr_lane_work_inputs(
                 "code_review_file_contents_unavailable",
                 extra={"pr": f"{owner}/{repo_name}#{pull_number}", "error": str(e)},
             )
+    changes = (
+        cached_file_changes if cached_file_changes is not None
+        else diff_cache.file_changes(diff_text) if diff_cache is not None
+        else file_changes(diff_text)
+    )
     rename_sources = tuple(
-        c.previous_path for c in file_changes(diff_text)
+        c.previous_path for c in changes
         if c.status == "renamed" and c.previous_path
     )
     base_contents = _fetch_base_contents(
@@ -2712,12 +2757,89 @@ def _fetch_pr_title_and_body(
         return None
 
 
+def _can_reuse_linked_issue_context(
+    metadata_snapshot: _PassMetadataSnapshot | None,
+    pr_details: tuple[str, str, list[str]] | None,
+    *, owner: str, repo_name: str,
+) -> bool:
+    """True when pre-inference linked-issue attachment can be reused safely."""
+    if metadata_snapshot is None or not metadata_snapshot.linked_attached:
+        return False
+    if pr_details is None or not pr_details[1]:
+        return False
+    return (
+        linked_issue_numbers(pr_details[1], owner=owner, repo=repo_name, limit=None)
+        == linked_issue_numbers(metadata_snapshot.body, owner=owner, repo=repo_name, limit=None)
+    )
+
+
+def _can_skip_engine_private(
+    pr_context: PrContext,
+    metadata_snapshot: _PassMetadataSnapshot | None,
+    pr_details: tuple[str, str, list[str]] | None,
+    *, owner: str, repo_name: str,
+) -> bool:
+    """True when `_note_engine_private` cannot change `pr_context['engine_private']`."""
+    if pr_context.get("engine_private"):
+        return True
+    if metadata_snapshot is None or pr_details is None:
+        return False
+    _, cur_body, fetched_labels = pr_details
+    if ENGINE_PRIVATE_LABEL in {label.strip().lower() for label in fetched_labels}:
+        return False
+    effective_body = cur_body or str(pr_context.get("body") or "")
+    return (
+        marked_ticket_refs(effective_body, owner=owner, repo=repo_name)
+        == marked_ticket_refs(metadata_snapshot.body, owner=owner, repo=repo_name)
+    )
+
+
+def _refresh_re_review_metadata(
+    pr_context: PrContext, *, installation_id: int, owner: str, repo_name: str,
+    pull_number: int, metadata_snapshot: _PassMetadataSnapshot | None,
+) -> bool:
+    """Refresh PR title/body/labels at review time (#1457), reusing pre-inference
+    linked-issue and `engine:private` reads when the refreshed metadata is unchanged."""
+    fetched_labels: Sequence[str] | None = None
+    pr_details = _fetch_pr_title_and_body(
+        installation_id, owner, repo_name, pull_number,
+    )
+    if pr_details is not None:
+        cur_title, cur_body, fetched_labels = pr_details
+        if cur_title:
+            pr_context["title"] = cur_title
+        if cur_body:
+            pr_context["body"] = cur_body
+    if _can_reuse_linked_issue_context(
+        metadata_snapshot, pr_details, owner=owner, repo_name=repo_name,
+    ):
+        inputs_complete = True
+    else:
+        attached = _attach_linked_issue_context(
+            pr_context, installation_id=installation_id, owner=owner, repo_name=repo_name,
+        )
+        # grug#2156: only a pass that read the current body and every
+        # linked ticket may clear an earlier whole-PR thread.
+        inputs_complete = pr_details is not None and bool(pr_details[1]) and attached
+    if not _can_skip_engine_private(
+        pr_context, metadata_snapshot, pr_details, owner=owner, repo_name=repo_name,
+    ):
+        _note_engine_private(
+            pr_context, installation_id=installation_id, owner=owner, repo_name=repo_name,
+            pr_labels=fetched_labels,
+        )
+    return inputs_complete
+
+
 def _merge_lane_work_for_pass(
     evaluation: CodeReviewEvaluation, this_pass: _LaneWorkInputs,
     pr_context: PrContext, *, living_range: str, base_sha: str,
     correctness_only: bool, action: str = "",
     skipped: list[tuple[str, str]] | None = None,
     deadline: float | None = None,
+    full_pr_diff: Callable[[], str] | None = None,
+    diff_cache: _ParsedDiffCache | None = None,
+    metadata_snapshot: _PassMetadataSnapshot | None = None,
 ) -> CodeReviewEvaluation:
     """Merge the lane-work findings for one review pass. A full review
     judges the diff it reviewed; a living delta hides callers and the
@@ -2740,29 +2862,13 @@ def _merge_lane_work_for_pass(
                 pull_number, base_sha=base_sha,
                 head_sha=str(pr_context.get("head_sha") or ""),
                 known_contents=this_pass.file_contents,
+                full_pr_diff=full_pr_diff,
+                diff_cache=diff_cache,
             )
         if living_range or action in _RE_REVIEW_ACTIONS:
-            # Re-read PR title and linked issue criteria at review time (#1457):
-            # prevents carrying forward stale title or criteria from the first pass.
-            fetched_labels: Sequence[str] | None = None
-            pr_details = _fetch_pr_title_and_body(
-                installation_id, owner, repo_name, pull_number,
-            )
-            if pr_details is not None:
-                cur_title, cur_body, fetched_labels = pr_details
-                if cur_title:
-                    pr_context["title"] = cur_title
-                if cur_body:
-                    pr_context["body"] = cur_body
-            attached = _attach_linked_issue_context(
+            inputs_complete = _refresh_re_review_metadata(
                 pr_context, installation_id=installation_id, owner=owner, repo_name=repo_name,
-            )
-            # grug#2156: only a pass that read the current body and every
-            # linked ticket may clear an earlier whole-PR thread.
-            inputs_complete = pr_details is not None and bool(pr_details[1]) and attached
-            _note_engine_private(
-                pr_context, installation_id=installation_id, owner=owner, repo_name=repo_name,
-                pr_labels=fetched_labels,
+                pull_number=pull_number, metadata_snapshot=metadata_snapshot,
             )
         if inputs is not None:
             hunks, contents = inputs.hunks, inputs.file_contents
@@ -2884,6 +2990,7 @@ class _ReviewEvidence:
     file_contents: dict[str, str]
     base_file_contents: dict[str, str]
     head_check_runs: list[dict[str, Any]]
+    metadata_snapshot: _PassMetadataSnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -3095,12 +3202,16 @@ def _review_pass(
         finally:
             run.publish_timing()
 
+    diff_cache = _ParsedDiffCache()
     _record_review_lane(run, _decide_review_lane(
         run, diff_text, living, fallback_note, full_pr_diff, base_repo_config,
+        diff_cache=diff_cache,
     ))
     resume = _cohort_resume(run, payload)
     with cohort_resume_scope(resume):
-        assessment = _assess_review(run, diff, voice)
+        assessment = _assess_review(
+            run, diff, voice, full_pr_diff=full_pr_diff, diff_cache=diff_cache,
+        )
     run.timing.advance("post")
 
     # A durable review can spend minutes in inference. Share this gate
@@ -3185,6 +3296,7 @@ def _degraded_fields(
 def _decide_review_lane(
     run: _ReviewRun, diff_text: str, living: _LivingRange, fallback_note: str,
     full_pr_diff: Callable[[], str], config: RepoConfig,
+    *, diff_cache: _ParsedDiffCache | None = None,
 ) -> LaneDecision:
     """ADR-0029: the lane, from the whole base-to-head PR diff. A Living
     Hunt delta is not the whole PR, so the full diff is read for it; a diff
@@ -3207,7 +3319,11 @@ def _decide_review_lane(
                 "pr": run.pr_name, "kind": type(e).__name__,
             })
             return unread
-    return decide_lane(file_changes(diff_text), config, run.labels)
+    changes = (
+        diff_cache.file_changes(diff_text) if diff_cache is not None
+        else file_changes(diff_text)
+    )
+    return decide_lane(changes, config, run.labels)
 
 
 def _on_fast_lane(run: _ReviewRun) -> bool:
@@ -3828,13 +3944,20 @@ def _fetch_head_and_cross_file(
     return file_contents, cross_file_contents
 
 
-def _assemble_review_evidence(run: _ReviewRun, diff: _PreparedDiff) -> _ReviewEvidence:
+def _assemble_review_evidence(
+    run: _ReviewRun, diff: _PreparedDiff,
+    *, diff_cache: _ParsedDiffCache | None = None,
+) -> _ReviewEvidence:
     # Gather independent review context stages concurrently: head files +
     # cross-file resolution, base files (for complexity deltas), Datadog Omen
     # runtime signal, GitHub CI check-runs, and repo docs + linked issues.
     changed_paths = tuple(dict.fromkeys(h.file_path for h in diff.hunks))
+    changes = (
+        diff_cache.file_changes(diff.text) if diff_cache is not None
+        else file_changes(diff.text)
+    )
     rename_sources = tuple(
-        c.previous_path for c in file_changes(diff.text)
+        c.previous_path for c in changes
         if c.status == "renamed" and c.previous_path
     )
     base_paths = tuple(dict.fromkeys(changed_paths + rename_sources))
@@ -3859,6 +3982,7 @@ def _assemble_review_evidence(run: _ReviewRun, diff: _PreparedDiff) -> _ReviewEv
         ci_context, head_check_runs = ci_future.result()
         repo_docs_context = docs_future.result()
 
+    metadata_snapshot = run.pr_context.pop("_pass_metadata_snapshot", None)
     # The reviewer, judge, refute gate, and deep arm use the same evidence.
     evidence = assemble_evidence(
         _to_llm_hunks(diff.hunks),
@@ -3870,7 +3994,10 @@ def _assemble_review_evidence(run: _ReviewRun, diff: _PreparedDiff) -> _ReviewEv
         repo_docs_context=repo_docs_context,
         unreviewed_paths=diff.unreviewed_paths,
     )
-    return _ReviewEvidence(evidence, file_contents, base_file_contents, head_check_runs)
+    return _ReviewEvidence(
+        evidence, file_contents, base_file_contents, head_check_runs,
+        metadata_snapshot=metadata_snapshot,
+    )
 
 
 def _review_cross_file_context(
@@ -4004,8 +4131,9 @@ def _review_docs_and_intent(
         repo_docs_context, diff.unreviewed_paths,
     )
 
+    body_read = str(run.pr_context.get("body") or "")
     # Linked-issue acceptance criteria (#904): additive, never blocks.
-    _attach_linked_issue_context(
+    linked_attached = _attach_linked_issue_context(
         run.pr_context, installation_id=run.installation_id, owner=run.owner, repo_name=run.repo_name,
     )
     # The engine:private marker read (quadseven/infra#7557 — leak-guard-allow: the fleet tracker for this repo's work): before any
@@ -4014,6 +4142,11 @@ def _review_docs_and_intent(
     _note_engine_private(
         run.pr_context, installation_id=run.installation_id, owner=run.owner, repo_name=run.repo_name,
         pr_labels=run.labels,
+    )
+    run.pr_context["_pass_metadata_snapshot"] = _PassMetadataSnapshot(
+        body=body_read,
+        linked_attached=bool(linked_attached),
+        labels=frozenset(run.labels),
     )
     return repo_docs_context
 
@@ -4377,9 +4510,13 @@ def _review_documented_claims(
     return evaluation
 
 
-def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) -> _ReviewAssessment:
+def _assess_review(
+    run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection,
+    *, full_pr_diff: Callable[[], str] | None = None,
+    diff_cache: _ParsedDiffCache | None = None,
+) -> _ReviewAssessment:
     check_review_job_cancelled()
-    inputs = _assemble_review_evidence(run, diff)
+    inputs = _assemble_review_evidence(run, diff, diff_cache=diff_cache)
     if any(p.endswith(".py") and is_giant(text) for p, text in inputs.file_contents.items()):
         mark_giant_review()
     run.timing.advance("model")
@@ -4438,6 +4575,8 @@ def _assess_review(run: _ReviewRun, diff: _PreparedDiff, voice: VoiceSelection) 
             run.pr_context, living_range=diff.living.range, base_sha=run.base_sha,
             correctness_only=correctness_only,
             action=run.action, skipped=analyzer_skips, deadline=deadline,
+            full_pr_diff=full_pr_diff, diff_cache=diff_cache,
+            metadata_snapshot=inputs.metadata_snapshot,
         )
     # #2263 final corpus pass: the deterministic merges above ran on the
     # unfiltered parsed hunks, after the funnel's own corpus drop, so drop
