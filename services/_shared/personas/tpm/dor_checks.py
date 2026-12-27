@@ -880,6 +880,8 @@ def check_operator_hold(body: str) -> CheckResult:
 #       Evidence: <test name and its pass line, or a command and its output>
 #     - [ ] <a live box>
 #       Proof: `<read-only command to run after deploy>`
+#     - [ ] <a box this slice leaves to another>
+#       Deferred: <which slice delivers it>
 #
 # On merge, the shared ticket evidence workflow (infra-public
 # ticket-evidence.yml) ticks each quoted box that carries evidence and closes
@@ -888,9 +890,8 @@ def check_operator_hold(body: str) -> CheckResult:
 # links are slices: they may quote the boxes they prove and are not required
 # to. Epics are skipped: they close when their children do.
 #
-# A closing keyword claims the whole ticket, so its boxes all need evidence: a
-# box still waiting on a `Proof:` line makes the link `Refs` (#2302).
-
+# #2302: a partial delivery can name a future check or a follow-up slice.
+# Only closing links require evidence of delivery for every open box.
 TICKET_EVIDENCE = "ticket-evidence"
 _EVIDENCE_LINK_PAT = re.compile(
     r"\b(?:close(?:s|d)?|fix(?:es|ed)?|resolve(?:s|d)?|refs?)\s*:?\s+#(\d+)",
@@ -904,7 +905,9 @@ _EVIDENCE_CLOSING_PAT = re.compile(
 )
 _EVIDENCE_TICKET_LINE_PAT = re.compile(r"^(?:#{3,6}\s+)?(?:ticket\s+)?#(\d+)\b[^\[]*$", re.IGNORECASE)
 _EVIDENCE_BOX_PAT = re.compile(r"^[-*]\s+\[([ xX])\]\s+(.*)$")
-_EVIDENCE_FIELD_PAT = re.compile(r"^(evidence|proof)\s*:\s*\S", re.IGNORECASE)
+_EVIDENCE_FIELD_PAT = re.compile(
+    r"^(evidence|proof|deferred)\s*:\s*\S", re.IGNORECASE,
+)
 
 
 def _norm_box(text: str) -> str:
@@ -913,9 +916,9 @@ def _norm_box(text: str) -> str:
 
 def ticket_evidence_quotes(body: str) -> dict[int | None, dict[str, str]]:
     """The `## Ticket evidence` section's quotes: ticket number (None before
-    any ticket line) -> normalised box text -> "evidence", "proof", or the
-    reason the quote proves nothing ("ticked with no Evidence line",
-    "unticked with no Proof line")."""
+    any ticket line) -> normalised box text -> "evidence", "proof",
+    "deferred", or the reason the quote proves nothing ("ticked with no
+    Evidence line", "unticked with no Proof line")."""
     out: dict[int | None, dict[str, str]] = {}
     inside = fenced = False
     ticket: int | None = None
@@ -955,6 +958,36 @@ def ticket_evidence_quotes(body: str) -> dict[int | None, dict[str, str]]:
     return out
 
 
+def without_open_evidence_quotes(body: str) -> str:
+    """Keep delivery claims while removing Chief's required open quotes (#2145)."""
+    remaining = []
+    inside = False
+    for raw in (body or "").splitlines():
+        line = raw.strip()
+        heading = re.match(r"^#{1,2}\s+(.*)$", line)
+        if heading:
+            inside = _norm_box(re.sub(r"[#*_:]", "", heading.group(1))) == "ticket evidence"
+        box = _EVIDENCE_BOX_PAT.match(line) if inside else None
+        if not box or box.group(1) != " ":
+            remaining.append(raw)
+    return "\n".join(remaining)
+
+
+def ticket_box_key(text: str) -> str:
+    """The key `## Ticket evidence` uses for one box."""
+    return _norm_box(text)
+
+
+def partial_ticket_quotes(body: str) -> dict[tuple[int, str], str]:
+    """Quote fields keyed by ticket and text, excluding whole-ticket claims (#2302)."""
+    closing, _ = _closing_links(strip_code_spans(body or ""))
+    return {
+        (num, key): verdict
+        for num, quotes in _quotes_by_ticket(body).items() if num not in closing
+        for key, verdict in quotes.items()
+    }
+
+
 def _quotes_by_ticket(body: str) -> dict[int, dict[str, str]]:
     """The quotes that count for each `Refs` or closing-keyword ticket, by
     ascending number. Quotes above any `#N` line belong to a lone ticket."""
@@ -976,14 +1009,21 @@ def _closing_links(clean: str) -> tuple[set[int], list[str]]:
 
 
 def _unproven_boxes(open_items: list[str], quotes: dict[str, str], *, closing: bool) -> list[str]:
-    """The boxes the quotes leave unproven, each with the reason. A `Proof:`
-    line is enough for a `Refs` ticket and not for a closing one."""
+    """The boxes the quotes leave unproven, each with the reason.
+
+    A `Refs` ticket accepts either `Proof:` or `Deferred:` for any open box.
+    A closing keyword requires delivery evidence for every box (#2302)."""
     out: list[str] = []
     for item in open_items:
         verdict = quotes.get(_norm_box(item))
-        if verdict == "evidence" or (verdict == "proof" and not closing):
+        if verdict == "evidence" or (not closing and verdict in {"proof", "deferred"}):
             continue
-        why = "only a Proof line" if verdict == "proof" else verdict or "not quoted"
+        if verdict == "proof":
+            why = "only a Proof line"
+        elif verdict == "deferred":
+            why = "only a Deferred line"
+        else:
+            why = verdict or "not quoted"
         out.append(f"{item[:100]} ({why})")
     return out
 
@@ -994,8 +1034,8 @@ def _evidence_failure(missing: list[str], undelivered: dict[int, list[str]]) -> 
     parts = [
         f"a closing keyword claims all of #{num}, but ## Ticket evidence leaves "
         + "; ".join(f"#{num}: {box}" for box in boxes)
-        + f". Switch to `Refs #{num}`, which also takes `- [ ] <box>` with a `Proof:` line, "
-        "or quote each box `- [x] <box>` with an `Evidence:` line"
+        + f". Switch to `Refs #{num}`, which also takes `- [ ] <box>` with a `Proof:` "
+        "or `Deferred:` line, or quote each box `- [x] <box>` with an `Evidence:` line"
         for num, boxes in undelivered.items()
     ]
     if missing:
@@ -1003,7 +1043,8 @@ def _evidence_failure(missing: list[str], undelivered: dict[int, list[str]]) -> 
             "ticket box(es) without proof in ## Ticket evidence: " + "; ".join(missing)
             + ". Quote each box word for word under its `#N` line: `- [x] <box>` with an "
             "`Evidence:` line (test and pass line, or command and output), or `- [ ] <box>` "
-            "with a `Proof:` line (read-only command run after deploy)"
+            "with a `Proof:` line (how to verify the box later) or a `Deferred:` "
+            "line (left to another slice)"
         )
     return ". ".join(parts)
 
@@ -1016,7 +1057,7 @@ def check_ticket_evidence(
 ) -> CheckResult:
     """Every unticked box of a ticket the PR delivers is quoted in
     `## Ticket evidence` with its proof: `[x]` and an `Evidence:` line, or
-    `[ ]` and a `Proof:` line for a live box. A ticket behind a closing keyword
+    `[ ]` with `Proof:` or `Deferred:` for a partial delivery. A closing link
     needs the first form for every box (#2302).
 
     BLOCKING. Fails open, marked `skipped`, on a fetch failure or with no

@@ -28,8 +28,16 @@ import dataclasses
 import re
 from collections.abc import Iterable
 
-from personas.code_reviewer.criteria_coverage import is_future_post_merge_observation
+from personas.code_reviewer.observations import (
+    is_deferred_observation,
+    is_future_post_merge_observation,
+)
 from personas.code_reviewer.persona import Finding
+from personas.tpm.dor_checks import (
+    partial_ticket_quotes,
+    ticket_box_key,
+    without_open_evidence_quotes,
+)
 
 INTENT_MISMATCH = "intent-mismatch"
 
@@ -210,6 +218,27 @@ def body_claims_box(box: LinkedBox, pr_body: str, single_issue: int | None) -> b
     return _body_claims(box, pr_body, single_issue)
 
 
+def unclaimed_deferrals(
+    boxes: tuple[LinkedBox, ...], body: str, single_issue: int | None,
+) -> frozenset[tuple[int, str]]:
+    """A delivery claim outside a required quote keeps intent-mismatch in scope (#2145)."""
+    # Chief accepts either field on a partial delivery. Elder can still
+    # check code named in a Proof quote when this diff can deliver it.
+    deferred = frozenset(
+        (issue, key)
+        for (issue, key), marker in partial_ticket_quotes(body).items()
+        if marker == "deferred" or (marker == "proof" and is_deferred_observation(key))
+    )
+    if not deferred:
+        return deferred
+    claims = without_open_evidence_quotes(body)
+    claimed = {
+        (box[0], ticket_box_key(box[3]))
+        for box in boxes if _body_claims(box, claims, single_issue)
+    }
+    return deferred - claimed
+
+
 def _box_label(box: LinkedBox) -> str:
     return f"#{box[0]} criterion {box[1]} ({box[2]} on the issue)"
 
@@ -244,9 +273,14 @@ class _BoxScope:
     pr_body: str
     any_claim: bool
     any_closed: bool
+    deferred: frozenset[tuple[int, str]]
 
     def claims(self, box: LinkedBox) -> bool:
-        return box[2] == "open" and _body_claims(box, self.pr_body, self.single_issue)
+        return (
+            box[2] == "open"
+            and (box[0], ticket_box_key(box[3])) not in self.deferred
+            and _body_claims(box, self.pr_body, self.single_issue)
+        )
 
 
 def _build_scope(
@@ -256,7 +290,10 @@ def _build_scope(
     issues = {b[0] for b in boxes}
     single_issue = next(iter(issues)) if len(issues) == 1 else None
     body = pr_body or ""
-    scope = _BoxScope(boxes, closed, single_issue, body, False, bool(issues & closed))
+    scope = _BoxScope(
+        boxes, closed, single_issue, body, False, bool(issues & closed),
+        unclaimed_deferrals(boxes, body, single_issue),
+    )
     any_claim = any(scope.claims(b) for b in boxes if b[0] not in closed)
     return dataclasses.replace(scope, any_claim=any_claim)
 
@@ -276,6 +313,13 @@ def _scoped(finding: Finding, scope: _BoxScope) -> tuple[Finding | None, str]:
         if blocking and not scope.any_closed and not scope.any_claim:
             return _advisory(finding, []), "lowered"
         return finding, "kept"
+    # #2145: unclaimed_deferrals removed independently claimed boxes.
+    # Drop intent-mismatch only when every match is still deferred.
+    if all(
+        b[2] == "open" and (b[0], ticket_box_key(b[3])) in scope.deferred
+        for b in matched
+    ):
+        return None, "dropped"
     # A merged PR on the ticket delivered these, by a heuristic: it stops the
     # block, even on the PR that closes the ticket, but stays visible.
     if all(b[2] == "delivered" for b in matched):
