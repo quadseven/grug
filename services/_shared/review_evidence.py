@@ -28,7 +28,7 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Iterable, NamedTuple, Optional, Sequence, cast
 
-from redact import redact_secrets
+from redact import key_spans, mask_keys, redact_secrets
 from source_parse import ParseNotRun, with_parsed
 
 if TYPE_CHECKING:
@@ -106,8 +106,107 @@ def seal(text: str, *, redact: bool) -> str:
     `redact=True` masks secret-shaped values before the text reaches a
     third-party SaaS backend (#438). `redact=False` is the Cave-raw path
     (ADR-0009, #439): the in-cluster judge needs the raw value to tell a
-    live key from a docs example, and the text never leaves the cluster."""
-    return redact_secrets(text) if redact else text
+    live key from a docs example, and the text never leaves the cluster.
+    The lines of a private key are masked on both paths, so every reviewer
+    and judge reads the same block."""
+    return redact_secrets(text) if redact else mask_keys(text)
+
+
+_MAX_NOTED_FILES = 10
+_NUMBERED_RE = re.compile(r"\s*(\d+):")
+
+
+def _ranges(numbers: Iterable[int]) -> str:
+    runs: list[list[int]] = []
+    for n in sorted(set(numbers)):
+        if runs and n == runs[-1][1] + 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    return ", ".join(f"{a}-{b}" if b > a else str(a) for a, b in runs)
+
+
+def _hunk_line_numbers(body: str) -> list[int | None]:
+    """The new-side line number of each row of a hunk; None for a removed
+    line and the header."""
+    out: list[int | None] = []
+    n = 0
+    for row in body.split("\n"):
+        header = _HUNK_NEW_START_RE.match(row)
+        if header:
+            n = int(header.group(1)) - 1
+        if header or row.startswith(("-", "\\")):
+            out.append(None)
+        else:
+            n += 1
+            out.append(n)
+    return out
+
+
+def _masked_rows(text: str) -> dict[int, int]:
+    """Masked characters of private keys by 0-based row, their BEGIN and END
+    lines left out."""
+    out: dict[int, int] = {}
+    row = at = 0
+    for start, end in key_spans(text):
+        row += text.count("\n", at, start)
+        at = start
+        if not text.startswith("-----", start):
+            out[row] = out.get(row, 0) + end - start
+    return out
+
+
+def masked_keys_note(evidence: ElderEvidence) -> str:
+    """The sentence naming where lines of a private key were masked before
+    the review, with their number and length and never their content, or ""."""
+    lines: dict[str, dict[int, int]] = {}
+    removed: dict[str, list[int]] = {}
+    for hunk in evidence.hunks:
+        numbers = _hunk_line_numbers(hunk.body)
+        for row, chars in _masked_rows(hunk.body).items():
+            number = numbers[row]
+            if number is None:
+                removed.setdefault(hunk.path, []).append(chars)
+            else:
+                lines.setdefault(hunk.path, {})[number] = chars
+    for path, content in evidence.file_contents.items():
+        if _within_file_budget(content):
+            found = lines.setdefault(path, {})
+            for row, chars in _masked_rows(content).items():
+                found[row + 1] = max(chars, found.get(row + 1, 0))
+    for path, content in evidence.cross_file_contents.items():
+        rows = content.split("\n")
+        for row, chars in _masked_rows(content).items():
+            number = _NUMBERED_RE.match(rows[row])
+            lines.setdefault(path, {})[int(number.group(1)) if number else row + 1] = chars
+    places = []
+    for path in dict.fromkeys((*lines, *removed)):
+        found, gone = lines.get(path, {}), removed.get(path, [])
+        if not found and not gone:
+            continue
+        parts = [f"lines {_ranges(found)}"] if found else []
+        parts += [f"{len(gone)} removed lines"] if gone else []
+        chars = sum(found.values()) + sum(gone)
+        places.append(f"`{path.replace('`', '')}` {' and '.join(parts)} ({chars:,} characters)")
+    context = evidence.pr_context or {}
+    for name, text in (
+        ("the description", context.get("body")),
+        ("the linked issue", context.get("linked_issue_context")),
+        ("the repo docs", evidence.repo_docs_context),
+        ("the CI status", evidence.ci_context),
+        ("the production signal", evidence.runtime_context),
+    ):
+        chars = sum(_masked_rows(str(text or "")).values())
+        if chars:
+            places.append(f"{name} ({chars:,} characters)")
+    if not places:
+        return ""
+    more = len(places) - _MAX_NOTED_FILES
+    return (
+        "Masked before the review as lines of a private key: "
+        + "; ".join(places[:_MAX_NOTED_FILES])
+        + (f"; and {more} more" if more > 0 else "") + "."
+    )
 
 
 def _within_file_budget(content: str) -> bool:
