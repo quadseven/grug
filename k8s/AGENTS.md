@@ -1,6 +1,6 @@
 # k8s: the running service
 
-Plain manifests with `REGISTRY_PLACEHOLDER` and `TAG_PLACEHOLDER`; `deploy.k8s.yml` fills them in and applies the folder. The high availability bar in the root file binds here.
+Plain manifests with placeholders for the registry and the tag; `deploy.k8s.yml` fills them in, searches this whole folder for one it missed, and applies it. Spell no placeholder in a document here: that search reads documents too and stops every deploy (`scripts/tests/test_markdown_does_not_deploy.py`). The high availability bar in the root file binds here.
 
 Last checked against the code: 2026-12-27.
 

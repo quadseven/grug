@@ -72,3 +72,18 @@ def test_the_images_hold_no_markdown():
     assert "**/*.md" in ignored
     kustomization = yaml.safe_load((_ROOT / "k8s" / "kustomization.yaml").read_text(encoding="utf-8"))
     assert not [name for name in kustomization["resources"] if name.endswith(".md")]
+
+
+def test_no_document_beside_the_manifests_spells_a_placeholder():
+    """The deploy fills the placeholders in the manifests, then searches the whole
+    folder for one it missed and stops. A document that spells one stops every deploy."""
+    workflow = (_WORKFLOWS / "deploy.k8s.yml").read_text(encoding="utf-8")
+    guard = re.search(r"if grep -rn '([^']+)' k8s/; then", workflow)
+    assert guard, "the deploy's placeholder search has a new form: read it again here"
+    # grep's basic syntax writes an alternation as \|.
+    placeholder = re.compile(guard.group(1).replace(r"\|", "|"))
+    assert placeholder.search("image: REGISTRY_PLACEHOLDER/webhook:TAG_PLACEHOLDER")
+    documents = sorted((_ROOT / "k8s").rglob("*.md"))
+    assert documents
+    spelled = [str(d.relative_to(_ROOT)) for d in documents if placeholder.search(d.read_text(encoding="utf-8"))]
+    assert spelled == []
