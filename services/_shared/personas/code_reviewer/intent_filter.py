@@ -30,7 +30,11 @@ from collections.abc import Iterable
 
 from personas.code_reviewer.criteria_coverage import is_future_post_merge_observation
 from personas.code_reviewer.persona import Finding
-from personas.tpm.dor_checks import deferred_box_texts, ticket_box_key
+from personas.tpm.dor_checks import (
+    deferred_box_texts,
+    ticket_box_key,
+    without_open_evidence_quotes,
+)
 
 INTENT_MISMATCH = "intent-mismatch"
 
@@ -211,6 +215,21 @@ def body_claims_box(box: LinkedBox, pr_body: str, single_issue: int | None) -> b
     return _body_claims(box, pr_body, single_issue)
 
 
+def unclaimed_deferrals(
+    boxes: tuple[LinkedBox, ...], body: str, single_issue: int | None,
+) -> frozenset[tuple[int, str]]:
+    """A delivery claim outside a required quote keeps intent-mismatch in scope (#2145)."""
+    deferred = deferred_box_texts(body)
+    if not deferred:
+        return deferred
+    claims = without_open_evidence_quotes(body)
+    claimed = {
+        (box[0], ticket_box_key(box[3]))
+        for box in boxes if _body_claims(box, claims, single_issue)
+    }
+    return deferred - claimed
+
+
 def _box_label(box: LinkedBox) -> str:
     return f"#{box[0]} criterion {box[1]} ({box[2]} on the issue)"
 
@@ -264,7 +283,7 @@ def _build_scope(
     body = pr_body or ""
     scope = _BoxScope(
         boxes, closed, single_issue, body, False, bool(issues & closed),
-        deferred_box_texts(body),
+        unclaimed_deferrals(boxes, body, single_issue),
     )
     any_claim = any(scope.claims(b) for b in boxes if b[0] not in closed)
     return dataclasses.replace(scope, any_claim=any_claim)
@@ -285,10 +304,12 @@ def _scoped(finding: Finding, scope: _BoxScope) -> tuple[Finding | None, str]:
         if blocking and not scope.any_closed and not scope.any_claim:
             return _advisory(finding, []), "lowered"
         return finding, "kept"
-    # grug#2145: every box this finding is about was quoted as not delivered
-    # by this PR. Raising intent-mismatch on it deadlocks a test-only slice
-    # with Chief, which required the quote.
-    if all(b[2] == "open" and (b[0], ticket_box_key(b[3])) in scope.deferred for b in matched):
+    # #2145: unclaimed_deferrals removed independently claimed boxes.
+    # Drop intent-mismatch only when every match is still deferred.
+    if all(
+        b[2] == "open" and (b[0], ticket_box_key(b[3])) in scope.deferred
+        for b in matched
+    ):
         return None, "dropped"
     # A merged PR on the ticket delivered these, by a heuristic: it stops the
     # block, even on the PR that closes the ticket, but stays visible.

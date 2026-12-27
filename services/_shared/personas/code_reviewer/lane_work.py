@@ -59,7 +59,7 @@ from personas.code_reviewer.destructive_edit import scan_destructive_edits
 from personas.code_reviewer.diff_parser import DiffHunk, FileChange, file_changes
 from personas.code_reviewer.fabricated_result import scan_fabricated_results
 from personas.code_reviewer.ha_bar import scan_ha_bar
-from personas.code_reviewer.intent_filter import body_claims_box
+from personas.code_reviewer.intent_filter import body_claims_box, unclaimed_deferrals
 from personas.code_reviewer.measurement_only import scan_measurement_only
 from personas.code_reviewer.partial_delivery import CriteriaJudge, scan_partial_delivery
 from personas.code_reviewer.persona import Finding
@@ -73,7 +73,7 @@ from personas.code_reviewer.weakened_verification import scan_weakened_verificat
 from personas.code_reviewer.wildcard_grant import RULE as WILDCARD_GRANT
 from personas.code_reviewer.wildcard_grant import scan_wildcard_grants
 from personas.code_reviewer.wrong_target import scan_wrong_target
-from personas.tpm.dor_checks import deferred_box_texts, ticket_box_key
+from personas.tpm.dor_checks import ticket_box_key
 from personas.tpm.ticket_compliance import closes_refs
 
 log = logging.getLogger(__name__)
@@ -111,9 +111,9 @@ def criteria_in_scope(
     boxes = tuple(boxes)
     closed = set(closes_refs(body))
     lane = is_lane_pr(body)
-    deferred = deferred_box_texts(body)
     issues = {b[0] for b in boxes}
     single = next(iter(issues)) if len(issues) == 1 else None
+    deferred = unclaimed_deferrals(boxes, body, single)
     return tuple(
         LinkedCriterion(issue, number, text)
         for issue, number, state, text in boxes

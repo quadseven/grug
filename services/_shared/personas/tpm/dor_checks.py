@@ -984,6 +984,21 @@ def ticket_evidence_quotes(body: str) -> dict[int | None, dict[str, str]]:
     return out
 
 
+def without_open_evidence_quotes(body: str) -> str:
+    """Keep delivery claims while removing Chief's required open quotes (#2145)."""
+    remaining = []
+    inside = False
+    for raw in (body or "").splitlines():
+        line = raw.strip()
+        heading = re.match(r"^#{1,2}\s+(.*)$", line)
+        if heading:
+            inside = _norm_box(re.sub(r"[#*_:]", "", heading.group(1))) == "ticket evidence"
+        box = _EVIDENCE_BOX_PAT.match(line) if inside else None
+        if not box or box.group(1) != " ":
+            remaining.append(raw)
+    return "\n".join(remaining)
+
+
 def ticket_box_key(text: str) -> str:
     """The key `## Ticket evidence` uses for one box."""
     return _norm_box(text)

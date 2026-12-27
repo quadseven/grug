@@ -97,6 +97,7 @@ def test_a_box_left_to_another_slice_uses_the_same_section():
 
 
 def test_a_box_claimed_delivered_and_missing_is_still_flagged():
+    # #2145 criterion 3: a checked claim cannot replace the absent parser change.
     body = _body(
         f"#4105\n- [x] {CODE}\n  Evidence: test_phone_shows_the_quest passed\n"
     )
@@ -202,3 +203,21 @@ def test_a_deferred_quote_does_not_turn_an_unrelated_finding_into_a_block():
     )
     assert dropped == 0 and lowered == 1
     assert kept[0].severity == "medium"
+
+
+def test_a_delivery_claim_outside_the_quote_overrides_a_deferral():
+    # #2145 criterion 3: the summary claims the parser work, even when
+    # the evidence section assigns it to someone else. Both readers must flag it.
+    body = _body(f"#4105\n- [ ] {CODE}\n  Deferred: parser follow-up\n")
+    claimed = f"## Summary\n\n{CODE}.\n\n" + body
+    assert any(CODE in f.message and f.severity == "high" for f in _mismatches(claimed, CODE))
+
+    finding = Finding(
+        file="tests/test_phone.py", line=1, severity="high", rule_name="intent-mismatch",
+        message=f'The diff never shows "{CODE}".', suggestion=None,
+    )
+    kept, dropped, lowered = scope_intent_mismatch_to_claimed_boxes(
+        (finding,), boxes=((4105, 1, "open", CODE),), closed_issues=(), pr_body=claimed,
+    )
+    assert dropped == lowered == 0
+    assert len(kept) == 1 and kept[0].severity == "high"
