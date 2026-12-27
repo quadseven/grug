@@ -104,6 +104,7 @@ _SENSITIVE_IN_COMMENT = re.compile(
     r"|\b(?:bearer|authorization|webhook)\b|\bapi[ _-]?key\b"
     r"|\bpass\b(?!\s+(?:must|may|can|will|should)\b)"  # "the pass must" is a run
     r"|\b(?:\w*_)?(?:pw|pin|auth)\b"
+    r"|\b(?:log[ -]?[io]n|sign[ -]?in|phrase|code[ -]?word)\b"
     r"|::|://|\$[\w{(]",                      # a short IPv6, a URL, a variable
     re.IGNORECASE,
 )

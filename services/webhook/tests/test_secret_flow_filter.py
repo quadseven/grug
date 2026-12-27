@@ -208,13 +208,13 @@ def test_the_yaml_prose_comment_that_was_flagged_is_dropped(path):
 
 
 @pytest.mark.parametrize("line", [
-    "# The demo login is hunter2 on the test realm.",
-    "# The demo login is xKqPvRtWzLmN on the test realm.",
-    "# The demo login is qwertyuiopasdfghjkl on the test realm.",
-    "# The demo login is 'swordfish' on the test realm.",
-    "# The demo login: swordfish on the test realm.",
-    "# The demo login = swordfish on the test realm.",
-    "# The demo login is SWORDFISH on the test realm.",
+    "# The demo entry is hunter2 on the test realm.",
+    "# The demo entry is xKqPvRtWzLmN on the test realm.",
+    "# The demo entry is qwertyuiopasdfghjkl on the test realm.",
+    "# The demo entry is 'swordfish' on the test realm.",
+    "# The demo entry: swordfish on the test realm.",
+    "# The demo entry = swordfish on the test realm.",
+    "# The demo entry is SWORDFISH on the test realm.",
     "# swordfish",
     "# demo swordfish",
 ])
@@ -255,6 +255,12 @@ _YAML_SENSITIVE = [
     "auth swordfish",
     "db_pin swordfish",
     "the demo host is fd00::1",
+    "the demo login is swordfish",
+    "the demo log in is swordfish",
+    "the demo logon is swordfish",
+    "the demo sign in is swordfish",
+    "the demo phrase is swordfish",
+    "the demo code word is swordfish",
 ]
 
 
