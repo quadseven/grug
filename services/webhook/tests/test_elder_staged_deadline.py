@@ -631,3 +631,47 @@ def test_slow_fallback_reports_partial_review(monkeypatch):
     assert out.coverage.completed_cohorts == 5
     assert out.error.startswith("partial review:")
     assert clock.now - started <= 700
+
+
+def test_huge_pr_reviews_riskiest_files_first_within_deadline_and_names_unreviewed(
+    monkeypatch,
+) -> None:
+    """#2022: a huge PR finishes within its job deadline, reviewing riskiest
+    cohorts (contracts, then implementation) ahead of larger documentation
+    files and naming the skipped remainder as unreviewed."""
+    from personas.code_reviewer.markings import _coverage_file_lines
+
+    monkeypatch.setenv("GRUG_REVIEW_COHORT_CHARS", "8000")
+    monkeypatch.setenv("GRUG_REVIEW_MAX_COHORTS", "10")
+    clock = _Clock()
+    started = clock.now
+    monkeypatch.setattr(lc.time, "monotonic", clock)
+    hunks = [
+        Hunk(path="docs/guide.md", body="@@ -1 +1 @@\n+DOC_MARK\n" + "d" * 6500),
+        Hunk(path="services/auth.py", body="@@ -1 +1 @@\n+AUTH_MARK\n" + "a" * 4500),
+        Hunk(path="schemas/token.py", body="@@ -1 +1 @@\n+SCHEMA_MARK\n" + "s" * 4500),
+    ]
+    seen_order: list[str] = []
+
+    def respond(_url, **kwargs):
+        prompt = kwargs["json"]["messages"][1]["content"]
+        for marker in ("SCHEMA_MARK", "AUTH_MARK", "DOC_MARK"):
+            if marker in prompt:
+                seen_order.append(marker)
+        clock.now += 80.0
+        return _completion(json.dumps({"findings": []}))
+
+    # Budget of 200s fits two 80s cohorts (160s); the remaining 40s is under
+    # _MIN_DEADLINE_COHORT_SECONDS (45s), so the third cohort is skipped cleanly.
+    with lc._review_deadline(started + 200.0), patch.object(httpx, "post", side_effect=respond):
+        out = review_diff(assemble_evidence(hunks), installation_id=2)
+
+    assert clock.now - started <= 200.0
+    assert seen_order == ["SCHEMA_MARK", "AUTH_MARK"]
+    assert out.kind == "reviewed"
+    assert out.coverage is not None
+    assert out.coverage.reviewed_paths == ("schemas/token.py", "services/auth.py")
+    assert out.coverage.unwalked_paths == ("docs/guide.md",)
+    summary_lines = _coverage_file_lines(out.coverage)
+    assert "Files reviewed (2): `schemas/token.py`, `services/auth.py`." in summary_lines
+    assert "Files not reviewed (1): `docs/guide.md`." in summary_lines
