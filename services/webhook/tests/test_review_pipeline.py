@@ -319,3 +319,27 @@ def test_plan_review_orders_by_risk_before_truncation() -> None:
     assert len(truncated_concerns) == 1
     assert all(path.startswith("area") and path.endswith("/mod.py") for path in truncated_concerns[0].paths)
 
+
+def test_cohort_risk_key_ranks_code_ahead_of_large_documentation_under_truncation() -> None:
+    """#2022: riskiest files first inside the budget. A large documentation-only
+    cohort must never crowd out smaller implementation code when max_cohorts
+    slices the plan."""
+    hunks = [
+        _Hunk("docs/reference.md", "+doc line\n" * 9),
+        _Hunk("services/auth.py", "+def check():\n+    return True\n" * 2),
+        _Hunk("schemas/order.py", "+class Order:\n+    id: int\n" * 3),
+    ]
+
+    plan = plan_review(
+        hunks,
+        max_cohort_chars=100,
+        max_cohorts=2,
+        order_key=cohort_risk_key,
+    )
+
+    assert [cohort.paths for cohort in plan.cohorts] == [
+        ("schemas/order.py",),
+        ("services/auth.py",),
+    ]
+    truncated = next(c for c in plan.concerns if c.kind == "plan-truncated")
+    assert truncated.paths == ("docs/reference.md",)

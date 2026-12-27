@@ -305,6 +305,7 @@ Deploys run from pushes to main. The path filters have no exception for Markdown
 
 The section `How work moves here` above is synced. These lines are where this repo differs.
 
+- Chief applies the Hunt Plan to App and human authors alike; attribution and lane footers are not exceptions.
 - Leak scan: `allowed-repo-refs` in `guard.private-leaks.yml` exempts only a bare `name#N`.
 - Trust gate: none here. No workflow runs on a self-hosted runner.
 
@@ -312,8 +313,8 @@ The section `How work moves here` above is synced. These lines are where this re
 
 One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
 
+- A Chief hold title may end in a skipped-row notice when an optional plan is absent. Test the required hold text and the optional row's notice separately.
 - Importing Elder's finding types in Chief's ticket checks loads the model client and breaks local checks without a cloud region. Keep text classifiers dependency-free and run the isolated import test in `services/webhook/tests/test_dor_ticket_evidence.py` (#2145).
-
 - Settle threads only after complete model coverage, but preserve the separate same-head approval rule for a degraded re-review with no new blocking verdict and no omitted paths (the formal-verdict regression test covers both modes).
 - A new thread comparison must use the existing shared listing, preserve the resolver fallback when listing fails, and mock the comparison token in dispatch fixtures; otherwise the listing identity and offline re-review tests fail (#2297).
 - A test fake for a compare request can catch the existing review diff ancestry request too. Match the original finding commit in the URL and return the appropriate response for each compare path (#2297).

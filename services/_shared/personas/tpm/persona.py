@@ -30,9 +30,6 @@ from personas.tpm.dor_checks import (
     CheckResult,
     IssueFactsFetcher,
     IssueFetcher,
-    check_operator_hold,
-    has_loom_footer,
-    loom_footer_lane,
     run_all,
 )
 from personas.tpm.sibling_evidence import SiblingFetcher
@@ -52,9 +49,7 @@ class TpmEvaluation:
     passed: bool
     results: tuple[CheckResult, ...]
     conclusion: CheckConclusion
-    # Which Chief rule produced this rollup (grug#1251): one of the RULE_*
-    # constants below. The check-run title names it, so a reader can tell
-    # "skipped, and why" from "checked" without opening Details.
+    # Display rule for the check-run title (#1251).
     rule: str = ""
 
     def __post_init__(self) -> None:
@@ -65,9 +60,8 @@ class TpmEvaluation:
         # publish a red check while returning "pass" to the dispatcher.
         # Same construction-boundary discipline as CheckRunResult's
         # status/conclusion invariant.
-        # `neutral` is the one other coherent pairing: an agent-authored PR
-        # Chief deliberately did not evaluate (passed, not earned).
-        if self.passed != (self.conclusion in ("success", "neutral")):
+        if (self.conclusion not in ("success", "failure")
+                or self.passed != (self.conclusion == "success")):
             raise ValueError(
                 f"TpmEvaluation incoherent: passed={self.passed} but "
                 f"conclusion={self.conclusion!r}",
@@ -80,76 +74,14 @@ log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.persona.tpm")
 
 _CHECK_NAME = CHECK_CHIEF
 
-# Agent-authored PR markers. The fleet's coding agents open PRs through the
-# operator's own account, so the author login alone cannot tell them apart
-# from a person. What CAN: the harness appends a `claude.ai/code/session_...` link
-# to every PR body it writes (660 of 667 marked PRs in a 7-day sample carry
-# it as the final line); Claude Code's default PR attribution ends the body
-# with a `Generated with [Claude Code](https://claude.com/claude-code)`
-# footer; and
-# `<!-- grug:agent-authored -->` is the explicit opt-in for any other agent
-# tooling. Chief's Hunt Plan is a format gate for people; an agent
-# reformatting its own body to satisfy it is pure churn, so such PRs get a
-# NEUTRAL Chief (passes a required check) and Elder + Guard still review the
-# code unchanged.
-#
-# grug#1251 narrowed that skip. Operator sessions must put the attribution
-# footer on every PR, so "agent marker -> skip" meant Chief never checked an
-# operator's plan at all (a missing `## Why` or an epic-less ticket merged
-# silently). The marker now skips only where it was meant to: a fleet lane
-# PR (agent marker + the Loom audit footer), the explicit
-# `<!-- grug:agent-authored -->` opt-out, or an author who is not a trusted
-# operator. A trusted operator's PR with the footer gets the full plan.
+# Attribution affects the trusted operator's check title only, never the checks.
 _AGENT_AUTHORED_RE = re.compile(
     r"https://claude\.ai/code/session_[A-Za-z0-9]+"
     r"|<!--\s*grug:agent-authored\s*-->"
-    # Claude Code's default PR attribution footer. Matches the exact
-    # markdown-link form only: a human writing "I used claude code to draft
-    # this" in prose must NOT switch Chief off. No human-facing PR template
-    # may carry this line, or every PR opened from it would skip Chief;
-    # test_pr_template_is_not_agent_authored pins that for this repo.
     r"|Generated with \[Claude Code\]\(https://claude\.com/claude-code\)",
 )
-_OPT_OUT_RE = re.compile(r"<!--\s*grug:agent-authored\s*-->")
-
-# The rule behind each rollup (TpmEvaluation.rule). Values are stable keys,
-# not display text: the titles below are built from them.
 RULE_CHECKED = "checked"
 RULE_OPERATOR_CHECKED = "operator-checked"
-RULE_SKIP_LOOM_LANE = "skip-loom-lane"
-RULE_SKIP_OPT_OUT = "skip-opt-out"
-RULE_SKIP_NOT_OPERATOR = "skip-not-operator"
-
-# The lane an operator session names in its Loom audit footer. Fleet lanes
-# use other names (claude, codex-2, spark-3, ...), so this one marks an
-# operator session, which gets the plan check when its author is trusted
-# (#1318).
-OPERATOR_SESSION_LANE = "operator-session"
-
-_SKIP_TITLES: dict[str, str] = {
-    RULE_SKIP_LOOM_LANE: "Hunt Plan skipped - Loom lane PR",
-    RULE_SKIP_OPT_OUT: "Hunt Plan skipped - agent opt-out marker",
-    RULE_SKIP_NOT_OPERATOR: (
-        "Hunt Plan skipped - agent-authored PR, author not an operator"
-    ),
-}
-_SKIP_WHY: dict[str, str] = {
-    RULE_SKIP_LOOM_LANE: (
-        "it is a fleet lane PR (an agent marker plus the Loom audit footer "
-        "`Loom ticket ...`). A footer naming lane `operator-session` is "
-        "checked only when the author is a trusted operator"
-    ),
-    RULE_SKIP_OPT_OUT: (
-        "the PR body carries the explicit `<!-- grug:agent-authored -->` "
-        "opt-out"
-    ),
-    RULE_SKIP_NOT_OPERATOR: (
-        "the PR body carries an agent-authored marker (a "
-        "`claude.ai/code/session_` link or Claude Code's `Generated with "
-        "[Claude Code]` footer) and its author is not a trusted operator "
-        "(a human with owner, member or collaborator access)"
-    ),
-}
 _OPERATOR_CHECKED_SUFFIX = " - operator PR, agent footer checked"
 
 # A trusted operator is a human with write-level standing on the repo.
@@ -169,8 +101,7 @@ def is_trusted_operator(pr: Mapping[str, Any] | None) -> bool:
     """True when the PR's author is a human owner, member or collaborator.
 
     Reads the PR object GitHub sends (webhook `pull_request`, or a REST
-    pull). Unknown shape -> False, which keeps the pre-#1251 skip: an
-    untrusted or unreadable author never turns a skip into a check.
+    pull). Unknown shape -> False, so the title does not claim an operator.
     """
     if not isinstance(pr, Mapping):
         return False
@@ -180,64 +111,6 @@ def is_trusted_operator(pr: Mapping[str, Any] | None) -> bool:
     return pr.get("author_association") in _OPERATOR_ASSOCIATIONS
 
 
-def is_outside_human(pr: Mapping[str, Any] | None) -> bool:
-    """True when the PR's author is a human WITHOUT write-level standing.
-
-    A `User` whose `author_association` is known and is not owner, member
-    or collaborator (a fork contributor, a first-time contributor, none).
-    Such an author cannot skip the Hunt Plan with an agent marker or a
-    Loom footer: anyone can paste those into a body (grug#1629). App
-    authors (`Bot`) and an unreadable PR object are not outside humans, so
-    the fleet's App-authored PRs keep their skip.
-    """
-    if not isinstance(pr, Mapping):
-        return False
-    user = pr.get("user")
-    if not isinstance(user, Mapping) or user.get("type") != "User":
-        return False
-    association = pr.get("author_association")
-    if not isinstance(association, str) or not association:
-        return False
-    return association not in _OPERATOR_ASSOCIATIONS
-
-
-def chief_rule(
-    pr_body: str, *, author_trusted: bool, author_outsider: bool = False,
-) -> str:
-    """Pure: which Chief rule applies to this PR body and author.
-
-    No agent marker -> checked. An outside human author (`is_outside_human`)
-    is always checked: a marker, the opt-out or a Loom footer is text any
-    fork contributor can paste, so none of them skips the check for that
-    author (grug#1629). Otherwise, with a marker: the explicit opt-out
-    skips. A Loom footer skips too, except a footer naming lane
-    `operator-session` on a trusted operator's PR, which is checked
-    (#1318); an untrusted author cannot use that lane name to get checked.
-    Otherwise a trusted operator's PR is checked and an App author's is
-    skipped (grug#1251).
-    """
-    body = pr_body or ""
-    if not is_agent_authored(body):
-        return RULE_CHECKED
-    if author_outsider:
-        return RULE_CHECKED
-    if _OPT_OUT_RE.search(body):
-        return RULE_SKIP_OPT_OUT
-    if has_loom_footer(body):
-        if author_trusted and loom_footer_lane(body) == OPERATOR_SESSION_LANE:
-            return RULE_OPERATOR_CHECKED
-        return RULE_SKIP_LOOM_LANE
-    if author_trusted:
-        return RULE_OPERATOR_CHECKED
-    return RULE_SKIP_NOT_OPERATOR
-
-
-def _skip_summary(rule: str) -> str:
-    return (
-        f"Chief did not check this Hunt Plan: {_SKIP_WHY[rule]}. Hunt Plan "
-        "format checks apply to PRs written by people and by operator "
-        "sessions. Elder and Guard still review the code."
-    )
 _ADVISORY_CHECKS: frozenset[str] = frozenset({"issue-link", "loom-footer", "in-scope"})
 
 
@@ -367,21 +240,12 @@ def evaluate_pull_request(
     fetch_changed_files: Callable[[], list[str]] | None = None,
     fetch_siblings: SiblingFetcher | None = None,
     author_trusted: bool = False,
-    author_outsider: bool = False,
     advisory_checks: frozenset[str] = _ADVISORY_CHECKS,
 ) -> TpmEvaluation:
-    """Pure: run the DoR rules over pr_body and return the rollup.
+    """Pure: run the same DoR rules for every PR and return the rollup.
 
-    `chief_rule` decides first. A skip rule (a fleet Loom lane footer,
-    explicit opt-out, or an agent marker from an author who is not a
-    trusted operator) runs only the operator hold and needs no issue fetch.
-    With no pending hold, it returns a NEUTRAL rollup with one skipped row.
-    `author_trusted` comes from `is_trusted_operator` on the PR object at
-    the impure call site; the default False keeps the
-    pre-#1251 skip for a caller that cannot say. A trusted operator's
-    footer naming lane `operator-session` is checked, not skipped (#1318).
-    `author_outsider` comes from `is_outside_human`: an outside human's
-    PR is checked whatever markers its body carries (grug#1629).
+    `author_trusted` lets the publisher label a trusted operator's plan
+    when it carries agent attribution. It does not change the verdict.
 
     No network IO, no AWS calls, no logging side-effects. Callers wrap
     the result in `publish_tpm_evaluation(...)` to POST the check-run.
@@ -398,26 +262,7 @@ def evaluate_pull_request(
     Hard-wrapped prose is always advisory. For other checks, org/repo config
     can pass a smaller `advisory_checks` set to promote `in-scope` to blocking.
     """
-    rule = chief_rule(
-        pr_body, author_trusted=author_trusted, author_outsider=author_outsider,
-    )
-    if rule not in (RULE_CHECKED, RULE_OPERATOR_CHECKED):
-        hold = check_operator_hold(pr_body)
-        if not hold.passed:
-            return TpmEvaluation(
-                passed=False, results=(hold,), conclusion="failure", rule=rule,
-            )
-        return TpmEvaluation(
-            passed=True,
-            results=(
-                CheckResult(
-                    "agent-authored", True, f"{rule}; plan checks skipped",
-                    skipped=True,
-                ),
-            ),
-            conclusion="neutral",
-            rule=rule,
-        )
+    rule = RULE_OPERATOR_CHECKED if author_trusted and is_agent_authored(pr_body) else RULE_CHECKED
     results = run_all(
         pr_body,
         fetch_issue=fetch_issue,
@@ -457,16 +302,9 @@ def publish_tpm_evaluation(
     where result is "pass"/"fail" on a clean publish, "publish_failed"
     otherwise.
     """
-    if evaluation.conclusion == "neutral":
-        skip_rule = (
-            evaluation.rule if evaluation.rule in _SKIP_TITLES
-            else RULE_SKIP_NOT_OPERATOR
-        )
-        title, summary = _SKIP_TITLES[skip_rule], _skip_summary(skip_rule)
-    else:
-        title, summary = _summary(list(evaluation.results), advisory_checks)
-        if evaluation.rule == RULE_OPERATOR_CHECKED:
-            title += _OPERATOR_CHECKED_SUFFIX
+    title, summary = _summary(list(evaluation.results), advisory_checks)
+    if evaluation.rule == RULE_OPERATOR_CHECKED:
+        title += _OPERATOR_CHECKED_SUFFIX
     log.info(
         "tpm_publishing",
         extra={
