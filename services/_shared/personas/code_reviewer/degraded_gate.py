@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import Literal
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.persona.code_reviewer")
@@ -41,6 +42,9 @@ COULD_NOT_REVIEW_VERDICT = (
 )
 
 DegradedConclusion = Literal["failure", "neutral"]
+
+# What names a bill or a spent plan in a reason or a "model (reason)" label.
+_BILLING_STATE = re.compile(r"\bsubscription[_ ]limit[_ ]reached\b|\bhttp_402\b")
 
 # Invisible marker on a pending check whose queue re-run is still owed
 # (#2120). The redelivery reads it so a review Tier-1 posted before the
@@ -59,10 +63,17 @@ def degraded_conclusion(blocking: bool | None) -> DegradedConclusion:
     return "neutral" if blocking is False else "failure"
 
 
+def author_reason(reason: str) -> str:
+    """`reason` as an author may read it: a bill or a spent plan is only a
+    model that could not be used (grug#818). Every text an author reads goes
+    through here. Logs, metrics and the operator page keep the exact reason."""
+    return _BILLING_STATE.sub("model_unavailable", reason or "unknown")
+
+
 def degraded_lead_line(reason: str) -> str:
     """The first line of every degraded summary, in the decision's words."""
     return (
-        f"Degraded review ({reason or 'unknown'}): not a verdict. "
+        f"Degraded review ({author_reason(reason)}): not a verdict. "
         "Comment `/grug improve` to re-run once the backend recovers."
     )
 
@@ -74,13 +85,13 @@ def lead_with_degraded_line(summary: str, reason: str) -> str:
 
 def could_not_review_title(reason: str) -> str:
     """The check title for a pass with no review behind it."""
-    return f"Grug could not review this pass ({reason or 'unknown'}) - operator alerted"
+    return f"Grug could not review this pass ({author_reason(reason)}) - operator alerted"
 
 
 def could_not_review_sentence(reason: str) -> str:
     """The sentence every no-review surface (check summary, board body) uses."""
     return (
-        f"Grug could not review this pass (`{reason or 'unknown'}`). The fault "
+        f"Grug could not review this pass (`{author_reason(reason)}`). The fault "
         "is in Grug, not in this change, and an operator has been alerted. "
         "Nothing here is a verdict on the code."
     )
