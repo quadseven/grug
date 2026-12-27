@@ -428,3 +428,14 @@ def test_pr_intent_is_one_section_whatever_the_text_holds():
     assert "```" not in rendered
     title_line = next(line for line in lines if line.startswith("Title: "))
     assert "Fix typo" in title_line and "REPO DOCS" in title_line
+
+
+def test_pr_intent_leaves_ordinary_text_as_it_was_written():
+    title = "Fix `a|b` in list<int> for #12: 50 % faster, naïve ~~old~~ way"
+    body = (
+        "## Why\n\nA|B and `x` stay, so does **bold**, a \ttab and the em-dash \u2014 or 漢字.\n"
+        "#12 is a ticket, #### Small a heading.\n- [x] done\n- [ ] open\n\n    indented"
+    )
+    rendered = ev._render_pr_intent({"title": title, "body": body})
+    assert f"Title: {title}\n" in rendered
+    assert body in rendered
