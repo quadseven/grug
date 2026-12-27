@@ -318,7 +318,7 @@ def test_pre_inference_attach_failure_retries_and_stays_fail_closed_on_retry_fai
         "linked_issue_context": "### Linked issue #42\n- [ ] `run()` returns 2\n",
     }
     snapshot = cr_dispatch._PassMetadataSnapshot(
-        body=_PR_BODY, linked_attached=False, labels=frozenset(),
+        body=_PR_BODY, linked_attached=False,
     )
     cr_dispatch._merge_lane_work_for_pass(
         CodeReviewEvaluation(findings=(), conclusion="success"),
@@ -393,7 +393,7 @@ def test_mid_inference_engine_private_label_addition_flips_flag(monkeypatch):
         "engine_private": False,
     }
     snapshot = cr_dispatch._PassMetadataSnapshot(
-        body=_PR_BODY, linked_attached=True, labels=frozenset(),
+        body=_PR_BODY, linked_attached=True,
     )
     cr_dispatch._merge_lane_work_for_pass(
         CodeReviewEvaluation(findings=(), conclusion="success"),
@@ -572,7 +572,7 @@ def test_benchmark_living_hunt_rereview_drops_6_to_11_api_calls_and_1_file_chang
     full_text = cached_full_diff()
     diff_cache.file_changes(full_text)
     snapshot = cr_dispatch._PassMetadataSnapshot(
-        body=_PR_BODY, linked_attached=True, labels=frozenset(),
+        body=_PR_BODY, linked_attached=True,
     )
 
     cached_ctx = dict(base_ctx)

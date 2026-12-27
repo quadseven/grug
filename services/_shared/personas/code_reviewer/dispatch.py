@@ -2653,7 +2653,6 @@ class _PassMetadataSnapshot:
 
     body: str
     linked_attached: bool
-    labels: frozenset[str]
 
 
 def _full_pr_lane_work_inputs(
@@ -4146,7 +4145,6 @@ def _review_docs_and_intent(
     run.pr_context["_pass_metadata_snapshot"] = _PassMetadataSnapshot(
         body=body_read,
         linked_attached=bool(linked_attached),
-        labels=frozenset(run.labels),
     )
     return repo_docs_context
 
