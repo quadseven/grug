@@ -1,0 +1,68 @@
+# Guard's planted-corpus measurement on the deployed image (#1704, #2047).
+#
+# Runs scripts/measure_guard_sast.py under the deploy environment: it reads the
+# live consumer Deployment, creates one Job from that Deployment's own pod
+# template at the same image digest, collects the JSON report and deletes the
+# Job. The Job scans the planted files and asks the exploitability judge the
+# way a review does, and refuses to report when a file was not scanned or a
+# judge batch did not complete. So a green run proves both on the image that
+# reviews pull requests.
+#
+# Runs by hand, and once when this file changes on main. Compare two reports
+# only at the same `opengrep_version` (docs/RUNBOOK.md).
+name: Report · guard SAST on the deployed image
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/report.guard-sast.yml'
+
+permissions:
+  contents: read
+  id-token: write # join-tailnet reads its key over OIDC
+
+# Shares the deploy's queue, so the digest cannot change under a measurement.
+concurrency:
+  group: deploy-k8s
+  cancel-in-progress: false
+
+jobs:
+  measure:
+    # The deploy environment's secrets are for main only, as in deploy.k8s.yml.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    environment: k8s-prod
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Join tailnet (ephemeral)
+        uses: ./.github/actions/join-tailnet
+        with:
+          aws-account-id: ${{ secrets.AWS_ACCOUNT_ID }}
+          aws-region: ${{ vars.GRUG_AWS_REGION }}
+          authkey: ${{ secrets.TS_AUTHKEY }}
+
+      - name: Write kubeconfig
+        uses: ./.github/actions/write-kubeconfig
+        with:
+          kubeconfig-b64: ${{ secrets.KUBECONFIG_B64 }}
+          api-proxy: ${{ vars.K8S_API_PROXY }}
+
+      - name: Measure on the deployed consumer image
+        run: |
+          set -euo pipefail
+          python3 scripts/measure_guard_sast.py --output guard-sast.json
+          {
+            echo '```json'
+            cat guard-sast.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the kubeconfig
+        if: always()
+        run: rm -f "$HOME/.kube/config"

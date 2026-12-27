@@ -43,6 +43,7 @@ from urllib.parse import quote
 import httpx
 
 from adapters.install_store import is_persona_enabled
+from bot_identity import is_own_check_run
 from github_app_auth import with_install_token_retry
 from github_checks_client import list_check_runs_for_ref
 from personas.tribe import CHECK_CHIEF, CHECK_ELDER, acceptable_check_names
@@ -126,7 +127,7 @@ def _heal_chief(
 ) -> None:
     from dispatcher import run_chief_recheck  # local import: heavy persona graph
     from personas.publish_check import PUBLISH_FAILED
-    from personas.tpm.persona import is_outside_human, is_trusted_operator
+    from personas.tpm.persona import is_trusted_operator
 
     pr_number = pr.get("number")
     head_sha = (pr.get("head") or {}).get("sha")
@@ -138,7 +139,6 @@ def _heal_chief(
             head_sha=head_sha, pr_number=int(pr_number),
             pr_body=pr.get("body") or "",
             author_trusted=is_trusted_operator(pr),
-            author_outsider=is_outside_human(pr),
         )
         if result_map.get("result") == PUBLISH_FAILED:
             raise RuntimeError("chief publish failed")
@@ -198,7 +198,7 @@ def _heal_repo(
             )
             _emit("failed")
             continue
-        names = {r.get("name") for r in checks}
+        names = {r.get("name") for r in checks if is_own_check_run(r)}
         if chief_enabled and names.isdisjoint(_CHIEF_NAMES) and not run.exhausted():
             _heal_chief(run, install_id, owner, repo, pr)
         if (

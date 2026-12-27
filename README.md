@@ -116,7 +116,7 @@ flowchart TB
 |---|---|---|
 | web | Landing page and dashboard (React + Vite) on Cloudflare Pages | [`web/`](web/) |
 | grug-webhook | Checks GitHub's signature, runs Chief, starts Guard and Teller, and queues Elder | [`services/webhook/`](services/webhook/) |
-| grug-consumer | Waits for a PR to settle, then runs Elder reviews, reruns and `/grug ask`. When Elder schedules another pass after a degraded review, asks the queue to deliver it again after 30 seconds | [`services/webhook/consumer.py`](services/webhook/consumer.py) |
+| grug-consumer | Waits for a PR to settle, then runs Elder reviews, reruns and `/grug ask`. When Elder schedules another pass after a degraded review, asks the queue to deliver it again after 30 seconds. A private review keeps each finished cohort for a day, so the next pass reviews only what is left or changed (ADR-0021) | [`services/webhook/consumer.py`](services/webhook/consumer.py) |
 | grug-poller | Recovers missing Chief and Elder checks and polls reactions on Grug's comments | [`services/webhook/poller_handler.py`](services/webhook/poller_handler.py) |
 | grug-api | GitHub sign-in, the dashboard's reads and writes, admin | [`services/api/`](services/api/) |
 | Personas | Chief, Elder, Guard and the rest, shared by both services | [`services/_shared/personas/`](services/_shared/personas/) |
@@ -170,6 +170,7 @@ steering files never load and a PR cannot loosen its own review.
 | Key | Effect |
 |---|---|
 | `ignore` | Path globs Elder never reviews |
+| `corpus` | Path globs marking a labeled defect corpus: Elder reads them as data, drops findings anchored on them, counts them as reviewed, and names them in the check summary |
 | `path_instructions` | Extra review instructions for files matching a path |
 | `min_inline_severity` | Findings below this level stay in the summary, with no inline comment |
 | `skip_prs` | Skip Elder and Teller for PRs matching `authors`, `labels` or `title_patterns` |
@@ -227,7 +228,7 @@ The branch rules require `grug python tests`, `Grug - Chief` and
 Read [`AGENTS.md`](AGENTS.md) first: this repository is public.
 
 Grug reviews its own repo, so fill in the Hunt Plan from the
-[PR template](.github/pull_request_template.md). Chief checks it:
+[PR template](.github/pull_request_template.md). Chief applies the same checks to App-authored and human-authored pull requests. Agent attribution and lane footers never exempt the plan:
 
 | Check | Passes when | Blocks? |
 |---|---|---|
@@ -245,8 +246,7 @@ Grug reviews its own repo, so fill in the Hunt Plan from the
 
 Text inside HTML comments does not count, so an unfilled template fails.
 Write `Refs #N` rather than a closing keyword: a ticket closes once its
-boxes are ticked, not when the PR merges. Chief enforces operator holds
-even when an agent marker would otherwise let the PR skip the Hunt Plan.
+boxes are ticked, not when the PR merges. A pending operator hold blocks regardless of the author or the footer.
 
 Run the same checks before you open the PR. It exits 0 when Chief would
 pass and 1 when it would hold the PR:

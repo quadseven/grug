@@ -63,6 +63,7 @@ from personas.code_reviewer.dispatch import (
     dispatch_code_review,
 )
 from github_reviews_client import list_reviews
+from bot_identity import is_own_check_run
 from personas.code_reviewer.thread_resolver import is_grug
 from personas.code_reviewer.degraded_gate import (
     DEEP_TIMEOUT_MARKER, RERUN_SCHEDULED_MARKER,
@@ -250,6 +251,8 @@ def _elder_check_already_terminal_or_pending(
         # about what is running on a head.
         runs = list_check_runs_for_ref(token, owner, repo_name, head_sha)
         for run in runs:
+            if not is_own_check_run(run):
+                continue
             if str(run.get("name") or "") not in _ELDER_CHECK_NAMES:
                 continue
             status = str(run.get("status") or "")
@@ -1312,7 +1315,7 @@ def _run_one(
             raise
         _settle_command_reaction(
             job, install_id=install_id, owner=owner, repo_name=repo_name,
-            pr_number=pr_number, done=False,
+            done=False,
         )
         return decide_review(job, None).status
     repo_id = int(pr["base"]["repo"]["id"])
@@ -1399,7 +1402,12 @@ def _run_one(
         started_at = _now()
         # Elder re-run: the `grug:reviewing` label rides it (grug#1270).
         result = _dispatch_elder_rerun(
-            {**payload, **retry_context, "forced": forced},
+            {
+                **payload, **retry_context, "forced": forced,
+                # #2342: a requeued copy keeps this time, so every pass of one
+                # forced review shares its finished cohorts.
+                "forced_at": float(job.get("queued_at", 0) or 0),
+            },
             install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, pr=pr, cfg=cfg,
             receive_count=receive_count,
@@ -1603,6 +1611,8 @@ def _elder_run_in_flight(
     could hold the command until the cap for nothing."""
     def _do(token: str) -> dict[str, Any] | None:
         for run in list_check_runs_for_ref(token, owner, repo_name, head_sha):
+            if not is_own_check_run(run):
+                continue
             if str(run.get("name") or "") not in _ELDER_CHECK_NAMES:
                 continue
             if str(run.get("status") or "") in {"queued", "in_progress"}:

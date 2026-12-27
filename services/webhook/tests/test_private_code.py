@@ -422,7 +422,8 @@ _INNER = {(_LLM, name) for name in (
     "_review_reasoner_diff_once", "_run_cohort", "_run_deep_arm",
     "_run_free_provider_fallback",
     "_run_go_last_resort", "_run_llm_attempt", "_run_review_arm", "_run_subscription_fallback",
-    "_run_whole_diff", "_split_and_merge", "_try_cloud_primary", "_ask_subscription_lanes.ask",
+    "_run_whole_diff", "_second_look", "_split_and_merge", "_try_cloud_primary",
+    "_ask_subscription_lanes.ask",
     "_run_whole_diff.call", "review_reasoner_diff.run_cohort",
 )}
 # Calls that name no repository on purpose: only self-hosted models get them.

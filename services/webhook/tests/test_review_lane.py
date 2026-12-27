@@ -74,6 +74,27 @@ def test_agent_guideline_files_are_not_plain_docs():
 
 
 @pytest.mark.parametrize("path", [
+    "src/notice.py",
+    "src/license.js",
+    "scripts/readme.sh",
+    "app/changelog.ts",
+    "src/licence.rs",
+])
+def test_executable_files_sharing_a_doc_stem_are_not_docs_only(path):
+    decision = decide_lane([_c(path, added=200)], _DEFAULT, ())
+    assert (decision.lane, decision.reason) == ("full", "large_diff")
+
+
+@pytest.mark.parametrize("path", [
+    "LICENSE", "LICENCE", "NOTICE", "CHANGELOG", "README",
+    "LICENSE.md", "NOTICE.txt",
+])
+def test_plain_doc_and_extensionless_meta_files_remain_docs_only(path):
+    decision = decide_lane([_c(path, added=200)], _DEFAULT, ())
+    assert (decision.lane, decision.reason) == ("fast", "docs_only")
+
+
+@pytest.mark.parametrize("path", [
     "tests/test_app.py", "src/app_test.go", "web/src/x.test.tsx", "web/src/x.spec.js",
     "pkg/__tests__/util.js", "services/webhook/tests/fixtures/big.json", "conftest.py",
 ])

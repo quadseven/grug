@@ -994,29 +994,32 @@ def _max_receive_count(queue_url: str) -> int | None:
     - one off by one and it either never fires or fires every time.
 
     None means "no redrive policy" (nothing will dead-letter), which callers
-    must treat as "never the final attempt".
+    must treat as "never the final attempt". A read that fails raises, so the
+    cache keeps no answer and the next failure asks again.
 
     Bounded cache per Elder on grug#893. The key space is already bounded by
     configuration - one URL per QueueSpec, from a fixed env var, two today -
     so this cannot actually grow without limit. `lru_cache` is adopted because
     it is simpler than the hand-rolled dict-plus-lock it replaces, not because
     the leak was reachable."""
-    try:
-        attrs = _sqs.get_queue_attributes(
-            QueueUrl=queue_url, AttributeNames=["RedrivePolicy"],
-        )["Attributes"]
-        return int(json.loads(attrs["RedrivePolicy"])["maxReceiveCount"])
-    except Exception as e:  # noqa: BLE001 - absent policy or transient API error
-        log.info(
-            "consumer_redrive_policy_unavailable",
-            extra={"kind": type(e).__name__, "err": str(e)[:200]},
-        )
+    attrs = _sqs.get_queue_attributes(
+        QueueUrl=queue_url, AttributeNames=["RedrivePolicy"],
+    ).get("Attributes") or {}
+    if "RedrivePolicy" not in attrs:
         return None
+    return int(json.loads(attrs["RedrivePolicy"])["maxReceiveCount"])
 
 
 def _is_final_attempt(queue_url: str, receive_count: int) -> bool:
     """True when SQS will dead-letter this message after the current failure."""
-    limit = _max_receive_count(queue_url)
+    try:
+        limit = _max_receive_count(queue_url)
+    except Exception as e:  # noqa: BLE001 - a failed read must not replace the job's own error
+        log.warning(
+            "consumer_redrive_policy_unavailable",
+            extra={"kind": type(e).__name__, "err": str(e)[:200]},
+        )
+        return False
     return bool(limit) and receive_count >= int(limit or 0)
 
 

@@ -274,3 +274,35 @@ def test_the_deployment_switch_puts_every_review_in_the_full_lane(monkeypatch):
     assert (
         "Review lane: full (the fast lane is off on this deployment)" in run.checks[0].summary
     )
+
+
+def test_corpus_only_approval_uses_the_base_declaration(monkeypatch):
+    # #2263 AC1: declared data can approve even when the model has no hunks.
+    def no_hunks(evidence, *args, **kwargs):
+        assert not evidence.hunks
+        return LlmReviewResponse(kind="no_diff")
+
+    run = _Run({_BASE: "corpus: ['src/**', 'extras/**']\n"})
+    monkeypatch.setattr(run, "review_diff", no_hunks)
+    run.go(monkeypatch)
+    assert run.config_refs == [_BASE]
+    assert run.reviews[-1].event == "APPROVE"
+    assert "src/x.py" in run.checks[-1].summary
+    assert "extras/y.py" in run.checks[-1].summary
+    assert "corpus" in run.checks[-1].summary
+
+
+def test_head_cannot_declare_its_own_corpus(monkeypatch):
+    # A base-only declaration protects the live files under review (#2263).
+    run = _Run({_HEAD: "corpus: ['**']\n"}).go(monkeypatch)
+    assert run.config_refs == [_BASE]
+    assert run.seen_paths == ["src/x.py", "extras/y.py"]
+
+def test_an_ignored_live_path_beside_corpus_data_withholds_approval(monkeypatch):
+    # #2263 AC3: the ordinary ignore still leaves an unreviewed path (#1781).
+    run = _Run({_BASE: "corpus: ['src/**']\nignore: ['extras/**']\n"})
+    monkeypatch.setattr(run, "review_diff", lambda *a, **kw: LlmReviewResponse(kind="no_diff"))
+    run.go(monkeypatch)
+    assert run.reviews == []
+    assert "extras/y.py" in run.checks[-1].summary
+    assert "not reviewed" in run.checks[-1].summary

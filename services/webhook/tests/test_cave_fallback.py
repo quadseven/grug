@@ -215,6 +215,21 @@ def test_handle_result_clean_review_titles_no_omens():
     assert "no bad omens" in calls[0]["title"].lower()
 
 
+def test_handle_result_rejects_missing_non_list_or_all_malformed_findings():
+    """Wrong-shape connector results must never heal as 'no bad omens'."""
+    bad_bodies = [
+        _result_body(result={}),
+        _result_body(result={"findings": "none"}),
+        _result_body(result={"findings": None}),
+        _result_body(findings=["malformed", 7]),
+    ]
+    for bad in bad_bodies:
+        with patch.object(cf, "publish_persona_check") as seam:
+            out = cf.handle_fallback_result(_event(bad))
+        assert out == {"records": 1, "healed": 0, "failed": 1}
+        seam.assert_not_called()
+
+
 # --- peer-review hardenings (#322): size guard + markdown safety -----------
 
 

@@ -30,7 +30,9 @@ evidence contradicts:
   those go on to the refute gate.
 - ``mitigation_present``: an interpolation-injection claim (ssrf, url,
   injection, traversal) whose anchored line is an f-string in which EVERY
-  interpolation is already wrapped in a canonical sanitizer. This is the
+  interpolation is exactly one call to a canonical sanitizer that escapes
+  ``/`` (``quote`` needs ``safe=''``). The name of the call proves nothing
+  (#2338): ``quote(owner)`` keeps the slash. This is the
   sibling of ``fix_already_present`` for the case where the mitigation is
   present in a DIFFERENT form than the one the model proposed - the reason
   ``fix_already_present`` misses it, since that check is token-matched
@@ -226,11 +228,17 @@ _INTERPOLATION_INJECTION_MARKERS = (
 
 # Canonical sanitizers that neutralise a value being interpolated into a
 # URL/path. Only wrapping calls belong here - a flag or a comparison cannot
-# be proven correct from one line.
+# be proven correct from one line. `escape` and `shlex.quote` are not here:
+# both leave `/` and `..` as they are (#2338).
 _SANITIZER_CALLS = (
-    "quote", "quote_plus", "urlencode", "urllib.parse.quote",
-    "shlex.quote", "escape", "quote_from_bytes",
+    "quote", "quote_plus", "urlencode", "urllib.parse.quote", "quote_from_bytes",
 )
+
+# The sanitizers whose default leaves `/` unescaped: `quote` and
+# `quote_from_bytes` take `safe='/'` unless they are given `safe=''`, so a
+# value can still leave its path segment. The name of the call proves
+# nothing (#2338).
+_SAFE_MUST_BE_EMPTY = ("quote", "urllib.parse.quote", "quote_from_bytes")
 
 # `{...}` interpolation groups inside an f-string. Nested braces are not
 # handled on purpose: a nested-brace line is INCONCLUSIVE, and inconclusive
@@ -238,28 +246,62 @@ _SANITIZER_CALLS = (
 _FSTRING_INTERP_RE = re.compile(r"\{([^{}]+)\}")
 
 
+def _has_nested_braces(line: str) -> bool:
+    """True when a `{...}` on the line holds another `{`: the inner group is
+    a format spec, not the value that is interpolated."""
+    depth = 0
+    for ch in line.replace("{{", "").replace("}}", ""):
+        if ch == "{":
+            depth += 1
+            if depth > 1:
+                return True
+        elif ch == "}":
+            depth -= 1
+    return False
+
+
+def _is_escaping_call(expr: str) -> bool:
+    """True when `expr` is exactly one call to a known sanitizer, and, for
+    the `quote` family, one given an empty `safe`."""
+    try:
+        node = ast.parse(expr.strip(), mode="eval").body
+    except (SyntaxError, ValueError):
+        return False
+    if not isinstance(node, ast.Call):
+        return False
+    name = ast.unparse(node.func)
+    if name not in _SANITIZER_CALLS:
+        return False
+    if name not in _SAFE_MUST_BE_EMPTY:
+        return True
+    safe = next((kw.value for kw in node.keywords if kw.arg == "safe"), None)
+    if safe is None and len(node.args) > 1:
+        safe = node.args[1]
+    return isinstance(safe, ast.Constant) and safe.value in ("", b"")
+
+
 def _all_interpolations_sanitized(line: str) -> bool | None:
-    """True if EVERY `{...}` on the line is wrapped in a known sanitizer.
+    """True if EVERY `{...}` on the line is one escaping sanitizer call.
 
     None (inconclusive -> keep) when the line has no interpolation at all,
     or carries nested braces this cannot reason about. Requiring EVERY
     interpolation to be wrapped is the load-bearing part: one bare
     interpolation is exactly the vulnerability being reported, so a
-    partially-sanitized line must NOT be killed.
+    partially-sanitized line must NOT be killed. So is reading the whole
+    interpolation: `quote(name) or fallback` interpolates `fallback` bare,
+    and `quote(name)` keeps `/`.
     """
     if "{" not in line:
+        return None
+    if _has_nested_braces(line):
         return None
     groups = _FSTRING_INTERP_RE.findall(line)
     if not groups:
         return None  # braces present but not a simple interpolation - unknown
-    for g in groups:
-        expr = g.split("!")[0].split(":")[0].strip()
-        if not any(
-            expr.startswith(f"{c}(") or expr.startswith(f"{c} (")
-            for c in _SANITIZER_CALLS
-        ):
-            return False
-    return True
+    return all(
+        _is_escaping_call(g.split("!")[0].split(":")[0])
+        for g in groups
+    )
 
 
 # collection_lockstep (#763). The rule this kill is scoped to: a changed
@@ -1185,8 +1227,8 @@ def _kills_as_sync_context(finding: "Finding", source: str) -> bool:
 
 def _kills_as_mitigation_present(finding: "Finding", source: str) -> bool:
     """Interpolation-injection claim on a line where EVERY interpolation is
-    already wrapped in a canonical sanitizer - the mitigation is present in a
-    different form than the suggestion named, which is why
+    exactly one canonical sanitizer call that escapes `/` - the mitigation is
+    present in a different form than the suggestion named, which is why
     `fix_already_present` cannot see it (PR #766's three ssrf markings).
 
     The RULE must be of that family (#2338). A message that only mentions a

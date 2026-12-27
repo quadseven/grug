@@ -20,7 +20,11 @@ import re
 
 # `closes/fixes/resolves` CLAIM closure; `refs/part of/blocked by` do not,
 # so only the closing verbs trigger the compliance check.
-_CLOSES_RE = re.compile(r"\b(?:closes|closed|close|fixes|fixed|fix|resolves|resolved|resolve)\s+#(\d+)\b", re.I)
+_CLOSES_RE = re.compile(
+    r"\b(?:closes|closed|close|fixes|fixed|fix|resolves|resolved|resolve)"
+    r"\s*:?\s+(?:([\w.-]+/[\w.-]+))?#(\d+)\b",
+    re.I,
+)
 # UNCHECKED acceptance-criteria lines only: `- [ ] text`. A CHECKED box
 # (`- [x]`) is the author asserting that criterion is already done -
 # flagging it would contradict them and manufacture false positives
@@ -100,11 +104,20 @@ def strip_code_spans(text: str) -> str:
     return _INLINE_CODE_RE.sub(" ", _FENCE_RE.sub(" ", text or ""))
 
 
-def closes_refs(pr_body: str) -> list[int]:
-    """Issue numbers the PR body claims to CLOSE (dedup, order-preserving)."""
+def closes_refs(pr_body: str, *, repo: str = "") -> list[int]:
+    """Issue numbers the PR body claims to CLOSE (dedup, order-preserving).
+
+    Matches both bare `#N` and GitHub's colon form (`Closes: #N`). When
+    `repo` (`"owner/name"`) is given, same-repo qualified closing links
+    (`Closes owner/name#N`) are included too; foreign-repo links stay out.
+    """
     seen: dict[int, None] = {}
+    folded_repo = repo.casefold()
     for m in _CLOSES_RE.finditer(strip_code_spans(pr_body)):
-        seen.setdefault(int(m.group(1)), None)
+        qual = m.group(1)
+        if qual and (not folded_repo or qual.casefold() != folded_repo):
+            continue
+        seen.setdefault(int(m.group(2)), None)
     return list(seen)
 
 

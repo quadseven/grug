@@ -1,8 +1,13 @@
 """Optional in-repo `.grug.yaml` review configuration.
 
-Eleven keys, all optional:
+Twelve keys, all optional:
 
   ignore               list of path globs that are never reviewed
+  corpus               list of path globs marking a labeled defect corpus:
+                       the model reads matching files as data, findings
+                       anchored on them are dropped, the paths count as
+                       reviewed for the #1781 unreviewed-path rule, and the
+                       check summary names them as corpus data (#2263)
   path_instructions    list of {path: glob, instructions: text}; the text is
                        appended to the review prompt for matching files only
   min_inline_severity  low|medium|high|critical; findings below it appear in
@@ -52,7 +57,8 @@ CONFIG_PATH = ".grug.yaml"
 
 _KNOWN_KEYS = frozenset(
     {
-        "ignore", "path_instructions", "min_inline_severity", "skip_prs",
+        "ignore", "corpus", "path_instructions", "min_inline_severity",
+        "skip_prs",
         "elder_mute_min_labeled", "elder_mute_below_precision",
         "elder_mute_locked_classes", "security_review_paths",
         "elder_blocking_cap", "elder_drip_feed", "elder_fast_lane",
@@ -96,6 +102,7 @@ class RepoConfig:
     elder_blocking_cap: int = DEFAULT_BLOCKING_CAP
     elder_drip_feed: bool = True
     elder_fast_lane: bool = True
+    corpus: tuple[str, ...] = ()
 
 
 def _string_list(value: object, key: str, problems: list[str]) -> tuple[str, ...]:
@@ -244,6 +251,9 @@ def parse_repo_config(text: str | None) -> RepoConfig:
     ignore = (
         _string_list(data["ignore"], "ignore", problems) if "ignore" in data else ()
     )
+    corpus = (
+        _string_list(data["corpus"], "corpus", problems) if "corpus" in data else ()
+    )
     instructions = (
         _path_instructions(data["path_instructions"], problems)
         if "path_instructions" in data else ()
@@ -266,7 +276,7 @@ def parse_repo_config(text: str | None) -> RepoConfig:
     return RepoConfig(
         ignore, instructions, floor, tuple(problems), skip,
         min_labeled, below, locked, security_paths,
-        blocking_cap, drip_feed, fast_lane,
+        blocking_cap, drip_feed, fast_lane, corpus,
     )
 
 
@@ -345,6 +355,11 @@ def is_ignored(path: str, config: RepoConfig) -> bool:
     return any(path_matches(path, g) for g in config.ignore)
 
 
+def is_corpus_path(path: str, config: RepoConfig) -> bool:
+    """True when `path` is declared as labeled defect corpus data (#2263)."""
+    return any(path_matches(path, g) for g in config.corpus)
+
+
 def instructions_block(paths: Iterable[str], config: RepoConfig) -> str | None:
     """Prompt text for the changed `paths`, or None when no entry matches."""
     paths = list(paths)
@@ -379,7 +394,10 @@ def meets_inline_floor(severity: str, config: RepoConfig) -> bool:
     return _SEVERITY_RANK.get(severity, 0) >= _SEVERITY_RANK[config.min_inline_severity]
 
 
-def config_note(config: RepoConfig, ignored_paths: tuple[str, ...] = ()) -> str:
+def config_note(
+    config: RepoConfig, ignored_paths: tuple[str, ...] = (),
+    corpus_paths: tuple[str, ...] = (),
+) -> str:
     """ONE advisory summary paragraph (leading blank line), or ''."""
     parts: list[str] = []
     if config.problems:
@@ -390,6 +408,13 @@ def config_note(config: RepoConfig, ignored_paths: tuple[str, ...] = ()) -> str:
         parts.append(
             f"{len(ignored_paths)} file(s) skipped by {CONFIG_PATH} `ignore`: "
             f"{shown}{more}."
+        )
+    if corpus_paths:
+        shown = ", ".join(f"`{p.replace(chr(96), '')}`" for p in corpus_paths[:10])
+        more = f" (+{len(corpus_paths) - 10} more)" if len(corpus_paths) > 10 else ""
+        parts.append(
+            f"{len(corpus_paths)} file(s) treated as labeled defect corpus "
+            f"data by {CONFIG_PATH} `corpus`: {shown}{more}."
         )
     return ("\n\n" + " ".join(parts)) if parts else ""
 
@@ -409,6 +434,24 @@ def split_ignored_hunks(hunks, config: RepoConfig):
         else:
             kept.append(h)
     return tuple(kept), tuple(ignored)
+
+
+def split_corpus_hunks(hunks, config: RepoConfig):
+    """Partition diff hunks into (kept, corpus_paths) by `corpus` (#2263).
+
+    Corpus hunks leave the model's plate like ignored ones, but the paths
+    count as reviewed: they are declared data, not unread code. Deduped
+    and order-preserving so the summary can name exactly what was corpus."""
+    if not config.corpus:
+        return tuple(hunks), ()
+    kept = []
+    corpus: dict[str, None] = {}
+    for h in hunks:
+        if is_corpus_path(h.file_path, config):
+            corpus[h.file_path] = None
+        else:
+            kept.append(h)
+    return tuple(kept), tuple(corpus)
 
 
 def with_instructions(

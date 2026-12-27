@@ -127,6 +127,8 @@ class ReviewCoverage:
     # capped review read "2/2 cohorts completed" and still failed as partial
     # with no cause shown.
     capped_cohorts: tuple[int, ...] = ()
+    # #2342: completed cohorts an earlier pass reviewed.
+    reused_cohorts: int = 0
 
     @property
     def complete(self) -> bool:
@@ -462,13 +464,15 @@ def _pack_areas(
 
 
 def cohort_risk_key(cohort: ReviewCohort) -> tuple[int, int, str]:
-    """Order high-risk cohorts first, then largest diff, then label."""
+    """High-risk cohorts first, documentation alone last, then the largest diff (#2022)."""
     layers = set(cohort.layers)
-    high_risk = (
-        "contract" in layers
-        or {"implementation", "verification"}.issubset(layers)
-    )
-    return (0 if high_risk else 1, -cohort.diff_chars, cohort.label)
+    if "contract" in layers or {"implementation", "verification"}.issubset(layers):
+        tier = 0
+    elif layers <= {"documentation"}:
+        tier = 2
+    else:
+        tier = 1
+    return (tier, -cohort.diff_chars, cohort.label)
 
 
 def plan_review(
