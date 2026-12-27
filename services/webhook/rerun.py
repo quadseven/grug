@@ -63,6 +63,7 @@ from personas.code_reviewer.dispatch import (
     dispatch_code_review,
 )
 from github_reviews_client import list_reviews
+from bot_identity import is_own_check_run
 from personas.code_reviewer.thread_resolver import is_grug
 from personas.code_reviewer.degraded_gate import (
     DEEP_TIMEOUT_MARKER, RERUN_SCHEDULED_MARKER,
@@ -250,6 +251,8 @@ def _elder_check_already_terminal_or_pending(
         # about what is running on a head.
         runs = list_check_runs_for_ref(token, owner, repo_name, head_sha)
         for run in runs:
+            if not is_own_check_run(run):
+                continue
             if str(run.get("name") or "") not in _ELDER_CHECK_NAMES:
                 continue
             status = str(run.get("status") or "")
@@ -1608,6 +1611,8 @@ def _elder_run_in_flight(
     could hold the command until the cap for nothing."""
     def _do(token: str) -> dict[str, Any] | None:
         for run in list_check_runs_for_ref(token, owner, repo_name, head_sha):
+            if not is_own_check_run(run):
+                continue
             if str(run.get("name") or "") not in _ELDER_CHECK_NAMES:
                 continue
             if str(run.get("status") or "") in {"queued", "in_progress"}:

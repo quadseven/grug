@@ -72,6 +72,7 @@ from adapters.install_store import (
     refresh_repo_name,
     release_stale_neutral_requeue,
 )
+from bot_identity import is_own_check_run
 from github_app_auth import get_install_token, is_github_permission_denied, with_install_token_retry
 from github_budget import budget_is_low
 from github_checks_client import CheckRunResult, list_check_runs_for_ref, patch_check_run
@@ -214,6 +215,8 @@ def _split_missing_present_stuck(
     for no additional correctness."""
     by_name: dict[str, dict[str, Any]] = {}
     for run in runs:
+        if not is_own_check_run(run):
+            continue
         name = str(run.get("name") or "")
         if name:
             by_name[name] = run
