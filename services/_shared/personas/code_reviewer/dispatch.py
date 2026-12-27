@@ -27,6 +27,7 @@ failing does not skip the other.
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import functools
 import json
@@ -4040,16 +4041,44 @@ def _finding_file_contents(
     return {**file_contents, **extra}
 
 
+def _tier1_deadlines(
+    started: float, evidence: ElderEvidence, repo_config: RepoConfig,
+) -> tuple[float | None, float]:
+    """Return absolute main read and judge deadlines under the consumer's cap."""
+    end = _effective_review_deadline(started)
+    if not quarantined_pass_enabled():
+        return None, end
+    paths = set(sensitive_paths(dict.fromkeys(h.path for h in evidence.hunks), repo_config))
+    if not paths:
+        return None, end
+
+    # Budget one read per cohort of sensitive text, plus one judge per pass.
+    cohort = _MIN_DEADLINE_COHORT_SECONDS
+    chars = sum(len(h.body) for h in evidence.hunks if h.path in paths)
+    limit = review_cohort_char_budget()
+    reads = max(1, (chars + limit - 1) // limit)
+    remaining = end - time.monotonic()
+    if remaining >= (reads + 3) * cohort:
+        grade_by = end - (reads + 1) * cohort
+        return grade_by - cohort, grade_by
+
+    # A short window goes to the main pass. The security pass checks the
+    # actual time left after it finishes, so a fast main can still free time.
+    return (end if remaining < 2 * cohort else end - cohort), end
+
+
 def _review_and_adjudicate_tier1(
     run: _ReviewRun, diff: _PreparedDiff, inputs: _ReviewEvidence, voice: VoiceSelection,
 ) -> tuple[LlmReviewResponse, FunnelResult]:
     evidence = inputs.evidence
-    llm_response: LlmReviewResponse = review_diff(
-        evidence,
-        installation_id=run.installation_id,
-        voice=voice,
-        cancel_event=run.cancel_event,
-    )
+    read_by, grade_by = _tier1_deadlines(run.timing.started, evidence, diff.repo_config)
+    with _review_deadline(read_by) if read_by is not None else contextlib.nullcontext():
+        llm_response: LlmReviewResponse = review_diff(
+            evidence,
+            installation_id=run.installation_id,
+            voice=voice,
+            cancel_event=run.cancel_event,
+        )
     check_review_job_cancelled()
     if llm_response.kind != "reviewed":
         # Without this log, a 100% LLM-outage rate looks identical to
@@ -4122,13 +4151,15 @@ def _review_and_adjudicate_tier1(
     # deadline, and the watchdog restarted the process with every review on
     # it. A call the deadline refuses leaves its findings unjudged, and those
     # publish (fail-open).
-    with _review_deadline(run.timing.started + _staged_review_budget_s()):
+    if read_by is not None and time.monotonic() >= grade_by:
+        log.info("elder_review_incomplete", extra={"dropped": ["main grade"], "complete": False})
+    with _review_deadline(grade_by):
         cancel_kw = {"cancel_event": run.cancel_event} if run.cancel_event is not None else {}
         funnel = publish_funnel(
             evaluation, file_contents, run.pr_context,
             grade=lambda current: grade_findings(
                 current, evidence, run.installation_id, **cancel_kw,
-            ),
+            ) if read_by is None or time.monotonic() < grade_by else (),
             verify=_verify_tier1,
             falsify=lambda findings, plain, verdicts: _apply_refute_gate(
                 findings, evidence, run.installation_id, owner=run.owner,
@@ -5473,11 +5504,19 @@ def _execute_quarantined_pass(
     reason = ""
     models: tuple[str, ...] = ()
     try:
-        with _review_deadline(started + _staged_review_budget_s()):
-            response = review_diff(
-                quarantined, installation_id=installation_id, voice=voice,
-                cancel_event=cancel_event,
+        deadline = _effective_review_deadline(started)
+        read_by = deadline - _MIN_DEADLINE_COHORT_SECONDS
+        if read_by - time.monotonic() < _MIN_DEADLINE_COHORT_SECONDS:
+            return _QuarantinedPassResult(
+                findings=None, outcome="dropped", reason="deadline",
+                sensitive_paths=len(paths), model_calls=0,
             )
+        with _review_deadline(deadline):
+            with _review_deadline(read_by):
+                response = review_diff(
+                    quarantined, installation_id=installation_id, voice=voice,
+                    cancel_event=cancel_event,
+                )
             reason, models = unfinished_reason(response), response.models_used
             coverage = response.coverage
             model_calls = coverage.total_cohorts if coverage else 1
@@ -5522,6 +5561,11 @@ def _merge_quarantined_pass(
     pr: str,
 ) -> tuple[CodeReviewEvaluation, str]:
     outcome, reason = result.outcome, result.reason
+    if outcome == "dropped":
+        log.info(
+            "elder_review_incomplete",
+            extra={"dropped": ["security diff", "security grade"], "complete": False},
+        )
     merged = None
     if result.findings is not None:
         try:
@@ -5684,7 +5728,7 @@ def _execute_second_lineage_pass(
     outcome = "single-lineage"
     model_calls = 0
     try:
-        with _review_deadline(started + _staged_review_budget_s()):
+        with _review_deadline(_effective_review_deadline(started)):
             response = review_second_lineage(
                 fresh, installation_id, primary_models, cancel_event=cancel_event,
             )
