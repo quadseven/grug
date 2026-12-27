@@ -44,6 +44,7 @@ from typing import Any, Literal
 
 import shared_benches
 import model_availability as availability
+from personas.code_reviewer.degraded_gate import author_reason
 
 log = logging.getLogger("grug.code_reviewer.outage_advisory")
 
@@ -165,7 +166,7 @@ def advisory_summary(verdict: OutageVerdict, summary: str, now: float | None = N
         "%Y-%m-%d %H:%M UTC",
     )
     failed = (
-        "Failed: " + "; ".join(verdict.failed[:_SHOWN_FAILURES]) + "."
+        "Failed: " + "; ".join(map(author_reason, verdict.failed[:_SHOWN_FAILURES])) + "."
         if verdict.failed else "No backend gave a usable answer."
     )
     return (

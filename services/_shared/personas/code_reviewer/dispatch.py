@@ -228,7 +228,7 @@ from personas.code_reviewer.outage_advisory import (
 from personas.code_reviewer.absent_names import downgrade_absent_names
 from personas.code_reviewer.degraded_gate import (
     DEEP_TIMEOUT_MARKER, RERUN_SCHEDULED_MARKER, alert_operator_could_not_review,
-    could_not_review_sentence,
+    author_reason, could_not_review_sentence,
     could_not_review_title, degraded_conclusion, gate_sentence,
     lead_with_degraded_line,
 )
@@ -7800,7 +7800,7 @@ def _async_deep_append_if_needed(
         if arm_ran
         else (
             f"_Deep reasoner arm did not run after Tier-1 completed "
-            f"({reasons}): `{deep_llm.kind}`. Nothing was appended._"
+            f"({reasons}): `{author_reason(deep_llm.kind)}`. Nothing was appended._"
         )
     )
     summary = f"{preamble}\n\n{summary}"
@@ -8032,23 +8032,24 @@ def _rerun_pending_summary(
     reason: str, *, blocking: bool, deep: bool = False, posted: bool = False,
 ) -> str:
     """What the pending check says about the pass that is being re-run."""
+    shown = author_reason(reason)
     if posted:
         what = (
             f"Elder posted the findings of the parts reviewed so far "
-            f"(`{reason}`), blocking ones among them, and goes on with the rest."
+            f"(`{shown}`), blocking ones among them, and goes on with the rest."
         )
     elif deep:
         what = (
             f"Tier-1 completed, but the deep reasoner arm did not run "
-            f"(`{reason}`), so this is not a full review yet."
+            f"(`{shown}`), so this is not a full review yet."
         )
     elif reason == "all_failed":
-        what = f"Every model failed this pass (`{reason}`)."
+        what = f"Every model failed this pass (`{shown}`)."
     elif reason in RETRIED_DEGRADATIONS:
-        what = f"This pass did not finish (`{reason}`)."
+        what = f"This pass did not finish (`{shown}`)."
     else:
         what = (
-            f"This pass was degraded (`{reason}`) and found nothing blocking, "
+            f"This pass was degraded (`{shown}`) and found nothing blocking, "
             "so it is not a full review yet."
         )
     merge = (
