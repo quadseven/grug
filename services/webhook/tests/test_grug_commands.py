@@ -559,6 +559,7 @@ def test_adr0030_private_repo_docs_match_runtime_sources():
     assert private_code.private_or_unknown({"repo_private": False}) is False
     for call in ("ask", "teller", "learn"):
         assert llm_client._interactive_refused(call, {"repo_private": True}) is True
+        assert llm_client._interactive_refused(call, {"repo_private": False, "engine_private": True}) is True
         assert llm_client._interactive_refused(call, {"repo_private": False}) is False
     assert "thinking-rock is tired" in ask_job._ASK_TIRED
     assert learn_job.LEARN_REACTION_UNJUDGED == "confused"
