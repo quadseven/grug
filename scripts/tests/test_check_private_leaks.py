@@ -208,14 +208,16 @@ def test_deny_list_hit_is_reported_but_never_echoed():
     hits = scan("contact ada about it", _deny("ada"), label="t")
     assert len(hits) == 1
     assert "ada" not in hits[0].lower().replace("deny-list", "")
-    assert "redacted" in hits[0]
+    assert "[deny-list]" in hits[0]
     assert "t:1" in hits[0]
 
 
-def test_generic_shape_hits_are_still_shown_verbatim():
-    """Only layer 2 is redacted - a shape hit is self-describing and public."""
+def test_generic_shape_hits_name_the_place_and_never_the_match():
+    """The run log is public, so a shape hit prints its line and rule only."""
     hits = scan("router at 192.168.1.1", build_patterns(), label="t")  # leak-guard-allow: RFC1918 doc address
-    assert "192.168.1.1" in hits[0]  # leak-guard-allow: RFC1918 doc address
+    assert len(hits) == 1
+    assert "t:1" in hits[0] and "[rfc1918-ip]" in hits[0]
+    assert "192.168.1.1" not in hits[0]  # leak-guard-allow: RFC1918 doc address
 
 
 def test_deny_list_respects_diff_removal_semantics():
@@ -356,12 +358,12 @@ def test_hook_scanner_matches_ci():
 
     job = yaml.safe_load(GUARD_WORKFLOW.read_text())["jobs"]["leak-scan"]
     # This reusable defaults scanner-ref to main. Review the default on a job bump.
-    assert job["uses"].endswith("@aff7db398cbfba6dd8c48916dc28679eb7d36492")
+    assert job["uses"].endswith("@2c9a73b6d5e4af8f4c0fb9e0e9b8bbebc257daaf")
     ref = job["with"].get("scanner-ref", "main")
     assert ref == "main", "Update the offline scanner and its digest for the new ref"
     scanner = (REPO_ROOT / "scripts" / "shared_leak_guard.py").read_bytes()
-    # Offline snapshot of the public scanner at 8b7e75477d319c5fe4fd8f77daa2f666614f50e0.
-    assert hashlib.sha256(scanner).hexdigest() == "0aab8e13347a286a471094a06a4327d6222c5c394fd49e9ecdbd12b9e69c99b6"
+    # Offline snapshot of the public scanner at 2c9a73b6d5e4af8f4c0fb9e0e9b8bbebc257daaf.
+    assert hashlib.sha256(scanner).hexdigest() == "d359e7599dd4a9b6b1c26ade4ccd119d0a3efab9c692bbbc871afcfde5a232ca"
     if os.environ.get("GITHUB_ACTIONS") == "true":
         url = f"https://raw.githubusercontent.com/quadseven/infra-public/{ref}/.github/scripts/check_private_leaks.py"
         with urlopen(url, timeout=15) as response:
