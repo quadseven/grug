@@ -1,4 +1,4 @@
-"""grug#2145: Chief and Elder share one reading of ## Ticket evidence.
+"""grug#2145: Chief checks quotes and Elder checks delivery claims.
 
 A test-only slice that quotes an unticked box as not delivered by this PR
 (Proof: for a post-deploy or live check, Deferred: when another slice owns
@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from personas.code_reviewer.diff_parser import parse_diff
 from personas.code_reviewer.intent_filter import scope_intent_mismatch_to_claimed_boxes
-from personas.code_reviewer.lane_work import lane_work_findings
+from personas.code_reviewer.lane_work import criteria_in_scope, lane_work_findings
 from personas.code_reviewer.persona import Finding
 from personas.tpm.dor_checks import check_ticket_evidence
 
@@ -141,15 +141,11 @@ def test_a_model_intent_mismatch_on_a_deferred_box_is_dropped():
 
 
 def test_a_proof_line_on_a_code_box_stays_in_the_check():
-    """Proof: defers a box only when this diff cannot meet it before deploy.
-
-    'the parser rejects an empty name' is a code box. `Proof: echo ok`
-    does not take it out of Chief or Elder.
-    """
+    """#2145 criterion 3: a Proof quote alone cannot excuse a claimed code change."""
     code = "the parser rejects an empty name"
     body = _body(f"#4105\n- [ ] {code}\n  Proof: echo ok\n")
     chief = check_ticket_evidence(body, fetch_issue=_fetch(_ticket(code)))
-    assert not chief.passed, chief.detail
+    assert chief.passed and not chief.skipped, chief.detail
     mismatches = _mismatches(body, code)
     assert any(code in f.message and f.severity == "high" for f in mismatches), [
         f.message for f in mismatches
@@ -187,7 +183,10 @@ def test_a_test_about_deployed_code_can_be_delivered_before_deploy():
     # #2145 defers observations. The regression test itself is deliverable now.
     text = "A test checks the parser after deploy"
     body = _body(f"#4105\n- [ ] {text}\n  Proof: read the test\n")
-    assert not check_ticket_evidence(body, fetch_issue=_fetch(_ticket(text))).passed
+    # #2302 lets Chief accept the quote. Elder still scopes the test as current work.
+    assert check_ticket_evidence(body, fetch_issue=_fetch(_ticket(text))).passed
+    scoped = criteria_in_scope(((4105, 1, "open", text),), body)
+    assert [criterion.text for criterion in scoped] == [text]
 
 
 def test_a_deferred_quote_does_not_turn_an_unrelated_finding_into_a_block():

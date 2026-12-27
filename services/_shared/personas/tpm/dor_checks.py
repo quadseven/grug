@@ -27,7 +27,6 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from personas.code_reviewer.criteria_coverage import is_deferred_observation
 from personas.tpm.ticket_compliance import strip_code_spans
 from personas.tpm.in_scope import check_in_scope
 from personas.tpm.sibling_evidence import SiblingFetcher, delivered_criteria
@@ -909,15 +908,8 @@ def check_operator_hold(body: str) -> CheckResult:
 # links are slices: they may quote the boxes they prove and are not required
 # to. Epics are skipped: they close when their children do.
 #
-# `Proof:` and `Deferred:` are the shared marker Chief and Elder both read
-# (grug#2145). `Proof:` quotes a box this diff cannot meet before deploy
-# (a post-deploy or live check). `Deferred:` quotes a box left to another
-# slice, including a code box. A `Proof:` line on a box the diff can meet
-# ("the parser rejects an empty name" / `Proof: echo ok`) leaves the box
-# in both checks. A closing keyword claims the whole ticket, so its boxes
-# all need evidence: a box still waiting on a `Proof:` or `Deferred:` line
-# makes the link `Refs` (#2302).
-
+# #2302: a partial delivery can name a future check or a follow-up slice.
+# Only closing links require evidence of delivery for every open box.
 TICKET_EVIDENCE = "ticket-evidence"
 _EVIDENCE_LINK_PAT = re.compile(
     r"\b(?:close(?:s|d)?|fix(?:es|ed)?|resolve(?:s|d)?|refs?)\s*:?\s+#(\d+)",
@@ -1004,41 +996,14 @@ def ticket_box_key(text: str) -> str:
     return _norm_box(text)
 
 
-def _quote_defers(verdict: str, text: str) -> bool:
-    """Whether this quote takes the box out of Chief and Elder.
-
-    `Deferred:` does, for any box left to another slice. `Proof:` does
-    for a live or post-deploy observation.
-    """
-    if verdict == "deferred":
-        return True
-    return verdict == "proof" and is_deferred_observation(text)
-
-
-def deferred_box_texts(body: str) -> frozenset[tuple[int, str]]:
-    """Boxes quoted as not delivered by this PR (grug#2145).
-
-    An unticked box under `## Ticket evidence` with a `Proof:` line when
-    the box cannot be met before deploy, or a `Deferred:` line (left to
-    another slice, including a code box). Chief accepts these on a `Refs`
-    link. Elder must not treat the quote as a claim that this diff
-    delivers the box. `Proof: echo ok` on a code box is not in this set.
-
-    Each item is `(ticket, ticket_box_key)`. The ticket is the one
-    `_quotes_by_ticket` assigns the quote to. The same words on another
-    ticket stay in scope.
-    """
+def partial_ticket_quotes(body: str) -> dict[tuple[int, str], str]:
+    """Quote fields keyed by ticket and text, excluding whole-ticket claims (#2302)."""
     closing, _ = _closing_links(strip_code_spans(body or ""))
-    keys: set[tuple[int, str]] = set()
-    for num, quotes in _quotes_by_ticket(body or "").items():
-        if num in closing:
-            continue
-        keys.update(
-            (num, key)
-            for key, verdict in quotes.items()
-            if _quote_defers(verdict, key)
-        )
-    return frozenset(keys)
+    return {
+        (num, key): verdict
+        for num, quotes in _quotes_by_ticket(body).items() if num not in closing
+        for key, verdict in quotes.items()
+    }
 
 
 def _quotes_by_ticket(body: str) -> dict[int, dict[str, str]]:
@@ -1064,13 +1029,12 @@ def _closing_links(clean: str) -> tuple[set[int], list[str]]:
 def _unproven_boxes(open_items: list[str], quotes: dict[str, str], *, closing: bool) -> list[str]:
     """The boxes the quotes leave unproven, each with the reason.
 
-    On a `Refs` ticket, `Deferred:` is enough for any box, and `Proof:` is
-    enough for a live or post-deploy observation. A closing keyword
-    accepts neither (#2302)."""
+    A `Refs` ticket accepts either `Proof:` or `Deferred:` for any open box.
+    A closing keyword requires delivery evidence for every box (#2302)."""
     out: list[str] = []
     for item in open_items:
         verdict = quotes.get(_norm_box(item))
-        if verdict == "evidence" or (_quote_defers(verdict or "", item) and not closing):
+        if verdict == "evidence" or (not closing and verdict in {"proof", "deferred"}):
             continue
         if verdict == "proof":
             why = "only a Proof line"
@@ -1097,7 +1061,7 @@ def _evidence_failure(missing: list[str], undelivered: dict[int, list[str]]) -> 
             "ticket box(es) without proof in ## Ticket evidence: " + "; ".join(missing)
             + ". Quote each box word for word under its `#N` line: `- [x] <box>` with an "
             "`Evidence:` line (test and pass line, or command and output), or `- [ ] <box>` "
-            "with a `Proof:` line (read-only command run after deploy) or a `Deferred:` "
+            "with a `Proof:` line (how to verify the box later) or a `Deferred:` "
             "line (left to another slice)"
         )
     return ". ".join(parts)
@@ -1111,7 +1075,7 @@ def check_ticket_evidence(
 ) -> CheckResult:
     """Every unticked box of a ticket the PR delivers is quoted in
     `## Ticket evidence` with its proof: `[x]` and an `Evidence:` line, or
-    `[ ]` with `Proof:` for a live check or `Deferred:` for another slice. A closing link
+    `[ ]` with `Proof:` or `Deferred:` for a partial delivery. A closing link
     needs the first form for every box (#2302).
 
     BLOCKING. Fails open, marked `skipped`, on a fetch failure or with no

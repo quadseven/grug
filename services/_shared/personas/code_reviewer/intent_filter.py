@@ -28,10 +28,13 @@ import dataclasses
 import re
 from collections.abc import Iterable
 
-from personas.code_reviewer.criteria_coverage import is_future_post_merge_observation
+from personas.code_reviewer.observations import (
+    is_deferred_observation,
+    is_future_post_merge_observation,
+)
 from personas.code_reviewer.persona import Finding
 from personas.tpm.dor_checks import (
-    deferred_box_texts,
+    partial_ticket_quotes,
     ticket_box_key,
     without_open_evidence_quotes,
 )
@@ -219,7 +222,13 @@ def unclaimed_deferrals(
     boxes: tuple[LinkedBox, ...], body: str, single_issue: int | None,
 ) -> frozenset[tuple[int, str]]:
     """A delivery claim outside a required quote keeps intent-mismatch in scope (#2145)."""
-    deferred = deferred_box_texts(body)
+    # Chief accepts either field on a partial delivery. Elder can still
+    # check code named in a Proof quote when this diff can deliver it.
+    deferred = frozenset(
+        (issue, key)
+        for (issue, key), marker in partial_ticket_quotes(body).items()
+        if marker == "deferred" or (marker == "proof" and is_deferred_observation(key))
+    )
     if not deferred:
         return deferred
     claims = without_open_evidence_quotes(body)

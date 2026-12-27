@@ -4,6 +4,10 @@ can tick the ticket and close it."""
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from pathlib import Path
+
 from personas.tpm.dor_checks import (
     IssueFacts,
     check_linked_issue_completeness,
@@ -304,3 +308,32 @@ def test_both_blocking_rules_pass_a_whole_delivery_and_fail_a_partial_one():
 
 def test_run_all_includes_the_rule():
     assert "ticket-evidence" in {r.name for r in run_all("")}
+
+
+def test_refs_accepts_proof_or_deferred_on_an_ordinary_open_box():
+    # #2302: only closing links require evidence for the whole ticket.
+    text = "The parser rejects an empty name"
+    ticket = fetch({7: f"## Acceptance criteria\n- [ ] {text}\n"})
+    for field in ("Proof", "Deferred"):
+        section = f"#7\n- [ ] {text}\n  {field}: run the parser in the next slice\n"
+        partial = check_ticket_evidence(pr(section), fetch_issue=ticket)
+        assert partial.passed and not partial.skipped, partial.detail
+        closing = check_ticket_evidence(pr(section, links="Closes #7"), fetch_issue=ticket)
+        assert not closing.passed and not closing.skipped, closing.detail
+
+
+def test_chief_loads_in_a_fresh_interpreter_without_cloud_configuration(tmp_path):
+    # scripts/chief_check.py and the purity attesters import these rules locally.
+    # Isolate the interpreter from site packages, test setup and ambient cloud settings.
+    shared = Path(__file__).resolve().parents[2] / "_shared"
+    code = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from personas.tpm.dor_checks import check_ticket_evidence\n"
+        "assert callable(check_ticket_evidence)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", code, str(shared)],
+        env={"HOME": str(tmp_path)}, cwd=tmp_path, timeout=20, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
