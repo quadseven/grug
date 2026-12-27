@@ -30,6 +30,8 @@ on:
   pull_request:
     paths:
       - 'services/**'
+      # Markdown is in no image (services/.dockerignore). The last match decides.
+      - '!services/**/*.md'
       - '.github/workflows/check.image-build.yml'
 
 # A superseded run finishing LATE must never overwrite pr-<n> with an
