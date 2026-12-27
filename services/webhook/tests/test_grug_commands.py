@@ -141,7 +141,35 @@ def _check_command_behavior_contracts(
     md_norm = _normalize_ws(markdown)
 
     row_contracts: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
-        ("ask", ("inline review threads", "thread replies", "new inline thread roots", "diff-hunk"), ()),
+        (
+            "ask",
+            (
+                "inline review threads",
+                "thread replies",
+                "new inline thread roots",
+                "diff-hunk",
+                "private repositories",
+                "tired-rock",
+                "-1",
+            ),
+            (),
+        ),
+        (
+            "learnings",
+            ("private repositories", "not classified", "store no learning", "confused"),
+            (),
+        ),
+        (
+            "walkthrough",
+            (
+                "private repositories",
+                "file-stats-only",
+                "heuristic effort",
+                "no ai summary",
+                "per-file blurbs",
+            ),
+            (),
+        ),
         ("docstrings", (".py", "eyes", "+1", "-1"), ()),
         ("fix", ("eyes", "+1", "-1"), ()),
         ("tests", ("eyes", "+1", "-1"), ()),
@@ -161,6 +189,16 @@ def _check_command_behavior_contracts(
     doc_contracts: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("inline ask disabled no_op", ("inline review-thread", "no_op", "elder is disabled")),
         ("manual grug:walkthrough timing", ("queues a teller walkthrough immediately", "next push or reopen", "labeled")),
+        (
+            "ADR-0030 private-repository behavior",
+            (
+                "adr-0030",
+                "0030-reviews-of-private-repositories-run-on-self-hosted-models-only.md",
+                "unknown visibility",
+                "engine:private",
+                "cloud-only",
+            ),
+        ),
     )
     for label, required in doc_contracts:
         missing = [p for p in required if p.lower() not in md_norm]
@@ -178,6 +216,61 @@ def _check_readme_walkthrough_timing(readme: str) -> list[str]:
     if missing:
         return [f"README.md Teller walkthrough timing drift: missing {missing}"]
     return []
+
+
+def _check_phrase_contracts(
+    doc_text: str,
+    doc_label: str,
+    contracts: tuple[tuple[str, tuple[str, ...]], ...],
+) -> list[str]:
+    """Check that normalized `doc_text` contains every required phrase for each contract."""
+    norm = _normalize_ws(doc_text)
+    errors: list[str] = []
+    for label, required in contracts:
+        missing = [p for p in required if p.lower() not in norm]
+        if missing:
+            errors.append(f"Contract drift for {label} in {doc_label}: missing {missing}")
+    return errors
+
+
+def _check_readme_private_repo_contracts(readme: str) -> list[str]:
+    """Verify `README.md` retains ADR-0030 private-repo limits for Guard, Teller, and /grug ask."""
+    contracts: tuple[tuple[str, tuple[str, ...]], ...] = (
+        (
+            "Guard private-repo CVE skip",
+            ("adr-0030", "skips dependency cve lookups", "unchecked dependencies", "guard check summary"),
+        ),
+        (
+            "Teller private-repo fallback",
+            ("file-stats-only", "without an ai summary", "per-file blurbs"),
+        ),
+        (
+            "/grug ask private-repo refusal",
+            ("unavailable on private repositories", "tired-rock", "-1 reaction"),
+        ),
+    )
+    return _check_phrase_contracts(readme, "README.md", contracts)
+
+
+def _check_troubleshooting_private_repo_contracts(
+    doc: str, *, tired_msg: str, unjudged_reaction: str,
+) -> list[str]:
+    """Verify `docs/TROUBLESHOOTING.md` retains ADR-0030 private-repo guidance."""
+    contracts: tuple[tuple[str, tuple[str, ...]], ...] = (
+        (
+            "/grug ask private-repo no-retry",
+            ("adr-0030", "unknown visibility", "engine:private", tired_msg, "retrying will not succeed"),
+        ),
+        (
+            "Teller private-repo fallback",
+            ("file-stats-only", "heuristic", "(llm summary degraded to fallback)"),
+        ),
+        (
+            "Reply-learning private-repo confused reaction",
+            ("not classified", "no learning", unjudged_reaction),
+        ),
+    )
+    return _check_phrase_contracts(doc, "docs/TROUBLESHOOTING.md", contracts)
 
 
 def _parse_markdown_section_table(markdown: str, heading: str) -> list[list[str]]:
@@ -439,4 +532,108 @@ def test_commands_doc_drift_detector_catches_contract_regressions():
         assert any(expected_fragment in e for e in errors), (
             f"expected {expected_fragment!r} in drift errors, got {errors}"
         )
+
+
+def test_adr0030_private_repo_docs_match_runtime_sources():
+    """Pin ADR-0030 private-repo docs in `docs/COMMANDS.md`, `README.md`, and
+    `docs/TROUBLESHOOTING.md` against the shipped runtime contracts in:
+    - `services/_shared/private_code.py` (`private_or_unknown`)
+    - `services/_shared/llm_client.py` (`_interactive_refused`)
+    - `services/webhook/ask_job.py` (`_ASK_TIRED`)
+    - `services/_shared/personas/walkthrough/dispatch.py` (degraded fallback summary)
+    - `services/webhook/learn_job.py` (`LEARN_REACTION_UNJUDGED`)
+    - `services/_shared/personas/guard/dispatch.py` (`_DEPS_NOT_CHECKED`)
+    """
+    from pathlib import Path
+
+    import ask_job
+    import learn_job
+    import llm_client
+    import private_code
+    from personas.guard import dispatch as guard_dispatch
+
+    # Ground expectations in shipped runtime behavior.
+    assert private_code.private_or_unknown({"repo_private": True}) is True
+    assert private_code.private_or_unknown({}) is True
+    assert private_code.private_or_unknown({"repo_private": False, "engine_private": True}) is True
+    assert private_code.private_or_unknown({"repo_private": False}) is False
+    for call in ("ask", "teller", "learn"):
+        assert llm_client._interactive_refused(call, {"repo_private": True}) is True
+        assert llm_client._interactive_refused(call, {"repo_private": False}) is False
+    assert "thinking-rock is tired" in ask_job._ASK_TIRED
+    assert learn_job.LEARN_REACTION_UNJUDGED == "confused"
+    assert "private repository" in guard_dispatch._DEPS_NOT_CHECKED
+    assert "not checked" in guard_dispatch._DEPS_NOT_CHECKED
+
+    repo_root = Path(__file__).resolve().parents[3]
+    walkthrough_src = (
+        repo_root / "services" / "_shared" / "personas" / "walkthrough" / "dispatch.py"
+    ).read_text(encoding="utf-8")
+    assert "(LLM summary degraded to fallback)" in walkthrough_src
+
+    commands_md = (repo_root / "docs" / "COMMANDS.md").read_text(encoding="utf-8")
+    readme_md = (repo_root / "README.md").read_text(encoding="utf-8")
+    troubleshooting_md = (repo_root / "docs" / "TROUBLESHOOTING.md").read_text(encoding="utf-8")
+
+    assert _check_commands_doc_drift(commands_md) == []
+    assert _check_readme_private_repo_contracts(readme_md) == []
+    assert _check_troubleshooting_private_repo_contracts(
+        troubleshooting_md,
+        tired_msg=ask_job._ASK_TIRED,
+        unjudged_reaction=learn_job.LEARN_REACTION_UNJUDGED,
+    ) == []
+
+
+def test_adr0030_private_repo_doc_drift_detectors_catch_mutations():
+    """Verify the ADR-0030 doc drift detectors catch regressions when required
+    private-repository notes are removed from `docs/COMMANDS.md`, `README.md`,
+    or `docs/TROUBLESHOOTING.md` (Refs #2335, ADR-0030)."""
+    import re
+    from pathlib import Path
+
+    import ask_job
+    import learn_job
+
+    repo_root = Path(__file__).resolve().parents[3]
+    commands_md = (repo_root / "docs" / "COMMANDS.md").read_text(encoding="utf-8")
+    readme_md = (repo_root / "README.md").read_text(encoding="utf-8")
+    troubleshooting_md = (repo_root / "docs" / "TROUBLESHOOTING.md").read_text(encoding="utf-8")
+
+    commands_mutations = [
+        (r"tired-rock fallback", "fallback", "`ask` row"),
+        (r"store no learning", "no-op", "`learnings` row"),
+        (r"heuristic effort", "default effort", "`walkthrough` row"),
+        (r"unknown\s+visibility", "other visibility", "ADR-0030 private-repository behavior"),
+    ]
+    for pattern, replacement, expected in commands_mutations:
+        mutated, count = re.subn(pattern, replacement, commands_md)
+        assert count > 0, f"COMMANDS.md mutation pattern not found: {pattern!r}"
+        errors = _check_commands_doc_drift(mutated)
+        assert any(expected in e for e in errors), f"expected {expected!r}, got {errors}"
+
+    readme_mutations = [
+        (r"skips dependency CVE lookups", "runs CVE lookups", "Guard private-repo CVE skip"),
+        (r"file-stats-only", "full", "Teller private-repo fallback"),
+        (r"Unavailable on private repositories", "Works everywhere", "/grug ask private-repo refusal"),
+    ]
+    for pattern, replacement, expected in readme_mutations:
+        mutated, count = re.subn(pattern, replacement, readme_md)
+        assert count > 0, f"README.md mutation pattern not found: {pattern!r}"
+        errors = _check_readme_private_repo_contracts(mutated)
+        assert any(expected in e for e in errors), f"expected {expected!r}, got {errors}"
+
+    troubleshooting_mutations = [
+        (r"retrying will not succeed", "try again later", "/grug ask private-repo no-retry"),
+        (r"\(LLM summary degraded to fallback\)", "", "Teller private-repo fallback"),
+        (r"not\s+classified", "ignored", "Reply-learning private-repo confused reaction"),
+    ]
+    for pattern, replacement, expected in troubleshooting_mutations:
+        mutated, count = re.subn(pattern, replacement, troubleshooting_md)
+        assert count > 0, f"TROUBLESHOOTING.md mutation pattern not found: {pattern!r}"
+        errors = _check_troubleshooting_private_repo_contracts(
+            mutated,
+            tired_msg=ask_job._ASK_TIRED,
+            unjudged_reaction=learn_job.LEARN_REACTION_UNJUDGED,
+        )
+        assert any(expected in e for e in errors), f"expected {expected!r}, got {errors}"
 
