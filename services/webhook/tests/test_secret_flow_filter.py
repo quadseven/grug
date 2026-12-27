@@ -178,90 +178,63 @@ def test_other_rules_and_non_python_files_are_untouched():
 
 
 # The finding fired on the prose comment that opens a YAML test scenario. The
-# first line below has that comment's shape with a neutral name. The expected
-# values come from the report's rule: no finding on a comment or data line with
-# no logging call and no credential value.
+# first line below has that comment's shape with a neutral name, dated reading
+# included. YAML takes the measurement rule Python comments have, no more.
 _YAML_PATH = "data/scenarios/demo.yaml"
-_YAML = """# A quester holds Sunken Treasure, a scripted event quest: read on 2026-12-01.
-id: demo
-description: The quest ends when the scripted event runs
-other: The quest ends when the scripted event runs
-
-# Reach the demo host at 192{dot}0{dot}2{dot}10 when the run stops.
-
-# Ask the demo owner on +1 555 010 0199.
-
-# The demo password is in the run notes.
-
-# First line of a block that names nothing.
-# sk-demo-not-a-real-token
-summary: "${{DEMO_VALUE}}"
-title: "{{{{ demo.value }}}}"
-label: sk-demo-not-a-real-token
-help: |
-run: echo "$DEMO_TOKEN"
-""".format(dot=".")
+_YAML_MEASURED = "# A quester holds Sunken Treasure, a scripted event quest: read on 2026-12-01."
 
 
-def _yaml_dropped(needle: str, path: str = _YAML_PATH) -> bool:
+def _yaml_finding_kept(text: str, path: str = _YAML_PATH) -> bool:
     finding = Finding(
-        file=path, line=_line(_YAML, needle), severity="high",
+        file=path, line=1, severity="high",
         rule_name="secret-in-log-or-trace", message="m", suggestion=None,
     )
-    kept, dropped = filter_leak_route_findings((finding,), {path: _YAML})
+    kept, dropped = filter_leak_route_findings((finding,), {path: text})
     assert (kept, dropped) in (((), 1), ((finding,), 0))
-    return dropped == 1
+    return dropped == 0
 
 
 @pytest.mark.parametrize("path", [_YAML_PATH, "a.yml"])
-@pytest.mark.parametrize("needle", ["# A quester holds", "description:"])
-def test_yaml_prose_with_nothing_sensitive_is_dropped(path, needle):
-    assert _yaml_dropped(needle, path)
+def test_a_yaml_measurement_comment_is_dropped(path):
+    assert not _yaml_finding_kept(f"{_YAML_MEASURED}\nid: demo\n", path)
 
 
-@pytest.mark.parametrize("needle", [
-    "# Reach the demo host",
-    "# Ask the demo owner",
-    "# The demo password",
-    "# First line of a block",
-    "id: demo",
-    "other:",
-    "summary:",
-    "title:",
-    "label:",
-    "help:",
-    "run: echo",
+@pytest.mark.parametrize("line", [
+    "# A plain note with no reading in it.",
+    "description: The quest ends when the scripted event runs, read on 2026-12-01",
+    "id: demo  # read on 2026-12-01",
+    'run: echo "$DEMO_TOKEN"  # read on 2026-12-01',
+    "help: |",
 ])
-def test_yaml_line_that_may_hold_or_print_a_value_is_kept(needle):
-    assert not _yaml_dropped(needle)
+def test_a_yaml_line_that_is_no_measurement_comment_is_kept(line):
+    assert _yaml_finding_kept(line + "\n")
 
 
-@pytest.mark.parametrize("text", [
-    "description: The quest ends\n  sk-demo-not-a-real-token\n",
-    "description: The quest ends\n\n    sk-demo-not-a-real-token\n",
-    "- description: The quest ends\n    sk-demo-not-a-real-token\n",
-    'description: "The quest ends\nsk-demo-not-a-real-token"\n',
-    "description: 'The quest ends\n  sk-demo-not-a-real-token'\n",
-])
-def test_yaml_value_that_runs_on_below_its_line_is_kept(text):
-    finding = Finding(
-        file=_YAML_PATH, line=1, severity="high",
-        rule_name="secret-in-log-or-trace", message="m", suggestion=None,
-    )
-    assert filter_leak_route_findings((finding,), {_YAML_PATH: text}) == ((finding,), 0)
+# Shapes the second reader of this change found dropped by its first version.
+_YAML_SENSITIVE = [
+    "postgres://demo:hunter2@db/demo",
+    "https://chat.example/hooks/T0/B0/x",
+    "api key abc123xyz",
+    "Bearer abc123def",
+    "Authorization: Basic ZGVtbzpkZW1v",
+    "pass hunter2",
+    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    "9f86d081884c7d65",
+    'run: echo "$DEMO_VALUE"',
+    "run: echo ${DEMO_VALUE}",
+    "the demo webhook",
+    "the demo password",
+    "sk-demo-not-a-real-token",
+    "demo@example.com",
+]
 
 
-@pytest.mark.parametrize("text", [
-    "- description: The quest ends\n  id: demo\n",
-    'description: "The quest ends"\nid: demo\n',
-    "description: The quest ends",
-])
-def test_yaml_value_that_ends_on_its_line_is_dropped(text):
-    finding = Finding(
-        file=_YAML_PATH, line=1, severity="high",
-        rule_name="secret-in-log-or-trace", message="m", suggestion=None,
-    )
-    assert filter_leak_route_findings((finding,), {_YAML_PATH: text}) == ((), 1)
+@pytest.mark.parametrize("shape", _YAML_SENSITIVE)
+@pytest.mark.parametrize("dated", ["", " read on 2026-12-01"])
+def test_a_yaml_comment_with_a_sensitive_shape_is_kept(shape, dated):
+    """With a date the comment reads as a measurement, so only the shape keeps it."""
+    assert _yaml_finding_kept(f"# {shape}{dated}\n")
+    assert _yaml_finding_kept(f"{_YAML_MEASURED}\n# {shape}\n"), "the whole block is read"
 
 
 def test_yaml_bad_line_fails_open():
@@ -269,7 +242,7 @@ def test_yaml_bad_line_fails_open():
         file=_YAML_PATH, line=999, severity="high",
         rule_name="secret-in-log-or-trace", message="m", suggestion=None,
     )
-    assert filter_leak_route_findings((finding,), {_YAML_PATH: _YAML}) == ((finding,), 0)
+    assert filter_leak_route_findings((finding,), {_YAML_PATH: _YAML_MEASURED}) == ((finding,), 0)
 
 
 def test_unknown_text_bad_line_or_syntax_error_fails_open():

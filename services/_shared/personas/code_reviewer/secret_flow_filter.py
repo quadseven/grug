@@ -32,11 +32,9 @@ date, a coordinate triple, or a duration beside an issue reference) and holds no
 private hostname, an e-mail, a device address, a credential or a long
 token: a dated test-realm reading or a game-world position is not a secret.
 
-On a YAML file it drops the finding when the flagged line is a full-line
-comment whose comment block holds nothing sensitive (the list above, or a
-phone number), or a `description`-like key with a plain one-line value that
-holds none of it either and expands no variable. Neither line can write a
-value to a log. Every other YAML line is kept.
+On a YAML file only that measurement rule applies: a full-line comment whose
+block reads as a measurement and holds nothing sensitive. Every other YAML
+line keeps its finding.
 
 Anything with a sink that takes an unwrapped argument is KEPT, as is a
 description built by interpolation, a secret written to any other field
@@ -99,16 +97,12 @@ _SENSITIVE_IN_COMMENT = re.compile(
     r"|(?:key|serial)\w*\s*(?:[:=]|is\b)"
     r"|(?:gh[opsur]_|github_pat_|glpat-|sk-|xox[abeprs]-|AKIA|ASIA|AIza)[\w-]{8,}"
     r"|-----BEGIN"
-    r"|\b(?=[A-Za-z0-9+=_-]*\d)(?=[A-Za-z0-9+=_-]*[A-Za-z])[A-Za-z0-9+=_-]{20,}\b",
+    r"|\b(?=[A-Za-z0-9+/=_-]*\d)(?=[A-Za-z0-9+/=_-]*[A-Za-z])[A-Za-z0-9+/=_-]{20,}\b"
+    r"|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{12,}\b"  # a bare hex key
+    r"|\b(?:pass|bearer|authorization|webhook)\b|\bapi[ _-]?key\b"
+    r"|://|\$[\w{(]",                                        # a URL, a variable
     re.IGNORECASE,
 )
-
-# A phone number is personal data too. Dates are cut out before this is read.
-_PHONE = re.compile(r"\+?\d[\d ().-]{7,}\d")
-# One `key: value` line of YAML, or a list item that opens with one.
-_YAML_MEMBER = re.compile(r"\s*(?:-\s+)?([A-Za-z_][\w-]*):\s+(\S.*)")
-# A value that expands a variable or template, or opens a block, alias or tag.
-_YAML_NOT_PLAIN = re.compile(r"\$|\{\{|^[|>&*!\[{]")
 
 
 def _comment_block(lines: list[str], index: int) -> str:
@@ -133,42 +127,6 @@ def _is_measurement_comment(text: str, line: int) -> bool:
     if _ISO_DATE.search(block) or _COORDINATE.search(block):
         return True
     return bool(_ISSUE_REF.search(block) and _DURATION.search(block))
-
-
-def _holds_nothing_sensitive(text: str) -> bool:
-    return not (
-        _SENSITIVE_IN_COMMENT.search(text)
-        or _PHONE.search(_ISO_DATE.sub(" ", text))
-    )
-
-
-def _yaml_value_ends_on_its_line(lines: list[str], index: int, member: re.Match[str]) -> bool:
-    """False when the value may run on below, where nothing here has read it: a
-    quote left open, or a next line indented deeper than the key."""
-    value = member.group(2).rstrip()
-    if value[0] in "\"'" and (len(value) < 2 or value[-1] != value[0]):
-        return False
-    below = next((line for line in lines[index + 1:] if line.strip()), "")
-    return len(below) - len(below.lstrip()) <= member.start(1)
-
-
-def _yaml_line_is_plain_prose(text: str, line: int) -> bool:
-    """True when 1-based `line` of a YAML `text` is a comment, or the plain
-    value of a `description`-like key, that holds nothing sensitive."""
-    lines = text.split("\n")
-    if not 1 <= line <= len(lines):
-        return False
-    raw = lines[line - 1]
-    if raw.lstrip().startswith("#"):
-        return _holds_nothing_sensitive(_comment_block(lines, line - 1))
-    member = _YAML_MEMBER.fullmatch(raw)
-    return bool(
-        member
-        and member.group(1).lower() in _DESCRIPTION_KEYWORDS
-        and not _YAML_NOT_PLAIN.search(member.group(2))
-        and _holds_nothing_sensitive(raw)
-        and _yaml_value_ends_on_its_line(lines, line - 1, member)
-    )
 
 
 def _call_name(node: ast.Call) -> str:
@@ -367,7 +325,7 @@ def _no_leak_route_in(path: str, text: str, line: int) -> bool:
     if path.endswith(".json"):
         return _json_line_is_reference_only(text, line)
     if path.endswith((".yaml", ".yml")):
-        return _yaml_line_is_plain_prose(text, line)
+        return _is_measurement_comment(text, line)
     return False
 
 
