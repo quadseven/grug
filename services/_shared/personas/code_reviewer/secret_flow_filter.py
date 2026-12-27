@@ -32,6 +32,12 @@ date, a coordinate triple, or a duration beside an issue reference) and holds no
 private hostname, an e-mail, a device address, a credential or a long
 token: a dated test-realm reading or a game-world position is not a secret.
 
+On a YAML file it drops the finding when the flagged line is a full-line
+comment whose comment block holds nothing sensitive (the list above, or a
+phone number), or a `description`-like key with a plain one-line value that
+holds none of it either and expands no variable. Neither line can write a
+value to a log. Every other YAML line is kept.
+
 Anything with a sink that takes an unwrapped argument is KEPT, as is a
 description built by interpolation, a secret written to any other field
 (including a non-secure parameter type), a file that does not parse and a
@@ -97,6 +103,13 @@ _SENSITIVE_IN_COMMENT = re.compile(
     re.IGNORECASE,
 )
 
+# A phone number is personal data too. Dates are cut out before this is read.
+_PHONE = re.compile(r"\+?\d[\d ().-]{7,}\d")
+# One `key: value` line of YAML, or a list item that opens with one.
+_YAML_MEMBER = re.compile(r"\s*(?:-\s+)?([A-Za-z_][\w-]*):\s+(\S.*)")
+# A value that expands a variable or template, or opens a block, alias or tag.
+_YAML_NOT_PLAIN = re.compile(r"\$|\{\{|^[|>&*!\[{]")
+
 
 def _comment_block(lines: list[str], index: int) -> str:
     """The run of full-line comments around `lines[index]`."""
@@ -120,6 +133,31 @@ def _is_measurement_comment(text: str, line: int) -> bool:
     if _ISO_DATE.search(block) or _COORDINATE.search(block):
         return True
     return bool(_ISSUE_REF.search(block) and _DURATION.search(block))
+
+
+def _holds_nothing_sensitive(text: str) -> bool:
+    return not (
+        _SENSITIVE_IN_COMMENT.search(text)
+        or _PHONE.search(_ISO_DATE.sub(" ", text))
+    )
+
+
+def _yaml_line_is_plain_prose(text: str, line: int) -> bool:
+    """True when 1-based `line` of a YAML `text` is a comment, or the plain
+    value of a `description`-like key, that holds nothing sensitive."""
+    lines = text.split("\n")
+    if not 1 <= line <= len(lines):
+        return False
+    raw = lines[line - 1]
+    if raw.lstrip().startswith("#"):
+        return _holds_nothing_sensitive(_comment_block(lines, line - 1))
+    member = _YAML_MEMBER.fullmatch(raw)
+    return bool(
+        member
+        and member.group(1).lower() in _DESCRIPTION_KEYWORDS
+        and not _YAML_NOT_PLAIN.search(member.group(2))
+        and _holds_nothing_sensitive(raw)
+    )
 
 
 def _call_name(node: ast.Call) -> str:
@@ -317,6 +355,8 @@ def _no_leak_route_in(path: str, text: str, line: int) -> bool:
         return _is_measurement_comment(text, line) or _no_leak_route(text, line)
     if path.endswith(".json"):
         return _json_line_is_reference_only(text, line)
+    if path.endswith((".yaml", ".yml")):
+        return _yaml_line_is_plain_prose(text, line)
     return False
 
 
