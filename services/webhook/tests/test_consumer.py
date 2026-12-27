@@ -1937,6 +1937,29 @@ def test_no_redrive_policy_is_never_a_final_attempt(monkeypatch):
     assert consumer._is_final_attempt("q", 99) is False
 
 
+def test_transient_redrive_policy_error_does_not_poison_cache(monkeypatch):
+    """A transient GetQueueAttributes failure must not permanently disable
+    terminal DLQ announcements for the pod's lifetime."""
+    import consumer
+    consumer._max_receive_count.cache_clear()
+    attempts = 0
+
+    class FlakySqs:
+        def get_queue_attributes(self, QueueUrl, AttributeNames):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("transient sqs timeout")
+            return {"Attributes": {"RedrivePolicy": json.dumps(
+                {"deadLetterTargetArn": "arn:x", "maxReceiveCount": 5})}}
+
+    monkeypatch.setattr(consumer, "_sqs", FlakySqs())
+    assert consumer._is_final_attempt("q", 5) is False
+    assert consumer._is_final_attempt("q", 5) is True
+    assert consumer._is_final_attempt("q", 4) is False
+    assert attempts == 2
+
+
 def test_terminal_failure_completes_the_elder_check(monkeypatch):
     """grug#891 core: on the LAST attempt the PR must be marked. #2511 merged
     with no Elder verdict on the commit that landed because nothing was."""
