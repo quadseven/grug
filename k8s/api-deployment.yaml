@@ -40,13 +40,22 @@ spec:
       nodeSelector:
         kubernetes.io/arch: arm64
       # Spread the replicas across zones (lan / oci-iad / oci-ord node
-      # labels) and nodes. Both SOFT (ScheduleAnyway / preferred): a strict
+      # labels), SOFT, and across nodes, HARD (second rule). A strict zone
       # constraint would count a dead zone as an empty domain and block the
       # replacement pod during exactly the outage this exists to survive.
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: topology.kubernetes.io/zone
           whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: grug-api}
+        # HARD: never both copies on one machine, as on oci-iad on 2026-12-27.
+        # Three machines qualify, so one may be down. pod-template-hash counts
+        # one version at a time, so a rollout's extra pod still fits.
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          matchLabelKeys: [pod-template-hash]
           labelSelector:
             matchLabels: {app: grug-api}
       affinity:
