@@ -269,6 +269,19 @@ def test_the_note_names_file_lines_and_length():
     assert _left(_body(), note) == [] and "other.py" not in note
 
 
+def test_the_note_numbers_the_lines_of_a_second_key_from_the_top_of_the_file():
+    one, two = _key(1), _key(2)
+    text = "\n".join([*CODE, *one, *CODE, *two, *CODE])
+    evidence = assemble_evidence([], file_contents={"src/two.py": text})
+    first = len(CODE) + 2
+    second = 2 * len(CODE) + len(one) + 2
+    count = len(one) - 2
+    assert (
+        f"`src/two.py` lines {first}-{first + count - 1}, {second}-{second + count - 1}"
+        in masked_keys_note(evidence)
+    )
+
+
 def test_no_key_no_note():
     evidence = assemble_evidence([Hunk(path="a.py", body=f"@@ -1 +1,2 @@\n x\n+# {BEGIN}")])
     assert masked_keys_note(evidence) == ""
