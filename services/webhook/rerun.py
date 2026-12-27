@@ -1312,7 +1312,7 @@ def _run_one(
             raise
         _settle_command_reaction(
             job, install_id=install_id, owner=owner, repo_name=repo_name,
-            pr_number=pr_number, done=False,
+            done=False,
         )
         return decide_review(job, None).status
     repo_id = int(pr["base"]["repo"]["id"])
