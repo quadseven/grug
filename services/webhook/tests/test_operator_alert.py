@@ -172,6 +172,18 @@ def test_a_refused_write_frees_the_claim_and_never_raises(hub) -> None:
     assert oa.raise_backend_unusable("poolside", 404, now=DAY) == "opened"
 
 
+def test_an_unlisted_self_hosted_model_opens_one_issue_and_a_listed_one_closes_it(hub) -> None:
+    bad_from(-3, oa.UNLISTED_MODEL)
+    assert oa.raise_backend_unusable(oa.UNLISTED_MODEL, 0, now=DAY) == "opened"
+    issue = hub.posts[0]
+    assert "is on no list" in issue["title"]
+    assert "GRUG_CAVE_TRUSTED_EMPTY_MODELS" in issue["body"]
+    assert "GRUG_CAVE_SECOND_LOOK_MODELS" in issue["body"]
+    assert "HTTP" not in issue["body"]
+    assert oa.resolve_backend_usable(oa.UNLISTED_MODEL, now=after(1)) == "closed"
+    assert hub.issues[0]["state"] == "closed"
+
+
 def test_unset_repo_disables_the_alert(monkeypatch) -> None:
     monkeypatch.delenv(oa.ALERT_REPO_ENV, raising=False)
     with patch.object(oa.httpx, "post") as post, patch.object(oa, "_start") as start:

@@ -44,7 +44,7 @@ def _openai_json_response(findings_json: str) -> dict:
 
 def _findings_answer() -> httpx.Response:
     body = json.dumps({"findings": [
-        {"rule_name": "null-deref", "file": "src/x.py", "line": 1, "message": "m"},
+        {"path": "src/x.py", "line": 1, "rule": "null-deref", "severity": "low", "message": "m"},
     ]})
     return httpx.Response(200, json=_openai_json_response(body))
 

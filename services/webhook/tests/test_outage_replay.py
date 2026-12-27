@@ -122,7 +122,7 @@ def chief_replay(monkeypatch):
     def post_check(_token, _owner, _repo, result, *, external_id):
         runs.append(
             {
-                "app": {"id": 77},
+                "app": {"id": 77, "slug": "grug-tribe"},
                 "external_id": external_id,
                 "name": result.name,
                 "head_sha": result.head_sha,

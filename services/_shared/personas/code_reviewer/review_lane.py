@@ -139,8 +139,7 @@ def _is_doc(path: str) -> bool:
         # `requirements.txt` and friends are manifests, caught earlier; a
         # `.txt` anywhere else reads as prose.
         return True
-    stem = name.split(".", 1)[0]
-    return stem in _DOC_NAMES or (
+    return name in _DOC_NAMES or (
         any(seg in _DOC_DIRS for seg in parts[:-1])
         and name.endswith((".png", ".svg", ".jpg", ".jpeg", ".gif", ".webp"))
     )

@@ -255,7 +255,7 @@ With Python 3.13 and uv:
 - Web, on Node 20: `cd web && npm ci && npm test && npm run build`.
 - `grugthink`: see `check.grugthink.yml`. It uses Python 3.12 and a pgvector Postgres.
 - PR body: `make chief-check REPO=quadseven/grug BODY=pr.md`. Exit 1 means Chief would hold it.
-- Leak check before a commit: `git config core.hooksPath .githooks` once per clone. The hook runs `scripts/check_private_leaks.py --staged`, which lacks the cross-repo-ref and signature rules CI applies; see Pitfalls for the full check.
+- Leak check before a commit: run `git config core.hooksPath .githooks` once per clone. The hook checks staged changes offline with the shared shape rules, the CI caller’s allowed refs and the local key fragment rule. CI also checks the private deny-list, commit history and PR text.
 
 ## Checks
 
@@ -287,7 +287,7 @@ Read the live list with `gh api repos/quadseven/grug/rules/branches/main`. Rules
 
 ## Deploy
 
-Deploys run from pushes to main:
+Deploys run from pushes to main. The path filters have no exception for Markdown, so a guide added under `services/`, `k8s/` or `grugthink/` would roll those pods; keep such text in this file.
 
 - `deploy.k8s.yml` on `services/**`, `k8s/**` and its rollout scripts. It promotes the PR's `pr-<n>` image digest when ADR-0016's checks pass and rebuilds otherwise. `deploy.rollback.yml` re-applies the last good digests.
 - `iac.deploy.yml` runs `pulumi up` on stack `prod` on every push, then a smoke test.
@@ -305,28 +305,27 @@ Deploys run from pushes to main:
 
 The section `How work moves here` above is synced. These lines are where this repo differs.
 
+- Chief applies the Hunt Plan to App and human authors alike; attribution and lane footers are not exceptions.
 - Leak scan: `allowed-repo-refs` in `guard.private-leaks.yml` exempts only a bare `name#N`.
 - Trust gate: none here. No workflow runs on a self-hosted runner.
 
 ## Pitfalls
 
-- Settle threads only after complete model coverage, but preserve the separate same-head approval rule for a degraded re-review with no new blocking verdict and no omitted paths (the formal-verdict regression test covers both modes).
-
-- A new thread comparison must use the existing shared listing, preserve the resolver fallback when listing fails, and mock the comparison token in dispatch fixtures; otherwise the listing identity and offline re-review tests fail (#2297).
-
-- A test fake for a compare request can catch the existing review diff ancestry request too. Match the original finding commit in the URL and return the appropriate response for each compare path (#2297).
-
-- A renamed repository returns a redirect on the open pull request list. Resolve the stored ID within the installation and scope retries to one repository so a stale name cannot stop check recovery for its neighbors.
-
-- A test path can contain prose or quoted assertions. Check the added syntax in the head file before exempting verification work (#2240).
 One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
 
+- A Chief hold title may end in a skipped-row notice when an optional plan is absent. Test the required hold text and the optional row's notice separately.
+- Importing Elder's finding types in Chief's ticket checks loads the model client and breaks local checks without a cloud region. Keep text classifiers dependency-free and run the isolated import test in `services/webhook/tests/test_dor_ticket_evidence.py` (#2145).
+- Settle threads only after complete model coverage, but preserve the separate same-head approval rule for a degraded re-review with no new blocking verdict and no omitted paths (the formal-verdict regression test covers both modes).
+- A new thread comparison must use the existing shared listing, preserve the resolver fallback when listing fails, and mock the comparison token in dispatch fixtures; otherwise the listing identity and offline re-review tests fail (#2297).
+- A test fake for a compare request can catch the existing review diff ancestry request too. Match the original finding commit in the URL and return the appropriate response for each compare path (#2297).
+- A renamed repository returns a redirect on the open pull request list. Resolve the stored ID within the installation and scope retries to one repository so a stale name cannot stop check recovery for its neighbors.
+- A test path can contain prose or quoted assertions. Check the added syntax in the head file before exempting verification work (#2240).
 - A test whose expected value is copied from the code's own output: Elder raises `unsourced-test-oracle`; write the expected value from the ticket or the rule, and name that source in the test's docstring.
 - A ticket box proven by a command run rather than a diff hunk: Elder raises `partial-delivery`; quote the box with its `Evidence:` line under `## Ticket evidence` and answer the thread with the run link.
 - A broad `except Exception` around an HTTP read: Elder raises `broad-except-masks-bug`; catch the exceptions the call can raise, such as `httpx.HTTPError` and `ValueError`.
 - A Chief or Elder behavior change without its README line: Elder raises `doc-code-claim-drift` on the README; update the Contributing check table in the same PR.
 - A hand copy of the synced block: it drifts from the template and the next sync PR rewrites it; copy the block above the marker byte for byte from `templates/public-repo/AGENTS.md` in `quadseven/infra-public`.
-- A cross-repo ref such as `owner/name#N`, or a signature comment carrying `host=` or `session=`, in a PR body or diff: the commit hook passes it, then CI's leak scan fails `[private-issue-ref]` (24 runs on 14 PRs, #1949, #2030, #2123) or `[private-provenance]` (17 runs on 9 PRs, #2035, #2050, #2116); cite another repo only as a bare `name#N` listed in `allowed-repo-refs`, or by its shape, and run the shared scanner from a `quadseven/infra-public` checkout before pushing: `python3 <checkout>/.github/scripts/check_private_leaks.py --text-file pr.md`, then `--diff origin/main...HEAD`.
+- The hook and CI reject owner-qualified cross-repo refs when only the bare repo name is allowed, and reject signature comments with host or session fields. Use a bare ref from `allowed-repo-refs` and omit those fields. Run `leak-scan --text-file pr.md` on the body and `leak-scan --diff origin/main...HEAD` on the branch with the same allowed refs.
 - A claim in the PR body, a docstring or a comment that no hunk delivers: Elder raises `unsupported-claim` (26 findings on 16 PRs, #1940, #1952, #2065); point each claim at the hunk or test that proves it, and say plainly what the PR did not do, such as a baseline it did not re-record.
 - A new function over cyclomatic 15 or cognitive 25, or code the linter's security and bug rules reject: Elder raises `high-complexity` (14 findings on 13 PRs, #1949, #2063, #2081) or `lint-security` and `lint-bug` (14 findings on 5 PRs, #1952, #2007, #2042); `make review-lint` (also the last step of `scripts-test`) fails on the security, bug and async findings on the lines you added, and on a suppression with no reason (`# noqa: B904 - reason`); for complexity run `git diff --name-only --diff-filter=AM origin/main -- '*.py' | xargs -r uvx --from 'ruff>=0.16,<0.17' ruff check --isolated --output-format concise --select C901 --config 'lint.mccabe.max-complexity = 15'`. It scores cyclomatic only, so split a long nested function anyway.
 - A read, then a write of shared state outside the lock, or across pods without a conditional write: Elder raises `race-condition` (7 findings on 7 PRs, #1954, #2007, #2081); hold the lock across the write, or make the write conditional on the value read.
@@ -334,3 +333,4 @@ One line per trap that cost an agent a retry or a wrong turn: the trap, the symp
 - A deleted test or assertion with no named replacement: Elder raises `weakened-test` (5 findings on 5 PRs, #1948, #2029, #2056); name in the PR body the test that now covers the behavior, or the ticket line that removes it.
 - A text sanitizer with no test that ordinary text survives: Elder raises `sanitizer-missing-negative-test` (5 findings on 4 PRs, #1973, #2069, #2158); add a case asserting plain text comes back unchanged.
 - A fully qualified issue reference alone passes Chief's link check but leaves the epic and box checks unevaluated. Include a plain `Refs #N` line for a same-repository ticket and verify that Chief reports its boxes.
+- A diff hunk names its file `file_path` and an evidence hunk names it `path`. Reading `path` on a diff hunk raises AttributeError, the security pass logs `unavailable`, and `grug python tests` fails (#2167). Count sensitive characters on evidence hunks with `path`.

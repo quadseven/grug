@@ -86,7 +86,6 @@ def test_recheck_label_runs_the_shared_chief_recheck(monkeypatch):
     recheck = MagicMock(return_value=(evaluation, {"result": "pass"}))
     monkeypatch.setattr("dispatcher.run_chief_recheck", recheck)
     monkeypatch.setattr("personas.tpm.persona.is_trusted_operator", lambda _pr: False)
-    monkeypatch.setattr("personas.tpm.persona.is_outside_human", lambda _pr: False)
     removed = []
     monkeypatch.setattr("httpx.delete", lambda *args, **kwargs: removed.append(args[0])
                        or _http_response(200))

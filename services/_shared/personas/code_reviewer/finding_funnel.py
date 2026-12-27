@@ -42,7 +42,7 @@ from personas.code_reviewer.persona import (
     with_dropped_since,
     with_findings,
 )
-from personas.code_reviewer.repo_config import _SEVERITY_RANK
+from personas.code_reviewer.repo_config import _SEVERITY_RANK, path_matches
 from personas.code_reviewer.secret_flow_filter import filter_leak_route_findings
 from personas.code_reviewer.shell_flow_filter import filter_checked_shell_findings
 from personas.code_reviewer.verify_only import should_demote_inline
@@ -169,7 +169,13 @@ def filter_intent_mismatches(
     installation_id: int = 0, pr: str = "",
 ) -> CodeReviewEvaluation:
     """Apply the deterministic intent-mismatch evidence filter (#1170), then
-    scope what is left to the boxes a Refs-only PR claims (#1218)."""
+    scope what is left to the boxes a Refs-only PR claims (#1218).
+
+    The code-only security pass has already removed the author's text, so a
+    missing quoted claim is not a reason to drop the finding (#2357). The
+    judge and the refute gate still read the code."""
+    if pr_context.get("code_only"):
+        return evaluation
     kept, dropped, lowered = filter_intent_mismatch_findings(evaluation.findings)
     body = str(pr_context.get("body") or "")
     kept, scope_dropped, scope_lowered = scope_intent_mismatch_to_claimed_boxes(
@@ -177,7 +183,7 @@ def filter_intent_mismatches(
         boxes=rendered_criteria_with_state(
             str(pr_context.get("linked_issue_context") or ""),
         ),
-        closed_issues=closes_refs(body),
+        closed_issues=closes_refs(body, repo=str(pr_context.get("repo") or "")),
         pr_body=body,
     )
     if kept != evaluation.findings:
@@ -222,6 +228,14 @@ def _counted(
     return with_dropped_since(after, check, before.findings)
 
 
+def _corpus_globs(context: Mapping[str, Any]) -> tuple[str, ...]:
+    """Only dispatch supplies base-ref corpus patterns. Reject scalar context values."""
+    patterns = context.get("corpus_globs")
+    if not isinstance(patterns, (tuple, list)):
+        return ()
+    return tuple(g for g in patterns if isinstance(g, str) and g.strip())
+
+
 def filter_findings(
     evaluation: CodeReviewEvaluation, file_contents: Mapping[str, str],
     pr_context: Mapping[str, Any], *, installation_id: int = 0, pr: str = "",
@@ -251,6 +265,14 @@ def filter_findings(
             )
         ),
     ))
+    # Unlike a fixture, the base declares these defects to be planted (#2263).
+    globs = _corpus_globs(pr_context)
+    if globs:
+        kept = tuple(
+            f for f in evaluation.findings
+            if not any(path_matches(f.file, glob) for glob in globs)
+        )
+        evaluation = _counted("corpus", evaluation, with_findings(evaluation, kept))
     evaluation = _counted("intent_not_claimed", evaluation, filter_intent_mismatches(
         evaluation, pr_context, installation_id=installation_id, pr=pr,
     ))

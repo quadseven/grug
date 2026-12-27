@@ -36,6 +36,9 @@ and the offline corpus runner call exactly the same code:
 - state and concurrency race (#2150): a read of shared state, an await or a
   yield, then a write that depends on the read. Medium and advisory, in
   TypeScript, Rust, Swift and Kotlin only (`state_race`).
+- wildcard grants (#2352): a `*` the diff adds to the verbs or resources of
+  a Kubernetes role, or to the actions of an IAM statement. High, and
+  decided by code alone (`wildcard_grant`).
 
 Pure: diff text, parsed hunks, file contents and PR text in; findings out.
 """
@@ -56,7 +59,7 @@ from personas.code_reviewer.destructive_edit import scan_destructive_edits
 from personas.code_reviewer.diff_parser import DiffHunk, FileChange, file_changes
 from personas.code_reviewer.fabricated_result import scan_fabricated_results
 from personas.code_reviewer.ha_bar import scan_ha_bar
-from personas.code_reviewer.intent_filter import body_claims_box
+from personas.code_reviewer.intent_filter import body_claims_box, unclaimed_deferrals
 from personas.code_reviewer.measurement_only import scan_measurement_only
 from personas.code_reviewer.partial_delivery import CriteriaJudge, scan_partial_delivery
 from personas.code_reviewer.persona import Finding
@@ -67,7 +70,10 @@ from personas.code_reviewer.unbacked_claim import MESSAGE_PREFIX as UNBACKED_PRE
 from personas.code_reviewer.unbacked_claim import RULE as UNBACKED_RULE
 from personas.code_reviewer.unbacked_claim import scan_unbacked_claims
 from personas.code_reviewer.weakened_verification import scan_weakened_verification
+from personas.code_reviewer.wildcard_grant import RULE as WILDCARD_GRANT
+from personas.code_reviewer.wildcard_grant import scan_wildcard_grants
 from personas.code_reviewer.wrong_target import scan_wrong_target
+from personas.tpm.dor_checks import ticket_box_key
 from personas.tpm.ticket_compliance import closes_refs
 
 log = logging.getLogger(__name__)
@@ -97,17 +103,22 @@ def criteria_in_scope(
     whose ticket the station closes on merge; and, on any other PR, a box in
     `claimed_states` (open by default) whose text the body repeats or names
     by number (a claim). A criterion a merged PR on the ticket delivered is
-    none of these (grug#1530)."""
+    none of these (grug#1530). A box quoted under `## Ticket evidence` as
+    not delivered by this PR is none of these either, including on a lane
+    PR with a Refs link (grug#2145): `Proof:` when the box cannot be met before
+    deploy, `Deferred:` when another slice owns it."""
     body = pr_body or ""
     boxes = tuple(boxes)
     closed = set(closes_refs(body))
     lane = is_lane_pr(body)
     issues = {b[0] for b in boxes}
     single = next(iter(issues)) if len(issues) == 1 else None
+    deferred = unclaimed_deferrals(boxes, body, single)
     return tuple(
         LinkedCriterion(issue, number, text)
         for issue, number, state, text in boxes
         if state != "delivered"
+        and (state != "open" or (issue, ticket_box_key(text)) not in deferred)
         and (
             issue in closed or lane
             or (
@@ -259,6 +270,7 @@ def lane_work_findings(
     run("fabricated-results", lambda: scan_fabricated_results(changes, hunks))
     run("ha-bar", lambda: scan_ha_bar(hunks, file_contents, repo=repo))
     run(STATE_RACE, lambda: scan_state_races(hunks, file_contents))
+    run(WILDCARD_GRANT, lambda: scan_wildcard_grants(hunks, file_contents))
     run(UNBACKED_CLAIMS, lambda: scan_unbacked_claims(
         pr_body, criteria=criteria, hunks=hunks,
     ))

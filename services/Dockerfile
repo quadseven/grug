@@ -132,6 +132,24 @@ RUN ln -s /opt/grug-opengrep/opengrep.bin /usr/local/bin/opengrep \
 COPY _shared/ ./_shared/
 COPY ${SERVICE}/ ./
 
+# Check the copied runtime tree without any source mounts (#2048).
+RUN AWS_DEFAULT_REGION=us-east-1 AWS_ACCESS_KEY_ID=smoke AWS_SECRET_ACCESS_KEY=smoke python -B - <<'PY'
+import os
+from pathlib import Path
+
+for path in ("tests", "_shared/tests", "conftest.py", "_shared/grug_shared_conftest.py"):
+    if Path(path).exists():
+        raise SystemExit(f"test code in service image: {path}")
+
+if os.environ["SERVICE"] == "webhook":
+    from guard_sast_counts import build_corpus
+
+    contents, languages, hunks = build_corpus()
+    if set(languages.values()) != {"python", "yaml", "swift"} or not contents or not hunks:
+        raise SystemExit("incomplete planted corpus")
+    print("Guard planted corpus:", sorted(languages.items()))
+PY
+
 # DELIBERATELY the last cache-key steps, below the pip install above.
 # DD_GIT_COMMIT_SHA is a different value on EVERY build (check.image-build.yml
 # passes the PR head sha, deploy.k8s.yml passes GITHUB_SHA). An ENV is a

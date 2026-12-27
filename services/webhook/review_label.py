@@ -33,6 +33,7 @@ from urllib.parse import quote
 
 import httpx
 
+from bot_identity import is_own_check_run
 from github_app_auth import with_install_token_retry
 from github_checks_client import list_check_runs_for_ref
 from personas.tribe import CHECK_ELDER, acceptable_check_names
@@ -210,6 +211,8 @@ def _elder_state_from_runs(runs: list[dict]) -> str:
     """`elder_check_state`'s pure core: the same answer from a listing."""
     concluded = False
     for run in runs:
+        if not is_own_check_run(run):
+            continue
         if str(run.get("name") or "") not in _ELDER_CHECK_NAMES:
             continue
         status = str(run.get("status") or "")
@@ -240,6 +243,8 @@ def elder_check_conclusion(*, token: str, owner: str, repo: str, head_sha: str) 
         )
         return ""
     for run in runs:
+        if not is_own_check_run(run):
+            continue
         if str(run.get("name") or "") not in _ELDER_CHECK_NAMES:
             continue
         if str(run.get("status") or "") == "completed":

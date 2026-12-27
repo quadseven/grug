@@ -8,7 +8,9 @@
 **/.venv
 **/venv
 **/.git
-*/tests
+**/tests
+**/conftest.py
+_shared/grug_shared_conftest.py
 **/*.md
 **/.dockerignore
 */Dockerfile*

@@ -49,12 +49,11 @@ from dataclasses import dataclass
 from typing import Literal
 
 from personas.code_reviewer.criteria_coverage import (
-    _LIVE_STATE_RE,
     _PROCESS_CRITERION_RE,
-    _TEST_CRITERION_RE,
     LinkedCriterion,
 )
 from personas.code_reviewer.diff_parser import DiffHunk, FileChange
+from personas.code_reviewer.observations import LIVE_STATE_RE, TEST_CRITERION_RE
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.test_paths import is_test_file
 from personas.code_reviewer.unbacked_claim import _LIVE_CLAIM_RE
@@ -189,7 +188,7 @@ def excluded(text: str) -> bool:
     operator actions, the pull request process, things kept as they were,
     the outcome of a run, and one of several alternatives."""
     return bool(
-        _LIVE_STATE_RE.search(text)
+        LIVE_STATE_RE.search(text)
         or _LIVE_CLAIM_RE.search(text)
         or _OPERATOR_RE.search(text)
         or _PROCESS_CRITERION_RE.search(text)
@@ -238,7 +237,7 @@ class _Changed:
 def _status(text: str, diff: _Changed) -> Status:
     if (
         _ASKS_FOR_TEST_RE.search(text)
-        and _TEST_CRITERION_RE.search(text)
+        and TEST_CRITERION_RE.search(text)
         and not diff.has_test
     ):
         return "missing"

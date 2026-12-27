@@ -257,13 +257,16 @@ class CodeReviewEvaluation:
 
 
 def _derive_conclusion(
-    findings: tuple[Finding, ...], degraded_reason: str | None,
+    findings: tuple[Finding, ...],
+    degraded_reason: str | None,
+    *,
+    reviewability_blocking: bool = False,
 ) -> CheckConclusion:
     """The ONE rule every `CodeReviewEvaluation` constructor uses to pick a
-    conclusion from findings + coverage: any high/critical finding blocks,
-    full stop; short of that, a degraded or partial pass stays `neutral` -
-    NEVER `success`, because Elder is vouching only for the ground it
-    actually walked; otherwise a genuinely clean pass is `success`.
+    conclusion from findings + coverage: any high/critical finding or blocking
+    reviewability gate blocks, full stop; short of that, a degraded or partial
+    pass stays `neutral` - NEVER `success`, because Elder is vouching only for
+    the ground it actually walked; otherwise a genuinely clean pass is `success`.
 
     Centralised so `evaluate_diff`, `with_extra_findings`, and
     `with_findings` cannot drift into three different answers for the same
@@ -277,7 +280,7 @@ def _derive_conclusion(
     SAME instance — self-contradictory, and exactly the shape of grug#813/
     #707's "did not fit one look" pass whose check-run still read `success`.
     """
-    if any(f.severity in _BLOCKING_SEVERITIES for f in findings):
+    if reviewability_blocking or any(f.severity in _BLOCKING_SEVERITIES for f in findings):
         return "failure"
     if degraded_reason is not None:
         return "neutral"
@@ -342,20 +345,13 @@ def with_extra_findings(
     if not extra:
         return evaluation
     combined = evaluation.findings + extra
-    return CodeReviewEvaluation(
+    return replace(
+        evaluation,
         findings=combined,
-        conclusion=_derive_conclusion(combined, evaluation.degraded_reason),
-        dropped_hallucinations=evaluation.dropped_hallucinations,
-        dropped_withdrawn=evaluation.dropped_withdrawn,
-        omit_dropped_rules=evaluation.omit_dropped_rules,
-        withdrawn_places=evaluation.withdrawn_places,
-        dropped_by_check=evaluation.dropped_by_check,
-        dropped_blocking=evaluation.dropped_blocking,
-        degraded_reason=evaluation.degraded_reason,
-        coverage=evaluation.coverage,
-        tier_served=evaluation.tier_served,
-        models_used=evaluation.models_used,
-        families=evaluation.families,
+        conclusion=_derive_conclusion(
+            combined, evaluation.degraded_reason,
+            reviewability_blocking=evaluation.reviewability_blocking,
+        ),
     )
 
 
@@ -368,20 +364,13 @@ def with_findings(
     KEPT findings. Suppression only ever removes advisory-severity findings,
     so the conclusion is provably unchanged - but re-deriving keeps the
     invariant honest rather than relying on it. Pure - no IO."""
-    return CodeReviewEvaluation(
+    return replace(
+        evaluation,
         findings=findings,
-        conclusion=_derive_conclusion(findings, evaluation.degraded_reason),
-        dropped_hallucinations=evaluation.dropped_hallucinations,
-        dropped_withdrawn=evaluation.dropped_withdrawn,
-        omit_dropped_rules=evaluation.omit_dropped_rules,
-        withdrawn_places=evaluation.withdrawn_places,
-        dropped_by_check=evaluation.dropped_by_check,
-        dropped_blocking=evaluation.dropped_blocking,
-        degraded_reason=evaluation.degraded_reason,
-        coverage=evaluation.coverage,
-        tier_served=evaluation.tier_served,
-        models_used=evaluation.models_used,
-        families=evaluation.families,
+        conclusion=_derive_conclusion(
+            findings, evaluation.degraded_reason,
+            reviewability_blocking=evaluation.reviewability_blocking,
+        ),
     )
 
 
@@ -417,23 +406,34 @@ def with_degradation(
     earlier version kept `evaluation.coverage` whenever it was non-None,
     which reported the wrong pass's numbers for exactly that case. Pure -
     no IO."""
+    blocking = evaluation.reviewability_blocking or other.reviewability_blocking
+    note = evaluation.reviewability_note or other.reviewability_note
     if evaluation.degraded_reason or not other.degraded_reason:
-        return evaluation
+        if (blocking, note) == (evaluation.reviewability_blocking, evaluation.reviewability_note):
+            return evaluation
+        return replace(
+            evaluation,
+            conclusion=_derive_conclusion(
+                evaluation.findings, evaluation.degraded_reason,
+                reviewability_blocking=blocking,
+            ),
+            reviewability_blocking=blocking,
+            reviewability_note=note,
+        )
     served = evaluation if evaluation.tier_served else other
-    return CodeReviewEvaluation(
-        findings=evaluation.findings,
-        conclusion=_derive_conclusion(evaluation.findings, other.degraded_reason),
-        dropped_hallucinations=evaluation.dropped_hallucinations,
-        dropped_withdrawn=evaluation.dropped_withdrawn,
-        omit_dropped_rules=evaluation.omit_dropped_rules,
-        withdrawn_places=evaluation.withdrawn_places,
-        dropped_by_check=evaluation.dropped_by_check,
-        dropped_blocking=evaluation.dropped_blocking,
+    return replace(
+        evaluation,
+        conclusion=_derive_conclusion(
+            evaluation.findings, other.degraded_reason,
+            reviewability_blocking=blocking,
+        ),
         degraded_reason=other.degraded_reason,
         coverage=other.coverage,
         tier_served=served.tier_served,
         models_used=served.models_used,
         families=evaluation.families or other.families,
+        reviewability_blocking=blocking,
+        reviewability_note=note,
     )
 
 
@@ -594,9 +594,9 @@ def evaluate_diff(
         # neutral; else success. `conclusion` and `degraded_reason` must never
         # disagree within one CodeReviewEvaluation - a "success" alongside
         # degraded_reason="partial_review" is the bug this closes.
-        conclusion=(
-            "failure" if llm_response.reviewability_blocking
-            else _derive_conclusion(kept_findings, degraded_reason)
+        conclusion=_derive_conclusion(
+            kept_findings, degraded_reason,
+            reviewability_blocking=llm_response.reviewability_blocking,
         ),
         dropped_hallucinations=dropped,
         dropped_withdrawn=len(withdrawn),
