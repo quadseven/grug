@@ -5476,6 +5476,10 @@ class _QuarantinedPassResult:
     # Log only: a fixed code (`unfinished_reason`) and the models that answered.
     reason: str = ""
     models: tuple[str, ...] = ()
+    # Log only: findings the model raised before grading, and one fixed
+    # reason code per finding grading dropped. Never the diff or the answer.
+    before_grading: int = 0
+    dropped: tuple[str, ...] = ()
 
 
 def _execute_quarantined_pass(
@@ -5503,6 +5507,8 @@ def _execute_quarantined_pass(
     model_calls = 0
     reason = ""
     models: tuple[str, ...] = ()
+    before_grading = 0
+    drop_reasons: tuple[str, ...] = ()
     try:
         deadline = _effective_review_deadline(started)
         read_by = deadline - _MIN_DEADLINE_COHORT_SECONDS
@@ -5521,13 +5527,15 @@ def _execute_quarantined_pass(
             coverage = response.coverage
             model_calls = coverage.total_cohorts if coverage else 1
             if response.kind == "reviewed":
-                graded, judged, verdicts, _ = _grade_deep_response(
+                before_grading = len(response.findings)
+                graded, judged, verdicts, suppressed = _grade_deep_response(
                     response, hunks, quarantined, installation_id,
                     pr_context=quarantined.pr_context or {}, owner=owner,
                     repo_name=repo_name, pull_number=pull_number,
                     head_sha=head_sha, arm="quarantined",
                     cancel_event=cancel_event,
                 )
+                drop_reasons = _pass_drop_reasons(graded, suppressed, before_grading)
                 submit_evals(
                     judged, verdicts,
                     review_span_context=response.review_span_context,
@@ -5550,7 +5558,34 @@ def _execute_quarantined_pass(
         model_calls=model_calls,
         dropped_by_check=graded.dropped_by_check if graded and findings is not None else (),
         dropped_blocking=graded.dropped_blocking if graded and findings is not None else (),
+        before_grading=before_grading,
+        dropped=drop_reasons,
     )
+
+
+def _pass_drop_reasons(
+    graded: CodeReviewEvaluation, suppressed: int, before_grading: int,
+) -> tuple[str, ...]:
+    """One fixed reason code per finding grading dropped (#2357).
+
+    Check names already on the evaluation, plus `not_in_diff` and
+    `withdrawn` (counts on the evaluation) and `judge_not_real` (a low or
+    medium finding the judge suppressed). A remainder is
+    `static_declarative_scalar`: `evaluate_diff` drops that shape and
+    keeps no count. The codes carry no finding text.
+    """
+    reasons = [
+        check
+        for check, count in graded.dropped_by_check
+        for _ in range(count)
+    ]
+    reasons += ["not_in_diff"] * graded.dropped_hallucinations
+    reasons += ["withdrawn"] * graded.dropped_withdrawn
+    reasons += ["judge_not_real"] * suppressed
+    gap = before_grading - len(graded.findings) - len(reasons)
+    if gap > 0:
+        reasons += ["static_declarative_scalar"] * gap
+    return tuple(sorted(reasons))
 
 
 def _merge_quarantined_pass(
@@ -5589,6 +5624,8 @@ def _merge_quarantined_pass(
             "model_calls": result.model_calls,
             "added": merged.added if merged else 0,
             "raised": merged.raised if merged else 0,
+            "before_grading": result.before_grading,
+            "dropped": list(result.dropped),
         },
     )
     if merged is not None and merged.findings != evaluation.findings:
