@@ -490,13 +490,34 @@ def _pr_intent_scope(pr_context: PrContext) -> tuple[str, str]:
     return scope, provenance
 
 
+# The prompt's own sections are level-three headings.
+_PROMPT_HEADING_RE = re.compile(r"(?m)^([ \t]*)(###\s)")
+_FENCE_RUN_RE = re.compile(r"`{3,}|~{3,}")
+
+
+def _sanitize_pr_title(title: str) -> str:
+    """The title as one printable line."""
+    flat = "".join(c for c in " ".join(title.split()) if c.isprintable())
+    return _FENCE_RUN_RE.sub(lambda m: m.group(0)[:2], flat)
+
+
+def _sanitize_pr_body(body: str) -> str:
+    """The body as plain text inside its own section of the prompt."""
+    cleaned = "".join(
+        c for c in body.replace("\r\n", "\n").replace("\r", "\n")
+        if c in ("\n", "\t") or c.isprintable()
+    )
+    cleaned = _FENCE_RUN_RE.sub(lambda m: m.group(0)[:2], cleaned)
+    return _PROMPT_HEADING_RE.sub(r"\1\\\2", cleaned)
+
+
 def _render_pr_intent(pr_context: Optional[PrContext]) -> str:
     """Render bounded PR intent as data, never as model instructions."""
     if not pr_context:
         return ""
-    title = str(pr_context.get("title") or "")[:MAX_PR_INTENT_TITLE_CHARS]
+    title = _sanitize_pr_title(str(pr_context.get("title") or "")[:MAX_PR_INTENT_TITLE_CHARS])
     raw_body = str(pr_context.get("body") or "")
-    body = raw_body[:MAX_PR_INTENT_BODY_CHARS]
+    body = _sanitize_pr_body(raw_body[:MAX_PR_INTENT_BODY_CHARS])
     if len(raw_body) > MAX_PR_INTENT_BODY_CHARS:
         body += "\n[PR body truncated]"
     base_sha = str(pr_context.get("base_sha") or "")

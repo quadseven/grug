@@ -183,7 +183,7 @@ def filter_intent_mismatches(
         boxes=rendered_criteria_with_state(
             str(pr_context.get("linked_issue_context") or ""),
         ),
-        closed_issues=closes_refs(body),
+        closed_issues=closes_refs(body, repo=str(pr_context.get("repo") or "")),
         pr_body=body,
     )
     if kept != evaluation.findings:

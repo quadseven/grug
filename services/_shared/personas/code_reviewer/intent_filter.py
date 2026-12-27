@@ -314,9 +314,12 @@ def _scoped(finding: Finding, scope: _BoxScope) -> tuple[Finding | None, str]:
             return _advisory(finding, []), "lowered"
         return finding, "kept"
     # #2145: unclaimed_deferrals removed independently claimed boxes.
-    # Drop intent-mismatch only when every match is still deferred.
+    # Drop intent-mismatch only when every match is still deferred and not on
+    # an issue this PR closes.
     if all(
-        b[2] == "open" and (b[0], ticket_box_key(b[3])) in scope.deferred
+        b[0] not in scope.closed
+        and b[2] == "open"
+        and (b[0], ticket_box_key(b[3])) in scope.deferred
         for b in matched
     ):
         return None, "dropped"

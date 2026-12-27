@@ -332,11 +332,18 @@ def _heal_one(body: str) -> None:
             extra={"repo": repo, "pr": pr_number, "reason": res.error},
         )
         return
-    result = res.result or {}
-    raw_findings = result.get("findings", [])
-    # Same tolerance the old wire shape had: keep only dict findings.
-    findings = tuple(f for f in raw_findings if isinstance(f, dict)) if isinstance(raw_findings, list) else ()
-    owner, _, repo_name = repo.partition("/")
+    result = res.result
+    if not isinstance(result, dict) or not isinstance(result.get("findings"), list):
+        raise ValueError("cave fallback result missing findings list")
+    raw_findings = result["findings"]
+    # Same tolerance the old wire shape had: keep only dict findings, but never
+    # turn an all-malformed non-empty list into a clean "no bad omens" review.
+    findings = tuple(f for f in raw_findings if isinstance(f, dict))
+    if raw_findings and not findings:
+        raise ValueError("cave fallback result contained only malformed findings")
+    owner, sep, repo_name = repo.partition("/")
+    if not sep or not owner or not repo_name:
+        raise ValueError(f"malformed repo in request_id: {repo!r}")
     title, summary = _summarize(findings)
     # Publish + heal via the shared seam (#551, #549): the neutral-advisory
     # conclusion, the legacy persona key, and the grug-cr: external id

@@ -43,6 +43,7 @@ from urllib.parse import quote
 import httpx
 
 from adapters.install_store import is_persona_enabled
+from bot_identity import is_own_check_run
 from github_app_auth import with_install_token_retry
 from github_checks_client import list_check_runs_for_ref
 from personas.tribe import CHECK_CHIEF, CHECK_ELDER, acceptable_check_names
@@ -197,7 +198,7 @@ def _heal_repo(
             )
             _emit("failed")
             continue
-        names = {r.get("name") for r in checks}
+        names = {r.get("name") for r in checks if is_own_check_run(r)}
         if chief_enabled and names.isdisjoint(_CHIEF_NAMES) and not run.exhausted():
             _heal_chief(run, install_id, owner, repo, pr)
         if (

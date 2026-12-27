@@ -127,7 +127,7 @@ _LOOM_TICKET_REF_PAT = re.compile(
 # followed by #N. Case-insensitive. Captures the issue number.
 # v1 scope: same-repo only (Closes owner/repo#N is out of scope per #564).
 _CLOSING_KEYWORD_PAT = re.compile(
-    r"\b(?:close(?:s|d)?|fix(?:es|ed)?|resolve(?:s|d)?)\s+#(\d+)",
+    r"\b(?:close(?:s|d)?|fix(?:es|ed)?|resolve(?:s|d)?)\s*:?\s+#(\d+)",
     re.IGNORECASE,
 )
 
