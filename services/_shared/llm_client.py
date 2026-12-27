@@ -2528,7 +2528,7 @@ def _coerce_finding(raw: Any) -> tuple[Optional[Finding], str]:
         return None, "non_dict"
     try:
         path = str(raw["path"])
-        line = int(raw["line"])
+        raw_line = raw["line"]
         rule = str(raw["rule"])
         severity = str(raw["severity"])
         message = str(raw.get("message", ""))
@@ -2536,6 +2536,14 @@ def _coerce_finding(raw: Any) -> tuple[Optional[Finding], str]:
         return None, f"missing_field:{e.args[0]}"
     except (TypeError, ValueError) as e:
         return None, f"bad_type:{type(e).__name__}"
+    if isinstance(raw_line, bool):
+        return None, "invalid_line"
+    try:
+        line = int(raw_line)
+    except (TypeError, ValueError, OverflowError):
+        return None, "invalid_line"
+    if line < 1 or isinstance(raw_line, float) and not math.isfinite(raw_line):
+        return None, "invalid_line"
     if severity not in SEVERITIES:
         return None, f"invalid_severity:{severity[:32]}"
     # The rule reaches log lines and comment markers. Model output that is not
@@ -8328,8 +8336,19 @@ def _parse_judge_verdicts(content: str) -> tuple[FindingJudgement, ...]:
             dropped += 1
             continue
         try:
-            idx = int(entry["index"])
-        except (KeyError, TypeError, ValueError):
+            raw_index = entry["index"]
+        except KeyError:
+            dropped += 1
+            continue
+        if isinstance(raw_index, bool):
+            dropped += 1
+            continue
+        try:
+            idx = int(raw_index)
+        except (TypeError, ValueError, OverflowError):
+            dropped += 1
+            continue
+        if idx < 0:
             dropped += 1
             continue
         raw_is_real = entry.get("is_real_bug")
@@ -8339,13 +8358,17 @@ def _parse_judge_verdicts(content: str) -> tuple[FindingJudgement, ...]:
             dropped += 1
             continue
         is_real = raw_is_real
-        # A missing / non-numeric confidence defaults to 0.0 (below any
-        # floor -> never suppresses, #467 fail-safe). Clamp to [0, 1] so a
-        # hallucinated 5.0 can't skew the gate.
-        try:
-            confidence = min(1.0, max(0.0, float(entry.get("confidence", 0.0))))
-        except (TypeError, ValueError):
-            confidence = 0.0
+        # A missing, wrong-kind, non-finite or out-of-range confidence counts
+        # as none (below any floor -> never suppresses, #467 fail-safe).
+        raw_confidence = entry.get("confidence", 0.0)
+        confidence = 0.0
+        if not isinstance(raw_confidence, bool):
+            try:
+                value = float(raw_confidence)
+            except (TypeError, ValueError):
+                value = math.nan
+            if math.isfinite(value) and 0.0 <= value <= 1.0:
+                confidence = value
         out.append(FindingJudgement(
             finding_index=idx,
             is_real_bug=is_real,

@@ -216,7 +216,7 @@ def decide(
         return _after_review(pr_snapshot, review_result, claimed_head_sha)
     if claim_state is None:
         return _at_entry(job, pr_snapshot)
-    return _after_claim(pr_snapshot, claim_state, claimed_snapshot_id)
+    return _after_claim(pr_snapshot, claim_state, claimed_snapshot_id, claimed_head_sha)
 
 
 def _at_entry(job: Mapping[str, Any], pr: PrSnapshot | None) -> Decision:
@@ -236,7 +236,10 @@ def _at_entry(job: Mapping[str, Any], pr: PrSnapshot | None) -> Decision:
 
 
 def _after_claim(
-    pr: PrSnapshot | None, claim: ClaimState, claimed_snapshot_id: str,
+    pr: PrSnapshot | None,
+    claim: ClaimState,
+    claimed_snapshot_id: str,
+    claimed_head_sha: str = "",
 ) -> Decision:
     if claim is ClaimState.COMPLETED:
         return Decision(NextStep.COMPLETE, "duplicate_snapshot")
@@ -247,7 +250,8 @@ def _after_claim(
     if not pr.eligible:
         return Decision(NextStep.HOLD_PENDING, "pr_ineligible")
     if pr.snapshot_id != claimed_snapshot_id:
-        return Decision(NextStep.SUPERSEDE, "stale_snapshot")
+        close = claimed_head_sha if claimed_head_sha and pr.head_sha != claimed_head_sha else ""
+        return Decision(NextStep.SUPERSEDE, "stale_snapshot", close_head_sha=close)
     return Decision(NextStep.REVIEW, "dispatch")
 
 
