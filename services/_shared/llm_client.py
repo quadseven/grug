@@ -2622,7 +2622,10 @@ def _recover_fenced_json(content: str) -> object | None:
 
     Only a dict or list is accepted - the same two shapes the bare-JSON path
     already allows (#416) - so a fenced scalar or a quoted example in prose is
-    rejected rather than coerced into a fake empty review."""
+    rejected rather than coerced into a fake empty review. When prose includes
+    an earlier JSON example before the actual `{"findings": [...]}` block,
+    prefer the block carrying `"findings"` over an unrelated dict/list."""
+    fallback: object | None = None
     for index, match in enumerate(_FENCED_BLOCK_RE.finditer(content[:_FENCE_SCAN_CHARS])):
         if index >= _FENCE_MAX_BLOCKS:
             break
@@ -2633,9 +2636,11 @@ def _recover_fenced_json(content: str) -> object | None:
             parsed = json.loads(block)
         except json.JSONDecodeError:
             continue
-        if isinstance(parsed, (dict, list)):
+        if isinstance(parsed, dict) and "findings" in parsed:
             return parsed
-    return None
+        if fallback is None and isinstance(parsed, (dict, list)):
+            fallback = parsed
+    return fallback
 
 
 # Bounds the embedded-object scan: at most this many `{` starts are tried.
@@ -6653,7 +6658,8 @@ def _cloud_tier_success(
         review_span_context=outcome.span_context,
         backends_used=(backend,),
         models_used=outcome.served_models,
-        error=_truncation_error((backend,) if outcome.truncated else ()),
+        error=_truncation_error((backend,) if outcome.truncated else ())
+        or _unread_error(outcome, pr_context),
         tier_served=tier,
     )
 
@@ -6671,12 +6677,28 @@ def _watch_cave_model(outcome: "_ArmOutcome") -> None:
     alert_backend_unusable(UNLISTED_MODEL, 0)
 
 
+# An answer with a finding, or its whole list, that could not be read.
+_UNREAD_ANSWER = "gave a finding that could not be read"
+
+
 def _untrusted_empty_review(
     backend: Backend, model: str, served: tuple[str, ...], span_context: Any, tier: str,
-    *, truncated: bool = False,
+    *, truncated: bool = False, unread: bool = False,
 ) -> LlmReviewResponse:
     """An empty answer kept only if nothing better comes. Holding one emits no
     served-tier metric: a later rung may still serve the chunk."""
+    if truncated:
+        error = _truncation_error((backend,))
+    elif unread:
+        error = (
+            f"{_LOW_CONFIDENCE_PREFIX}{backend.value} {model} "
+            f"{_UNREAD_ANSWER} and no later model answered"
+        )
+    else:
+        error = (
+            f"{_LOW_CONFIDENCE_PREFIX}{backend.value} {model} answered no findings "
+            "and no later model answered"
+        )
     return LlmReviewResponse(
         kind="reviewed",
         backend_used=backend,
@@ -6684,10 +6706,7 @@ def _untrusted_empty_review(
         review_span_context=span_context,
         backends_used=(backend,),
         models_used=served,
-        error=_truncation_error((backend,)) if truncated else (
-            f"{_LOW_CONFIDENCE_PREFIX}{backend.value} {model} answered no findings "
-            "and no later model answered"
-        ),
+        error=error,
         tier_served=tier,
     )
 
@@ -6703,6 +6722,14 @@ def _low_confidence_success(
     response = _cloud_tier_success(outcome, hunks, pr_context)
     if response.error:
         return response
+    if outcome.unread:
+        return replace(
+            response,
+            error=(
+                f"{_LOW_CONFIDENCE_PREFIX}{outcome.backend.value} {outcome.model} "
+                f"{_UNREAD_ANSWER} and no later model answered"
+            ),
+        )
     return replace(
         response,
         error=(
@@ -6792,6 +6819,11 @@ def _try_cloud_primary(
         outcome = _run_review_arm(
             backend, messages, variant, pr_tags, cancel_event, config_override=tier, walk=walk,
         )
+        if outcome.kind == "success" and not outcome.findings and outcome.unread:
+            last_error = f"{backend.value}: unread findings"
+            if first_empty_outcome is None and held_empty is None:
+                first_empty_outcome = outcome
+            continue
         if outcome.kind == "success" and (
             outcome.degenerate or _free_tier_found_nothing(tier, outcome)
         ):
@@ -6932,9 +6964,11 @@ def _review_cloud_primary(
         if lane is not None and lane.kind == "reviewed":
             if not (lane.error or "").startswith(_LOW_CONFIDENCE_PREFIX):
                 return _CloudPrimaryResult(answer=lane)
-            # A short empty: another model must confirm it.
+            # A short empty: another model must confirm it. An unread/malformed
+            # answer never anchors empty consensus.
             low_confidence = lane
-            held_empty = (Backend.SUBSCRIPTION, lane.model_name or "")
+            if _UNREAD_ANSWER not in (lane.error or ""):
+                held_empty = (Backend.SUBSCRIPTION, lane.model_name or "")
     cloud_result = _try_cloud_primary(
         list(evidence.hunks), messages, variant, pr_tags, installation_id,
         pr_context, cancel_event, held_empty, walk=walk,
@@ -6998,7 +7032,8 @@ def _run_free_provider_fallback(
         if not err:
             resolved_model = model or config.model
             untrusted_empty = not findings and (
-                _is_degenerate_empty_review(
+                attempt.findings_unread
+                or _is_degenerate_empty_review(
                     findings, attempt.usage_metrics, walk.diff_chars, walk.mechanical_diff,
                 )
                 or _empty_confirms_nothing((backend, config.model))
@@ -7008,7 +7043,7 @@ def _run_free_provider_fallback(
                 if low_confidence is None:
                     low_confidence = _untrusted_empty_review(
                         backend, resolved_model, _served_models(model), span_context,
-                        "free-pool",
+                        "free-pool", unread=attempt.findings_unread,
                     )
                 continue
             log.info(
@@ -7044,7 +7079,8 @@ def _run_free_provider_fallback(
                     review_span_context=span_context,
                     backends_used=(backend,),
                     models_used=_served_models(model),
-                    error=_attempt_truncation_error(attempt),
+                    error=_attempt_truncation_error(attempt)
+                    or _attempt_unread_error(attempt, pr_context),
                     tier_served="free-pool",
                 ),
                 first_parse_fail,
@@ -7221,6 +7257,7 @@ def _run_subscription_fallback(
             degenerate = _is_degenerate_empty_review(
                 findings, usage, walk.diff_chars, walk.mechanical_diff,
             )
+            untrusted = degenerate or attempt.findings_unread
             log.info(
                 "elder_subscription_lane_empty",
                 extra={
@@ -7228,16 +7265,17 @@ def _run_subscription_fallback(
                     "input_tokens": usage.get("input_tokens"),
                     "output_tokens": usage.get("output_tokens"),
                     "diff_chars": walk.diff_chars,
-                    "trusted": not degenerate,
+                    "trusted": not untrusted,
                 },
             )
-            if degenerate:
-                _record_degenerate_review(
-                    Backend.SUBSCRIPTION, resolved_model, usage, pr_tags=pr_tags,
-                )
+            if untrusted:
+                if degenerate:
+                    _record_degenerate_review(
+                        Backend.SUBSCRIPTION, resolved_model, usage, pr_tags=pr_tags,
+                    )
                 return _untrusted_empty_review(
                     Backend.SUBSCRIPTION, resolved_model, _served_models(model), span_context,
-                    "subscription",
+                    "subscription", unread=attempt.findings_unread,
                 )
         log.info(
             "elder_last_resort_tier_served",
@@ -7268,7 +7306,8 @@ def _run_subscription_fallback(
             review_span_context=span_context,
             backends_used=(Backend.SUBSCRIPTION,),
             models_used=_served_models(model),
-            error=_attempt_truncation_error(attempt),
+            error=_attempt_truncation_error(attempt)
+            or _attempt_unread_error(attempt, pr_context),
             tier_served="subscription",
         )
 
@@ -7364,13 +7403,17 @@ def _run_go_last_resort(
         return None
     resolved_model = attempt.model or config.model
     if not attempt.findings:
-        degenerate = _is_degenerate_empty_review(
-            attempt.findings, attempt.usage_metrics, walk.diff_chars, walk.mechanical_diff,
-        ) or _empty_confirms_nothing((Backend.OPENCODE_GO, config.model))
+        degenerate = (
+            attempt.findings_unread
+            or _is_degenerate_empty_review(
+                attempt.findings, attempt.usage_metrics, walk.diff_chars, walk.mechanical_diff,
+            )
+            or _empty_confirms_nothing((Backend.OPENCODE_GO, config.model))
+        )
         if degenerate:
             return _untrusted_empty_review(
                 Backend.OPENCODE_GO, resolved_model, _served_models(attempt.model),
-                attempt.span_context, "go-last-resort",
+                attempt.span_context, "go-last-resort", unread=attempt.findings_unread,
             )
     log.info(
         "elder_last_resort_tier_served",
@@ -7398,7 +7441,8 @@ def _run_go_last_resort(
         review_span_context=attempt.span_context,
         backends_used=(Backend.OPENCODE_GO,),
         models_used=_served_models(attempt.model),
-        error=_attempt_truncation_error(attempt),
+        error=_attempt_truncation_error(attempt)
+        or _attempt_unread_error(attempt, pr_context),
         tier_served="go-last-resort",
     )
 
@@ -7520,7 +7564,14 @@ def _unread_error(outcome: _ArmOutcome, pr_context: PrContext | None) -> str:
     unfinished when there was one it could not (grug#2350)."""
     if not outcome.unread or not (pr_context or {}).get("code_only"):
         return ""
-    return f"partial review: {outcome.backend.value} gave a finding that could not be read"
+    return f"partial review: {outcome.backend.value} {_UNREAD_ANSWER}"
+
+
+def _attempt_unread_error(attempt: AttemptOutcome, pr_context: PrContext | None) -> str:
+    """Same as `_unread_error` for tiers operating directly on `AttemptOutcome`."""
+    if not attempt.findings_unread or not (pr_context or {}).get("code_only"):
+        return ""
+    return f"partial review: {attempt.backend.value} {_UNREAD_ANSWER}"
 
 
 def _parse_second_look(resp: httpx.Response, *, numbers: frozenset[int]) -> ParsedReview:
