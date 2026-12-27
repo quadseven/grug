@@ -405,7 +405,9 @@ def test_attribution_in_review_body() -> None:
         tier_served="subscription",
     )
     deg_title, deg_summary = cr_dispatch._summary_markdown(degraded_eval)
-    assert "subscription_limit_reached" in deg_title
+    # The author is not told about the spent plan (#818).
+    assert deg_title == "Grug could not review this pass (model_unavailable) - operator alerted"
+    assert "subscription_limit_reached" not in deg_summary
     assert "Tier served: `subscription`." in deg_summary
 
 

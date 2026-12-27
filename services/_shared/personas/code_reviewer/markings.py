@@ -65,7 +65,7 @@ from personas.code_reviewer.pinned_review import pin_line, pin_review, withheld_
 from personas.code_reviewer.persona import CodeReviewEvaluation, Finding
 from personas.code_reviewer.verify_only import should_demote_inline
 from personas.code_reviewer.degraded_gate import (
-    could_not_review_sentence, could_not_review_title, gate_sentence,
+    author_reason, could_not_review_sentence, could_not_review_title, gate_sentence,
     lead_with_degraded_line,
 )
 
@@ -186,7 +186,7 @@ def _tried_models_note(coverage) -> str:
     models = tuple(coverage.failed_models) if coverage is not None else ()
     if not models:
         return ""
-    shown = ", ".join(f"`{_md_code_span(model)}`" for model in models[:12])
+    shown = ", ".join(f"`{_md_code_span(author_reason(model))}`" for model in models[:12])
     return f"\n\nModels tried: {shown}{_path_tail(models, 12)}."
 
 
@@ -550,11 +550,11 @@ def _summary_markdown(
         # news is that the second look Tier-1 promised ("reasoner may append
         # later if escalated") never happened, and this neutral is not the
         # reasoner agreeing.
-        title = f"WARN Elder deep arm did not run ({evaluation.degraded_reason})"
+        title = f"WARN Elder deep arm did not run ({author_reason(evaluation.degraded_reason)})"
         return _hunt_title(title, living_range), (
             "Tier-1 coder-arm review completed and its markings stand. The "
             "deep reasoner arm promised on escalation did not run this pass "
-            f"- the mist: `{evaluation.degraded_reason}`. Grug not say the "
+            f"- the mist: `{author_reason(evaluation.degraded_reason)}`. Grug not say the "
             "deeper look agreed; it never looked. "
             + gate_sentence(blocking)
         ) + held + hunt + defensive_note + tier_note
@@ -1237,7 +1237,7 @@ def _stack_status_line(
             if conclusion == "failure"
             else "advisory only"
         )
-        return f"Degraded (`{evaluation.degraded_reason}`) - {gate}"
+        return f"Degraded (`{author_reason(evaluation.degraded_reason)}`) - {gate}"
     if n == 0:
         return "Clear - no markings published"
     return f"**{n} actionable marking(s)** ({sev_bits})"
