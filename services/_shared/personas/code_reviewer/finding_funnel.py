@@ -169,7 +169,13 @@ def filter_intent_mismatches(
     installation_id: int = 0, pr: str = "",
 ) -> CodeReviewEvaluation:
     """Apply the deterministic intent-mismatch evidence filter (#1170), then
-    scope what is left to the boxes a Refs-only PR claims (#1218)."""
+    scope what is left to the boxes a Refs-only PR claims (#1218).
+
+    The code-only security pass has already removed the author's text, so a
+    missing quoted claim is not a reason to drop the finding (#2357). The
+    judge and the refute gate still read the code."""
+    if pr_context.get("code_only"):
+        return evaluation
     kept, dropped, lowered = filter_intent_mismatch_findings(evaluation.findings)
     body = str(pr_context.get("body") or "")
     kept, scope_dropped, scope_lowered = scope_intent_mismatch_to_claimed_boxes(

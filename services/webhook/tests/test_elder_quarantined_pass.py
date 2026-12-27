@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from unittest.mock import patch
 
 import httpx
@@ -24,8 +25,10 @@ from llm_client import (
 from personas import review_publish
 from personas.code_reviewer import dispatch as cr_dispatch
 from personas.code_reviewer import sast
+from personas.code_reviewer.finding_funnel import filter_findings
+from personas.code_reviewer.intent_filter import filter_intent_mismatch_findings
 from personas.code_reviewer.judge import RefuteOutcome
-from personas.code_reviewer.persona import Finding
+from personas.code_reviewer.persona import CodeReviewEvaluation, Finding
 from personas.code_reviewer.quarantine import (
     merge_by_fingerprint,
     quarantined_evidence,
@@ -607,3 +610,113 @@ def test_finished_security_pass_still_approves_a_clean_head(monkeypatch):
     _run(harness)
 
     assert [result.event for result in harness.posted][-1] == "APPROVE"
+
+
+# #2357: the code-only pass removes the author's text, so an intent-mismatch
+# finding has no claim to quote. The claim filter still drops that shape
+# (intent_filter.py: fewer than two quoted spans of sentence length).
+_NO_CLAIM = (
+    "The owner check is skipped when a query parameter is set."
+)
+
+
+def _no_claim_finding() -> Finding:
+    return Finding(
+        file="src/auth/session.py", line=2, severity="high",
+        rule_name="intent-mismatch", message=_NO_CLAIM, suggestion=None,
+    )
+
+
+def test_code_only_pass_keeps_an_intent_mismatch_with_no_author_claim():
+    """An intent-mismatch finding in the code-only security pass is not
+    dropped only because no author claim supports it (#2357)."""
+    finding = _no_claim_finding()
+    # The claim filter's own rule, unchanged for a normal review.
+    kept, dropped, lowered = filter_intent_mismatch_findings((finding,))
+    assert (kept, dropped, lowered) == ((), 1, 0)
+
+    source = {"src/auth/session.py": "context\ncheck = token == expected\ntail\n"}
+    evaluation = CodeReviewEvaluation(findings=(finding,), conclusion="failure")
+    normal = filter_findings(evaluation, source, {"body": ""})
+    assert normal.evaluation.findings == ()
+    assert normal.evaluation.dropped_by_check == (("intent_not_claimed", 1),)
+
+    code_only = filter_findings(evaluation, source, {"code_only": True})
+    assert code_only.evaluation.findings == (finding,)
+    assert code_only.evaluation.dropped_by_check == ()
+
+
+def test_the_security_pass_publishes_an_intent_mismatch_with_no_author_claim(monkeypatch):
+    """The same finding reaches the posted review through the pass (#2357)."""
+    monkeypatch.setenv("GRUG_QUARANTINED_SECURITY_PASS", "1")
+    harness = _Harness(monkeypatch)
+    raw = LlmFinding(
+        path="src/auth/session.py", line=2, rule="intent-mismatch",
+        severity="high", message=_NO_CLAIM,
+    )
+
+    def _review(evidence, installation_id, voice="caveman", cancel_event=None):
+        harness.calls.append(evidence)
+        findings = () if _reads_author_text(evidence) else (raw,)
+        return LlmReviewResponse(
+            kind="reviewed", findings=findings, backend_used=Backend.POOLSIDE,
+        )
+
+    monkeypatch.setattr(cr_dispatch, "review_diff", _review)
+
+    _run(harness)
+
+    assert "intent-mismatch" in harness.rules()
+
+
+def test_the_pass_logs_how_many_findings_grading_started_with(monkeypatch, caplog):
+    """The elder_quarantined_pass row gives the count of findings before
+    grading and a fixed reason for each dropped one, never text from the
+    diff or the answer (#2357).
+
+    This pass is given two findings. One names a line the diff does not
+    contain, which evaluate_diff drops as a line that is not in the diff.
+    The other is the no-claim intent-mismatch, which this pass keeps.
+    """
+    monkeypatch.setenv("GRUG_QUARANTINED_SECURITY_PASS", "1")
+    monkeypatch.setattr(cr_dispatch, "grade_findings", lambda *a, **kw: ())
+    monkeypatch.setattr(cr_dispatch, "_apply_refute_gate", lambda findings, *a, **kw: findings)
+    monkeypatch.setattr(cr_dispatch, "submit_evals", lambda *a, **kw: None)
+    diff = _DIFF.replace("check = token == expected", f"check = '{_MARKER}'")
+    kept = LlmFinding(
+        path="src/auth/session.py", line=2, rule="intent-mismatch",
+        severity="high", message=f"{_NO_CLAIM} {_MARKER}",
+    )
+    # Line 40 is outside the three-line hunk, so grading drops it.
+    absent = LlmFinding(
+        path="src/auth/session.py", line=40, rule="intent-mismatch",
+        severity="high", message=f"absent line {_MARKER}",
+    )
+
+    def _review(evidence, installation_id, voice="caveman", cancel_event=None):
+        return LlmReviewResponse(
+            kind="reviewed", findings=(kept, absent), backend_used=Backend.POOLSIDE,
+        )
+
+    monkeypatch.setattr(cr_dispatch, "review_diff", _review)
+    hunks = tuple(cr_dispatch.parse_diff(diff))
+    evidence = assemble_evidence(
+        [Hunk(path=h.file_path, body=h.body) for h in hunks],
+        pr_context={"repo": "o/r", "title": _MARKER, "body": _MARKER},
+        file_contents={"src/auth/session.py": f"context\ncheck = '{_MARKER}'\ntail\n"},
+    )
+    evaluation = CodeReviewEvaluation(findings=(), conclusion="success")
+
+    with caplog.at_level(logging.INFO):
+        merged, _gap = cr_dispatch._run_quarantined_pass(
+            evaluation, hunks, evidence, 11, repo_config=RepoConfig(),
+            started=time.monotonic(), voice="caveman", cancel_event=None, owner="o",
+            repo_name="r", pull_number=7, head_sha="abcd1234", skip=False,
+        )
+
+    row = next(r for r in caplog.records if r.getMessage() == "elder_quarantined_pass")
+    # Two findings were handed to grading. One was not on a diff line.
+    assert row.before_grading == 2
+    assert row.dropped == ["not_in_diff"]
+    assert [f.rule_name for f in merged.findings] == ["intent-mismatch"]
+    assert _MARKER not in repr(vars(row))
