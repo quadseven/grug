@@ -163,7 +163,7 @@ def test_real_leak_shapes_are_kept(text, needle):
     assert not _dropped(text, needle)
 
 
-def test_other_rules_and_unjudged_file_types_are_untouched():
+def test_other_rules_and_non_python_files_are_untouched():
     other = _finding(_line(_DESCRIPTION_ONLY, "description="), rule="dead-code")
     toml_finding = Finding(
         file="a.toml", line=1, severity="critical",
@@ -234,6 +234,34 @@ def test_yaml_prose_with_nothing_sensitive_is_dropped(path, needle):
 ])
 def test_yaml_line_that_may_hold_or_print_a_value_is_kept(needle):
     assert not _yaml_dropped(needle)
+
+
+@pytest.mark.parametrize("text", [
+    "description: The quest ends\n  sk-demo-not-a-real-token\n",
+    "description: The quest ends\n\n    sk-demo-not-a-real-token\n",
+    "- description: The quest ends\n    sk-demo-not-a-real-token\n",
+    'description: "The quest ends\nsk-demo-not-a-real-token"\n',
+    "description: 'The quest ends\n  sk-demo-not-a-real-token'\n",
+])
+def test_yaml_value_that_runs_on_below_its_line_is_kept(text):
+    finding = Finding(
+        file=_YAML_PATH, line=1, severity="high",
+        rule_name="secret-in-log-or-trace", message="m", suggestion=None,
+    )
+    assert filter_leak_route_findings((finding,), {_YAML_PATH: text}) == ((finding,), 0)
+
+
+@pytest.mark.parametrize("text", [
+    "- description: The quest ends\n  id: demo\n",
+    'description: "The quest ends"\nid: demo\n',
+    "description: The quest ends",
+])
+def test_yaml_value_that_ends_on_its_line_is_dropped(text):
+    finding = Finding(
+        file=_YAML_PATH, line=1, severity="high",
+        rule_name="secret-in-log-or-trace", message="m", suggestion=None,
+    )
+    assert filter_leak_route_findings((finding,), {_YAML_PATH: text}) == ((), 1)
 
 
 def test_yaml_bad_line_fails_open():

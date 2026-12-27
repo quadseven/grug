@@ -142,6 +142,16 @@ def _holds_nothing_sensitive(text: str) -> bool:
     )
 
 
+def _yaml_value_ends_on_its_line(lines: list[str], index: int, member: re.Match[str]) -> bool:
+    """False when the value may run on below, where nothing here has read it: a
+    quote left open, or a next line indented deeper than the key."""
+    value = member.group(2).rstrip()
+    if value[0] in "\"'" and (len(value) < 2 or value[-1] != value[0]):
+        return False
+    below = next((line for line in lines[index + 1:] if line.strip()), "")
+    return len(below) - len(below.lstrip()) <= member.start(1)
+
+
 def _yaml_line_is_plain_prose(text: str, line: int) -> bool:
     """True when 1-based `line` of a YAML `text` is a comment, or the plain
     value of a `description`-like key, that holds nothing sensitive."""
@@ -157,6 +167,7 @@ def _yaml_line_is_plain_prose(text: str, line: int) -> bool:
         and member.group(1).lower() in _DESCRIPTION_KEYWORDS
         and not _YAML_NOT_PLAIN.search(member.group(2))
         and _holds_nothing_sensitive(raw)
+        and _yaml_value_ends_on_its_line(lines, line - 1, member)
     )
 
 
