@@ -2789,6 +2789,22 @@ def test_staleness_watch_still_cancels_on_a_new_commit(monkeypatch):
     assert _run_watch_once(monkeypatch, after, before) is True
 
 
+def test_staleness_watch_cancels_when_the_pull_request_merges(monkeypatch):
+    """grug#1939: a merged pull request can never use the running answer."""
+    before = _pr("aaaa1111")
+    merged = {**before, "state": "closed", "merged": True}
+
+    assert _run_watch_once(monkeypatch, merged, before) is True
+
+
+def test_staleness_watch_cancels_when_the_pull_request_closes_unmerged(monkeypatch):
+    """grug#1939: a closed pull request cannot land a review either."""
+    before = _pr("aaaa1111")
+    closed = {**before, "state": "closed", "merged": False}
+
+    assert _run_watch_once(monkeypatch, closed, before) is True
+
+
 def test_staleness_watch_ignores_a_transient_fetch_failure(monkeypatch):
     """A GitHub hiccup must never cancel a genuinely current review."""
     import threading
