@@ -304,6 +304,7 @@ _DEPLOY_TAILNET_JOBS = {
     ("deploy.rollback.yml", "rollback"),
     ("preview.yml", "deploy"),
     ("preview.yml", "teardown"),
+    ("report.guard-sast.yml", "measure"),
 }
 _COMPOSITE = _ROOT / ".github" / "actions" / "join-tailnet" / "action.yml"
 
