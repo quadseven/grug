@@ -32,9 +32,11 @@ date, a coordinate triple, or a duration beside an issue reference) and holds no
 private hostname, an e-mail, a device address, a credential or a long
 token: a dated test-realm reading or a game-world position is not a secret.
 
-On a YAML file only that measurement rule applies: a full-line comment whose
-block reads as a measurement and holds nothing sensitive. Every other YAML
-line keeps its finding.
+On a YAML file the finding must sit on a full-line comment whose block holds
+nothing sensitive and no commented-out setting, and the block must read as a
+measurement or as plain prose: ordinary words and sentence marks, with no
+digit, colon, quote or oddly cased word. A secret made only of ordinary words
+passes for prose. Every other YAML line keeps its finding.
 
 Anything with a sink that takes an unwrapped argument is KEPT, as is a
 description built by interpolation, a secret written to any other field
@@ -99,10 +101,17 @@ _SENSITIVE_IN_COMMENT = re.compile(
     r"|-----BEGIN"
     r"|\b(?=[A-Za-z0-9+/=_-]*\d)(?=[A-Za-z0-9+/=_-]*[A-Za-z])[A-Za-z0-9+/=_-]{20,}\b"
     r"|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{12,}\b"  # a bare hex key
-    r"|\b(?:pass|bearer|authorization|webhook)\b|\bapi[ _-]?key\b"
-    r"|://|\$[\w{(]",                                        # a URL, a variable
+    r"|\b(?:bearer|authorization|webhook)\b|\bapi[ _-]?key\b"
+    r"|\bpass\b(?!\s+(?:must|may|can|will|should)\b)"  # "the pass must" is a run
+    r"|\b(?:\w*_)?(?:pw|pin|auth)\b"
+    r"|::|://|\$[\w{(]",                      # a short IPv6, a URL, a variable
     re.IGNORECASE,
 )
+# One word, a colon and a value: a setting somebody commented out.
+_COMMENTED_SETTING = re.compile(r"^\s*#[\s#-]*[\w.-]+:\s+\S", re.MULTILINE)
+# An ordinary word, dotted or hyphenated ones included, and its sentence mark.
+_PROSE_WORD = re.compile(r"(?:[A-Z]|[A-Z]?[a-z]{1,15}(?:[.'-][a-z]{1,15})*)[.,;]?")
+_PROSE_LINE_WORDS = 3
 
 
 def _comment_block(lines: list[str], index: int) -> str:
@@ -127,6 +136,21 @@ def _is_measurement_comment(text: str, line: int) -> bool:
     if _ISO_DATE.search(block) or _COORDINATE.search(block):
         return True
     return bool(_ISSUE_REF.search(block) and _DURATION.search(block))
+
+
+def _is_harmless_yaml_comment(text: str, line: int) -> bool:
+    """True when 1-based `line` is a YAML comment that is a measurement or
+    plain prose, in a block with no commented-out setting (#2376)."""
+    lines = text.split("\n")
+    if not 1 <= line <= len(lines) or not lines[line - 1].lstrip().startswith("#"):
+        return False
+    block = _comment_block(lines, line - 1)
+    if _COMMENTED_SETTING.search(block) or _SENSITIVE_IN_COMMENT.search(block):
+        return False
+    return _is_measurement_comment(text, line) or all(
+        len(words) >= _PROSE_LINE_WORDS and all(map(_PROSE_WORD.fullmatch, words))
+        for words in (row.lstrip().lstrip("#").split() for row in block.split("\n"))
+    )
 
 
 def _call_name(node: ast.Call) -> str:
@@ -325,7 +349,7 @@ def _no_leak_route_in(path: str, text: str, line: int) -> bool:
     if path.endswith(".json"):
         return _json_line_is_reference_only(text, line)
     if path.endswith((".yaml", ".yml")):
-        return _is_measurement_comment(text, line)
+        return _is_harmless_yaml_comment(text, line)
     return False
 
 

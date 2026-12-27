@@ -177,10 +177,13 @@ def test_other_rules_and_non_python_files_are_untouched():
     assert dropped == 0
 
 
-# The finding fired on the prose comment that opens a YAML test scenario. The
-# first line below has that comment's shape with a neutral name, dated reading
-# included. YAML takes the measurement rule Python comments have, no more.
+# The comment block the finding fired on, word for word (#2376). It holds
+# no date, so only the plain prose rule can drop the finding.
 _YAML_PATH = "data/scenarios/demo.yaml"
+_YAML_PROSE = """\
+# Tharn holds Sunken Treasure, a scripted event quest. The quester pass must
+# record the event reason and drop it at once, not wait two hours to stall.
+# fix.commit is the squash merge on main, filled in after the merge."""
 _YAML_MEASURED = "# A quester holds Sunken Treasure, a scripted event quest: read on 2026-12-01."
 
 
@@ -199,8 +202,28 @@ def test_a_yaml_measurement_comment_is_dropped(path):
     assert not _yaml_finding_kept(f"{_YAML_MEASURED}\nid: demo\n", path)
 
 
+@pytest.mark.parametrize("path", [_YAML_PATH, "a.yml"])
+def test_the_yaml_prose_comment_that_was_flagged_is_dropped(path):
+    assert not _yaml_finding_kept(f"{_YAML_PROSE}\ndecree: v1\n", path)
+
+
 @pytest.mark.parametrize("line", [
-    "# A plain note with no reading in it.",
+    "# The demo login is hunter2 on the test realm.",
+    "# The demo login is xKqPvRtWzLmN on the test realm.",
+    "# The demo login is qwertyuiopasdfghjkl on the test realm.",
+    "# The demo login is 'swordfish' on the test realm.",
+    "# The demo login: swordfish on the test realm.",
+    "# The demo login = swordfish on the test realm.",
+    "# The demo login is SWORDFISH on the test realm.",
+    "# swordfish",
+    "# demo swordfish",
+])
+def test_a_yaml_comment_that_is_not_plain_prose_is_kept(line):
+    assert _yaml_finding_kept(line + "\n")
+    assert _yaml_finding_kept(f"{_YAML_PROSE}\n{line}\n"), "the whole block is read"
+
+
+@pytest.mark.parametrize("line", [
     "description: The quest ends when the scripted event runs, read on 2026-12-01",
     "id: demo  # read on 2026-12-01",
     'run: echo "$DEMO_TOKEN"  # read on 2026-12-01',
@@ -226,6 +249,12 @@ _YAML_SENSITIVE = [
     "the demo password",
     "sk-demo-not-a-real-token",
     "demo@example.com",
+    "db_pw: swordfish",
+    "- region: swordfish",
+    "the demo pin is 4711",
+    "auth swordfish",
+    "db_pin swordfish",
+    "the demo host is fd00::1",
 ]
 
 
