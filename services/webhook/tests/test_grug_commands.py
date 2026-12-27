@@ -559,6 +559,7 @@ def test_adr0030_private_repo_docs_match_runtime_sources():
     assert private_code.private_or_unknown({"repo_private": False}) is False
     for call in ("ask", "teller", "learn"):
         assert llm_client._interactive_refused(call, {"repo_private": True}) is True
+        assert llm_client._interactive_refused(call, {}) is True
         assert llm_client._interactive_refused(call, {"repo_private": False, "engine_private": True}) is True
         assert llm_client._interactive_refused(call, {"repo_private": False}) is False
     assert "thinking-rock is tired" in ask_job._ASK_TIRED
@@ -588,7 +589,7 @@ def test_adr0030_private_repo_docs_match_runtime_sources():
 def test_adr0030_private_repo_doc_drift_detectors_catch_mutations():
     """Verify the ADR-0030 doc drift detectors catch regressions when required
     private-repository notes are removed from `docs/COMMANDS.md`, `README.md`,
-    or `docs/TROUBLESHOOTING.md` (Refs #2335, ADR-0030)."""
+    or `docs/TROUBLESHOOTING.md` (ADR-0030)."""
     import re
     from pathlib import Path
 
