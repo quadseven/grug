@@ -70,13 +70,22 @@ spec:
       terminationGracePeriodSeconds: 900
       nodeSelector:
         kubernetes.io/arch: arm64
-      # Same soft spread pattern as webhook/api (#700): bias the pair across
-      # zones (lan / oci-iad / oci-ord) and hosts; never block scheduling
-      # during the outage this exists to survive.
+      # Same spread as webhook/api (#700): across zones (lan / oci-iad /
+      # oci-ord) as a wish, across nodes as a rule. With one node down the
+      # pair still has two.
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: topology.kubernetes.io/zone
           whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: grug-consumer}
+        # HARD: never both copies on one machine, as on oci-iad on 2026-12-27.
+        # Three machines qualify, so one may be down. pod-template-hash counts
+        # one version at a time, so a rollout's extra pod still fits.
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          matchLabelKeys: [pod-template-hash]
           labelSelector:
             matchLabels: {app: grug-consumer}
       affinity:

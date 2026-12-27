@@ -70,8 +70,23 @@ def test_prefers_oci_zones_softly(name):
 
 @pytest.mark.parametrize("name", _DEPLOYMENTS)
 def test_zone_spread_stays_soft(name):
-    for c in _spec(name)["topologySpreadConstraints"]:
-        assert c["whenUnsatisfiable"] == "ScheduleAnyway"
+    # A dead zone counts as an empty one, so a strict zone rule could hold back
+    # the replacement pod.
+    zones = [c for c in _spec(name)["topologySpreadConstraints"] if c["topologyKey"] == "topology.kubernetes.io/zone"]
+    assert [c["whenUnsatisfiable"] for c in zones] == ["ScheduleAnyway"]
+
+
+@pytest.mark.parametrize("name", _DEPLOYMENTS)
+def test_the_two_copies_never_share_a_machine(name):
+    # On 2026-12-27 a rollout put both copies of all three on one OCI node:
+    # every other rule here is a wish. Three machines take these pods, so with
+    # one of them down the second copy still has a place.
+    (rule,) = [c for c in _spec(name)["topologySpreadConstraints"] if c["topologyKey"] == "kubernetes.io/hostname"]
+    assert (rule["maxSkew"], rule["whenUnsatisfiable"]) == (1, "DoNotSchedule")
+    assert rule["labelSelector"] == {"matchLabels": {"app": "grug-" + name.removesuffix("-deployment.yaml")}}
+    # Count one version at a time: else the extra pod of a rollout finds both
+    # OCI nodes taken and goes to the small lan node.
+    assert rule["matchLabelKeys"] == ["pod-template-hash"]
 
 
 def _env(name: str) -> dict:
