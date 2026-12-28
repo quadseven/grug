@@ -217,10 +217,17 @@ def _posts(gh):
 def test_skeleton_quotes_unticked_boxes_verbatim_with_empty_slots(capsys):
     assert chief_check.main(["--repo", REPO, "--skeleton-ticket", "12"], run=TicketGh(parent=7)) == 0
     out = capsys.readouterr().out
-    assert "- [ ] The parser keeps  two spaces and `code` verbatim." in out
-    assert "- [ ] After deploy, the live check passes." in out
+    for box in ("The parser keeps  two spaces and `code` verbatim.", "After deploy, the live check passes."):
+        assert f"- [x] {box}\n  Evidence:\n- After the merge: {box}\n" in out
     assert "Already done" not in out and "Exempt box" not in out
-    assert out.count("  Evidence:\n") == 2 and out.count("  Proof:\n") == 2
+    assert out.count("  Evidence:\n") == 2 and "[ ]" not in out
+    from personas.tpm.dor_checks import check_ticket_evidence
+
+    unfilled = check_ticket_evidence(
+        out + "\nRefs #12\n", fetch_issue=lambda _n: (
+            "- [ ] The parser keeps  two spaces and `code` verbatim.\n"
+            "- [ ] After deploy, the live check passes.\n"))
+    assert not unfilled.passed
 
 
 @pytest.mark.parametrize("evidence", [

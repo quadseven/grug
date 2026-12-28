@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from personas.tpm.ticket_compliance import strip_code_spans
@@ -881,10 +881,13 @@ def check_operator_hold(body: str) -> CheckResult:
 #     #123
 #     - [x] <the box, word for word>
 #       Evidence: <test name and its pass line, or a command and its output>
-#     - [ ] <a live box>
-#       Proof: `<read-only command to run after deploy>`
-#     - [ ] <a box this slice leaves to another>
-#       Deferred: <which slice delivers it>
+#     - After the merge: <a live box, word for word>: <what is read, and what
+#       good looks like>
+#     - Deferred: <a box this slice leaves to another, word for word>: <which one>
+#
+# A box in a pull request is something proven. What only a later reading can
+# prove is a plain line here, and stays an unticked box on the ticket. The
+# older form, `- [ ] <box>` with a `Proof:` or `Deferred:` line, still counts.
 #
 # On merge, the shared ticket evidence workflow (infra-public
 # ticket-evidence.yml) ticks each quoted box that carries evidence and closes
@@ -911,6 +914,9 @@ _EVIDENCE_BOX_PAT = re.compile(r"^[-*]\s+\[([ xX])\]\s+(.*)$")
 _EVIDENCE_FIELD_PAT = re.compile(
     r"^(evidence|proof|deferred)\s*:\s*\S", re.IGNORECASE,
 )
+# A later box in plain words, and the field of the older form it stands for.
+_LATER_LINE_PAT = re.compile(r"^(?:[-*]\s+)?(after the merge|deferred)\s*:\s*(\S.*)$", re.IGNORECASE)
+_LATER_KIND = {"after the merge": "proof", "deferred": "deferred"}
 
 
 def _norm_box(text: str) -> str:
@@ -935,7 +941,7 @@ def ticket_evidence_quotes(body: str) -> dict[int | None, dict[str, str]]:
             continue
         heading = re.match(r"^#{1,2}\s+(.*)$", line)
         if heading:
-            inside = _norm_box(re.sub(r"[#*_:]", "", heading.group(1))) == "ticket evidence"
+            inside = _is_evidence_heading(heading.group(1))
             current = None
             continue
         if not inside:
@@ -961,16 +967,63 @@ def ticket_evidence_quotes(body: str) -> dict[int | None, dict[str, str]]:
     return out
 
 
+def _later_lines(body: str) -> dict[int | None, list[tuple[str, str]]]:
+    """The plain lines of `## Ticket evidence` that leave a box for later:
+    ticket number (None before any ticket line) -> (kind, normalised text)."""
+    out: dict[int | None, list[tuple[str, str]]] = {}
+    inside = fenced = False
+    ticket: int | None = None
+    for raw in (body or "").replace("\r", "").split("\n"):
+        line = raw.strip()
+        if line.startswith("```"):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        if heading := re.match(r"^#{1,2}\s+(.*)$", line):
+            inside = _is_evidence_heading(heading.group(1))
+        elif not inside:
+            continue
+        elif later := _LATER_LINE_PAT.match(line):
+            out.setdefault(ticket, []).append(
+                (_LATER_KIND[later.group(1).lower()], _norm_box(later.group(2))),
+            )
+        elif ticket_line := _EVIDENCE_TICKET_LINE_PAT.match(line):
+            ticket = int(ticket_line.group(1))
+    return out
+
+
+def _named_later(lines: list[tuple[str, str]], items: Iterable[str]) -> dict[str, str]:
+    """The boxes `lines` leave for later, by key, each "proof" or "deferred".
+
+    A line names the box whose whole text it begins with, and says something
+    after it. Of two boxes that begin alike it names the longer one."""
+    keys = sorted({_norm_box(item) for item in items} - {""}, key=len, reverse=True)
+    out: dict[str, str] = {}
+    for kind, text in lines:
+        key = next((k for k in keys if re.match(re.escape(k) + r"(?!\w)", text)), None)
+        if key and re.search(r"\w", text[len(key):]):
+            out.setdefault(key, kind)
+    return out
+
+
+def _is_evidence_heading(text: str) -> bool:
+    return _norm_box(re.sub(r"[#*_:]", "", text)) == "ticket evidence"
+
+
 def without_open_evidence_quotes(body: str) -> str:
-    """Keep delivery claims while removing Chief's required open quotes (#2145)."""
+    """Keep delivery claims while removing the boxes `## Ticket evidence`
+    leaves for later, quoted or in plain words (#2145)."""
     remaining = []
     inside = False
     for raw in (body or "").splitlines():
         line = raw.strip()
         heading = re.match(r"^#{1,2}\s+(.*)$", line)
         if heading:
-            inside = _norm_box(re.sub(r"[#*_:]", "", heading.group(1))) == "ticket evidence"
+            inside = _is_evidence_heading(heading.group(1))
         box = _EVIDENCE_BOX_PAT.match(line) if inside else None
+        if inside and _LATER_LINE_PAT.match(line):
+            continue
         if not box or box.group(1) != " ":
             remaining.append(raw)
     return "\n".join(remaining)
@@ -981,23 +1034,54 @@ def ticket_box_key(text: str) -> str:
     return _norm_box(text)
 
 
-def partial_ticket_quotes(body: str) -> dict[tuple[int, str], str]:
-    """Quote fields keyed by ticket and text, excluding whole-ticket claims (#2302)."""
+def partial_ticket_quotes(
+    body: str, boxes: Iterable[tuple[int, str]] = (),
+) -> dict[tuple[int, str], str]:
+    """Quote fields keyed by ticket and text, excluding whole-ticket claims
+    (#2302). `boxes`: (ticket, text) of the boxes a plain line may name."""
     closing, _ = _closing_links(strip_code_spans(body or ""))
+    boxes = tuple(boxes)
+    later = _later_by_ticket(body)
     return {
         (num, key): verdict
         for num, quotes in _quotes_by_ticket(body).items() if num not in closing
-        for key, verdict in quotes.items()
+        for key, verdict in _with_later(
+            quotes, later[num], (text for issue, text in boxes if issue == num),
+        ).items()
+    }
+
+
+def _with_later(
+    quotes: dict[str, str], lines: list[tuple[str, str]], items: Iterable[str],
+) -> dict[str, str]:
+    """`quotes`, with the plain lines for boxes no valid quote speaks of."""
+    named = _named_later(lines, items)
+    return {
+        **quotes,
+        **{key: kind for key, kind in named.items()
+           if quotes.get(key) not in {"evidence", "proof", "deferred"}},
     }
 
 
 def _quotes_by_ticket(body: str) -> dict[int, dict[str, str]]:
     """The quotes that count for each `Refs` or closing-keyword ticket, by
     ascending number. Quotes above any `#N` line belong to a lone ticket."""
-    numbers = sorted({int(n) for n in _EVIDENCE_LINK_PAT.findall(strip_code_spans(body or ""))})
+    numbers = _delivered_tickets(body)
     quotes = ticket_evidence_quotes(body)
     loose = quotes.get(None, {}) if len(numbers) == 1 else {}
     return {num: {**loose, **quotes.get(num, {})} for num in numbers}
+
+
+def _delivered_tickets(body: str) -> list[int]:
+    return sorted({int(n) for n in _EVIDENCE_LINK_PAT.findall(strip_code_spans(body or ""))})
+
+
+def _later_by_ticket(body: str) -> dict[int, list[tuple[str, str]]]:
+    """`_later_lines` for each delivered ticket, as `_quotes_by_ticket` does."""
+    numbers = _delivered_tickets(body)
+    lines = _later_lines(body)
+    loose = lines.get(None, []) if len(numbers) == 1 else []
+    return {num: [*loose, *lines.get(num, [])] for num in numbers}
 
 
 def _closing_links(clean: str) -> tuple[set[int], list[str]]:
@@ -1014,7 +1098,8 @@ def _closing_links(clean: str) -> tuple[set[int], list[str]]:
 def _unproven_boxes(open_items: list[str], quotes: dict[str, str], *, closing: bool) -> list[str]:
     """The boxes the quotes leave unproven, each with the reason.
 
-    A `Refs` ticket accepts either `Proof:` or `Deferred:` for any open box.
+    A `Refs` ticket accepts a box left for later, after the merge or to
+    another slice.
     A closing keyword requires delivery evidence for every box (#2302)."""
     out: list[str] = []
     for item in open_items:
@@ -1022,9 +1107,9 @@ def _unproven_boxes(open_items: list[str], quotes: dict[str, str], *, closing: b
         if verdict == "evidence" or (not closing and verdict in {"proof", "deferred"}):
             continue
         if verdict == "proof":
-            why = "only a Proof line"
+            why = "left for after the merge"
         elif verdict == "deferred":
-            why = "only a Deferred line"
+            why = "left to another slice"
         else:
             why = verdict or "not quoted"
         out.append(f"{item[:100]} ({why})")
@@ -1037,17 +1122,17 @@ def _evidence_failure(missing: list[str], undelivered: dict[int, list[str]]) -> 
     parts = [
         f"a closing keyword claims all of #{num}, but ## Ticket evidence leaves "
         + "; ".join(f"#{num}: {box}" for box in boxes)
-        + f". Switch to `Refs #{num}`, which also takes `- [ ] <box>` with a `Proof:` "
-        "or `Deferred:` line, or quote each box `- [x] <box>` with an `Evidence:` line"
+        + f". Switch to `Refs #{num}`, which also takes a line `- After the merge: <box>: "
+        "<what is read>`, or quote each box `- [x] <box>` with an `Evidence:` line"
         for num, boxes in undelivered.items()
     ]
     if missing:
         parts.append(
             "ticket box(es) without proof in ## Ticket evidence: " + "; ".join(missing)
-            + ". Quote each box word for word under its `#N` line: `- [x] <box>` with an "
-            "`Evidence:` line (test and pass line, or command and output), or `- [ ] <box>` "
-            "with a `Proof:` line (how to verify the box later) or a `Deferred:` "
-            "line (left to another slice)"
+            + ". Name each box word for word under its `#N` line: `- [x] <box>` with an "
+            "`Evidence:` line (test and pass line, or command and output), or in plain "
+            "words `- After the merge: <box>: <what is read, and what good looks like>` "
+            "or `- Deferred: <box>: <which slice delivers it>`"
         )
     return ". ".join(parts)
 
@@ -1058,9 +1143,9 @@ def check_ticket_evidence(
     fetch_issue: IssueFetcher | None = None,
     fetch_issue_facts: IssueFactsFetcher | None = None,
 ) -> CheckResult:
-    """Every unticked box of a ticket the PR delivers is quoted in
-    `## Ticket evidence` with its proof: `[x]` and an `Evidence:` line, or
-    `[ ]` with `Proof:` or `Deferred:` for a partial delivery. A closing link
+    """Every unticked box of a ticket the PR delivers is named in
+    `## Ticket evidence`: `[x]` and an `Evidence:` line, or for a partial
+    delivery a plain `After the merge:` or `Deferred:` line. A closing link
     needs the first form for every box (#2302).
 
     BLOCKING. Fails open, marked `skipped`, on a fetch failure or with no
@@ -1068,6 +1153,7 @@ def check_ticket_evidence(
     link to another repository is named as not read, and is `skipped` too.
     """
     quotes = _quotes_by_ticket(body)
+    later = _later_by_ticket(body)
     numbers = list(quotes)
     closing, elsewhere = _closing_links(strip_code_spans(body or ""))
     unread = f"{', '.join(elsewhere)} not read (another repository)" if elsewhere else ""
@@ -1100,7 +1186,8 @@ def check_ticket_evidence(
             continue
         checked.append(num)
         open_items, _ = _scan_checklist(issue_body, max_chars=None)
-        boxes = _unproven_boxes(open_items, quotes[num], closing=num in closing)
+        named = _with_later(quotes[num], later[num], open_items)
+        boxes = _unproven_boxes(open_items, named, closing=num in closing)
         if boxes and num in closing:
             undelivered[num] = boxes
         else:

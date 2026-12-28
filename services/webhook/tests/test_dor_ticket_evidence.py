@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from personas.tpm.dor_checks import (
     IssueFacts,
     check_linked_issue_completeness,
@@ -131,6 +132,89 @@ def test_quotes_parse_ticket_lines_and_fields():
     assert q[8] == {"other": "evidence"}
 
 
+# --- a later box in plain words: a box in a pull request is something proven ---
+
+PLAIN = (
+    "#7\n"
+    "- [x] The parser keeps a box split\n"
+    "  Evidence: test_split passed (`1 passed`)\n"
+    "- After the merge: The guard runs on the deployed runner: read its next run, good is success\n"
+)
+
+
+def _plain(line, links="Refs #7", ticket=TICKET):
+    section = PLAIN[:PLAIN.index("- After")] + line + "\n"
+    return check_ticket_evidence(pr(section, links=links), fetch_issue=fetch({7: ticket}))
+
+
+def test_a_later_box_in_plain_words_passes_and_no_open_box_is_needed():
+    assert "[ ]" not in PLAIN
+    r = check_ticket_evidence(pr(PLAIN), fetch_issue=fetch({7: TICKET}))
+    assert r.passed and not r.skipped, r.detail
+
+
+@pytest.mark.parametrize("line", [
+    "After the merge: The guard runs on the deployed runner. Read the next run.",
+    "* after the merge: the guard  runs on the deployed runner - read the next run",
+    "- Deferred: The guard runs on the deployed runner: the next slice",
+])
+def test_the_plain_line_in_its_other_spellings(line):
+    assert _plain(line).passed
+
+
+@pytest.mark.parametrize("line", [
+    "- After the merge: The guard runs on the deployed runner",
+    "- After the merge: The guard runs on the deployed runner.",
+    "- After the merge: the next run of the guard is read",
+    "- After the merge: we see that The guard runs on the deployed runner, read it",
+    "- After the merge: The guard runs on the deployed runners, read the next run",
+    "- After the merge:",
+    "- Later: The guard runs on the deployed runner: read the next run",
+    "The guard runs on the deployed runner: after the merge",
+], ids=["nothing-read", "only-a-full-stop", "reworded", "not-first", "longer-word", "empty", "other-word", "word-last"])
+def test_a_line_that_does_not_name_the_box_and_a_reading_fails(line):
+    r = _plain(line)
+    assert not r.passed
+    assert "The guard runs on the deployed runner (not quoted)" in r.detail
+    assert "`- After the merge: <box>: <what is read, and what good looks like>`" in r.detail
+    assert "[ ]" not in r.detail
+
+
+def test_a_line_names_the_longer_of_two_boxes_that_begin_alike():
+    ticket = "- [ ] The guard runs\n- [ ] The guard runs on the deployed runner\n"
+    r = check_ticket_evidence(
+        pr("#7\n- After the merge: The guard runs on the deployed runner: read its run\n"),
+        fetch_issue=fetch({7: ticket}),
+    )
+    assert not r.passed
+    assert "#7: The guard runs (not quoted)" in r.detail
+    assert "deployed runner (" not in r.detail
+
+
+def test_a_plain_line_counts_for_the_ticket_it_stands_under():
+    one = "- [ ] The page answers\n"
+    line = "- After the merge: The page answers: read it, good is 200\n"
+    links = "Refs #7\nRefs #8"
+    r = check_ticket_evidence(pr(f"#7\n{line}", links), fetch_issue=fetch({7: one, 8: one}))
+    assert not r.passed and "#8: The page answers" in r.detail and "#7:" not in r.detail
+    assert check_ticket_evidence(
+        pr(f"#7\n{line}#8\n{line}", links), fetch_issue=fetch({7: one, 8: one})).passed
+
+
+@pytest.mark.parametrize("section", [
+    "```\n" + PLAIN + "```\n",
+    "#7\n## Out of scope\n" + PLAIN[PLAIN.index("- [x]"):],
+], ids=["in-a-fence", "in-another-section"])
+def test_a_plain_line_outside_the_evidence_section_does_not_count(section):
+    assert not check_ticket_evidence(pr(section), fetch_issue=fetch({7: TICKET})).passed
+
+
+def test_a_closing_link_is_not_met_by_a_plain_line():
+    r = check_ticket_evidence(pr(PLAIN, links="Closes #7"), fetch_issue=fetch({7: TICKET}))
+    assert not r.passed
+    assert "The guard runs on the deployed runner (left for after the merge)" in r.detail
+
+
 # --- closing links (#2302): a closing keyword claims the whole ticket ---------
 
 DELIVERED = (
@@ -145,7 +229,7 @@ DELIVERED = (
 def test_a_closing_link_with_a_box_on_a_proof_line_fails_and_says_switch_to_refs():
     r = check_ticket_evidence(pr(FULL, links="Closes #7"), fetch_issue=fetch({7: TICKET}))
     assert not r.passed
-    assert "#7: The guard runs on the deployed runner (only a Proof line)" in r.detail
+    assert "#7: The guard runs on the deployed runner (left for after the merge)" in r.detail
     assert "The parser keeps a box split" not in r.detail
     assert "`Refs #7`" in r.detail
 
@@ -177,7 +261,7 @@ def test_a_closing_link_with_evidence_for_every_box_passes():
 
 def test_a_ticket_named_by_both_refs_and_a_closing_link_is_read_as_closing():
     r = check_ticket_evidence(pr(FULL, links="Refs #7\n\nCloses #7"), fetch_issue=fetch({7: TICKET}))
-    assert not r.passed and "(only a Proof line)" in r.detail
+    assert not r.passed and "(left for after the merge)" in r.detail
 
 
 def test_a_refs_failure_does_not_mention_switching_links():
@@ -197,7 +281,7 @@ def test_a_closing_link_folds_whitespace_in_the_quoted_box():
     on_proof = FULL.replace("The guard runs on the deployed runner", spaced)
     r = check_ticket_evidence(pr(on_proof, links="Closes #7"), fetch_issue=fetch({7: TICKET}))
     assert not r.passed
-    assert "#7: The guard runs on the deployed runner (only a Proof line)" in r.detail
+    assert "#7: The guard runs on the deployed runner (left for after the merge)" in r.detail
 
 
 def test_a_closing_link_to_another_repository_is_named_as_unread_and_does_not_block():
@@ -248,7 +332,7 @@ def test_two_closing_links_name_only_the_undelivered_ticket():
         pr(DELIVERED + "\n" + second, links="Closes #7\n\nCloses #8"), fetch_issue=fetch(tickets),
     )
     assert not r.passed
-    assert "#8: The report lists retries (only a Proof line)" in r.detail and "`Refs #8`" in r.detail
+    assert "#8: The report lists retries (left for after the merge)" in r.detail and "`Refs #8`" in r.detail
     assert "#7" not in r.detail
 
 

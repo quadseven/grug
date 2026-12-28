@@ -8,6 +8,7 @@ the PR marks delivered and does not deliver is still flagged.
 
 from __future__ import annotations
 
+import pytest
 from personas.code_reviewer.diff_parser import parse_diff
 from personas.code_reviewer.intent_filter import scope_intent_mismatch_to_claimed_boxes
 from personas.code_reviewer.lane_work import criteria_in_scope, lane_work_findings
@@ -220,3 +221,48 @@ def test_a_delivery_claim_outside_the_quote_overrides_a_deferral():
     )
     assert dropped == lowered == 0
     assert len(kept) == 1 and kept[0].severity == "high"
+
+
+# The same three answers when the later box stands in plain words, with no
+# checkbox: Elder reads it as Chief does.
+@pytest.mark.parametrize(("line", "box"), [
+    (f"- After the merge: {LIVE}: open the map, good is the pin", LIVE),
+    (f"- Deferred: {CODE}: the parser slice delivers it", CODE),
+], ids=["after-the-merge", "another-slice"])
+def test_a_later_box_in_plain_words_passes_chief_and_elder(line, box):
+    body = _body(f"#4105\n{line}\n")
+    assert check_ticket_evidence(body, fetch_issue=_fetch(_ticket(box))).passed
+    assert not any(box in f.message for f in _mismatches(body, box))
+    finding = Finding(
+        file="tests/test_phone.py", line=1, severity="high", rule_name="intent-mismatch",
+        message=f'The diff never shows "{box}".', suggestion=None,
+    )
+    kept, dropped, _ = scope_intent_mismatch_to_claimed_boxes(
+        (finding,), boxes=((4105, 1, "open", box),), closed_issues=(), pr_body=body,
+    )
+    assert dropped == 1 and kept == ()
+
+
+def test_code_named_as_after_the_merge_stays_in_the_check():
+    """A plain line cannot excuse code this diff can deliver, as a Proof quote could not."""
+    code = "the parser rejects an empty name"
+    body = _body(f"#4105\n- After the merge: {code}: read it\n")
+    assert any(code in f.message and f.severity == "high" for f in _mismatches(body, code))
+
+
+def test_a_claim_beside_the_plain_line_stays_in_the_check():
+    body = _body(f"#4105\n- Deferred: {CODE}: the parser slice delivers it\n")
+    claimed = f"## Summary\n\n{CODE}.\n\n" + body
+    assert any(CODE in f.message and f.severity == "high" for f in _mismatches(claimed, CODE))
+
+
+def test_a_plain_line_defers_the_box_of_its_own_ticket_only():
+    shared = "phone check after deploy"
+    body = _body(
+        f"#4105\n- After the merge: {shared}: open the phone, good is the pin\n#4106\n",
+        links="Refs #4105\nRefs #4106",
+    )
+    named = [f.message for f in _findings(body, ((4105, 1, "open", shared), (4106, 1, "open", shared)))]
+    assert not any("#4105" in message for message in named), named
+    assert {(c.issue, c.number) for c in criteria_in_scope(
+        ((4105, 1, "open", shared), (4106, 1, "open", shared)), body)} == {(4106, 1)}

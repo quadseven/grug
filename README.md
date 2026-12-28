@@ -15,7 +15,7 @@ Each part of the review is a persona with its own check run, named
 
 | Check | What it looks at | When it fails |
 |---|---|---|
-| `Grug - Chief` | The PR body, read as a Hunt Plan (see Contributing). Runs at once, no LLM. | An operator hold is pending, a required section is missing or empty, the PR is `Size: XL`, a linked ticket has no epic, a ticket the PR delivers (`Refs #N`) has a box not quoted with its proof under `## Ticket evidence`, or a ticket behind a closing keyword has a box quoted there without an `Evidence:` line. |
+| `Grug - Chief` | The PR body, read as a Hunt Plan (see Contributing). Runs at once, no LLM. | An operator hold is pending, a required section is missing or empty, the PR is `Size: XL`, a linked ticket has no epic, a ticket the PR delivers (`Refs #N`) has a box not named under `## Ticket evidence`, or a ticket behind a closing keyword has a box quoted there without an `Evidence:` line. |
 | `Grug - Elder` | The code. An LLM review with whole-file and cross-file context, posted as inline findings plus a findings table in the check summary. A finding reported on several lines of a file gets one thread that names every line. On re-review an outdated anchor requires a change to the flagged line on the reviewed head before it is marked addressed. An unanswered author or App resolve on unchanged code withholds approval. When a recheck window remains incomplete, Elder skips later windows for that chunk and keeps the original low-confidence result. | It finds a real problem. A degraded review (model outage, unreadable answer) ends `neutral`, never a block, on a repo where Elder only warns. Where Elder blocks, it fails closed, except that a sustained backend outage (20 minutes by default) publishes a neutral `Elder advisory: review backends down` until the backends return (ADR-0027). |
 | `Grug - Guard` | Security: SAST, secrets on added lines, dependency CVEs, and Terraform, Kubernetes and Dockerfile misconfigs. An LLM judge drops the noise first. On private repositories, repositories with unknown visibility, and `engine:private` PRs (ADR-0030), Guard skips dependency CVE lookups and reports unchecked dependencies in the Guard check summary. | Advisory by default: findings post as `neutral` until the repo turns on Guard blocking. In either mode Elder's approval waits while a secret finding has no verdict from the judge; a later Guard run with the verdict ends the wait. |
 
@@ -240,7 +240,7 @@ Grug reviews its own repo, so fill in the Hunt Plan from the
 | `scope-fence` | `## Out of scope` is not empty | yes |
 | `linked-issue-completeness` | Every box of each closing-keyword ticket is ticked, met by a merged PR on that ticket, or quoted `- [x]` with an `Evidence:` line under `## Ticket evidence` | yes |
 | `linked-issue-epic` | Every ticket the body names is an epic or belongs to one | yes |
-| `ticket-evidence` | Every unticked box of each `Refs` or closing-keyword ticket is quoted under `## Ticket evidence` with an `Evidence:` or `Proof:` line; behind a closing keyword, only `Evidence:` counts | yes |
+| `ticket-evidence` | Every unticked box of each `Refs` or closing-keyword ticket is named under `## Ticket evidence`: ticked with an `Evidence:` line, or in a plain `After the merge:` or `Deferred:` line; behind a closing keyword, only `Evidence:` counts | yes |
 | `operator-hold` | Every step under `## Operator steps before merge` is checked and no unchecked box says to hold the merge | yes |
 | `issue-link` | The body links a ticket, e.g. `Refs #N` or `Part of #N` | advisory |
 | `loom-footer` | A PR naming a Loom ticket carries the Loom audit footer | advisory |
@@ -258,8 +258,8 @@ make chief-check REPO=owner/name BODY=pr.md   # a body you are about to post
 make chief-check REPO=owner/name PR=123       # an open PR
 ```
 
-`scripts/chief_check.py --skeleton-ticket N` quotes a ticket's unticked
-boxes verbatim with empty Evidence and Proof slots. `--token-env NAME`
+`scripts/chief_check.py --skeleton-ticket N` writes a ticket's unticked
+boxes verbatim, each in both forms Chief takes; keep one and fill it. `--token-env NAME`
 uses an App installation token from that environment variable instead of
 an interactive login, and `--create-pr --title T --head B` posts the pull
 request only after the real evaluator fully passes; a failed or skipped

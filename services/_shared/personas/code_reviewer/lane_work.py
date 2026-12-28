@@ -103,10 +103,10 @@ def criteria_in_scope(
     whose ticket the station closes on merge; and, on any other PR, a box in
     `claimed_states` (open by default) whose text the body repeats or names
     by number (a claim). A criterion a merged PR on the ticket delivered is
-    none of these (grug#1530). A box quoted under `## Ticket evidence` as
-    not delivered by this PR is none of these either, including on a lane
-    PR with a Refs link (grug#2145): `Proof:` when the box cannot be met before
-    deploy, `Deferred:` when another slice owns it."""
+    none of these (#1530). A box `## Ticket evidence` leaves for later is
+    none of these either, including on a lane PR with a Refs link (#2145):
+    `After the merge:` when it cannot be met before deploy, `Deferred:` when
+    another slice owns it."""
     body = pr_body or ""
     boxes = tuple(boxes)
     closed = set(closes_refs(body))
