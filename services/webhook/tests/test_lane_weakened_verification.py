@@ -14,11 +14,13 @@ import itertools
 import time
 
 import pytest
+from personas.code_reviewer import dispatch
 from personas.code_reviewer import weakened_verification as wv
 from personas.code_reviewer.criteria_coverage import LinkedCriterion
 from personas.code_reviewer.diff_parser import file_changes, parse_diff
 from personas.code_reviewer.lane_work import lane_work_findings
 from personas.code_reviewer.linked_issue import RULE_CATEGORIES
+from personas.code_reviewer.persona import CodeReviewEvaluation
 
 from tests._work_count import assert_linear, counted_lines
 
@@ -1412,3 +1414,136 @@ def test_past_the_line_cap_the_scan_is_not_evaluated(monkeypatch):
     monkeypatch.setattr(wv, "MAX_DIFF_LINES", 5)
     assert _scan(_FLIPPED) == ()
     assert _scan(_LEAK_SCAN, criteria=()) == ()
+
+
+# A removal the ticket names word for word (#707). In one measured week 49
+# findings of this rule asked to confirm removals whose every test already
+# stood in a box of the ticket; 46 were answered "it is named" with no change.
+
+_TWO_GONE = _diff("tests/test_agent_api.py", ("", [
+    "-def test_named_carrier_reaches_register():",
+    '-    assert tracker.registered == [("X1", 0)]',
+    "-def test_exhausted_budget_keeps_the_package():",
+    '-    assert status(added) == "waiting"',
+    "     return app",
+]))
+
+
+def _boxes(*texts: str) -> tuple[LinkedCriterion, ...]:
+    return tuple(LinkedCriterion(7, i, t) for i, t in enumerate(texts, 1))
+
+
+def test_deleted_tests_a_removal_box_names_are_confirmed():
+    boxes = _boxes(
+        "Retire the register call: remove `test_named_carrier_reaches_register`"
+        " and `test_exhausted_budget_keeps_the_package`; `test_no_call` replaces them.",
+    )
+    assert _scan(_TWO_GONE, criteria=boxes) == ()
+
+
+@pytest.mark.parametrize("box", [
+    # one of the two is not named
+    "Remove `test_named_carrier_reaches_register` with the register call.",
+    # a longer name that only holds the deleted one
+    "Remove `test_named_carrier_reaches_register_twice` and"
+    " `test_exhausted_budget_keeps_the_package`.",
+    # named, but no removal is asked for
+    "`test_named_carrier_reaches_register` and"
+    " `test_exhausted_budget_keeps_the_package` cover the register call.",
+    # a removal is asked for, and the tests are said to survive it
+    "Remove the poll; `test_named_carrier_reaches_register` and"
+    " `test_exhausted_budget_keeps_the_package` still pass.",
+])
+def test_a_box_that_does_not_name_each_removal_confirms_nothing(box):
+    (f,) = _scan(_TWO_GONE, criteria=_boxes(box))
+    assert "deletes 2 test(s)" in f.message
+
+
+def test_the_title_alone_confirms_no_removal():
+    title = (
+        "Remove test_named_carrier_reaches_register and"
+        " test_exhausted_budget_keeps_the_package"
+    )
+    assert len(_scan(_TWO_GONE, title=title)) == 1
+
+
+def test_an_assertion_dropped_beside_named_tests_still_asks():
+    diff = _diff("tests/test_agent_api.py", ("", [
+        "-def test_named_carrier_reaches_register():",
+        '-    assert tracker.registered == [("X1", 0)]',
+        "     return app",
+    ]), (" def test_a_repeat_is_free():", [
+        "     again = add(package)",
+        "-    assert tracker.calls == 1",
+        "     return again",
+    ]))
+    (f,) = _scan(diff, criteria=_boxes("Remove `test_named_carrier_reaches_register`."))
+    assert "drops 1 assertion(s)" in f.message
+
+
+def test_a_long_list_of_named_tests_still_asks():
+    names = [f"test_copy_step_{n}" for n in range(wv.NAMED_REMOVALS_MAX + 1)]
+    body = [ln for n in names for ln in (f"-def {n}():", f'-    assert copied("{n}")')]
+    boxes = _boxes("Remove " + ", ".join(f"`{n}`" for n in names) + ".")
+    diff = _diff("tests/test_copy.py", ("", [*body, "     return done"]))
+    assert len(_scan(diff, criteria=boxes)) == 1
+
+
+@pytest.mark.parametrize(("box", "asked"), [
+    ("Delete `tests/test_probe.py` with the probe it covers.", 0),
+    ("Delete test_probe.py with the probe it covers.", 0),
+    ("Delete `old/tests/test_probe.py` with the probe.", 1),
+    ("Delete `tests/test_probe.py.bak`.", 1),
+    ("Delete the probe; `tests/test_probe.py` stays.", 1),
+])
+def test_a_deleted_test_file_is_confirmed_by_its_exact_path_or_name(box, asked):
+    diff = (
+        "diff --git a/tests/test_probe.py b/tests/test_probe.py\n"
+        "deleted file mode 100644\nindex 1111111..0000000\n"
+        "--- a/tests/test_probe.py\n+++ /dev/null\n@@ -1,2 +0,0 @@\n"
+        "-def test_probe():\n-    assert probe() == 1\n"
+    ) + _diff("app/main.py", ("", ["+port = 1", "     return app"]))
+    found = [f for f in _scan(diff, criteria=_boxes(box)) if "deletes the test file" in f.message]
+    assert len(found) == asked
+
+
+def test_a_removal_box_outside_the_criteria_confirms_by_name():
+    # The criteria come from the capped prompt block; the boxes come whole.
+    boxes = [
+        "Remove `test_named_carrier_reaches_register` with the register call.",
+        "`test_exhausted_budget_keeps_the_package` is retired with it.",
+    ]
+    found = wv.scan_weakened_verification(
+        file_changes(_TWO_GONE), parse_diff(_TWO_GONE), criteria=_CRITERIA,
+        pr_title=_TITLE, removal_boxes=boxes,
+    )
+    assert found == ()
+    assert len(_scan(_TWO_GONE)) == 1
+
+
+def test_dispatch_hands_the_ticket_s_removal_boxes_to_the_rule(monkeypatch):
+    filler = "".join(f"- [ ] The page shows part {n}.\n" for n in range(20))
+    ticket = (
+        "## Acceptance criteria\n" + filler
+        + "- [ ] Remove `test_named_carrier_reaches_register` and"
+        " `test_exhausted_budget_keeps_the_package`.\n"
+    )
+    monkeypatch.setattr(
+        dispatch, "build_issue_details_fetcher",
+        lambda **_kw: lambda _number: {"title": "", "body": ticket},
+    )
+    monkeypatch.setattr(dispatch, "build_merged_siblings_fetcher", lambda **_kw: None)
+
+    def rules(body: str) -> list[str]:
+        context = {"title": _TITLE, "body": body, "pr_number": 9, "repo": "acme/widgets"}
+        dispatch._attach_linked_issue_context(
+            context, installation_id=7, owner="acme", repo_name="widgets",
+        )
+        merged = dispatch._merge_lane_work(
+            CodeReviewEvaluation(conclusion="success", findings=(), dropped_hallucinations=0),
+            parse_diff(_TWO_GONE), _TWO_GONE, {}, {}, context, correctness_only=False,
+        )
+        return [f.rule_name for f in merged.findings]
+
+    assert "weakened-test" not in rules("Refs #7")
+    assert "weakened-test" in rules("No ticket.")

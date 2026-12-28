@@ -2005,6 +2005,7 @@ def _attach_linked_issue_context(
         _note_deferred_lint(pr_context, fetch_issue, owner=owner, repo_name=repo_name)
         _note_open_merge_holds(pr_context, fetch_issue, owner=owner, repo_name=repo_name)
         live_criteria_count: list[int] = []
+        removal_boxes: list[str] = []
         linked = build_linked_issue_context(
             str(pr_context.get("body") or ""),
             fetch_issue=fetch_issue,
@@ -2016,7 +2017,10 @@ def _attach_linked_issue_context(
             ),
             live_criteria_count=live_criteria_count,
             failed_fetches=failed_fetches,
+            removal_boxes=removal_boxes,
         )
+        if removal_boxes:
+            pr_context["linked_issue_removal_boxes"] = tuple(removal_boxes)
         if sum(live_criteria_count):
             pr_context["linked_issue_live_criteria_count"] = sum(live_criteria_count)
             pr_context["linked_issue_numbers"] = linked_issue_numbers(
@@ -2505,6 +2509,7 @@ def _merge_lane_work(
         failed=failed,
         repo=str(pr_context.get("repo") or ""),
         stacked=bool(pr_context.get("stacked_base")),
+        removal_boxes=pr_context.get("linked_issue_removal_boxes") or (),
     )
     not_judged = _criteria_not_judged(hunks, file_contents, pr_context)
     if skipped is not None:

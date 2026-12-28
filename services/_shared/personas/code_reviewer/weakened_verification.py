@@ -36,6 +36,13 @@ Two rules, each one finding per file:
   replacement. That is a behavior the ticket changes on purpose, with its
   new contract pinned in place of the old: in one week of merged work the
   rule's findings were declined 14 times out of 19, nearly all this shape.
+  Not a deletion either: a file that only loses tests, at most
+  `NAMED_REMOVALS_MAX` of them, each named word for word in a linked
+  criterion that asks for a removal; and a deleted test file whose path or
+  file name such a criterion holds. The criterion is the confirmation the
+  finding asks for. A clause that says the test stays or passes does not
+  count, and a dropped or flipped assertion beside the tests keeps the
+  finding (#707).
   A removed assertion that refers to a Python definition deleted by the
   same diff is excused. A removed test is excused only when all its lost
   assertions qualify.
@@ -112,6 +119,10 @@ _LIMIT_WORDS = frozenset([
 # Share of a renamed test's name words a replacement must keep to count as
 # the same test under a new name.
 RENAME_KEEP = 0.6
+# Most deleted tests in one file that criteria can excuse by name. A longer
+# list is still asked about: in the measured week one such list of 23 led the
+# author to put 19 of them back.
+NAMED_REMOVALS_MAX = 6
 # Past this many hunk lines the scan is not evaluated: no finding.
 MAX_DIFF_LINES = 200_000
 # Lines longer than this are not matched (minified or generated content).
@@ -154,6 +165,14 @@ _REMOVAL_RE = re.compile(
     r"|disabl(?:e|es|ed|ing)|rip(?:s|ped)? out)\b",
     re.IGNORECASE,
 )
+
+# A clause that says a test survives: naming it there confirms no removal.
+_STAYS_RE = re.compile(
+    r"\b(?:still|stay(?:s|ed)?|keep(?:s|ing)?|kept|remain(?:s|ed)?|pass(?:es|ed|ing)?"
+    r"|unchanged|not|never|without)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_RE = re.compile(r"[;\n]|[.:!?](?=\s|$)")
 
 _DOC_SUFFIXES = (".md", ".rst", ".txt", ".adoc")
 _CONSTANT_RE = re.compile(r"^([A-Z][A-Z_0-9]*)\s*(?::[^=]+)?=(?!=)")
@@ -551,6 +570,29 @@ def _named_list(items: list[str]) -> str:
     return shown + (f" and {more} more" if more > 0 else "")
 
 
+def asks_removal(text: str) -> bool:
+    """Whether a criterion asks for something to go."""
+    return bool(_REMOVAL_RE.search(text))
+
+
+def _removal_clauses(texts: Iterable[str]) -> tuple[str, ...]:
+    """The clauses of the criteria that ask for a removal, without those
+    that say something stays."""
+    return tuple(
+        clause
+        for text in dict.fromkeys(texts) if asks_removal(text)
+        for clause in _CLAUSE_RE.split(text)
+        if not _STAYS_RE.search(clause)
+    )
+
+
+def _named_in(name: str, clauses: Iterable[str]) -> bool:
+    """`name` stands in a clause as a whole word or path, not inside a
+    longer one."""
+    exact = re.compile(rf"(?<![\w/.-]){re.escape(name)}(?![\w/-]|\.\w)")
+    return any(exact.search(clause) for clause in clauses)
+
+
 @dataclass(frozen=True)
 class _Ticket:
     """The PR title and linked criteria, in the forms the test rule reads."""
@@ -558,14 +600,25 @@ class _Ticket:
     lower: str
     stems: frozenset[str]
     removal: bool
+    # Clauses of the criteria that ask for a removal (`_removal_clauses`).
+    removals: tuple[str, ...] = ()
 
     @classmethod
-    def of(cls, ticket: str) -> _Ticket:
+    def of(cls, ticket: str, criteria: Iterable[str] = ()) -> _Ticket:
         lower = ticket.lower()
         return cls(
             lower=lower,
             stems=frozenset(_stem(w) for w in re.findall(r"[a-z0-9]+", lower)),
             removal=bool(_REMOVAL_RE.search(ticket)),
+            removals=_removal_clauses(criteria),
+        )
+
+    def names_removal_of(self, name: str) -> bool:
+        """A criterion that asks for a removal names this test, or this
+        test file by its path or file name."""
+        return any(
+            _named_in(n, self.removals)
+            for n in dict.fromkeys((name, name.rsplit("/", 1)[-1]))
         )
 
 
@@ -619,6 +672,15 @@ def _why(*, high: bool, unnamed: bool, guarded: list[str] = ()) -> str:
     )
 
 
+def _all_named(tf: _TestFile, deleted: list[_Deleted], lost: list[str], ticket: _Ticket) -> bool:
+    """The file only loses a few tests and the ticket names every one."""
+    return (
+        0 < len(deleted) <= NAMED_REMOVALS_MAX
+        and not lost and not tf.flips
+        and all(ticket.names_removal_of(d.name) for d in deleted)
+    )
+
+
 def _test_file_finding(
     tf: _TestFile, hunks: tuple[DiffHunk, ...], ticket: _Ticket, unasked_flips: int,
     removed_stems: frozenset[str], removed_symbols: dict[str, str],
@@ -639,7 +701,12 @@ def _test_file_finding(
     # good work as in damaging work, so it is left to the model.
     if not deleted and not lost and unasked_flips < 2:
         return None
-    unnamed = [d for d in deleted if not _mentioned(d.name, ticket.stems)]
+    if _all_named(tf, deleted, lost, ticket):
+        return None
+    unnamed = [
+        d for d in deleted
+        if not _mentioned(d.name, ticket.stems) and not ticket.names_removal_of(d.name)
+    ]
     guarded = [] if ticket.removal else [
         d.name for d in unnamed if _goes_with_guard(d.name, removed_stems)
     ]
@@ -687,9 +754,8 @@ def _removed_file_findings(
 
 def _test_findings(
     files: list[_TestFile], removed_files: list[str], hunks: tuple[DiffHunk, ...],
-    ticket: str, removed_stems: frozenset[str], removed_symbols: dict[str, str],
+    asked: _Ticket, removed_stems: frozenset[str], removed_symbols: dict[str, str],
 ) -> list[Finding]:
-    asked = _Ticket.of(ticket)
     complete = [tf for tf in files if not tf.incomplete]
     unasked_flips = sum(len(_unasked(tf.flips, asked)) for tf in complete)
     findings = [
@@ -699,7 +765,8 @@ def _test_findings(
         )
         if f is not None
     ]
-    return findings + _removed_file_findings(removed_files, hunks)
+    unnamed_files = [p for p in removed_files if not asked.names_removal_of(p)]
+    return findings + _removed_file_findings(unnamed_files, hunks)
 
 
 def _identity(line: str) -> str:
@@ -899,12 +966,16 @@ def scan_weakened_verification(
     pr_title: str | Callable[[], str],
     diff_text: str = "",
     file_contents: Mapping[str, str] | None = None,
+    removal_boxes: Iterable[str] = (),
 ) -> tuple[Finding, ...]:
     """`weakened-test` and `removed-verification-layer` findings, or none
     when the diff is past `MAX_DIFF_LINES` (not evaluated).
 
     `file_contents`: each changed file's text after the change, by path. A
     CI file missing from it gets no `paths:` duplicate excuse.
+    `removal_boxes`: the full text of every box of the linked tickets that
+    asks for a removal. `criteria` are read back from the prompt block,
+    which holds only the first boxes of a long ticket (#707).
 
     Reads `pr_title` and `criteria` at review time (invoking callables if
     provided) to avoid relying on stale cached values (#1457).
@@ -942,7 +1013,8 @@ def scan_weakened_verification(
         return ()
     return tuple(
         _test_findings(
-            tests, list(removed_files), hunks, ticket,
+            tests, list(removed_files), hunks,
+            _Ticket.of(ticket, [*(c.text for c in resolved_criteria), *removal_boxes]),
             _removed_code_stems(by_file), removed_symbols,
         )
         + layer

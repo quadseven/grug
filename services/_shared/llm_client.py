@@ -285,6 +285,9 @@ class PrContext(TypedDict, total=False):
     cohort_count: int
     # Pre-rendered, already-sanitized linked-issue criteria block (#904).
     linked_issue_context: str
+    # The full text of every linked box that asks for a removal (#707): the
+    # block above holds only the first boxes of a long ticket.
+    linked_issue_removal_boxes: tuple[str, ...]
     # `deferred_ruff.DeferredLint` rows of the tickets this PR settles (#1477).
     deferred_lint: tuple[Any, ...]
     # Why that list is incomplete; any entry degrades the review.
