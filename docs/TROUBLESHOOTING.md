@@ -13,10 +13,20 @@ for the full slash-command reference.
 | Symptom | Section |
 | --- | --- |
 | No checks appear on a PR, or `/grug` comments and labels do nothing | [Silent skips](#silent-skips) |
+| Adding `grug:improve` or `grug:recheck` removes the label with no refusal reply | [Label-trigger refusal suppression (`grug:improve`, `grug:recheck`)](#label-trigger-refusal-suppression-grugimprove-grugrecheck) |
+| Smasher posts no check run and settles a command comment with `-1` | [Smasher global or NetworkPolicy disable silent skips](#smasher-global-or-networkpolicy-disable-silent-skips) |
 | Grug replies `Grug refused /grug <verb>: <Persona> is turned off` | [Disabled persona refusals](#disabled-persona-refusals) |
 | Grug replies `Grug refused /grug <verb>: the sender has no write role` or `learnings mutation` refused | [Write-permission refusals](#write-permission-refusals) |
 | `/grug accept-removal` is refused or gets no reply | [`/grug accept-removal` refusals](#grug-accept-removal-refusals) |
+| `/grug docstrings` or `/grug tests` refuses a fork, skips targets, or fails to commit | [`/grug docstrings` and `/grug tests` failures](#grug-docstrings-and-grug-tests-failures) |
 | `Grug - Elder` ends `failure` (or `neutral`) with `diff_too_large` / HTTP 406 | [`diff_too_large` (HTTP 406)](#diff_too_large-http-406) |
+| `Grug - Chief` fails on PR body sections, `Size: XL`, orphan tickets, operator steps, or ticket evidence | [Chief Hunt Plan merge blocks](#chief-hunt-plan-merge-blocks) |
+| `Grug - Elder` ends with `Elder superseded - new head`, `Elder review timed out`, or a closed-PR `-1` skip | [Superseded, timed-out, and closed-PR outcomes](#superseded-timed-out-and-closed-pr-outcomes) |
+| `Grug - Elder` runs in advisory `Review lane: fast` instead of blocking `full` | [Fast-lane advisory routing](#fast-lane-advisory-routing) |
+| `Grug - Elder` concludes `neutral` with `Elder advisory: review backends down` in BLOCK mode | [Sustained outage advisory relaxation](#sustained-outage-advisory-relaxation) |
+| Dashboard API returns `401 not authenticated`, `403 account not allowlisted`, or `403 admin role required` | [Session authentication errors](#session-authentication-errors) |
+| GitHub OAuth sign-in or callback returns `400`, `429`, `502`, or `503` | [OAuth login and callback errors](#oauth-login-and-callback-errors) |
+| Dashboard installation, rerun queue, or ruleset enforcement returns `403`, `502`, `503`, or `permission_denied` | [Installation and ruleset errors](#installation-and-ruleset-errors) |
 | `/grug fix` refuses a fork, moved head, missing session, or skips suggestions | [`/grug fix` refusals and skipped suggestions](#grug-fix-refusals-and-skipped-suggestions) |
 | `/grug ask` stays on the thinking placeholder or says `The thinking-rock is tired` | [`/grug ask` placeholder and tired-rock fallback](#grug-ask-placeholder-and-tired-rock-fallback) |
 | Teller walkthrough has no AI summary or per-file blurbs on a private repository | [Summary-free Teller walkthroughs on private repositories](#summary-free-teller-walkthroughs-on-private-repositories) |
@@ -57,6 +67,18 @@ for the full slash-command reference.
 - **Resolution:** Post the `/grug <command>` on its own line on a pull request
   comment, and check `.grug.yaml` on the PR's base branch if reviews are
   skipped.
+
+### Label-trigger refusal suppression (`grug:improve`, `grug:recheck`)
+
+- **Symptom:** Adding the `grug:improve` or `grug:recheck` label to a pull request removes the label without starting a check run and without posting a refusal comment.
+- **Cause:** Grug routes `grug:improve` and `grug:recheck` label events through the same persona-toggle and write-permission gates as `/grug improve` and `/grug recheck`, then removes the label. Because label triggers have no comment thread to answer, Grug intentionally suppresses refusal replies when the persona is disabled, when the sender lacks write permission, or when the permission lookup fails. (If GitHub refuses to remove the label, Grug skips the trigger with `command label could not be removed`.)
+- **Resolution:** Post `/grug improve` or `/grug recheck` as a pull request comment instead to see the exact refusal reason, verify that the target persona (Elder or Chief) is enabled for the repository, and ensure the actor is the PR author, a write collaborator, or an allowed App bot in `GRUG_ALLOWED_APP_BOT_LOGINS`.
+
+### Smasher global or NetworkPolicy disable silent skips
+
+- **Symptom:** A Smasher run produces no check run and no comment reply, and any slash command comment waiting on it swaps its `eyes` reaction to `-1`.
+- **Cause:** Before fetching the diff or running tests, Smasher checks two operator-level fail-closed preconditions: the global master kill switch (`disabled_global`) and operator affirmation that a policy-enforcing CNI enforces pod egress NetworkPolicies (`disabled_no_netpol_enforcement`). When either switch is off, Smasher returns silently without publishing a check run, and the consumer settles any queued command reaction to `-1`.
+- **Resolution:** Expected behavior when Smasher is disabled on the deployment. On a self-hosted instance, an operator must enable Smasher globally and affirm NetworkPolicy enforcement before Smasher will run.
 
 ---
 
@@ -129,11 +151,24 @@ and argument gates than rerun commands.
 | `Grug could not check this commenter's permission just now, so it recorded nothing.` | Transient GitHub permission lookup failure. | Post the command again in a new comment. |
 | `Usage: /grug accept-removal <path> <head-sha>, naming one deleted file and the full 40-character SHA of the head you reviewed.` | Missing path or SHA, or a short SHA prefix instead of the full 40-character hex commit SHA. | Copy the exact `/grug accept-removal <path> <40-char-sha>` command printed in Elder's finding. |
 | `The head is now <new>, not <old>, so Grug recorded nothing.` | A newer commit was pushed to the PR after the SHA named in the command. | Review the new head commit and post `/grug accept-removal <path> <current-40-char-sha>`. |
+| `Grug could not read this PR's deletions to check that path, so it recorded nothing. Post the command again in a new comment.` | Transient failure reading the PR's flagged deleted guards (`flagged_unreadable`), so Grug could not verify the path. | Post the exact `/grug accept-removal <path> <40-char-sha>` command again in a new comment. |
 | `<path> is not a deleted guard that Elder flags on <sha>, so Grug recorded nothing.` | Typo in the file path, or Elder does not flag that path as a deleted guard on the current head. | Check the flagged paths listed in the reply (or in Elder's finding) and re-run with the exact path. |
+| `Grug could not record that acceptance, so the removal still blocks. Post the command again in a new comment.` | Transient store error while saving the acceptance (`record_failed`), so the removal still blocks. | Post the command again in a new comment once the transient error clears. |
 | `Grug recorded <actor> accepting the removal of <path> on <sha>, but could not queue Elder.` | The acceptance was saved, but queueing the Elder re-review failed transiently. | Comment `/grug improve` to trigger the Elder re-review. |
 
 When accepted, Grug reacts to the command comment with `eyes` and queues an
 Elder re-review.
+
+### `/grug docstrings` and `/grug tests` failures
+
+Both `/grug docstrings` (`Grug docstring results:`) and `/grug tests` (`Grug test generation results:`) reply with `Changed files:` and `Skipped:` lists and commit at most once through the shared autofix commit path.
+
+| Symptom | Cause | Resolution |
+| --- | --- | --- |
+| Skipped: `this PR comes from a fork, and Grug only commits to branches in this repo` | The PR head branch lives in a fork repository. `/grug tests` refuses early (`fork_pr`) and `/grug docstrings` refuses at commit time (`CommitRefused`) so Grug never writes to an unrelated branch in the base repo. | Generate or add the docstrings/tests on your fork branch and push manually, or open the PR from a branch in the base repository. |
+| Skipped: `could not read PR diff: <error>` or `could not parse PR diff` | Fetching or parsing the PR diff failed (`diff_unavailable`), for example due to a transient GitHub API error, HTTP 406 diff limit, or malformed diff. | Wait briefly and re-run `/grug docstrings` or `/grug tests`, or shrink the PR diff if it exceeds GitHub's diff limit. |
+| `Changed files: - (none)` with `Skipped:` entries saying `generation failed (<ExcType>)` | The model backend is not configured (`docstring model is not configured` / `test generation model is not configured`), returned an error, or produced output that could not be inserted or merged cleanly. | Retry once the model backend is healthy, or write the skipped docstrings or unit tests manually. |
+| `Changed files: - (none)` with `Skipped:` entries naming a commit refusal, `commit failed (<ExcType>)`, or `commit could not be created` | Preparing the commit failed (`commit_failed`), for example because the PR head moved during generation, the branch is protected, or a GitHub API write error occurred. | Wait for pushes to settle, confirm Grug can push to the PR branch, and re-run `/grug docstrings` or `/grug tests`. |
 
 ### `/grug fix` refusals and skipped suggestions
 
@@ -230,6 +265,80 @@ Elder re-review.
 - **Resolution:** Split the change into smaller pull requests whose diffs fit
   under GitHub's API diff limit (or remove large generated/lockfile churn from
   the PR), then push or open the smaller PRs so Elder can review them.
+
+### Chief Hunt Plan merge blocks
+
+`Grug - Chief` evaluates the pull request description against the Hunt Plan checklist before merge. Editing the PR body automatically re-runs Chief (or comment `/grug recheck`).
+
+| Symptom | Cause | Resolution |
+| --- | --- | --- |
+| Template text or headings inside `<!-- ... -->` still fail Chief checks | Chief runs `strip_html_comments` before evaluating content sections, so placeholders and headings inside HTML comments count for nothing. | Replace the template comments with plain Markdown headings and real text outside `<!-- ... -->`. |
+| `missing ## Why (or ## Summary) section` or `## Why has <n> words; need >=5` | The PR body has no `## Why` (or `## Summary`) section, or it contains fewer than **5** real content words (placeholder-only lines like `-` and `Size:` lines do not count). | Add a `## Why` (or `## Summary`) section with at least 5 words explaining the motivation. |
+| `missing ## Acceptance criteria (or ## Test plan) section` or `## <section> has <n> non-empty bullets; need >=3` | Neither `## Acceptance criteria` nor `## Test plan` is present, or the matched section has fewer than **3** non-empty bullet items. | Add at least 3 concrete `- ` bullet items under `## Acceptance criteria` or `## Test plan`. |
+| `no Size: XS/S/M/L/XL in body` or `Size XL -- split into multiple PRs before review` | The PR body omits a `Size:` line or declares `Size: XL`, which Chief always blocks. | Add `Size: XS`, `Size: S`, `Size: M`, or `Size: L`; if the change is `Size: XL`, split it into smaller PRs. |
+| `missing ## Out of scope section` or `## Out of scope is empty - name what this does NOT touch` | The PR body omits `## Out of scope` or leaves it blank (only comments or bare `-` placeholders). | Add `## Out of scope` with at least one real word naming what the PR deliberately does not change. |
+| `#<n> belong to no epic - add each as a sub-issue of an epic, or write Part of #<epic> in its body` | Chief's `linked-issue-epic` check found an orphan ticket referenced by the PR that is neither an epic nor linked under an epic. | Add the ticket as a sub-issue of an epic or add `Part of #<epic>` to the ticket's body, then run `/grug recheck`. |
+| `## Operator steps before merge has <n> step(s) not ticked` or `unticked hold box:` | Chief's `operator-hold` check blocks merge while any `- [ ]` step remains unticked under `## Operator steps before merge` (or an explicit hold checkbox is unticked). | Have an operator complete each step and tick `- [x]` in the PR body, then re-run Chief. |
+| `ticket box(es) without proof in ## Ticket evidence:` or `a closing keyword claims all of #<n>, but ## Ticket evidence leaves ...` | Chief's `ticket-evidence` check found unticked checklist boxes on a delivered `Refs #<n>` or closing-keyword ticket without matching quotes in `## Ticket evidence`. For `Refs #<n>`, each open box needs `- [x] <box>` with an `Evidence:` line, or `- [ ] <box>` with a `Proof:` or `Deferred:` line; a closing keyword requires `- [x] <box>` with an `Evidence:` line for every open box. | Quote every open box word for word under `## Ticket evidence` (grouped under `#<n>` when referencing multiple tickets) with its `Evidence:`, `Proof:`, or `Deferred:` line, or switch a partial closing keyword to `Refs #<n>`. |
+
+---
+
+## Elder check outcomes
+
+### Superseded, timed-out, and closed-PR outcomes
+
+| Symptom | Cause | Resolution |
+| --- | --- | --- |
+| `Grug - Elder` concludes `neutral` titled `Elder superseded - new head` (`A newer revision superseded this check. No approval was issued.`) | A newer commit was pushed to the PR while an earlier Elder check was still `in_progress`, so Grug closed the stale pending run. | No action needed on the old commit—wait for Elder's check run on the latest head SHA. |
+| `Grug - Elder` titled `Elder review timed out` with `Degraded review (review_timeout): not a verdict.` (`The review worker exceeded its deadline and is restarting.`) | The review worker hit its execution deadline. Like other degraded reviews, it concludes `failure` in BLOCK mode and `neutral` in WARN mode. | Wait for the automatic retry to finish, or comment `/grug improve` if a new review does not start. |
+| Queued `/grug` command swaps `eyes` to `-1` with no comment or check run on a closed or merged PR | The PR was closed or merged before the consumer processed the queued command, so Grug logged `rerun_skipped_pr_closed` and settled the reaction to `-1` instead of reviewing a closed PR. | Expected behavior for closed or merged PRs; reopen the PR and comment `/grug improve` if you still need a review. |
+
+### Fast-lane advisory routing
+
+- **Symptom:** The `Grug - Elder` summary begins with `Review lane: fast (...; no sensitive path). Elder is advisory on this lane: one shallow pass, and its findings post as comments to answer but do not fail this check. See ADR-0029.`
+- **Cause:** When `GRUG_ELDER_FAST_LANE` is enabled on the deployment and `elder_fast_lane` is enabled in `.grug.yaml`, Elder routes low-risk PRs with no sensitive paths to the advisory `fast` lane: docs-only (`docs_only`), tests-only (`tests_only`), or small diffs of at most **50 lines** across at most **5 files**. Touching any sensitive path (CI/workflows, deploy/infrastructure, dependency manifests, migrations, `.grug.yaml`, agent steering docs, or security/auth markers) or applying the `class:sensitive` label forces `Review lane: full`.
+- **Resolution:** Expected behavior for low-risk changes—review and answer any posted findings as usual. To require a full blocking review on a specific PR, add the `class:sensitive` label and comment `/grug improve`; to disable fast-lane routing for a repository, set `elder_fast_lane: false` in `.grug.yaml` (or set `GRUG_ELDER_FAST_LANE=off` on self-hosted deployments).
+
+### Sustained outage advisory relaxation
+
+- **Symptom:** In BLOCK mode, `Grug - Elder` concludes `neutral` with title `Elder advisory: review backends down` and summary stating `Elder did NOT review this change.` and `not an "Elder clear"`.
+- **Cause:** Under ADR-0027, when consecutive Elder backend outage results (`all_failed`, `parse_failed`, `subscription_limit_reached`, `low_confidence_review`, or `partial_review` with failed cohorts) continue for at least **20 minutes** (`GRUG_ELDER_OUTAGE_MINUTES`, default `20`; streak resets after a **60**-minute gap via `GRUG_ELDER_OUTAGE_GAP_MINUTES`, toggle via `GRUG_ELDER_OUTAGE_ADVISORY`), BLOCK-mode Elder relaxes to `neutral` so an extended backend outage does not freeze merges. Public and private repositories (ADR-0030) track separate outage streaks.
+- **Resolution:** Blocking restores automatically as soon as one healthy review completes. Push a commit or comment `/grug improve` once the review backends recover to obtain a full verdict.
+
+---
+
+## Dashboard and API errors
+
+### Session authentication errors
+
+| HTTP status & detail | Cause | Resolution |
+| --- | --- | --- |
+| `401` `not authenticated` | The `grug_session` cookie is missing, expired, invalidated, or does not match a known user record. | Sign in again with GitHub from the Grug dashboard. |
+| `403` `account not allowlisted` | You are signed in, but your account is neither allowlisted nor an `admin`. Read-only status routes (`/api/v1/me`, `GET /api/v1/installations`) still load so the dashboard can show the awaiting-allowlist state, while mutating and execution routes return `403`. | On the hosted instance, request allowlist access via an issue; on self-hosted deployments, allowlist the user in Postgres. |
+| `403` `admin role required` | The requested endpoint requires `admin` role, and the signed-in user is not an admin. | Sign in with an admin account or ask a deployment administrator to perform the action. |
+
+### OAuth login and callback errors
+
+| HTTP status & detail | Cause | Resolution |
+| --- | --- | --- |
+| `429` `rate_limited` | Per-client-IP OAuth rate limit exceeded on `/auth/github/login` (`GRUG_OAUTH_LOGIN_PER_MINUTE`, default `20`/min) or `/auth/github/callback` (`GRUG_OAUTH_CALLBACK_PER_MINUTE`, default `10`/min). The response includes a `Retry-After` header. | Wait for the `Retry-After` interval to elapse before retrying sign-in. |
+| `400` `invalid_state` | The `state` query parameter is missing, does not match the `grug_oauth_state` cookie, or exceeded its 10-minute TTL (`_STATE_TTL_SECONDS = 600`). | Start a fresh sign-in from the dashboard with cookies enabled, and do not reuse stale callback URLs. |
+| `400` `oauth_token_exchange_failed` | GitHub's token endpoint responded without an `access_token` (for example, an expired or already-redeemed OAuth `code`). | Restart GitHub sign-in from the dashboard so a new authorization code is issued. |
+| `502` `oauth_upstream_failed` | GitHub's OAuth token or `/user` endpoint returned an HTTP error, non-JSON body, or network/timeout failure. | Wait briefly for GitHub to recover and retry sign-in. |
+| `502` `oauth_user_malformed` | GitHub's `/user` response omitted required `id` or `login` fields (for example, if the token was revoked mid-callback). | Retry sign-in; if the error persists, verify the GitHub App OAuth configuration. |
+| `503` `session_signing_unavailable` | The dedicated session signing key (`GRUG_SESSION_SIGNING_SECRET_SSM`) could not be read from SSM (transient throttle, network, or permission error); Grug fails closed rather than falling back inconsistently across pods. | Wait briefly and retry sign-in; on self-hosted deployments, check SSM parameter access and IAM permissions. |
+
+### Installation and ruleset errors
+
+| HTTP status / state & detail | Cause | Resolution |
+| --- | --- | --- |
+| `403` `not your installation` | The signed-in user is neither the GitHub account that installed the App (`installed_by_user_id`) nor an `admin`. | Sign in with the installation owner's GitHub account, or ask a deployment admin to manage the installation. |
+| `403` `installation not allowlisted` | The GitHub App installation has not been allowlisted for dashboard actions. | Request installation allowlist access (hosted) or allowlist the installation in Postgres (self-hosted). |
+| `503` `allowlist check unavailable` | A transient database or store error occurred while verifying installation allowlist status (fails closed). | Retry shortly; on self-hosted deployments, check Postgres availability and logs. |
+| `503` `re-run queue not available` | `POST /installations/{install_id}/rerun` or `rerun-all` found no rerun queue configured: `GRUG_RERUN_QUEUE_URL` is not set on the API service, so nothing was queued. | A retry does not help. On self-hosted deployments, set `GRUG_RERUN_QUEUE_URL` on the API service. |
+| `enforcement_state: "permission_denied"` (`permission_denied`) | GitHub denied permission when detecting or applying a repository ruleset (stale cached repo indexes are invalidated automatically). | Grant the Grug GitHub App `Administration: Read and write` permission on the repository, then refresh enforcement status. |
+| `502` `GitHub rejected the ruleset` (`GitHub rejected the ruleset (<status>): <detail>`) | GitHub rejected the ruleset create/update request (for example HTTP 422 validation error, duplicate ruleset name, or missing `administration:write` permission). | Read the included GitHub status and detail, resolve any conflicting ruleset or missing App permission in GitHub repository settings, and click Fix again. |
+| `503` `GitHub unreachable while applying enforcement` (`GitHub unreachable while applying enforcement; please retry.`) | A transport error (DNS, timeout, or connection reset) prevented Grug from reaching GitHub while applying ruleset enforcement. | Wait briefly and click Fix again. |
 
 ---
 
