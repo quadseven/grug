@@ -129,7 +129,7 @@ from secrets_loader import (
 )
 
 if TYPE_CHECKING:  # cohort_resume builds this module's responses
-    from cohort_resume import CohortResume
+    from cohort_resume import CohortKey, CohortResume
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.llm_client")
 
@@ -5153,6 +5153,17 @@ class _SparkPace:
             self._times.ran += 1
 
 
+# Each line of the linked-ticket block begins with its ticket's number.
+_LINKED_ISSUE_LINE_RE = re.compile(r"^#\d+(?=\W)", re.MULTILINE)
+
+
+def _shown_context(evidence: ElderEvidence) -> frozenset[str]:
+    """What of the linked tickets and the neighbour files the prompt shows."""
+    block = (evidence.pr_context or {}).get("linked_issue_context")
+    tickets = ("tickets", *_LINKED_ISSUE_LINE_RE.findall(block)) if block else ()
+    return frozenset((*tickets, *evidence.cross_file_contents))
+
+
 @dataclass(frozen=True, slots=True)
 class _Tier1Review:
     """The Tier-1 review of one diff: whole, staged, then split by file.
@@ -5245,8 +5256,8 @@ class _Tier1Review:
 
     def _keys(
         self, cohorts: Sequence[ReviewCohort], hunks: Sequence[Hunk] | None = None,
-    ) -> tuple[str, ...]:
-        """Each cohort's identity in the resume store; none without a store.
+    ) -> tuple[CohortKey, ...]:
+        """Each cohort's identities in the resume store; none without a store.
 
         It is the prompt the cohort would get, less what cannot decide its
         answer (#2344), so a push costs only the cohorts it can change:
@@ -5261,24 +5272,41 @@ class _Tier1Review:
           every verdict in the repository. The kinds of findings stay.
 
         A new prompt section is part of the identity unless it is left out
-        here."""
+        here. `cohort_resume` says what the second identity, the job's, is for."""
         if self.resume is None:
             return ()
+        from cohort_resume import CohortKey  # it builds this module's responses
+
         config = _cave_review_config(Backend.CAVE)
         model = f"{_review_depth()}:{config.model if config is not None else ''}"
         pr_context = self.evidence.pr_context or {}
         without_shas = cast(PrContext, {**pr_context, "base_sha": "", "head_sha": ""})
         changed_files = "\n".join(sorted({hunk.path for hunk in self.evidence.hunks}))
-        return tuple(
-            self.resume.key(pr_context, model, _review_messages(
-                replace(
-                    self._scoped_evidence(cohort, hunks),
-                    pr_context=without_shas, ci_context=None,
-                ),
-                self.installation_id, self.voice, changed_files, for_key=True,
-            )[1])
-            for cohort in cohorts
-        )
+        head_sha = str(pr_context.get("head_sha") or "")
+
+        def messages(evidence: ElderEvidence) -> list[dict[str, str]]:
+            return _review_messages(
+                evidence, self.installation_id, self.voice, changed_files, for_key=True,
+            )[1]
+
+        keys = []
+        for cohort in cohorts:
+            evidence = replace(
+                self._scoped_evidence(cohort, hunks), pr_context=without_shas, ci_context=None,
+            )
+            prompt = self.resume.key(pr_context, model, messages(evidence))
+            if not (head_sha and self.resume.job):
+                keys.append(CohortKey(prompt))
+                continue
+            keys.append(CohortKey(
+                prompt,
+                self.resume.key(pr_context, model, messages(replace(
+                    evidence, cross_file_contents={},
+                    pr_context=cast(PrContext, {**without_shas, "linked_issue_context": ""}),
+                )), head_sha=head_sha),
+                _shown_context(evidence),
+            ))
+        return tuple(keys)
 
     def _schedule(
         self,
@@ -5286,13 +5314,13 @@ class _Tier1Review:
         run_chunk: Callable[[int, ChunkAttempt], LlmReviewResponse],
         budget_seconds: float,
         *,
-        keys: Sequence[str] = (),
+        keys: Sequence[CohortKey] = (),
         window_continuations: frozenset[int] = frozenset(),
     ) -> list[LlmReviewResponse]:
         """Every cohort's response, in order. The ones an earlier pass
         completed come from the store, and the rest share the whole budget."""
         kept = self.resume.load(keys) if self.resume is not None else {}
-        if not kept:
+        if self.resume is None or not kept:
             return self._run_cohorts(
                 range(len(cohorts)), run_chunk, budget_seconds, keys=keys,
                 window_continuations=window_continuations,
@@ -5303,6 +5331,8 @@ class _Tier1Review:
             "elder_cohorts_resumed",
             extra={
                 "reused": len(cohorts) - len(left),
+                # Reviewed with an earlier text of the ticket or neighbour files.
+                "reused_by_job": self.resume.found_by_job,
                 "left": len(left),
                 "head_sha": str(ctx.get("head_sha") or "")[:8],
                 "repo": ctx.get("repo"),
@@ -5325,7 +5355,7 @@ class _Tier1Review:
         run_chunk: Callable[[int, ChunkAttempt], LlmReviewResponse],
         budget_seconds: float,
         *,
-        keys: Sequence[str],
+        keys: Sequence[CohortKey],
         window_continuations: frozenset[int],
     ) -> list[LlmReviewResponse]:
         count = len(indexes)
@@ -5453,7 +5483,7 @@ class _Tier1Review:
             return self._split_and_merge(plan, responses, keys)
 
     def _split_and_merge(
-        self, plan: ReviewPlan, responses: list[LlmReviewResponse], keys: Sequence[str] = (),
+        self, plan: ReviewPlan, responses: list[LlmReviewResponse], keys: Sequence[CohortKey] = (),
     ) -> LlmReviewResponse:
         plan, responses = self._file_split(plan, responses, keys)
         return _merge_cohort_responses(
@@ -5470,7 +5500,7 @@ class _Tier1Review:
     def _keep_split_cohorts(
         self, chunks: dict[int, tuple[ReviewCohort, ...]],
         sub_responses: Sequence[LlmReviewResponse],
-        responses: Sequence[LlmReviewResponse], keys: Sequence[str],
+        responses: Sequence[LlmReviewResponse], keys: Sequence[CohortKey],
     ) -> None:
         """Store a cohort its file chunks finished under the cohort's own key,
         so the next pass does not ask for the whole cohort again."""
@@ -5489,7 +5519,7 @@ class _Tier1Review:
             self.resume.save(keys[index], whole, new_work=False)
 
     def _file_split(
-        self, plan: ReviewPlan, responses: list[LlmReviewResponse], keys: Sequence[str] = (),
+        self, plan: ReviewPlan, responses: list[LlmReviewResponse], keys: Sequence[CohortKey] = (),
     ) -> tuple[ReviewPlan, list[LlmReviewResponse]]:
         targets = _file_split_targets(plan, responses)
         if not targets:

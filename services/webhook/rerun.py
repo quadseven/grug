@@ -1474,6 +1474,7 @@ def _run_one(
                 # #2342: a requeued copy keeps this time, so every pass of one
                 # forced review shares its finished cohorts.
                 "forced_at": float(job.get("queued_at", 0) or 0),
+                "queue_message_id": message_id,
             },
             install_id=install_id, owner=owner, repo_name=repo_name,
             pr_number=pr_number, pr=pr, cfg=cfg,
@@ -3109,6 +3110,7 @@ def _run_hot_review(
                             "prior_degraded_passes": max(
                                 receive_count - (2 if was_deferred else 1), 0,
                             ),
+                            "queue_message_id": message_id,
                         },
                         blocking=elder_blocking,
                         cancel_event=watch.cancel,
