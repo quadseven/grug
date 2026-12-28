@@ -234,3 +234,68 @@ def test_heal_managed_ruleset_propagates_mutations_without_extra_gets():
         {"context": GRUG_DOR_CHECK_NAME, "integration_id": 424242},
         {"context": CHECK_ELDER, "integration_id": 424242},
     ]
+
+
+def test_enforce_on_repos_logs_an_unexpected_error_from_a_worker(monkeypatch, caplog):
+    """A bug in one repo's step is caught by no handler inside the worker. It
+    must still reach the log, and the other repos must still be handled."""
+    monkeypatch.delenv("GRUG_ENFORCE_MAX_WORKERS", raising=False)
+    monkeypatch.delenv("GRUG_ENFORCE_INLINE_BUDGET_SECONDS", raising=False)
+    labeled: list[str] = []
+
+    def fake_labels(_token, _owner, repo):
+        if repo == "repo-1":
+            raise KeyError("a bug, not a network fault")
+        labeled.append(repo)
+        return True
+
+    caplog.set_level(logging.WARNING, logger="grug.webhook.dispatcher")
+    with patch("github_app_auth.with_install_token_retry", side_effect=lambda _iid, fn, **_: fn("tok")), \
+         patch("enforcement.ensure_enforcement", return_value="grug_managed"), \
+         patch("grug_command_labels.ensure_command_labels", side_effect=fake_labels):
+        _enforce_on_repos(88, _repo_list(3))
+
+    assert sorted(labeled) == ["repo-0", "repo-2"]
+    failed = [r for r in caplog.records if r.getMessage() == "enforcement_repo_failed"]
+    assert [(r.install_id, r.repo, r.kind) for r in failed] == [
+        (88, "sample-owner/repo-1", "KeyError"),
+    ]
+
+
+def test_heal_managed_ruleset_reads_again_after_a_write_without_an_answer():
+    """GitHub may have applied a write whose answer was lost. The next step must
+    read the ruleset again, not write from the copy taken before that write."""
+    def ruleset(context: str) -> dict:
+        return {
+            "id": 555,
+            "name": GRUG_TPM_RULESET_NAME,
+            "rules": [{
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": [
+                    {"context": context, "integration_id": 424242},
+                ]},
+            }],
+        }
+
+    live = {"now": ruleset("Grug \u2014 Definition of Ready")}
+    writes: list[list[dict]] = []
+
+    def write(_token, _owner, _repo, _rid, rules):
+        live["now"] = {**live["now"], "rules": rules}
+        writes.append(rules)
+        if len(writes) == 1:
+            raise httpx.ReadTimeout("applied, but the answer was lost")
+
+    cfg = {"code_reviewer_enabled": True, "code_reviewer_blocking": True}
+    with patch("enforcement.detect_enforcement", return_value=EnforcementDetection("grug_managed", 555)), \
+         patch("adapters.install_store.get_enforcement_id", return_value=555), \
+         patch("adapters.install_store.get_repo_config", return_value=cfg), \
+         patch("enforcement._grug_app_id", return_value=424242), \
+         patch("enforcement.get_ruleset", side_effect=lambda *_: live["now"]) as mock_get, \
+         patch("enforcement.update_ruleset", side_effect=write), \
+         patch("observability.emit_enforcement_metric"):
+        assert ensure_enforcement("tok", "o", "r", "main", 1, 2) == "grug_managed"
+
+    assert mock_get.call_count == 2
+    checks = live["now"]["rules"][0]["parameters"]["required_status_checks"]
+    assert [c["context"] for c in checks] == [GRUG_DOR_CHECK_NAME, CHECK_ELDER]

@@ -491,6 +491,21 @@ def _enforce_single_repo(
         )
 
 
+def _log_failed_repos(
+    install_id: int, done: set[Future[None]], names: dict[Future[None], str],
+) -> None:
+    """A future keeps an exception to itself, so a bug in a worker is logged here."""
+    for future in done:
+        error = future.exception()
+        if error is not None:
+            log.error(
+                "enforcement_repo_failed",
+                extra={"install_id": install_id, "repo": names[future],
+                       "kind": type(error).__name__},
+                exc_info=error,
+            )
+
+
 def _enforce_on_repos(install_id: int, repositories: list[dict]) -> None:
     """Best-effort parallel enforcement creation for repos in an install
     payload within a strict monotonic wall-clock budget."""
@@ -508,15 +523,16 @@ def _enforce_on_repos(install_id: int, repositories: list[dict]) -> None:
     total = len(targets)
     completed_count = 0
     in_flight: set[Future[None]] = set()
+    names: dict[Future[None], str] = {}
     executor = ThreadPoolExecutor(max_workers=workers)
     try:
         while next_idx < total or in_flight:
             while len(in_flight) < workers and next_idx < total:
                 if time.monotonic() >= schedule_deadline:
                     break
-                in_flight.add(
-                    executor.submit(_enforce_single_repo, install_id, targets[next_idx]),
-                )
+                future = executor.submit(_enforce_single_repo, install_id, targets[next_idx])
+                names[future] = targets[next_idx][1]
+                in_flight.add(future)
                 next_idx += 1
             if not in_flight:
                 break
@@ -526,12 +542,14 @@ def _enforce_on_repos(install_id: int, repositories: list[dict]) -> None:
                 done, not_done = wait(
                     in_flight, timeout=drain_timeout, return_when=ALL_COMPLETED,
                 )
+                _log_failed_repos(install_id, done, names)
                 completed_count += len(done)
                 in_flight = set(not_done)
                 break
             done, pending = wait(
                 in_flight, timeout=remaining, return_when=FIRST_COMPLETED,
             )
+            _log_failed_repos(install_id, done, names)
             completed_count += len(done)
             in_flight = set(pending)
     finally:

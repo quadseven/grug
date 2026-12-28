@@ -118,11 +118,13 @@ def _put_ruleset(
     ruleset_id: int,
     rules: list[dict],
 ) -> None:
-    update_ruleset(install_token, owner, repo, ruleset_id, rules)
     cache = _heal_ruleset_cache.get()
+    key = (owner, repo, ruleset_id)
+    # Dropped before the write: when its answer is lost, GitHub may have
+    # applied it, so the next step reads again and never writes the old rules.
+    prev = cache.pop(key, None) if cache is not None else None
+    update_ruleset(install_token, owner, repo, ruleset_id, rules)
     if cache is not None:
-        key = (owner, repo, ruleset_id)
-        prev = cache.get(key)
         cache[key] = {**(prev or {}), "rules": rules}
 
 
