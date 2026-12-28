@@ -41,13 +41,15 @@ from urllib.parse import quote
 
 import httpx
 
+from personas.code_reviewer.code_search import CodeSearch
 from personas.code_reviewer.diff_parser import DiffHunk
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.persona.code_reviewer.cross_file")
 
-# Hard budgets. GitHub code-search is ~30 requests/min per token - one
-# search per symbol means _MAX_SYMBOLS bounds the rate-limit exposure per
-# review; _MAX_FILES/_MAX_FILE_BYTES bound the prompt-size cost.
+# Hard budgets. GitHub code search allows 10 requests/min per installation -
+# one search per symbol means _MAX_SYMBOLS bounds the rate-limit exposure per
+# review (`code_search` waits the limit out once); _MAX_FILES/_MAX_FILE_BYTES
+# bound the prompt-size cost.
 _MAX_SYMBOLS = 5
 _MAX_FILES = 5
 _MAX_FILE_BYTES = 60_000
@@ -516,8 +518,10 @@ def fetch_cross_file_context(
 
     # Elapsed-time deadline (a comparison of monotonic DELTAS, not a
     # zero-sentinel): the whole phase - searches AND content fetches -
-    # must finish inside _TOTAL_BUDGET_SECONDS.
+    # must finish inside _TOTAL_BUDGET_SECONDS. The one wait for GitHub's
+    # code-search limit is not counted: without it the step finds nothing.
     deadline = time.monotonic() + _TOTAL_BUDGET_SECONDS
+    code_search = CodeSearch(install_token, owner, repo, per_page=_MAX_FILES)
 
     # Collect candidate paths from search (per symbol, up to _MAX_FILES each).
     # We gather more than the old _MAX_FILES limit because ranking will
@@ -526,7 +530,7 @@ def fetch_cross_file_context(
     javascript_paths: dict[str, list[str]] = {}
     search_javascript = any(_is_javascript_path(path) for path in exclude_paths)
     for sym in symbols[:_MAX_SYMBOLS]:
-        remaining = deadline - time.monotonic()
+        remaining = deadline + code_search.waited - time.monotonic()
         if remaining <= 0:
             log.info(
                 "cross_file_context_degraded",
@@ -534,20 +538,7 @@ def fetch_cross_file_context(
             )
             break
         try:
-            resp = httpx.get(
-                "https://api.github.com/search/code",
-                params={
-                    "q": f'"{sym}" repo:{owner}/{repo}',
-                    "per_page": _MAX_FILES,
-                },
-                headers={
-                    "Authorization": f"Bearer {install_token}",
-                    "Accept": "application/vnd.github+json",
-                    "X-GitHub-Api-Version": "2022-11-28",
-                },
-                timeout=min(_SEARCH_TIMEOUT, remaining),
-            )
-            resp.raise_for_status()
+            resp = code_search.search(sym, timeout=min(_SEARCH_TIMEOUT, remaining))
             items = (resp.json() or {}).get("items", [])
         except (httpx.HTTPStatusError, httpx.RequestError, ValueError) as e:
             log.info(
@@ -570,7 +561,7 @@ def fetch_cross_file_context(
     candidates: list[CrossFileCandidate] = []
     # Preserve the legacy Python fetch order under the shared wall-clock cap.
     for path in (*candidate_paths, *javascript_paths):
-        remaining = deadline - time.monotonic()
+        remaining = deadline + code_search.waited - time.monotonic()
         if remaining <= 0:
             log.info(
                 "cross_file_context_degraded",
