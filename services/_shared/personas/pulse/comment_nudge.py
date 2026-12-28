@@ -351,12 +351,22 @@ def _post_nudge(
 
 
 def _open_prs(client: Any, token: str, owner: str, repo: str) -> list[dict[str, Any]]:
-    """Open PRs for a repo, bounded. Empty on any failure (best-effort)."""
+    """Open PRs for a repo, the least recently updated first, bounded to one
+    page. Empty on any failure (best-effort).
+
+    The listing gives the newest pull requests first by default, so on a busy
+    repository one page never reached the quiet ones this pass is for.
+    """
     try:
         r = client.get(
             f"https://api.github.com/repos/{quote(owner, safe='')}"
             f"/{quote(repo, safe='')}/pulls",
-            params={"state": "open", "per_page": _MAX_PRS_PER_REPO},
+            params={
+                "state": "open",
+                "per_page": _MAX_PRS_PER_REPO,
+                "sort": "updated",
+                "direction": "asc",
+            },
             headers=_headers(token),
             timeout=_FETCH_TIMEOUT,
         )
