@@ -18,8 +18,14 @@ per request. Each checked bucket runs a single atomic CTE:
 returns `(admitted=False, count)` on rejection without a separate peek
 round-trip. Under PostgreSQL `READ COMMITTED`, `ON CONFLICT DO UPDATE`
 waits for concurrent writers on the same `(pk, sk)` key and re-evaluates
-the `WHERE` predicate against the latest committed tuple, so N racing
-callers across threads or processes admit at most `limit`.
+the `WHERE` predicate against the latest committed tuple. Earlier
+versions of this upsert shape over-admitted under concurrent load
+(including when using `ConnectionPool`, when #875 moved off the pool
+before #877 identified that real-clock `maybe_purge_expired` racing
+against a stale `now`-derived TTL was deleting and resetting rows
+mid-window). With real-wall-clock TTL anchoring in place, the 40-thread
+and 16-process concurrency tests in `services/api/tests/test_pg_stores.py`
+pin the corrected behavior over `pg_base.get_pool()`.
 
 #877: row TTLs are anchored to the REAL wall clock rather than the
 caller-supplied `now` timestamp. `pg_base.maybe_purge_expired` runs once
