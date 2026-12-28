@@ -1,4 +1,4 @@
-"""Offline drift checks for README.md, CONTEXT.md, docs/REPO_CONFIG.md, Makefile, and Dashboard.tsx.
+"""Offline drift checks for README.md, CONTEXT.md, docs/REPO_CONFIG.md, tests/conftest.py, and Dashboard.tsx.
 
 Derives expected persona names, check-run titles, Chief plan checks, SQS
 secondary-persona routing, and deployment switch defaults directly from live
@@ -18,7 +18,7 @@ verifies that:
    ``PERSONAS.length``, uses canonical display names, removes stale Teller
    ``mermaid`` / ``comment-only`` copy, and keeps legacy ``_PERSONA_LABEL``
    and ``RepoConfig`` flag keys intact.
-5. ``Makefile`` pins hermetic AWS test defaults on ``scripts-test``.
+5. ``tests/conftest.py`` pins hermetic AWS test defaults for ``make scripts-test``.
 6. Negative mutation tests prove each validator catches documentation or
    dashboard drift.
 """
@@ -28,7 +28,10 @@ from __future__ import annotations
 import ast
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
+
+import pytest
 
 _REPO = Path(__file__).resolve().parents[1]
 _SHARED_DIR = _REPO / "services" / "_shared"
@@ -92,23 +95,29 @@ def _secondary_durable_enabled_in_k8s() -> bool:
     )
 
 
+_RECONCILER_TARGET_NAMES = frozenset({"_REQUEUE_CHECK_RUN_NAMES", "_DURABLE_MISSING_PERSONAS"})
+
+
+def _extract_reconciler_names(expr: ast.AST) -> set[str]:
+    """Extract reconciled persona display names from an AST value expression."""
+    names: set[str] = set()
+    for sub in ast.walk(expr):
+        if isinstance(sub, ast.Name) and sub.id.endswith("_CHECK_RUN_NAME"):
+            names.add(sub.id.removeprefix("_").removesuffix("_CHECK_RUN_NAME").capitalize())
+        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub.value.startswith("Grug - "):
+            names.add(sub.value.removeprefix("Grug - "))
+    return names
+
+
 def _reconciler_personas() -> set[str]:
     """Derive reconciled persona names from check_run_reconciler.py AST."""
     tree = ast.parse(_RECONCILER_PY.read_text(encoding="utf-8"), filename=str(_RECONCILER_PY))
     found: set[str] = set()
     for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id in (
-                    "_REQUEUE_CHECK_RUN_NAMES",
-                    "_DURABLE_MISSING_PERSONAS",
-                ):
-                    for sub in ast.walk(node.value):
-                        if isinstance(sub, ast.Name) and sub.id.endswith("_CHECK_RUN_NAME"):
-                            found.add(sub.id.removeprefix("_").removesuffix("_CHECK_RUN_NAME").capitalize())
-                        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                            if sub.value.startswith("Grug - "):
-                                found.add(sub.value.removeprefix("Grug - "))
+        if not isinstance(node, ast.Assign):
+            continue
+        if any(isinstance(t, ast.Name) and t.id in _RECONCILER_TARGET_NAMES for t in node.targets):
+            found.update(_extract_reconciler_names(node.value))
     return found
 
 
@@ -206,6 +215,45 @@ def _validate_repo_config(repo_config_text: str) -> list[str]:
     return errors
 
 
+def _validate_dashboard_teller(personas_block: str) -> list[str]:
+    """Verify Teller persona copy removes stale mermaid/comment-only text and includes Hunt Board."""
+    teller_line = re.search(r'\{\s*id:\s*"teller"[^\n]*\}', personas_block)
+    if not teller_line:
+        return ["Dashboard.tsx missing teller entry in PERSONAS"]
+    errors: list[str] = []
+    line_text = teller_line.group(0)
+    for stale in ("mermaid", "comment-only"):
+        if stale in line_text:
+            errors.append(f"Dashboard.tsx teller entry still contains stale {stale!r}")
+    if "Hunt Board" not in line_text:
+        errors.append("Dashboard.tsx teller entry missing Hunt Board copy")
+    return errors
+
+
+def _validate_dashboard_legacy_labels(dashboard_text: str) -> list[str]:
+    """Verify backward-compatible RepoConfig flags and legacy _PERSONA_LABEL mappings."""
+    errors: list[str] = []
+    for flag in ("warder_enabled", "pulse_comment_nudge_enabled"):
+        if flag not in dashboard_text:
+            errors.append(f"Dashboard.tsx missing backward-compatible RepoConfig flag {flag!r}")
+
+    label_match = re.search(r"const _PERSONA_LABEL:[^\{]*\{(.*?)\};", dashboard_text, re.DOTALL)
+    if not label_match:
+        return errors + ["Dashboard.tsx missing _PERSONA_LABEL map"]
+
+    label_block = label_match.group(1)
+    for legacy_key, canonical_label in (
+        ("warder", "Totem"),
+        ("pulse", "Drum"),
+        ("sentinel", "Haunt"),
+    ):
+        if not re.search(rf'\b{legacy_key}:\s*"{canonical_label}"', label_block):
+            errors.append(
+                f"Dashboard.tsx _PERSONA_LABEL missing legacy key {legacy_key!r} -> {canonical_label!r}"
+            )
+    return errors
+
+
 def _validate_dashboard(dashboard_text: str) -> list[str]:
     errors: list[str] = []
     if 'id: "personas"' not in dashboard_text or "String(PERSONAS.length)" not in dashboard_text:
@@ -229,34 +277,8 @@ def _validate_dashboard(dashboard_text: str) -> list[str]:
             f"Dashboard.tsx PERSONAS count {len(rendered_names)} != REGISTRY count {len(persona_registry.REGISTRY)}"
         )
 
-    teller_line = re.search(r'\{\s*id:\s*"teller"[^\n]*\}', personas_block)
-    if not teller_line:
-        errors.append("Dashboard.tsx missing teller entry in PERSONAS")
-    else:
-        for stale in ("mermaid", "comment-only"):
-            if stale in teller_line.group(0):
-                errors.append(f"Dashboard.tsx teller entry still contains stale {stale!r}")
-        if "Hunt Board" not in teller_line.group(0):
-            errors.append("Dashboard.tsx teller entry missing Hunt Board copy")
-
-    for flag in ("warder_enabled", "pulse_comment_nudge_enabled"):
-        if flag not in dashboard_text:
-            errors.append(f"Dashboard.tsx missing backward-compatible RepoConfig flag {flag!r}")
-
-    label_match = re.search(r"const _PERSONA_LABEL:[^\{]*\{(.*?)\};", dashboard_text, re.DOTALL)
-    if not label_match:
-        errors.append("Dashboard.tsx missing _PERSONA_LABEL map")
-    else:
-        label_block = label_match.group(1)
-        for legacy_key, canonical_label in (
-            ("warder", "Totem"),
-            ("pulse", "Drum"),
-            ("sentinel", "Haunt"),
-        ):
-            if not re.search(rf'\b{legacy_key}:\s*"{canonical_label}"', label_block):
-                errors.append(
-                    f"Dashboard.tsx _PERSONA_LABEL missing legacy key {legacy_key!r} -> {canonical_label!r}"
-                )
+    errors.extend(_validate_dashboard_teller(personas_block))
+    errors.extend(_validate_dashboard_legacy_labels(dashboard_text))
     return errors
 
 
@@ -302,31 +324,70 @@ def test_tests_conftest_pins_aws_defaults() -> None:
     assert _validate_hermetic_conftest(_TESTS_CONFTEST.read_text(encoding="utf-8")) == []
 
 
-def test_drift_validators_catch_stale_mutations() -> None:
+_MUTATION_CASES = [
+    pytest.param(_README_DOC, _validate_readme, "**Drum Nudge**", "**Old Nudge**", id="readme-drum-nudge"),
+    pytest.param(_README_DOC, _validate_readme, "| `plan` |", "| `removed-plan` |", id="readme-chief-plan"),
+    pytest.param(
+        _README_DOC, _validate_readme, "| `hard-wrapped-body` |", "| `removed-wrap` |", id="readme-chief-wrap"
+    ),
+    pytest.param(
+        _README_DOC,
+        _validate_readme,
+        'webhook -- "Elder, Guard, Teller, Smasher jobs" --> sqs',
+        'webhook -- "Elder jobs" --> sqs',
+        id="readme-sqs-routing",
+    ),
+    pytest.param(_CONTEXT_DOC, _validate_context, "| **grug-tribe** |", "| **Grug Boss** |", id="context-grug-boss"),
+    pytest.param(_CONTEXT_DOC, _validate_context, "| **Totem**", "| **Warder**", id="context-warder"),
+    pytest.param(
+        _CONTEXT_DOC, _validate_context, "`hard-wrapped-body`", "`removed-wrap`", id="context-hard-wrapped-body"
+    ),
+    pytest.param(
+        _CONTEXT_DOC,
+        _validate_context,
+        "Totem, Smasher, Teller, Drum, Haunt",
+        "Warder, Smasher, Teller, Pulse",
+        id="context-tribe-checks",
+    ),
+    pytest.param(
+        _REPO_CONFIG_DOC,
+        _validate_repo_config,
+        "GRUG_ELDER_FAST_LANE",
+        "GRUG_OTHER_FLAG",
+        id="repo-config-fast-lane",
+    ),
+    pytest.param(
+        _DASHBOARD_TSX, _validate_dashboard, "String(PERSONAS.length)", '"8"', id="dashboard-hardcoded-badge"
+    ),
+    pytest.param(_DASHBOARD_TSX, _validate_dashboard, 'name: "Totem"', 'name: "Warder"', id="dashboard-totem"),
+    pytest.param(
+        _DASHBOARD_TSX, _validate_dashboard, 'name: "Drum Nudge"', 'name: "Pulse Nudge"', id="dashboard-drum-nudge"
+    ),
+    pytest.param(
+        _DASHBOARD_TSX,
+        _validate_dashboard,
+        'meta: ["walkthrough", "Hunt Board"]',
+        'meta: ["walkthrough", "mermaid"]',
+        id="dashboard-teller-mermaid",
+    ),
+    pytest.param(
+        _DASHBOARD_TSX, _validate_dashboard, 'warder: "Totem"', 'warder: "Warder"', id="dashboard-legacy-label"
+    ),
+    pytest.param(
+        _TESTS_CONFTEST,
+        _validate_hermetic_conftest,
+        "AWS_DEFAULT_REGION",
+        "OTHER_VAR",
+        id="conftest-aws-region",
+    ),
+]
+
+
+@pytest.mark.parametrize(("path", "validator", "old", "new"), _MUTATION_CASES)
+def test_drift_validators_catch_stale_mutations(
+    path: Path, validator: Callable[[str], list[str]], old: str, new: str
+) -> None:
     """Negative mutation tests proving each validator fails on stale docs or dashboard copy."""
-    readme = _README_DOC.read_text(encoding="utf-8")
-    assert _validate_readme(readme.replace("**Drum Nudge**", "**Old Nudge**"))
-    assert _validate_readme(readme.replace("| `plan` |", "| `removed-plan` |"))
-    assert _validate_readme(readme.replace("| `hard-wrapped-body` |", "| `removed-wrap` |"))
-    assert _validate_readme(
-        readme.replace('webhook -- "Elder, Guard, Teller, Smasher jobs" --> sqs', 'webhook -- "Elder jobs" --> sqs')
-    )
-
-    context = _CONTEXT_DOC.read_text(encoding="utf-8")
-    assert _validate_context(context.replace("| **grug-tribe** |", "| **Grug Boss** |"))
-    assert _validate_context(context.replace("| **Totem**", "| **Warder**"))
-    assert _validate_context(context.replace("`hard-wrapped-body`", "`removed-wrap`"))
-    assert _validate_context(context.replace("Totem, Smasher, Teller, Drum, Haunt", "Warder, Smasher, Teller, Pulse"))
-
-    repo_cfg = _REPO_CONFIG_DOC.read_text(encoding="utf-8")
-    assert _validate_repo_config(repo_cfg.replace("GRUG_ELDER_FAST_LANE", "GRUG_OTHER_FLAG"))
-
-    dashboard = _DASHBOARD_TSX.read_text(encoding="utf-8")
-    assert _validate_dashboard(dashboard.replace("String(PERSONAS.length)", '"8"'))
-    assert _validate_dashboard(dashboard.replace('name: "Totem"', 'name: "Warder"'))
-    assert _validate_dashboard(dashboard.replace('name: "Drum Nudge"', 'name: "Pulse Nudge"'))
-    assert _validate_dashboard(dashboard.replace('meta: ["walkthrough", "Hunt Board"]', 'meta: ["walkthrough", "mermaid"]'))
-    assert _validate_dashboard(dashboard.replace('warder: "Totem"', 'warder: "Warder"'))
-
-    conftest = _TESTS_CONFTEST.read_text(encoding="utf-8")
-    assert _validate_hermetic_conftest(conftest.replace("AWS_DEFAULT_REGION", "OTHER_VAR"))
+    text = path.read_text(encoding="utf-8")
+    assert old in text, f"Expected substring {old!r} not found in {path.name}"
+    assert validator(text.replace(old, new))
