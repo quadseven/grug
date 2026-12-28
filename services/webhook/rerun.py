@@ -685,6 +685,7 @@ def _replayed_review_status(
     for may end between the due time and the next receive."""
     if receive_count < 2 or first_received_at <= 0 or not head_sha:
         return None
+    since = first_received_at
     runs = with_install_token_retry(
         install_id,
         lambda token: list_check_runs_for_ref(token, owner, repo_name, head_sha),
@@ -700,23 +701,23 @@ def _replayed_review_status(
             retry_context["prior_deep_timeout"] = True
         return None
     if forced_due_at is not None:
-        due = max(first_received_at, forced_due_at)
+        since = max(first_received_at, forced_due_at)
         check = _settled_elder_check(
             runs, owner=owner, repo_name=repo_name, pr_number=pr_number,
-            head_sha=head_sha, since=due,
+            head_sha=head_sha, since=since,
         )
         summary = str(((check or {}).get("output") or {}).get("summary") or "")
-        if not _run_started_since(summary, due) and not _elder_run_posted_since(
+        if not _run_started_since(summary, since) and not _elder_run_posted_since(
             with_install_token_retry(
                 install_id,
                 lambda token: list_reviews(token, owner, repo_name, pull_number=pr_number),
             ),
-            head_sha=head_sha, since=due,
+            head_sha=head_sha, since=since,
         ):
             return None
     settled = _settled_elder_check(
         runs, owner=owner, repo_name=repo_name, pr_number=pr_number,
-        head_sha=head_sha, since=first_received_at,
+        head_sha=head_sha, since=since,
     )
     if settled is not None:
         log.info(
@@ -752,7 +753,7 @@ def _replayed_review_status(
         lambda token: list_reviews(token, owner, repo_name, pull_number=pr_number),
     )
     review = _posted_elder_review(
-        reviews, head_sha=head_sha, since=first_received_at,
+        reviews, head_sha=head_sha, since=since,
     )
     if review is None:
         return None
@@ -2969,7 +2970,7 @@ def _run_hot_review(
         current_snapshot_id = review_snapshot_id_from_pr(after)
         settled = decide_review(
             job, PrSnapshot.from_pr(after, current_snapshot_id), ClaimState.HELD,
-            claimed_snapshot_id=snapshot_id,
+            claimed_snapshot_id=snapshot_id, claimed_head_sha=head_sha,
         )
         if settled.step is NextStep.HOLD_PENDING:
             lease.settle(Transition.RELEASE, "during settle")
@@ -2996,6 +2997,10 @@ def _run_hot_review(
                 current_head_sha=current_head,
                 job_redrive_count=int(job.get("redrive_count", 0)),
             )
+            if settled.close_head_sha:
+                _close_superseded(
+                    install_id, owner, repo_name, pr_number, settled.close_head_sha,
+                )
             lease.settle(Transition.RELEASE, "for stale snapshot")
             log.info(
                 "elder_review_stale_snapshot_cancelled",

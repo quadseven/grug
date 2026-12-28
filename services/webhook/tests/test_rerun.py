@@ -601,9 +601,21 @@ def test_hot_review_new_head_resets_the_redrive_count(monkeypatch):
         _pr_data(head_sha="same-head", title="Before"),
         _pr_data(head_sha="new-head", title="Before"),
     ))
-    monkeypatch.setattr(
-        rerun, "with_install_token_retry", lambda iid, fn: next(pulls),
-    )
+    posted: list = []
+
+    def _fake_token_retry(iid, fn):
+        try:
+            return next(pulls)
+        except StopIteration:
+            return fn("tok")
+
+    monkeypatch.setattr(rerun, "with_install_token_retry", _fake_token_retry)
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [{
+        "id": 17, "name": "Grug - Elder", "app": {"slug": "grug-tribe"},
+        "head_sha": "same-head", "status": "in_progress",
+        "external_id": _pending_id("same-head"),
+    }])
+    monkeypatch.setattr(rerun, "patch_check_run", lambda *args: posted.append(args[-1]))
     acquire, complete, release = _patch_hot_claims(monkeypatch)
     monkeypatch.setattr(rerun.time, "sleep", lambda seconds: None)
     requeue = MagicMock()
@@ -617,6 +629,7 @@ def test_hot_review_new_head_resets_the_redrive_count(monkeypatch):
     ))
 
     assert status == "stale_snapshot"
+    assert len(posted) == 1 and posted[0].conclusion == "neutral"
     requeue.assert_called_once_with(
         install_id=11,
         repo_full="myorg/myrepo",
@@ -635,9 +648,21 @@ def test_hot_review_new_head_is_not_redriven_while_elder_is_paused(monkeypatch):
         _pr_data(head_sha="same-head", title="Before"),
         _pr_data(head_sha="new-head", title="Before"),
     ))
-    monkeypatch.setattr(
-        rerun, "with_install_token_retry", lambda iid, fn: next(pulls),
-    )
+    posted: list = []
+
+    def _fake_token_retry(iid, fn):
+        try:
+            return next(pulls)
+        except StopIteration:
+            return fn("tok")
+
+    monkeypatch.setattr(rerun, "with_install_token_retry", _fake_token_retry)
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [{
+        "id": 17, "name": "Grug - Elder", "app": {"slug": "grug-tribe"},
+        "head_sha": "same-head", "status": "in_progress",
+        "external_id": _pending_id("same-head"),
+    }])
+    monkeypatch.setattr(rerun, "patch_check_run", lambda *args: posted.append(args[-1]))
     _patch_hot_claims(monkeypatch)
     monkeypatch.setattr(rerun.time, "sleep", lambda seconds: None)
     paused_lookups: list[dict] = []
@@ -655,6 +680,7 @@ def test_hot_review_new_head_is_not_redriven_while_elder_is_paused(monkeypatch):
     ))
 
     assert status == "stale_snapshot"
+    assert len(posted) == 1 and posted[0].conclusion == "neutral"
     requeue.assert_not_called()
     dispatch.assert_not_called()
     assert paused_lookups == [
@@ -695,9 +721,21 @@ def test_hot_review_pause_lookup_failure_redrives_the_new_head(monkeypatch, capl
         _pr_data(head_sha="same-head", title="Before"),
         _pr_data(head_sha="new-head", title="Before"),
     ))
-    monkeypatch.setattr(
-        rerun, "with_install_token_retry", lambda iid, fn: next(pulls),
-    )
+    posted: list = []
+
+    def _fake_token_retry(iid, fn):
+        try:
+            return next(pulls)
+        except StopIteration:
+            return fn("tok")
+
+    monkeypatch.setattr(rerun, "with_install_token_retry", _fake_token_retry)
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [{
+        "id": 17, "name": "Grug - Elder", "app": {"slug": "grug-tribe"},
+        "head_sha": "same-head", "status": "in_progress",
+        "external_id": _pending_id("same-head"),
+    }])
+    monkeypatch.setattr(rerun, "patch_check_run", lambda *args: posted.append(args[-1]))
     _patch_hot_claims(monkeypatch)
     monkeypatch.setattr(rerun.time, "sleep", lambda seconds: None)
 
@@ -712,6 +750,7 @@ def test_hot_review_pause_lookup_failure_redrives_the_new_head(monkeypatch, capl
     assert rerun._run_one(_job(
         kind="review", requested_head_sha="same-head", settle_seconds=90,
     )) == "stale_snapshot"
+    assert len(posted) == 1 and posted[0].conclusion == "neutral"
     requeue.assert_called_once()
     assert "elder_redrive_pause_lookup_failed" in caplog.text
 
@@ -1385,6 +1424,48 @@ def test_hot_review_stale_with_moved_head_closes_abandoned_check(monkeypatch):
     requeue.assert_called_once()
     release.assert_called_once()
     complete.assert_not_called()
+
+
+def test_hot_review_new_commit_during_settle_closes_old_head_check(monkeypatch):
+    """grug#2375: a new commit that lands during the settle wait supersedes
+    the old head's check instead of leaving it open for good."""
+    original = _pr_data(head_sha="old-head", title="T")
+    latest = _pr_data(head_sha="new-head", title="T")
+    fetches = iter((original, latest))
+    posted: list = []
+
+    def _fake_token_retry(iid, fn):
+        try:
+            return next(fetches)
+        except StopIteration:
+            return fn("tok")
+
+    monkeypatch.setattr(rerun, "with_install_token_retry", _fake_token_retry)
+    monkeypatch.setattr(rerun.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *args: [{
+        "id": 17, "name": "Grug - Elder", "app": {"slug": "grug-tribe"},
+        "head_sha": "old-head", "status": "in_progress",
+        "external_id": _pending_id("old-head"),
+    }])
+    monkeypatch.setattr(rerun, "patch_check_run", lambda *args: posted.append(args[-1]))
+    monkeypatch.setattr(rerun, "is_elder_paused", lambda **kwargs: False)
+    monkeypatch.setattr(rerun, "_set_board_in_progress_note", lambda *a: None)
+    acquire, complete, release = _patch_hot_claims(monkeypatch)
+    requeue = MagicMock()
+    monkeypatch.setattr(rerun, "_enqueue_current_review", requeue)
+    dispatch = MagicMock()
+    monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
+
+    status = rerun._run_one(_job(kind="review", settle_seconds=1))
+
+    assert status == "stale_snapshot"
+    assert len(posted) == 1
+    assert posted[0].status == "completed"
+    assert posted[0].conclusion == "neutral"
+    requeue.assert_called_once()
+    release.assert_called_once()
+    complete.assert_not_called()
+    dispatch.assert_not_called()
 
 
 def test_hot_review_same_sha_stale_never_posts_terminal_neutral(monkeypatch):
@@ -4750,6 +4831,27 @@ def test_no_other_review_ends_a_redelivered_forced_job(monkeypatch, review):
         _forced_job(), message_id="m-r", receive_count=2, first_received_at=1_040.0,
     ) == "dispatched"
     dispatch.assert_called_once()
+
+
+def test_a_redelivered_forced_job_uses_its_own_review_not_an_earlier_check(monkeypatch):
+    """grug#2375: an earlier review's check completed after the first receive
+    but before the forced job was due must not stand in for the forced
+    review's own result; the forced job concludes from its own review."""
+    own_review = {**_verdict_review(1_085.0), "submitted_at": _iso(1_085.0)}
+    dispatch, _, _ = _command_fixture(monkeypatch, reviews=[own_review])
+    earlier = {**_settled_check(1_060.0), "id": 8}
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *a: [earlier])
+    completed: list = []
+    monkeypatch.setattr(
+        rerun, "_complete_elder_check_open",
+        lambda **kwargs: completed.append(kwargs) or True,
+    )
+    assert rerun._run_one(
+        _forced_job(not_before=1_080.0), message_id="m-r", receive_count=2,
+        first_received_at=1_040.0,
+    ) == "replay_review_posted"
+    assert len(completed) == 1
+    dispatch.assert_not_called()
 
 
 def test_a_forced_command_past_the_hold_cap_is_told_to_ask_for_a_review_again(monkeypatch):

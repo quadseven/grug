@@ -1904,6 +1904,25 @@ def test_bad_type_finding_entry_dropped() -> None:
     assert out.findings[0].rule == "ok"
 
 
+@pytest.mark.parametrize("line_json", ["true", "0", "-1", "1e309"])
+def test_a_bad_line_number_drops_only_that_finding(line_json) -> None:
+    """grug#2375: a bool, a line below 1, or an infinite number is the wrong
+    kind of number. Only that entry is dropped; the good one survives."""
+    findings_json = (
+        '{"findings": ['
+        '{"path": "x", "line": ' + line_json + ', "rule": "bad", "severity": "high", "message": ""},'
+        '{"path": "y", "line": 5, "rule": "ok", "severity": "low", "message": ""}'
+        ']}'
+    )
+    response = httpx.Response(200, json=_openai_json_response(findings_json))
+
+    with patch.object(httpx, "post", return_value=response):
+        out = review_diff(assemble_evidence([_hunk()]), installation_id=1)
+
+    assert out.kind == "reviewed"
+    assert [finding.rule for finding in out.findings] == ["ok"]
+
+
 def test_envelope_json_array_returns_parse_failed() -> None:
     """200 with a JSON array (not a dict) — provider edge case where the
     response shape is wrong. Must not AttributeError on `body['choices']`."""
@@ -2912,6 +2931,33 @@ def test_judge_rejects_non_boolean_is_real_bug(raw) -> None:
         }]
     }))
     assert verdicts == ()
+
+
+@pytest.mark.parametrize("confidence_json", ["true", "1.5", "-0.2", "1e309", "NaN"])
+def test_judge_wrong_confidence_counts_as_none(confidence_json) -> None:
+    """grug#2375: a wrong-kind or out-of-range confidence is not full
+    confidence; it counts as none (0.0), while the verdict still lands."""
+    content = (
+        '{"verdicts": [{"index": 0, "is_real_bug": true, '
+        '"confidence": ' + confidence_json + ', "reasoning": "r"}]}'
+    )
+    verdicts = lc._parse_judge_verdicts(content)
+    assert len(verdicts) == 1
+    assert verdicts[0].confidence == 0.0
+
+
+@pytest.mark.parametrize("index_json", ["true", "-1", "1e309"])
+def test_judge_bad_index_drops_only_that_verdict(index_json) -> None:
+    """grug#2375: a wrong-kind or invalid index drops its own verdict and
+    leaves the valid verdict in the answer."""
+    content = (
+        '{"verdicts": ['
+        '{"index": ' + index_json + ', "is_real_bug": true, "confidence": 0.8, "reasoning": "bad"},'
+        '{"index": 0, "is_real_bug": false, "confidence": 0.7, "reasoning": "good"}'
+        ']}'
+    )
+    verdicts = lc._parse_judge_verdicts(content)
+    assert [(verdict.finding_index, verdict.is_real_bug) for verdict in verdicts] == [(0, False)]
 
 
 _LIVE_VERDICT = {
@@ -4949,6 +4995,22 @@ def test_responses_envelope_without_text_degrades_to_none() -> None:
     already diagnoses precisely (grug#881) rather than raising."""
     body = {"model": "m", "status": "completed", "output": [{"type": "reasoning"}]}
     assert provider_wire.responses_envelope_to_chat(body)["choices"][0]["message"]["content"] is None
+
+
+@pytest.mark.parametrize("output,status", [
+    (True, "completed"),
+    (1e309, "completed"),
+    ([{"type": "message", "content": 1e309}], "completed"),
+    ([], 1e309),
+])
+def test_responses_envelope_wrong_kind_shapes_do_not_raise(output, status) -> None:
+    """grug#2375: a number of the wrong kind in a model answer must not end
+    the reading of the whole answer."""
+    out = provider_wire.responses_envelope_to_chat(
+        {"model": "m", "status": status, "output": output},
+    )
+    assert out["choices"][0]["message"]["content"] is None
+    assert isinstance(out["choices"][0]["finish_reason"], str)
 
 
 def test_parse_response_normalises_a_responses_envelope() -> None:
