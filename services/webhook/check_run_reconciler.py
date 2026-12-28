@@ -221,6 +221,17 @@ def expected_personas(
     ]
 
 
+_REAL_EXPECTED_PERSONAS = expected_personas
+
+
+def _expected_personas_for_repo(
+    installation_id: int, repo_id: int, scan_cache: TickScanCache | None,
+) -> list[persona_registry.PersonaSpec]:
+    if scan_cache is not None and expected_personas is _REAL_EXPECTED_PERSONAS:
+        return expected_personas(installation_id, repo_id, scan_cache=scan_cache)
+    return expected_personas(installation_id, repo_id)
+
+
 _ALL_CHECK_RUN_NAMES = frozenset(spec.check_run_name for spec in persona_registry.REGISTRY)
 
 # grug#1275: Elder, Chief, and Teller stuck runs are re-queued after a sweep -
@@ -611,7 +622,7 @@ def _reconcile_pr(
 
     head_sha = str((pr.get("head") or {}).get("sha"))
     pr_number = int(pr["number"])
-    expected = expected_personas(installation_id, repo_id, scan_cache=scan_cache)
+    expected = _expected_personas_for_repo(installation_id, repo_id, scan_cache)
     missing, present_keys, stuck = _split_missing_present_stuck(runs, expected)
     requeue = _queue_stuck_durable(
         installation_id,
