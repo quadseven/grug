@@ -20,8 +20,8 @@ import model_availability as availability
 from adapters import pg_cohort_store
 from adapters.pg_cohort_store import CohortStoreUnavailable
 from best_practices import Practice, practices_block
-from cohort_resume import CohortResume
-from llm_client import Hunk, cohort_resume_scope, review_diff
+from cohort_resume import CohortResume, _dump, _restore
+from llm_client import Backend, Hunk, LlmReviewResponse, cohort_resume_scope, review_diff
 from personas import review_publish
 from personas.code_reviewer import dispatch as cr_dispatch
 from personas.code_reviewer.degraded_gate import RERUN_SCHEDULED_MARKER
@@ -130,6 +130,16 @@ def test_a_finding_survives_the_store_whole(run) -> None:
     second, _ = run(store, Model())
     assert first.findings and second.findings == first.findings
     assert (second.backend_used, second.models_used) == (first.backend_used, first.models_used)
+
+
+def test_a_kept_part_still_says_that_it_was_asked_twice() -> None:
+    kept = LlmReviewResponse(
+        kind="reviewed", backend_used=Backend.CAVE, model_name="m", second_look=True,
+    )
+    row = json.loads(json.dumps(_dump(kept)))
+    assert _restore(row).second_look
+    del row["second_look"]  # stored before the field existed
+    assert not _restore(row).second_look
 
 
 def test_a_review_with_every_cohort_kept_asks_no_model(run) -> None:

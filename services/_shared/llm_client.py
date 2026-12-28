@@ -983,6 +983,9 @@ class LlmReviewResponse:
     # grug#1437: author and reviewer families of a finished review of a pull
     # request whose footer names a known family. None otherwise.
     families: ReviewFamilies | None = None
+    # A first empty answer did not count alone and a second look replaced it
+    # (`_second_look`). The check's text says so.
+    second_look: bool = False
     # #2342: an earlier pass completed this cohort.
     reused: bool = False
 
@@ -4303,6 +4306,7 @@ def _merge_cohort_responses(
             ),
             coverage=coverage,
             tier_served=tier_served,
+            second_look=any(response.second_look for response in responses),
         )
 
     sub_limit = next(
@@ -7716,6 +7720,7 @@ def _review_cave_primary(
     first_parse_fail = None
     successes: list[_SuccessfulReview] = []
     cave_low_confidence: LlmReviewResponse | None = None
+    asked_twice = False
 
     # run_both: concurrent dual-arm before publish (`deep` only).
     # early_exit: return after first success (`fast` only).
@@ -7799,6 +7804,7 @@ def _review_cave_primary(
             )):
                 assert second.model is not None
                 outcome, resolved_model, distrust = second, second.model, ""
+                asked_twice = True
             if distrust:
                 log.info(
                     "llm_cave_empty_untrusted",
@@ -7844,6 +7850,7 @@ def _review_cave_primary(
                     error=_truncation_error((backend,) if outcome.truncated else ())
                     or _unread_error(outcome, pr_context),
                     tier_served="self-hosted",
+                    second_look=asked_twice,
                 )
             continue
         if outcome.kind == "parse_failed":
@@ -8022,6 +8029,7 @@ def _review_cave_primary(
             # were expected to answer.
             error=_dual_arm_partial_error(review_backends, successes, last_error),
             tier_served="self-hosted",
+            second_look=asked_twice,
         )
 
     # Every backend failed. Prefer the specific parse_failed kind (a backend

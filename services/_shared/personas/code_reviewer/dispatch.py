@@ -193,6 +193,7 @@ from personas.code_reviewer.review_lane import (
 from personas.code_reviewer.quarantine import (
     SECOND_LINEAGE_MARK,
     SINGLE_LINEAGE_NOTE,
+    SECOND_LOOK_NOTE,
     UNAVAILABLE_NOTE as QUARANTINE_UNAVAILABLE_NOTE,
     merge_by_fingerprint,
     quarantined_evidence,
@@ -4393,6 +4394,8 @@ def _review_additional_lineages(
         )
     if lineage_gap:
         config_note = f"{config_note}\n\n{lineage_gap}".strip()
+    if evaluation.security_second_look:
+        config_note = f"{config_note}\n\n{SECOND_LOOK_NOTE}".strip()
     return evaluation, quarantine_gap, config_note
 
 
@@ -5607,6 +5610,7 @@ class _QuarantinedPassResult:
     # reason code per finding grading dropped. Never the diff or the answer.
     before_grading: int = 0
     dropped: tuple[str, ...] = ()
+    second_look: bool = False
 
 
 def _execute_quarantined_pass(
@@ -5636,6 +5640,7 @@ def _execute_quarantined_pass(
     models: tuple[str, ...] = ()
     before_grading = 0
     drop_reasons: tuple[str, ...] = ()
+    second_look = False
     try:
         deadline = _effective_review_deadline(started)
         read_by = deadline - _MIN_DEADLINE_COHORT_SECONDS
@@ -5651,6 +5656,7 @@ def _execute_quarantined_pass(
                     cancel_event=cancel_event,
                 )
             reason, models = unfinished_reason(response), response.models_used
+            second_look = response.second_look
             coverage = response.coverage
             model_calls = coverage.total_cohorts if coverage else 1
             if response.kind == "reviewed":
@@ -5687,6 +5693,7 @@ def _execute_quarantined_pass(
         dropped_blocking=graded.dropped_blocking if graded and findings is not None else (),
         before_grading=before_grading,
         dropped=drop_reasons,
+        second_look=second_look,
     )
 
 
@@ -5757,7 +5764,10 @@ def _merge_quarantined_pass(
     )
     if merged is not None and merged.findings != evaluation.findings:
         evaluation = with_findings(evaluation, merged.findings)
-    evaluation = with_dropped(evaluation, result.dropped_by_check, result.dropped_blocking)
+    evaluation = replace(
+        with_dropped(evaluation, result.dropped_by_check, result.dropped_blocking),
+        security_second_look=result.second_look,
+    )
     return evaluation, "" if outcome == "reviewed" else QUARANTINE_UNAVAILABLE_NOTE
 
 

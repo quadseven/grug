@@ -45,6 +45,7 @@ def _dump(response: LlmReviewResponse) -> dict[str, Any]:
         "backends_used": list(response.backends_used),
         "models_used": list(response.models_used),
         "tier_served": response.tier_served,
+        "second_look": response.second_look,
     }
 
 
@@ -73,6 +74,8 @@ def _restore(row: Mapping[str, Any]) -> LlmReviewResponse:
         backends_used=tuple(Backend(name) for name in row["backends_used"]),
         models_used=tuple(row["models_used"]),
         tier_served=row["tier_served"],
+        # A row stored before this field existed says nothing about it.
+        second_look=bool(row.get("second_look")),
         reused=True,
     )
 
