@@ -40,7 +40,6 @@ from typing import Annotated, Any
 import httpx
 import psycopg
 from adapters.install_store import (
-    INSTALL_ENFORCEMENT_CACHE_TTL_SECONDS,
     INSTALL_REPO_INDEX_TTL_SECONDS,
     default_repo_config,
     delete_install_enforcement_cache,
@@ -193,77 +192,6 @@ _ENFORCEMENT_BATCH_MAX_IDS = 100
 _ENFORCEMENT_BATCH_MAX_WORKERS = 8
 
 
-@dataclass(frozen=True)
-class _CachedEnforcementEntry:
-    state: str
-    expires_at: float
-
-    def is_fresh(self) -> bool:
-        return time.monotonic() < self.expires_at
-
-
-class _InMemoryEnforcementCache:
-    """Short-lived per-process cache over the shared grug_kv enforcement cache,
-    modeled on `_InMemoryRepoIndexCache`."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._store: dict[int, dict[int, _CachedEnforcementEntry]] = {}
-
-    def get(self, install_id: int, repo_id: int) -> str | None:
-        return self.get_many(install_id, (repo_id,)).get(repo_id)
-
-    def get_many(self, install_id: int, repo_ids: Sequence[int]) -> dict[int, str]:
-        with self._lock:
-            inst_entries = self._store.get(install_id)
-            if not inst_entries:
-                return {}
-            out: dict[int, str] = {}
-            for rid in repo_ids:
-                entry = inst_entries.get(rid)
-                if entry is None:
-                    continue
-                if not entry.is_fresh():
-                    inst_entries.pop(rid, None)
-                    continue
-                out[rid] = entry.state
-            if not inst_entries:
-                self._store.pop(install_id, None)
-            return out
-
-    def put(
-        self,
-        install_id: int,
-        states: Mapping[int, str],
-        *,
-        ttl_seconds: float = INSTALL_ENFORCEMENT_CACHE_TTL_SECONDS,
-    ) -> None:
-        if not states:
-            return
-        expires_at = time.monotonic() + ttl_seconds
-        with self._lock:
-            inst_entries = self._store.setdefault(install_id, {})
-            for rid, state in states.items():
-                inst_entries[int(rid)] = _CachedEnforcementEntry(
-                    state=state,
-                    expires_at=expires_at,
-                )
-
-    def invalidate(self, install_id: int, repo_id: int | None = None) -> None:
-        with self._lock:
-            if repo_id is None:
-                self._store.pop(install_id, None)
-                return
-            inst_entries = self._store.get(install_id)
-            if inst_entries is not None:
-                inst_entries.pop(repo_id, None)
-                if not inst_entries:
-                    self._store.pop(install_id, None)
-
-
-_enforcement_cache = _InMemoryEnforcementCache()
-
-
 def _log_enforcement_cache_store_error(op: str, install_id: int, exc: Exception) -> None:
     if isinstance(exc, DatabaseUrlMissingError):
         log.debug(
@@ -281,21 +209,17 @@ def _get_cached_enforcement_states(
     install_id: int,
     repo_ids: Sequence[int],
 ) -> dict[int, str]:
-    hits = _enforcement_cache.get_many(install_id, repo_ids)
-    if len(hits) == len(repo_ids):
-        return hits
+    """Fresh states from the shared store only. The api runs more than one pod,
+    and an invalidation cannot reach another pod's memory: a per-process tier
+    would go on showing "not enforced" after a fix."""
     try:
         shared = get_install_enforcement_cache(install_id)
     except (DatabaseUrlMissingError, psycopg.Error) as e:
         _log_enforcement_cache_store_error("read", install_id, e)
-        return hits
+        return {}
     if not shared:
-        return hits
-    _enforcement_cache.put(install_id, shared)
-    for rid in repo_ids:
-        if rid not in hits and rid in shared:
-            hits[rid] = shared[rid]
-    return hits
+        return {}
+    return {rid: shared[rid] for rid in repo_ids if rid in shared}
 
 
 def _store_enforcement_states(
@@ -304,7 +228,6 @@ def _store_enforcement_states(
 ) -> None:
     if not states:
         return
-    _enforcement_cache.put(install_id, states)
     try:
         put_install_enforcement_cache(install_id, states, merge=True)
     except (DatabaseUrlMissingError, psycopg.Error) as e:
@@ -315,7 +238,6 @@ def _invalidate_enforcement_cache(
     install_id: int,
     repo_id: int | None = None,
 ) -> None:
-    _enforcement_cache.invalidate(install_id, repo_id)
     try:
         delete_install_enforcement_cache(install_id, repo_id)
     except (DatabaseUrlMissingError, psycopg.Error) as e:
@@ -989,7 +911,10 @@ def _resolve_batch_repo_index(
     needed_ids: Sequence[int],
 ) -> tuple[dict[int, tuple[str, str]], bool]:
     """Resolve repo metadata for a batch of repo_ids using the two-tier
-    installation repo index first, falling back to one paginated scan."""
+    installation repo index first, falling back to one paginated scan.
+
+    Raises GitHubMalformedPayload when a page is unusable, so the caller can
+    answer "unknown" instead of leaving the repos out like foreign ones."""
     index = _repo_index_cache.get(install_id)
     if index is None:
         try:
@@ -1002,15 +927,12 @@ def _resolve_batch_repo_index(
             index = shared
     if index is not None and all(rid in index for rid in needed_ids):
         return index, True
-    try:
-        repos = paginate_all(
-            token,
-            f"{_GH_API}/installation/repositories",
-            item_key="repositories",
-            max_pages=10,
-        )
-    except GitHubMalformedPayload:
-        return {}, False
+    repos = paginate_all(
+        token,
+        f"{_GH_API}/installation/repositories",
+        item_key="repositories",
+        max_pages=10,
+    )
     scanned = _index_from_github_repos(repos)
     if scanned:
         _store_install_repo_index(install_id, scanned, merge=False)
@@ -1043,7 +965,9 @@ def _detect_repo_in_batch(
             raise
         stale = from_cache and e.response is not None and e.response.status_code in (403, 404)
         return _degraded_enforcement_result(install_id, repo_id, cfg, e), False, stale
-    except httpx.RequestError as e:
+    except (httpx.RequestError, ValueError, TypeError, AttributeError, KeyError) as e:
+        # Unreachable, no JSON, or JSON of another shape: it costs this repo's
+        # badge, never the whole batch.
         return _degraded_enforcement_result(install_id, repo_id, cfg, e), False, False
     stale = from_cache and state == "permission_denied"
     return {"repo_id": repo_id, "enforcement_state": state}, True, stale
@@ -1112,7 +1036,7 @@ def get_enforcement_batch(
     body: EnforcementBatchRequest,
     user: Annotated[UserIdentity, Depends(require_authenticated)],
 ) -> dict[str, Any]:
-    """Batch live enforcement detection backed by the two-tier 60s cache."""
+    """Batch live enforcement detection backed by the shared 60s cache."""
     install = get_installation(install_id)
     if not install:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="install not found")
@@ -1160,7 +1084,7 @@ def get_enforcement_batch(
         detected = with_install_token_retry(
             install_id, _detect_batch, purpose=TokenPurpose.RULESET,
         )
-    except (httpx.HTTPStatusError, httpx.RequestError) as e:
+    except (httpx.HTTPStatusError, httpx.RequestError, GitHubMalformedPayload) as e:
         fallback_ids = visible_missed_ref if visible_missed_ref is not None else missed_ids
         detected = {
             rid: _degraded_enforcement_result(install_id, rid, configs.get(rid, {}), e)

@@ -93,20 +93,15 @@ def _reset_llm_provider_switches(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _reset_install_repo_index_cache() -> None:
-    """Clear the process-local installation caches between tests so cached
-    entries from one test never leak into another."""
-    def _clear() -> None:
-        inst_mod = sys.modules.get("installations")
-        if inst_mod is None:
-            return
-        if hasattr(inst_mod, "_InMemoryRepoIndexCache"):
-            inst_mod._repo_index_cache = inst_mod._InMemoryRepoIndexCache()
-        if hasattr(inst_mod, "_InMemoryEnforcementCache"):
-            inst_mod._enforcement_cache = inst_mod._InMemoryEnforcementCache()
-
-    _clear()
+    """Clear the process-local installation repo index cache between tests so
+    cached entries from one test never leak into another."""
+    inst_mod = sys.modules.get("installations")
+    if inst_mod is not None and hasattr(inst_mod, "_InMemoryRepoIndexCache"):
+        inst_mod._repo_index_cache = inst_mod._InMemoryRepoIndexCache()
     yield
-    _clear()
+    inst_mod = sys.modules.get("installations")
+    if inst_mod is not None and hasattr(inst_mod, "_InMemoryRepoIndexCache"):
+        inst_mod._repo_index_cache = inst_mod._InMemoryRepoIndexCache()
 
 
 @pytest.fixture(autouse=True)
