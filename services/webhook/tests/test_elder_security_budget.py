@@ -80,7 +80,9 @@ class _Clock:
     """Monotonic time that stays put until a model call spends its deadline."""
 
     def __init__(self) -> None:
-        self.now = time.monotonic()
+        # Whole seconds: these budgets fit to the second, and a fraction can round
+        # a minute to just under one, which failed this file on main now and then.
+        self.now = float(int(time.monotonic()))
 
     def __call__(self) -> float:
         return self.now

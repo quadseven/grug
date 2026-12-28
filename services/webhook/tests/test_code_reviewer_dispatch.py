@@ -1905,7 +1905,7 @@ def test_dispatch_capture_partial_batch_persists_the_rest(monkeypatch):
         kind="reviewed",
         findings=(
             LlmFinding(path="src/x.py", line=2, rule="r1", severity="medium", message="m"),  # type: ignore[arg-type]
-            LlmFinding(path="src/x.py", line=3, rule="r2", severity="low", message="m"),  # type: ignore[arg-type]
+            LlmFinding(path="src/x.py", line=3, rule="r2", severity="medium", message="m"),  # type: ignore[arg-type]
         ),
         backend_used=Backend.POOLSIDE,
         review_span_context={"span_id": "s", "trace_id": "t"},

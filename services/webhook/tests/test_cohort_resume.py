@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 
 import httpx
 import pytest
@@ -18,6 +19,7 @@ import llm_client as lc
 import model_availability as availability
 from adapters import pg_cohort_store
 from adapters.pg_cohort_store import CohortStoreUnavailable
+from best_practices import Practice, practices_block
 from cohort_resume import CohortResume
 from llm_client import Hunk, cohort_resume_scope, review_diff
 from personas import review_publish
@@ -213,6 +215,27 @@ def test_a_changed_diff_a_changed_rule_or_another_model_is_a_miss(run, monkeypat
     assert sorted(model.asked) == sorted(FILES)
 
 
+@pytest.mark.parametrize(("later", "asked"), [
+    ([("null-deref", "b", 12, [9, 7]), ("doc-drift", "a", 13, [8])], ()),
+    ([("null-deref", "b", 12, [9, 7]), ("injection", "c", 13, [9])], FILES),
+], ids=["counts, order and examples moved", "another kind of finding"])
+def test_only_another_kind_of_finding_in_the_practices_costs_a_part(run, monkeypatch, later, asked) -> None:
+    """The practices are counted again with every verdict in the repository.
+    What they ask for is the kinds of findings; the counts, the order and the
+    newest example of a kind do not cost a finished part."""
+    def practices(rows):
+        block = practices_block([Practice(*row, last_pr=max(row[3])) for row in rows])
+        monkeypatch.setattr(lc, "_team_practices_block", lambda *_a: block)
+
+    practices([("doc-drift", "a", 12, [8, 7]), ("null-deref", "a", 11, [7])])
+    store = Store()
+    run(store, Model())
+    practices(later)
+    model = Model()
+    run(store, model)
+    assert sorted(model.asked) == sorted(asked)
+
+
 def test_a_store_that_fails_means_a_full_pass(run) -> None:
     class Broken(Store):
         calls = 0
@@ -314,6 +337,48 @@ def test_a_private_cohort_holds_no_time_back_for_the_lane(monkeypatch) -> None:
     assert rung() == 30.0
     assert rung(lane_asked=False) == pytest.approx(700 / 15)
     assert rung(lane_asked=False, floor_seconds=60.0) == 60.0
+
+
+_REAL_MONOTONIC = time.monotonic
+
+
+class SlowModel(Model):
+    """A model that takes `seconds` for each answer, on a clock of its own. A
+    caller that gives it less time waits that long and gets nothing."""
+
+    def __init__(self, monkeypatch, seconds: float) -> None:
+        super().__init__()
+        # From the real time: a pass reads its own start from the real clock.
+        self.now, self.seconds, self.cut = _REAL_MONOTONIC(), seconds, 0
+        monkeypatch.setattr(lc.time, "monotonic", lambda: self.now)
+
+    def __call__(self, url, **kwargs):
+        timeout = kwargs["timeout"]
+        limit = getattr(timeout, "read", timeout)
+        if limit < self.seconds:
+            self.now += limit
+            self.cut += 1
+            raise httpx.ReadTimeout("cut")
+        self.now += self.seconds
+        return super().__call__(url, **kwargs)
+
+
+def test_a_part_that_is_started_gets_the_time_to_finish(run, monkeypatch) -> None:
+    """Three parts of 150 seconds and 400 seconds a pass. Shared evenly, each
+    got 133 seconds, so every part was cut and the pass finished none. Now a
+    pass starts only what it can finish, and the next one takes the rest."""
+    monkeypatch.setenv("GRUG_STAGED_REVIEW_BUDGET_S", "400")
+    store = Store()
+
+    model = SlowModel(monkeypatch, 150)
+    first, resume = run(store, model)
+    assert resume.progressed and model.cut == 0
+    assert first.coverage.completed_cohorts == 2 and not first.coverage.complete
+
+    model = SlowModel(monkeypatch, 150)
+    second, _ = run(store, model)
+    assert model.cut == 0 and len(model.asked) == 1
+    assert second.error == "" and second.coverage.complete
 
 
 # --- the dispatch: publish, wait or approve ---------------------------------

@@ -156,12 +156,66 @@ def test_min_inline_severity_keeps_low_findings_in_summary_only(monkeypatch):
     assert "HIGHMSG-bug" in run.checks[0].summary
 
 
-def test_no_floor_posts_everything_inline(monkeypatch):
+def _boards(monkeypatch):
+    """Every body the run writes to the one board comment."""
+    bodies: list[str] = []
+    monkeypatch.setattr(
+        cr_dispatch, "_upsert_review_stack_comment",
+        lambda *a, **kw: bodies.append(next(
+            v for v in (*a, *kw.values()) if isinstance(v, str) and "grug-sec:elder" in v
+        )),
+    )
+    return bodies
+
+
+def test_by_default_a_low_finding_is_a_note_in_the_one_board_comment(monkeypatch):
+    # #707: in one measured week 872 of 3414 findings were low, each its own
+    # thread to answer, and most answers changed nothing. The words stay; the
+    # thread goes.
+    boards = _boards(monkeypatch)
+    findings = (
+        _f("src/x.py", 2, "low", "style-nit", "LOWMSG-nit. LOWMSG-second-sentence"),
+        _f("src/x.py", 3, "medium", "silent-failure", "MEDIUMMSG-bug"),
+    )
+    run = _Run({}, findings).go(monkeypatch)
+    assert [c.line for c in run.reviews[0].comments] == [3]
+    assert "LOWMSG-nit" in run.checks[0].summary
+    notes = boards[-1].split("Notes that need no answer", 1)[1]
+    assert "`src/x.py:2`" in notes
+    assert "LOWMSG-second-sentence" in notes  # the whole message, not a title
+    assert "MEDIUMMSG-bug" not in notes.split("</details>", 1)[0]
+
+
+def test_a_review_with_low_findings_alone_opens_no_thread(monkeypatch):
+    boards = _boards(monkeypatch)
+    findings = (_f("src/x.py", 2, "low", "style-nit", "LOWMSG-nit"),)
+    run = _Run({}, findings).go(monkeypatch)
+    assert [c for r in run.reviews for c in r.comments] == []
+    # Not blocking and not clean: a repo where Elder only warns ends neutral,
+    # with the thread before #707 and with the note now.
+    assert run.checks[0].conclusion == "neutral"
+    assert "LOWMSG-nit" in boards[-1]
+    # Neither line is true of a review that posted no inline comment.
+    assert "Address each finding below" not in boards[-1]
+    assert "Inline comments carry" not in boards[-1]
+
+
+def test_a_low_security_finding_keeps_its_thread(monkeypatch):
+    boards = _boards(monkeypatch)
+    findings = (_f("src/x.py", 2, "low", "sql-injection", "SECMSG-query"),)
+    run = _Run({}, findings).go(monkeypatch)
+    assert [c.line for c in run.reviews[0].comments] == [2]
+    assert "Notes that need no answer" not in boards[-1]
+
+
+def test_a_low_floor_posts_everything_inline(monkeypatch):
+    boards = _boards(monkeypatch)
     findings = (
         _f("src/x.py", 2, "low", "style-nit", "LOWMSG-nit"),
         _f("src/x.py", 3, "high", "silent-failure", "HIGHMSG-bug"),
     )
-    run = _Run({}, findings).go(monkeypatch)
+    run = _Run({_BASE: "min_inline_severity: low\n"}, findings).go(monkeypatch)
+    assert "Notes that need no answer" not in boards[-1]
     assert sorted(c.line for c in run.reviews[0].comments) == [2, 3]
 
 

@@ -63,9 +63,14 @@ def truncate_review_body(body: str, *, max_chars: int = _MAX_BODY_CHARS) -> str:
     """
     if len(body) <= max_chars:
         return body
-    tag_idx = body.find(_REVIEW_PERSONA_TAG_PREFIX)
-    if tag_idx < 0:
-        tag_idx = body.find(_PUBLISH_KEY_MARKER_PREFIX)
+    review_idx = body.rfind(_REVIEW_PERSONA_TAG_PREFIX)
+    publish_idx = body.rfind(_PUBLISH_KEY_MARKER_PREFIX)
+    if review_idx < 0:
+        tag_idx = publish_idx
+    elif publish_idx < 0:
+        tag_idx = review_idx
+    else:
+        tag_idx = min(review_idx, publish_idx)
     if tag_idx >= 0:
         prose = body[:tag_idx]
         tags = body[tag_idx:]

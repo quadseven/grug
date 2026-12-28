@@ -493,10 +493,10 @@ def _review_staleness_watch_loop(
     """Poll the PR every `_STALENESS_WATCH_INTERVAL_S` while Elder is
     actually generating a review.
 
-    HEAD SHA DECIDES. Killing a running review is only justified when the
-    diff changed, because that is the only case where the answer being
-    generated is worthless. A transient GitHub hiccup is logged and skipped,
-    not treated as staleness.
+    HEAD SHA AND PR STATE DECIDE. Killing a running review is only justified
+    when the diff changed or the pull request merged or closed, because that
+    is the only case where the answer being generated is worthless. A
+    transient GitHub hiccup is logged and skipped, not treated as staleness.
 
     Polls are conditional: a poll with no validator yet, and one after the
     PR changes, spends a call from the installation's budget (grug#1537).
@@ -520,6 +520,17 @@ def _review_staleness_watch_loop(
             continue
         if latest is None:
             continue
+        state = str(latest.get("state") or "").lower()
+        if latest.get("merged") is True or state == "closed":
+            cancel.set()
+            log.info(
+                "elder_review_cancelled_pr_closed",
+                extra={
+                    "repo": f"{owner}/{repo_name}", "pr": pr_number,
+                    "state": state, "merged": bool(latest.get("merged")),
+                },
+            )
+            return
         latest_head = str((latest.get("head") or {}).get("sha") or "")
         if not latest_head:
             log.warning(

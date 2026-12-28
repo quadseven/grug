@@ -407,6 +407,23 @@ def test_truncate_review_body_preserves_tags_under_limit():
     assert out_plain.endswith("\n\n...(review body truncated)")
 
 
+def test_truncate_review_body_keeps_the_real_tag_after_a_quoted_tag():
+    """grug#2375: a long review quoting Grug's own tag must still keep the
+    trailing machine-read tags that stop a second posting."""
+    from github_reviews_client import truncate_review_body
+
+    tags = (
+        "\n\n<!-- grug:review persona=elder -->"
+        "\n<!-- grug-publish:0123456789abcdef0123456789abcdef -->"
+    )
+    quoted = "The review quotes:\n\n<!-- grug:review persona=elder -->\nin its prose.\n"
+    oversized = quoted + ("x" * 70000) + tags
+    out = truncate_review_body(oversized)
+    assert len(out) <= 65536
+    assert out.endswith(tags)
+    assert "<!-- grug-publish:0123456789abcdef0123456789abcdef -->" in out
+
+
 def test_post_review_accepts_custom_timeout():
     """post_review forwards caller-specified timeout to httpx.post."""
     result = ReviewResult(

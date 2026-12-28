@@ -560,6 +560,9 @@ class IssueFacts:
     sub_issue_count: int
     parent_number: int | None
     is_pull_request: bool = False
+    # `owner/name` of the native parent, which may differ from the issue's own
+    # repository. Empty without a parent, or when GitHub's answer names none.
+    parent_repo: str = ""
 
 
 IssueFactsFetcher = Callable[[int], IssueFacts]

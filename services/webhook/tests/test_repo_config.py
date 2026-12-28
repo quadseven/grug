@@ -109,7 +109,20 @@ def test_inline_floor():
     assert not rc.meets_inline_floor("medium", cfg)
     assert rc.meets_inline_floor("high", cfg)
     assert rc.meets_inline_floor("critical", cfg)
-    assert rc.meets_inline_floor("low", rc.RepoConfig())
+
+
+def test_without_a_setting_low_findings_are_below_the_inline_floor():
+    # #707: only a finding of medium or higher opens a thread by default, and
+    # a repo that wants the low ones inline says so.
+    assert not rc.meets_inline_floor("low", rc.RepoConfig())
+    assert rc.meets_inline_floor("medium", rc.RepoConfig())
+    assert rc.meets_inline_floor("low", rc.RepoConfig(min_inline_severity="low"))
+
+
+def test_a_security_finding_is_below_only_a_floor_the_repo_set():
+    assert rc.meets_inline_floor("low", rc.RepoConfig(), protected=True)
+    set_here = rc.RepoConfig(min_inline_severity="medium")
+    assert not rc.meets_inline_floor("low", set_here, protected=True)
 
 
 # --- skip_prs (grug#1439) ---------------------------------------------------

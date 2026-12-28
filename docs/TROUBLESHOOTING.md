@@ -23,7 +23,7 @@ for the full slash-command reference.
 | Replying to a finding on a private repository gets a `confused` reaction | [`confused` reaction on private-repo finding replies](#confused-reaction-on-private-repo-finding-replies) |
 | Grug replies `Grug's GitHub budget is spent` | [Rate-limit deferrals (<10% budget)](#rate-limit-deferrals-10-budget) |
 | `/grug improve` only adds an `eyes` reaction while `/grug resume` or `/grug review` posts a queued reply | [Queued command reactions vs. replies](#queued-command-reactions-vs-replies) |
-| A queued command hits the 60-minute hold cap, or Elder pauses after 5 pushes in 10 minutes | [60-minute hold cap and Elder auto-pause](#60-minute-hold-cap-and-elder-auto-pause) |
+| A queued command hits the 109-minute hold cap, or Elder pauses after 5 pushes in 10 minutes | [109-minute hold cap and Elder auto-pause](#109-minute-hold-cap-and-elder-auto-pause) |
 
 ---
 
@@ -277,20 +277,20 @@ Elder re-review.
   A `/grug review` is covered only by another `/grug review` that started after
   it was written and ended with a verdict.
 
-### 60-minute hold cap and Elder auto-pause
+### 109-minute hold cap and Elder auto-pause
 
-#### 60-minute hold cap behind a stuck review
+#### 109-minute hold cap behind a stuck review
 
 - **Symptom:** Grug replies:
-  `Grug held a queued /grug command for 60 minutes behind an Elder review of <sha> that has not ended, so the command was not run. Next step: comment /grug improve again once the Elder check on this commit concludes, or push a new commit to start a fresh review.`
+  `Grug held a queued /grug command for 109 minutes behind an Elder review of <sha> that has not ended, so the command was not run. Next step: comment /grug improve again once the Elder check on this commit concludes, or push a new commit to start a fresh review.`
   (a held `/grug review` is told to comment `/grug review` again) and swaps the command reaction to `-1`.
 - **Cause:** A command queued behind an in-flight Elder review polls every
   **60 seconds** (`_COMMAND_HOLD_POLL_SECONDS = 60`). If the in-flight check
-  run exceeds the **60-minute** stuck-run cutoff
-  (`GRUG_CHECK_RUN_STUCK_MAX_AGE_MINUTES`, default `60`), Grug closes the
-  orphaned run as abandoned and runs the command; if the command itself hits
-  the 60-minute hold cap (`_COMMAND_HOLD_MAX_SECONDS`), Grug stops waiting and
-  posts the reply above.
+  run exceeds the **109-minute** stuck-run cutoff (`ELDER_STUCK_MINUTES` in
+  `services/webhook/review_timing.py`: up to 90 minutes in the queue plus the
+  19 minutes a review can live), Grug closes the orphaned run as abandoned and
+  runs the command; if the command itself hits the same hold cap
+  (`_COMMAND_HOLD_MAX_SECONDS`), Grug stops waiting and posts the reply above.
 - **Resolution:** Comment the command again once the Elder check on that
   commit concludes, or push a new commit to trigger a fresh review.
 

@@ -1302,6 +1302,26 @@ def test_a_lane_refusal_without_retry_after_holds_for_the_default(monkeypatch) -
     assert availability._SUBSCRIPTION_HOLD_DEFAULT_SECONDS - 5 < left <= availability._SUBSCRIPTION_HOLD_DEFAULT_SECONDS
 
 
+@pytest.mark.parametrize("backend,pool", [
+    (Backend.FREE_POOL, "free"),
+    (Backend.SUBSCRIPTION, "subscription"),
+])
+def test_a_call_while_its_pause_is_on_is_refused(monkeypatch, backend, pool) -> None:
+    """grug#2375: the free pool and the subscription are not asked while
+    their provider pause (breaker) is on."""
+    cfg = BackendConfig(
+        backend=backend, url="http://paused.test/v1/chat/completions",
+        model="m", key_loader=lambda: "k",
+    )
+    monkeypatch.setattr(
+        availability, "_provider_blocked_until",
+        {(backend.value, pool): availability.time.time() + 3600},
+    )
+    with patch.object(httpx, "post", side_effect=AssertionError("paused backend was called")):
+        with pytest.raises(lc.BackendDisabledError):
+            lc._call_backend(cfg, [{"role": "user", "content": "hi"}])
+
+
 def test_a_deepseek_seven_token_empty_is_no_pass(monkeypatch) -> None:
     """The Go model's 7-token empty falls through: alone it is low confidence,
     never a clean review."""
