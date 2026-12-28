@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from urllib.parse import quote
 
 import httpx
@@ -16,35 +17,32 @@ _LABELS = (
 # emptied and repos are checked again, which also catches a label someone deleted.
 _READY_MAX = 4096
 _READY: set[tuple[str, str]] = set()
+_READY_LOCK = threading.Lock()
 
 
 def ensure_command_labels(token: str, owner: str, repo: str) -> bool:
     """Ensure both trigger labels exist; safe to call on install and PR events."""
     key = (owner.lower(), repo.lower())
-    if key in _READY:
-        return True
+    with _READY_LOCK:
+        if key in _READY:
+            return True
     base = f"{_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
     headers = {
         "Authorization": f"token {token}",
         "Accept": "application/vnd.github+json",
     }
     for name, color, description in _LABELS:
-        path = f"{base}/labels/{quote(name, safe='')}"
-        found = httpx.get(path, headers=headers, timeout=_TIMEOUT)
-        if found.status_code == 200:
-            continue
-        if found.status_code != 404:
-            return False
         created = httpx.post(
             f"{base}/labels",
             json={"name": name, "color": color, "description": description},
             headers=headers,
             timeout=_TIMEOUT,
         )
-        # 422 is the harmless race where another worker created it first.
+        # 422 means the label already exists (or another worker created it first).
         if created.status_code not in (201, 422):
             return False
-    if len(_READY) >= _READY_MAX:
-        _READY.clear()
-    _READY.add(key)
+    with _READY_LOCK:
+        if len(_READY) >= _READY_MAX:
+            _READY.clear()
+        _READY.add(key)
     return True

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
+from contextvars import ContextVar
 from typing import Any
 
 from github_rulesets_client import (
@@ -85,6 +86,48 @@ def _is_grug_check(check: dict) -> bool:
     return isinstance(name, str) and name.startswith("Grug - ")
 
 
+# Per-heal ruleset cache scoped to a single `_heal_managed_ruleset` call so
+# `migrate_check_context`, `reconcile_persona_contexts`, and `pin_grug_checks`
+# share one initial `get_ruleset` read without mutating shared state across
+# threads.
+_heal_ruleset_cache: ContextVar[dict[tuple[str, str, int], dict] | None] = ContextVar(
+    "_heal_ruleset_cache", default=None,
+)
+
+
+def _fetch_ruleset(
+    install_token: str,
+    owner: str,
+    repo: str,
+    ruleset_id: int,
+) -> dict:
+    cache = _heal_ruleset_cache.get()
+    key = (owner, repo, ruleset_id)
+    if cache is not None and key in cache:
+        return cache[key]
+    ruleset = get_ruleset(install_token, owner, repo, ruleset_id)
+    if cache is not None:
+        cache[key] = ruleset
+    return ruleset
+
+
+def _put_ruleset(
+    install_token: str,
+    owner: str,
+    repo: str,
+    ruleset_id: int,
+    rules: list[dict],
+) -> None:
+    cache = _heal_ruleset_cache.get()
+    key = (owner, repo, ruleset_id)
+    # Dropped before the write: when its answer is lost, GitHub may have
+    # applied it, so the next step reads again and never writes the old rules.
+    prev = cache.pop(key, None) if cache is not None else None
+    update_ruleset(install_token, owner, repo, ruleset_id, rules)
+    if cache is not None:
+        cache[key] = {**(prev or {}), "rules": rules}
+
+
 def pin_grug_checks(
     install_token: str,
     owner: str,
@@ -97,7 +140,7 @@ def pin_grug_checks(
     is left alone, and so is every non-Grug check and every other rule. Returns
     True if it PUT an update."""
     app_id = _grug_app_id()
-    ruleset = get_ruleset(install_token, owner, repo, ruleset_id)
+    ruleset = _fetch_ruleset(install_token, owner, repo, ruleset_id)
     new_rules: list[dict] = []
     changed = False
     for rule in ruleset.get("rules", []):
@@ -126,7 +169,7 @@ def pin_grug_checks(
             new_rules.append(rule)
     if not changed:
         return False
-    update_ruleset(install_token, owner, repo, ruleset_id, new_rules)
+    _put_ruleset(install_token, owner, repo, ruleset_id, new_rules)
     log.info(
         "enforcement_grug_checks_pinned",
         extra={"owner": owner, "repo": repo, "ruleset_id": ruleset_id},
@@ -207,7 +250,7 @@ def reconcile_persona_contexts(
     the rule that requires Chief; with no such rule there is nowhere safe
     to put it, so it is logged and skipped rather than inventing a rule."""
     wanted = frozenset(wanted_persona_checks) & _MANAGED_PERSONA_CHECKS
-    ruleset = get_ruleset(install_token, owner, repo, ruleset_id)
+    ruleset = _fetch_ruleset(install_token, owner, repo, ruleset_id)
     new_rules, present, chief_rule, changed = _drop_unwanted(
         ruleset.get("rules", []), wanted,
     )
@@ -228,7 +271,7 @@ def reconcile_persona_contexts(
         changed = True
     if not changed:
         return False
-    update_ruleset(install_token, owner, repo, ruleset_id, new_rules)
+    _put_ruleset(install_token, owner, repo, ruleset_id, new_rules)
     log.info(
         "enforcement_persona_contexts_reconciled",
         extra={"owner": owner, "repo": repo, "ruleset_id": ruleset_id,
@@ -293,7 +336,7 @@ def migrate_check_context(
     passed to primary_check_name (LORE #685: a malformed entry must not
     make the healed PUT itself malformed).
     """
-    ruleset = get_ruleset(install_token, owner, repo, ruleset_id)
+    ruleset = _fetch_ruleset(install_token, owner, repo, ruleset_id)
     rules = ruleset.get("rules", [])
     new_rules: list[dict] = []
     changed = False
@@ -345,7 +388,7 @@ def migrate_check_context(
         })
     if not changed:
         return False
-    update_ruleset(install_token, owner, repo, ruleset_id, new_rules)
+    _put_ruleset(install_token, owner, repo, ruleset_id, new_rules)
     return True
 
 
@@ -505,31 +548,35 @@ def _heal_managed_ruleset(
     logged and never blocks ensure_enforcement's existing-state return."""
     ids = {"owner": owner, "repo": repo, "install_id": install_id,
            "repo_id": repo_id, "ruleset_id": ruleset_id}
+    cache_token = _heal_ruleset_cache.set({})
     try:
-        if migrate_check_context(install_token, owner, repo, ruleset_id):
-            log.info("enforcement_check_context_healed", extra=ids)
-    except Exception as e:  # noqa: BLE001 - self-heal never blocks the existing-state return
-        log.warning(
-            "enforcement_check_context_heal_failed",
-            extra={**ids, "kind": type(e).__name__, "detail": str(e)[:200]},
-        )
-    try:
-        from adapters.install_store import get_repo_config  # type: ignore
-        wanted = required_persona_checks(get_repo_config(install_id, repo_id))
-        reconcile_persona_contexts(install_token, owner, repo, ruleset_id, wanted)
-    except Exception as e:  # noqa: BLE001 - self-heal never blocks the existing-state return
-        log.warning(
-            "enforcement_persona_contexts_reconcile_failed",
-            extra={**ids, "kind": type(e).__name__, "detail": str(e)[:200]},
-        )
-    try:
-        # Last, so it also pins whatever the steps above added or renamed.
-        pin_grug_checks(install_token, owner, repo, ruleset_id)
-    except Exception as e:  # noqa: BLE001 - self-heal never blocks the existing-state return
-        log.warning(
-            "enforcement_pin_grug_checks_failed",
-            extra={**ids, "kind": type(e).__name__, "detail": str(e)[:200]},
-        )
+        try:
+            if migrate_check_context(install_token, owner, repo, ruleset_id):
+                log.info("enforcement_check_context_healed", extra=ids)
+        except Exception as e:  # noqa: BLE001 - self-heal never blocks the existing-state return
+            log.warning(
+                "enforcement_check_context_heal_failed",
+                extra={**ids, "kind": type(e).__name__, "detail": str(e)[:200]},
+            )
+        try:
+            from adapters.install_store import get_repo_config  # type: ignore
+            wanted = required_persona_checks(get_repo_config(install_id, repo_id))
+            reconcile_persona_contexts(install_token, owner, repo, ruleset_id, wanted)
+        except Exception as e:  # noqa: BLE001 - self-heal never blocks the existing-state return
+            log.warning(
+                "enforcement_persona_contexts_reconcile_failed",
+                extra={**ids, "kind": type(e).__name__, "detail": str(e)[:200]},
+            )
+        try:
+            # Last, so it also pins whatever the steps above added or renamed.
+            pin_grug_checks(install_token, owner, repo, ruleset_id)
+        except Exception as e:  # noqa: BLE001 - self-heal never blocks the existing-state return
+            log.warning(
+                "enforcement_pin_grug_checks_failed",
+                extra={**ids, "kind": type(e).__name__, "detail": str(e)[:200]},
+            )
+    finally:
+        _heal_ruleset_cache.reset(cache_token)
 
 
 def reconcile_required_checks(

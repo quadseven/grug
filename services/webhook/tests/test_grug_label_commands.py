@@ -179,6 +179,7 @@ def test_label_setup_does_not_hide_programming_errors(monkeypatch):
 
 
 def test_trigger_labels_are_created_for_a_repo_on_first_use(monkeypatch):
+    """ensure_command_labels posts directly without pre-check GETs (at most 2 HTTP calls)."""
     from grug_command_labels import ensure_command_labels
 
     repo = "label-setup-sample"
@@ -196,7 +197,46 @@ def test_trigger_labels_are_created_for_a_repo_on_first_use(monkeypatch):
 
     assert ensure_command_labels("test-token", "sample-owner", repo)
     assert [label["name"] for label in posts] == ["grug:improve", "grug:recheck"]
-    assert len(gets) == 2
+    assert len(gets) == 0
+    # Second call hits the _READY cache with zero additional HTTP requests.
+    assert ensure_command_labels("test-token", "sample-owner", repo)
+    assert len(posts) == 2
+
+
+def test_trigger_labels_treat_422_as_already_present_with_at_most_two_requests(monkeypatch):
+    """HTTP 422 from POST /labels means the label already exists and counts as success."""
+    from grug_command_labels import ensure_command_labels
+
+    monkeypatch.setattr("grug_command_labels._READY", set())
+    gets = []
+    posts = []
+    monkeypatch.setattr(
+        "grug_command_labels.httpx.get",
+        lambda url, **kwargs: gets.append(url) or _http_response(200),
+    )
+    monkeypatch.setattr(
+        "grug_command_labels.httpx.post",
+        lambda url, **kwargs: posts.append(kwargs["json"]["name"]) or _http_response(422),
+    )
+
+    assert ensure_command_labels("test-token", "sample-owner", "existing-labels-repo")
+    assert len(gets) == 0
+    assert posts == ["grug:improve", "grug:recheck"]
+
+
+def test_trigger_labels_do_not_cache_on_unexpected_status(monkeypatch):
+    """A non-201/422 response returns False and does not populate _READY."""
+    import grug_command_labels
+    from grug_command_labels import ensure_command_labels
+
+    monkeypatch.setattr("grug_command_labels._READY", set())
+    monkeypatch.setattr(
+        "grug_command_labels.httpx.post",
+        lambda url, **kwargs: _http_response(403),
+    )
+
+    assert ensure_command_labels("test-token", "sample-owner", "forbidden-repo") is False
+    assert ("sample-owner", "forbidden-repo") not in grug_command_labels._READY
 
 
 def test_the_ready_cache_is_bounded(monkeypatch):
@@ -205,7 +245,7 @@ def test_the_ready_cache_is_bounded(monkeypatch):
     monkeypatch.setattr("grug_command_labels._READY_MAX", 2)
     monkeypatch.setattr("grug_command_labels._READY", set())
     monkeypatch.setattr(
-        "grug_command_labels.httpx.get", lambda url, **kwargs: _http_response(200),
+        "grug_command_labels.httpx.post", lambda url, **kwargs: _http_response(422),
     )
     for n in range(5):
         assert ensure_command_labels("test-token", "sample-owner", f"repo-{n}")
@@ -213,3 +253,28 @@ def test_the_ready_cache_is_bounded(monkeypatch):
 
     assert len(grug_command_labels._READY) <= 2
     assert ("sample-owner", "repo-4") in grug_command_labels._READY
+
+
+def test_trigger_labels_ready_cache_is_thread_safe(monkeypatch):
+    """Concurrent worker threads safely check, evict, and update _READY under lock."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import grug_command_labels
+    from grug_command_labels import ensure_command_labels
+
+    monkeypatch.setattr("grug_command_labels._READY_MAX", 8)
+    monkeypatch.setattr("grug_command_labels._READY", set())
+    monkeypatch.setattr(
+        "grug_command_labels.httpx.post", lambda url, **kwargs: _http_response(201),
+    )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(
+            pool.map(
+                lambda i: ensure_command_labels("test-token", "sample-owner", f"repo-{i}"),
+                range(64),
+            ),
+        )
+
+    assert all(results)
+    assert len(grug_command_labels._READY) <= 8
