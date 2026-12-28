@@ -40,6 +40,7 @@ from personas.code_reviewer.sanitizer_review import (
 from personas.code_reviewer.weakened_verification import (
     RULE_CATEGORIES as _WEAKENED_RULE_CATEGORIES,
 )
+from personas.code_reviewer.weakened_verification import asks_removal
 from personas.tpm.dor_checks import section_text
 from personas.tpm.sibling_evidence import (
     SiblingFetcher, cited_sibling, delivered_criteria, has_done_mark,
@@ -328,10 +329,14 @@ def build_linked_issue_context(
     fetch_siblings: SiblingFetcher | None = None,
     live_criteria_count: list[int] | None = None,
     failed_fetches: list[int] | None = None,
+    removal_boxes: list[str] | None = None,
 ) -> str | None:
     """The block for this PR's linked issues, or None. Never raises.
     `failed_fetches` collects each linked issue that could not be read, so
-    a caller can tell a partial block from a complete one (grug#2156)."""
+    a caller can tell a partial block from a complete one (#2156).
+    `removal_boxes` collects the full text of each box that asks for a
+    removal: the block holds only the first boxes of a long ticket, and a
+    ticket names its retired tests last (#707)."""
     criteria_by_issue: dict[int, list[Criterion]] = {}
     health_by_issue: dict[int, str] = {}
     for number in linked_issue_numbers(pr_body, owner=owner, repo=repo):
@@ -358,6 +363,8 @@ def build_linked_issue_context(
                 failed_fetches.append(number)
             continue
         criteria = extract_criteria(issue_body)
+        if removal_boxes is not None:
+            removal_boxes.extend(text for _, text in criteria if asks_removal(text))
         if criteria:
             live_count = sum(is_live_criterion(text) for _, text in criteria)
             if live_criteria_count is not None:

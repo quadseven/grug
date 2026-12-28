@@ -61,7 +61,7 @@ from urllib.parse import quote
 
 import github_rest
 import httpx
-from review_timing import ELDER_STUCK_MINUTES
+from review_timing import ELDER_STUCK_MINUTES, LOST_CHECK_TITLE
 
 from adapters.install_store import (
     claim_stale_neutral_requeue,
@@ -263,7 +263,7 @@ def _close_stuck_run(
         head_sha=str(run.get("head_sha") or ""),
         status="completed",
         conclusion="failure",
-        title="Grug lost track of this review",
+        title=LOST_CHECK_TITLE,
         summary=(
             f"This check sat `in_progress` for over "
             f"{_stuck_minutes(str(run.get('name') or ''))} minutes with no "

@@ -17,7 +17,7 @@ import httpx
 from github_app_auth import with_install_token_retry
 from rerun import (
     _FETCH_TIMEOUT, _GH_API, _comment_react, _comment_unreact, _gh_get, _gh_post,
-    read_repo_private,
+    read_code_privacy,
 )
 
 # The rerun logger, kept so the ask lines land where they always have.
@@ -155,7 +155,7 @@ def run_ask(
                 "installation_id": install_id,
                 "repo": repo_full,
                 "pr_number": pr_number,
-                "repo_private": read_repo_private(install_id, repo_full),
+                **read_code_privacy(install_id, repo_full, pr_number),
             },
         )
         # The answer is model-authored over an attacker-influenceable diff,

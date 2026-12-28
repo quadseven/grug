@@ -43,6 +43,7 @@ from personas.code_reviewer.precedent import (
     ClassPrecision, finding_is_muted, mute_note,
 )
 from personas import board
+from cave_drawings import is_protected_finding
 from personas.code_reviewer.suggestion import (
     HunkView,
     SpanSuggestion,
@@ -211,6 +212,19 @@ def _move_note(move_paths: tuple[tuple[str, str], ...]) -> str:
     )
 
 
+def _withdrawn_places(places: tuple[tuple[str, str, int], ...]) -> str:
+    """Where the dropped candidates stood, ten at most. The path is the
+    model's own text, so it is kept to one line of plain code."""
+    if not places:
+        return ""
+    shown = ", ".join(
+        f"`{rule}` at `{' '.join(path.replace('`', '').split())[:200]}:{line}`"
+        for rule, path, line in places[:10]
+    )
+    more = f" and {len(places) - 10} more" if len(places) > 10 else ""
+    return f": {shown}{more}"
+
+
 def _dropped_blocking_note(evaluation: CodeReviewEvaluation) -> str:
     """Each high or critical finding a check dropped, by place, unless another
     pass published one of the same rule there (#2338)."""
@@ -261,7 +275,8 @@ def _review_transparency(
         # reviewer's own text ruled them out, so the drop is never silent.
         lines += (
             f"\n\nGrug dropped {evaluation.dropped_withdrawn} candidate(s) "
-            "the reviewer itself withdrew (its own verdict or text ruled them out)."
+            "the reviewer itself withdrew (its own verdict or text ruled them out)"
+            f"{_withdrawn_places(evaluation.withdrawn_places)}."
         )
     if not is_blackout(evaluation.degraded_reason):
         lines += f"\n\n{_dropped_by_check_line(evaluation)}"
@@ -1122,6 +1137,9 @@ def _inline_comment_body(
 # Rows of the findings table carried in the board body. Ten, because the body
 # IS the email and <details> does not fold in Gmail (see _review_stack_body).
 _STACK_TABLE_ROWS = 10
+# The board's notes: how many, and how much of each message.
+_NOTES_SHOWN = 20
+_NOTE_CHARS = 1500
 
 
 # Degradations the durable lane re-drives (rerun's `_RETRYABLE_SKIP_REASONS`
@@ -1410,8 +1428,13 @@ def _review_stack_body(
     muted: dict[str, ClassPrecision] | None = None,
     held_note: str = "",
     withheld: str = "",
+    notes: tuple[Finding, ...] = (),
 ) -> str:
     """PR-timeline review stack comment (Markings v2 / FLINT-style shell).
+
+    `notes` are the evaluation's findings that got no inline comment because
+    of `min_inline_severity`: they are listed in full words here and left out
+    of the prompt that asks for each finding to be addressed.
 
     Deterministic markdown only — no extra LLM. Upserted by marker so
     synchronize edits in place rather than spamming the PR.
@@ -1485,6 +1508,7 @@ def _review_stack_body(
     detail = "\n\n".join(p for p in [
         table,
         held_note,
+        _note_lines(notes),
         _muted_lines(findings, muted),
         _stack_detail_lines(
             review_phase, living_range, suppressed_count, head_sha, base_sha,
@@ -1511,7 +1535,11 @@ def _review_stack_body(
     # No detail at all (a clean pass with no scope or suppression note) gets no
     # fold. An empty <details> renders as a disclosure triangle hiding nothing,
     # which reads as a bug in the tool.
-    parts.extend(_stack_closing_note(evaluation, has_committable=bool(committable)))
+    noted = {id(f) for f in notes}
+    asked = replace(
+        evaluation, findings=tuple(f for f in findings if id(f) not in noted),
+    )
+    parts.extend(_stack_closing_note(asked, has_committable=bool(committable)))
 
     # Assemble a REAL board: marker, a delimited header, and Elder's content
     # inside its own `grug-sec:elder` region.
@@ -1547,6 +1575,47 @@ def _lead_if_degraded(summary: str, evaluation: CodeReviewEvaluation) -> str:
     if not is_real_degradation(evaluation.degraded_reason):
         return summary
     return lead_with_degraded_line(summary, str(evaluation.degraded_reason))
+
+
+def _posts_inline(f: Finding, repo_config: RepoConfig) -> bool:
+    return meets_inline_floor(
+        f.severity, repo_config,
+        protected=is_protected_finding(f.rule_name, f.category),
+    )
+
+
+def _below_floor(
+    evaluation: CodeReviewEvaluation, repo_config: RepoConfig | None,
+) -> tuple[Finding, ...]:
+    """The findings `min_inline_severity` keeps out of the inline review."""
+    if repo_config is None:
+        return ()
+    return tuple(
+        f for f in evaluation.findings if not _posts_inline(f, repo_config)
+    )
+
+
+def _note_lines(notes: tuple[Finding, ...]) -> str:
+    """The board's list of findings with no inline thread, each with its whole
+    message up to a bound, or ''. The board is the only comment that carries
+    their words, so a cut list says how many it leaves to the check summary."""
+    if not notes:
+        return ""
+    bullets = []
+    for f in notes[:_NOTES_SHOWN]:
+        text = _defused(" ".join((f.message or "").split()))
+        if len(text) > _NOTE_CHARS:
+            text = text[:_NOTE_CHARS].rstrip() + "... (cut, see the check summary)"
+        bullets.append(
+            f"- {severity_chip(f.severity)} `{_md_code_span(f.rule_name)}` at "
+            f"`{_md_code_span(f.file)}:{f.line}` - {text}"
+        )
+    if len(notes) > _NOTES_SHOWN:
+        bullets.append(f"- ... and {len(notes) - _NOTES_SHOWN} more in the check summary")
+    return (
+        "**Notes that need no answer** (below this repo's inline level, they block nothing):"
+        "\n\n" + "\n".join(bullets)
+    )
 
 
 def _muted_lines(
@@ -1873,9 +1942,10 @@ def build_review_result(
     )
     if repo_config is not None:
         # `.grug.yaml` min_inline_severity: lower findings stay in the check
-        # summary (built from the full evaluation) but get no inline comment.
+        # summary and the board's notes (both built from the full evaluation)
+        # but get no inline comment.
         new_findings = tuple(
-            f for f in new_findings if meets_inline_floor(f.severity, repo_config)
+            f for f in new_findings if _posts_inline(f, repo_config)
         )
     if muted:
         # #1436: a muted class stays on the board and in the check summary.
@@ -2043,6 +2113,7 @@ def project(finished: FinishedPass) -> Markings:
             muted=finished.muted,
             held_note=finished.held_note,
             withheld=finished.withheld,
+            notes=_below_floor(finished.board_evaluation, finished.repo_config),
         )
     except Exception as error:  # noqa: BLE001 - stack is cosmetic UX
         stack_error = type(error).__name__

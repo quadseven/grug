@@ -47,7 +47,7 @@ from github_app_auth import (
     with_install_token_retry,
 )
 from github_budget import count_review_calls
-from review_timing import ELDER_STUCK_MINUTES
+from review_timing import ABANDONED_CHECK_TITLE, ELDER_STUCK_MINUTES, UNFINISHED_CHECK_TITLES
 from github_checks_client import (
     CheckRunResult,
     list_check_runs_for_ref,
@@ -65,6 +65,7 @@ from personas.code_reviewer.dispatch import (
 from github_reviews_client import list_reviews
 from bot_identity import is_own_check_run
 from personas.code_reviewer.thread_resolver import is_grug
+from personas.review_publish import PARTIAL_COVERAGE
 from personas.code_reviewer.degraded_gate import (
     DEEP_TIMEOUT_MARKER, RERUN_SCHEDULED_MARKER,
     alert_operator_could_not_review,
@@ -88,7 +89,7 @@ from personas.code_reviewer.elder_review import (
     stop_staleness_watch,
 )
 from personas.code_reviewer.markings import review_run_started
-from personas.code_reviewer.engine_private import engine_private_labels
+from personas.code_reviewer.engine_private import engine_private_labels, pull_request_is_private
 from personas.guard.dispatch import dispatch_guard_review
 from personas.smasher.dispatch import dispatch_smasher_review
 from personas.walkthrough.dispatch import dispatch_walkthrough_review
@@ -481,25 +482,16 @@ def _parse_github_time(value: Any) -> float | None:
         return None
 
 
-def _settled_elder_check(
+def _concluded_elder_checks(
     runs: list[dict[str, Any]], *, owner: str, repo_name: str,
     pr_number: int, head_sha: str, since: float,
-) -> dict[str, Any] | None:
-    """The Elder check that a review run concluded on `head_sha` at or after
-    `since`, or None.
-
-    Only Elder's own review publication counts (the `grug-cr:` external id
-    dispatch stamps, on a run the Grug App itself created), so a fail-open
-    close, the pending placeholder, the reconciler's sweep, or another
-    App's look-alike run never reads as a verdict. A degraded check whose
-    reason the queue retries (every model call failed, unparseable output)
-    is not a verdict either: its job raised on purpose so the review runs
-    again."""
+) -> list[dict[str, Any]]:
+    """The checks Elder's own review publication opened on `head_sha` (the
+    `grug-cr:` external id dispatch stamps, on a run the Grug App itself
+    created) that are completed, at or after `since`. A fail-open close, the
+    pending placeholder and another App's look-alike run are not among them."""
     review_external_id = f"grug-cr:{owner}/{repo_name}#{pr_number}:{head_sha}"
-    retried_leads = tuple(
-        degraded_lead_line(reason)
-        for reason in sorted(RETRIED_DEGRADATIONS | {_REVIEW_TIMEOUT_REASON})
-    )
+    found = []
     for run in runs:
         if str(run.get("name") or "") not in _ELDER_CHECK_NAMES:
             continue
@@ -509,13 +501,47 @@ def _settled_elder_check(
             continue
         if not is_grug(str((run.get("app") or {}).get("slug") or "")):
             continue
-        summary = str((run.get("output") or {}).get("summary") or "")
-        if summary.startswith(retried_leads):
-            continue
         completed_at = _parse_github_time(run.get("completed_at"))
         if completed_at is None or completed_at < since:
             continue
-        return run
+        found.append(run)
+    return found
+
+
+def _is_unfinished_elder_check(run: dict[str, Any]) -> bool:
+    """Whether a concluded Elder check says the change was not reviewed whole.
+
+    A pending re-run check that the poller or a held command closed as lost
+    keeps Elder's external id, so only its title tells it from a verdict. A
+    partial review says so in its first line."""
+    output = run.get("output") or {}
+    return str(output.get("title") or "") in UNFINISHED_CHECK_TITLES or str(
+        output.get("summary") or ""
+    ).startswith(degraded_lead_line(PARTIAL_COVERAGE))
+
+
+def _settled_elder_check(
+    runs: list[dict[str, Any]], *, owner: str, repo_name: str,
+    pr_number: int, head_sha: str, since: float,
+) -> dict[str, Any] | None:
+    """The Elder check that a review run concluded on `head_sha` at or after
+    `since`, or None.
+
+    A check that says the change was not reviewed whole is not a verdict. A
+    degraded check whose reason the queue retries (every model call failed,
+    unparseable output) is not one either: its job raised on purpose so the
+    review runs again."""
+    retried_leads = tuple(
+        degraded_lead_line(reason)
+        for reason in sorted(RETRIED_DEGRADATIONS | {_REVIEW_TIMEOUT_REASON})
+    )
+    for run in _concluded_elder_checks(
+        runs, owner=owner, repo_name=repo_name, pr_number=pr_number,
+        head_sha=head_sha, since=since,
+    ):
+        summary = str((run.get("output") or {}).get("summary") or "")
+        if not summary.startswith(retried_leads) and not _is_unfinished_elder_check(run):
+            return run
     return None
 
 
@@ -640,7 +666,8 @@ def _replayed_review_status(
     per PR at a time).
 
     Returns None when the review must run: a first delivery (no extra
-    GitHub reads), an unknown first-receive time, or nothing published yet.
+    GitHub reads), an unknown first-receive time, nothing published yet, or
+    only a check that says the change was not reviewed whole.
     Returns `replay_already_reviewed` when the check is concluded; the
     caller settles without dispatching. Returns `replay_review_posted` when
     the review body landed but its check did not: the check is concluded
@@ -658,6 +685,7 @@ def _replayed_review_status(
     for may end between the due time and the next receive."""
     if receive_count < 2 or first_received_at <= 0 or not head_sha:
         return None
+    since = first_received_at
     runs = with_install_token_retry(
         install_id,
         lambda token: list_check_runs_for_ref(token, owner, repo_name, head_sha),
@@ -673,23 +701,23 @@ def _replayed_review_status(
             retry_context["prior_deep_timeout"] = True
         return None
     if forced_due_at is not None:
-        due = max(first_received_at, forced_due_at)
+        since = max(first_received_at, forced_due_at)
         check = _settled_elder_check(
             runs, owner=owner, repo_name=repo_name, pr_number=pr_number,
-            head_sha=head_sha, since=due,
+            head_sha=head_sha, since=since,
         )
         summary = str(((check or {}).get("output") or {}).get("summary") or "")
-        if not _run_started_since(summary, due) and not _elder_run_posted_since(
+        if not _run_started_since(summary, since) and not _elder_run_posted_since(
             with_install_token_retry(
                 install_id,
                 lambda token: list_reviews(token, owner, repo_name, pull_number=pr_number),
             ),
-            head_sha=head_sha, since=due,
+            head_sha=head_sha, since=since,
         ):
             return None
     settled = _settled_elder_check(
         runs, owner=owner, repo_name=repo_name, pr_number=pr_number,
-        head_sha=head_sha, since=first_received_at,
+        head_sha=head_sha, since=since,
     )
     if settled is not None:
         log.info(
@@ -703,12 +731,29 @@ def _replayed_review_status(
             },
         )
         return "replay_already_reviewed"
+    if any(_is_unfinished_elder_check(run) for run in _concluded_elder_checks(
+        runs, owner=owner, repo_name=repo_name, pr_number=pr_number,
+        head_sha=head_sha, since=first_received_at,
+    )):
+        # The review body such a pass posted is not a review of the whole
+        # change, so nothing is concluded from it: this delivery is the
+        # re-run that check still owes.
+        log.info(
+            "elder_review_replay_unfinished",
+            extra={
+                "repo": f"{owner}/{repo_name}",
+                "pr": pr_number,
+                "head_sha": head_sha[:8],
+                "receive_count": receive_count,
+            },
+        )
+        return None
     reviews = with_install_token_retry(
         install_id,
         lambda token: list_reviews(token, owner, repo_name, pull_number=pr_number),
     )
     review = _posted_elder_review(
-        reviews, head_sha=head_sha, since=first_received_at,
+        reviews, head_sha=head_sha, since=since,
     )
     if review is None:
         return None
@@ -1035,6 +1080,28 @@ def read_repo_private(install_id: int, repo_full: str) -> bool | None:
                     extra={"repo": repo_full, "kind": type(e).__name__})
         return None
     return private if isinstance(private, bool) else None
+
+
+def read_code_privacy(install_id: int, repo_full: str, pr_number: int) -> dict[str, bool | None]:
+    """What `private_code.private_or_unknown` asks about a pull request, for a
+    job whose message carries only coordinates: the repo's visibility, and in
+    a public repo the `engine:private` mark. A pull request that cannot be
+    read counts as marked."""
+    repo_private = read_repo_private(install_id, repo_full)
+    if repo_private is not False:
+        return {"repo_private": repo_private}
+    owner, _, name = repo_full.partition("/")
+    url = f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(name, safe='')}/pulls/{pr_number}"
+    try:
+        marked = pull_request_is_private(
+            with_install_token_retry(install_id, lambda token: _gh_get(token, url)),
+            installation_id=install_id, owner=owner, repo=name,
+        )
+    except Exception as e:  # noqa: BLE001 - unknown is the safe answer
+        log.warning("engine_private_unreadable",
+                    extra={"repo": repo_full, "pr": pr_number, "kind": type(e).__name__})
+        marked = True
+    return {"repo_private": repo_private, "engine_private": marked}
 
 
 def _gh_get(token: str, url: str) -> dict[str, Any]:
@@ -1667,7 +1734,7 @@ def _supersede_abandoned_run(
         head_sha=str(run.get("head_sha") or head_sha),
         status="completed",
         conclusion="failure",
-        title="Elder review abandoned",
+        title=ABANDONED_CHECK_TITLE,
         summary=(
             f"This Elder run was in progress for {minutes} minutes with no "
             f"conclusion, past the {ELDER_STUCK_MINUTES}-minute "
@@ -2925,7 +2992,7 @@ def _run_hot_review(
         current_snapshot_id = review_snapshot_id_from_pr(after)
         settled = decide_review(
             job, PrSnapshot.from_pr(after, current_snapshot_id), ClaimState.HELD,
-            claimed_snapshot_id=snapshot_id,
+            claimed_snapshot_id=snapshot_id, claimed_head_sha=head_sha,
         )
         if settled.step is NextStep.HOLD_PENDING:
             lease.settle(Transition.RELEASE, "during settle")
@@ -2952,6 +3019,10 @@ def _run_hot_review(
                 current_head_sha=current_head,
                 job_redrive_count=int(job.get("redrive_count", 0)),
             )
+            if settled.close_head_sha:
+                _close_superseded(
+                    install_id, owner, repo_name, pr_number, settled.close_head_sha,
+                )
             lease.settle(Transition.RELEASE, "for stale snapshot")
             log.info(
                 "elder_review_stale_snapshot_cancelled",

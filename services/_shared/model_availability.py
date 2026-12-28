@@ -770,9 +770,7 @@ def _refuse_unusable_backend(config: BackendConfig, *, public: bool) -> None:
         raise BackendDisabledError(
             f"{config.model} serves known-public code only"
         )
-    if config.backend in _BENCH_CLOUD_BACKENDS and not _provider_available(
-        config.backend, config.model,
-    ):
+    if not _provider_available(config.backend, config.model):
         raise BackendDisabledError(
             f"{config.backend.value} provider breaker open after an auth or quota refusal"
         )

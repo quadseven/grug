@@ -30,6 +30,9 @@ on:
     paths:
       - 'services/**'
       - 'k8s/**'
+      # Markdown is in no image and no manifest. The last match decides.
+      - '!services/**/*.md'
+      - '!k8s/**/*.md'
       - 'scripts/promotion.py'
       - 'scripts/rollout_gate.sh'
       - 'scripts/kube-shim/**'

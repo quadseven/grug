@@ -268,7 +268,7 @@ _NODE_WORKFLOWS = ("check.web.yml", "web.deploy.yml")
 # pin one SHA, the fleet majority the drift report names. Raise it with the
 # fleet; the drift report flags a pin that falls behind again.
 _LEAK_SCAN_REUSABLE = "quadseven/infra-public/.github/workflows/_reusable.leak-scan.yml"
-_LEAK_SCAN_PIN = "aff7db398cbfba6dd8c48916dc28679eb7d36492"
+_LEAK_SCAN_PIN = "2c9a73b6d5e4af8f4c0fb9e0e9b8bbebc257daaf"
 _LEAK_SCAN_GUARDS = ("guard.private-leaks.yml", "guard.private-leaks-full-tree.yml")
 
 

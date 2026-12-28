@@ -538,17 +538,18 @@ def test_adr0030_private_repo_docs_match_runtime_sources():
     """Pin ADR-0030 private-repo docs in `docs/COMMANDS.md`, `README.md`, and
     `docs/TROUBLESHOOTING.md` against the shipped runtime contracts in:
     - `services/_shared/private_code.py` (`private_or_unknown`)
-    - `services/_shared/llm_client.py` (`_interactive_refused`)
     - `services/webhook/ask_job.py` (`_ASK_TIRED`)
-    - `services/_shared/personas/walkthrough/dispatch.py` (degraded fallback summary)
     - `services/webhook/learn_job.py` (`LEARN_REACTION_UNJUDGED`)
     - `services/_shared/personas/guard/dispatch.py` (`_DEPS_NOT_CHECKED`)
+
+    That the ask, walkthrough and learn jobs make no model call for such code,
+    and what they show instead, is held in `test_private_code.py`, from each
+    job to the wire.
     """
     from pathlib import Path
 
     import ask_job
     import learn_job
-    import llm_client
     import private_code
     from personas.guard import dispatch as guard_dispatch
 
@@ -557,22 +558,12 @@ def test_adr0030_private_repo_docs_match_runtime_sources():
     assert private_code.private_or_unknown({}) is True
     assert private_code.private_or_unknown({"repo_private": False, "engine_private": True}) is True
     assert private_code.private_or_unknown({"repo_private": False}) is False
-    for call in ("ask", "teller", "learn"):
-        assert llm_client._interactive_refused(call, {"repo_private": True}) is True
-        assert llm_client._interactive_refused(call, {}) is True
-        assert llm_client._interactive_refused(call, {"repo_private": False, "engine_private": True}) is True
-        assert llm_client._interactive_refused(call, {"repo_private": False}) is False
     assert "thinking-rock is tired" in ask_job._ASK_TIRED
     assert learn_job.LEARN_REACTION_UNJUDGED == "confused"
     assert "private repository" in guard_dispatch._DEPS_NOT_CHECKED
     assert "not checked" in guard_dispatch._DEPS_NOT_CHECKED
 
     repo_root = Path(__file__).resolve().parents[3]
-    walkthrough_src = (
-        repo_root / "services" / "_shared" / "personas" / "walkthrough" / "dispatch.py"
-    ).read_text(encoding="utf-8")
-    assert "(LLM summary degraded to fallback)" in walkthrough_src
-
     commands_md = (repo_root / "docs" / "COMMANDS.md").read_text(encoding="utf-8")
     readme_md = (repo_root / "README.md").read_text(encoding="utf-8")
     troubleshooting_md = (repo_root / "docs" / "TROUBLESHOOTING.md").read_text(encoding="utf-8")

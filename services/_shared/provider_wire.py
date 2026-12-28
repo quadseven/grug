@@ -512,10 +512,12 @@ def responses_envelope_to_chat(body: dict[str, Any]) -> dict[str, Any]:
     surface, which must never read as a clean empty review.
     """
     text: str | None = None
-    for block in body.get("output") or []:
+    output = body.get("output")
+    for block in output if isinstance(output, list) else []:
         if not isinstance(block, dict) or block.get("type") != "message":
             continue
-        for part in block.get("content") or []:
+        content = block.get("content")
+        for part in content if isinstance(content, list) else []:
             if isinstance(part, dict) and part.get("type") == "output_text":
                 value = part.get("text")
                 if isinstance(value, str):
@@ -523,6 +525,8 @@ def responses_envelope_to_chat(body: dict[str, Any]) -> dict[str, Any]:
                 break
         break
     status = body.get("status")
+    if not isinstance(status, str):
+        status = ""
     return {
         "model": body.get("model", ""),
         "choices": [{
