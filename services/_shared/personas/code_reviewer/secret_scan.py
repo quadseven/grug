@@ -32,6 +32,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
+from itertools import pairwise
 
 from .diff_parser import added_lines, DiffHunk
 from .sast import EXPOSED_SECRET, Candidate
@@ -138,6 +139,30 @@ _QUOTED_RUNTIME_REFERENCE_RE = re.compile(
     r")"
 )
 
+# A chain of names, with or without the bracket of a call at its end.
+_NAME_CHAIN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\??\.[A-Za-z_][A-Za-z0-9_]*)*\(?")
+# A random token changes between capitals, small letters and digits at nearly
+# every second sign; a name in camel case does so once a word. Measured on
+# 2026-12-28: `getOauth2AccessToken` 0.37, random strings of 24 signs mostly 0.6.
+_RANDOM_PART_LEN = 16
+_RANDOM_SWITCH_RATE = 0.45
+
+
+def _sign_class(sign: str) -> str:
+    return "digit" if sign.isdigit() else "upper" if sign.isupper() else "lower"
+
+
+def _is_random_name_chain(value: str) -> bool:
+    """Whether `value` has the form of names in code and the look of a token."""
+    if not _NAME_CHAIN_RE.fullmatch(value):
+        return False
+    for part in re.split(r"[^A-Za-z0-9]+", value):
+        classes = [_sign_class(sign) for sign in part]
+        switches = sum(a != b for a, b in pairwise(classes))
+        if len(part) >= _RANDOM_PART_LEN and len(set(classes)) == 3 and switches >= _RANDOM_SWITCH_RATE * (len(part) - 1):
+            return True
+    return False
+
 
 def _is_runtime_reference(value: str) -> bool:
     """Return whether an unquoted assignment value is computed at runtime."""
@@ -167,7 +192,7 @@ def _generic_literal_value(match: re.Match[str]) -> str | None:
     if quoted is not None and _QUOTED_RUNTIME_REFERENCE_RE.fullmatch(value):
         return None
     if quoted is None:
-        if _is_runtime_reference(value):
+        if _is_runtime_reference(value) and not _is_random_name_chain(value):
             return None
         # A bare alphabetic identifier is a reference, not a literal. Generic
         # unquoted tokens remain detectable when they carry numeric/symbolic

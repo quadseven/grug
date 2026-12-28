@@ -166,6 +166,23 @@ def test_random_values_that_end_like_a_dotted_call_are_all_reported():
             assert _scan("services/webhook/silent_repos.py", f"token = {value}"), value
 
 
+def test_an_unquoted_random_value_in_the_form_of_names_is_reported():
+    """A share, not every one: a few random strings look like names."""
+    rng, signs = random.Random(7), string.ascii_letters + string.digits
+    for form in ("{}.{}", "{}{}(", "{}.{}("):
+        values = [
+            form.format(*("k" + "".join(rng.choices(signs, k=n)) for n in (9, 23))) for _ in range(300)
+        ]
+        found = [v for v in values if _scan("deploy/values.yaml", f"token: {v}")]
+        assert len(found) >= 270, form
+
+
+def test_a_long_name_with_a_digit_is_not_a_random_value():
+    for value in ("settings.oauth2_refresh_token", "getOauth2AccessToken(", "createHmacSha256Key(",
+                  "secrets.PROD_API_TOKEN_V2", "config.base64UrlEncodedToken", "client.x509CertSha256"):
+        assert _scan("web/src/lib/session.ts", f"token: {value}") == (), value
+
+
 def test_chained_subscript_and_call_runtime_expressions_are_not_literals():
     """Chains with MORE than one call/subscript segment (`config["a"]["b"]`,
     `credential_provider()[0]`) must be recognized as runtime references too,
