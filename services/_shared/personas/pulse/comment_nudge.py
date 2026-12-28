@@ -33,7 +33,14 @@ _MAX_NUDGES_PER_INSTALL_RUN = 3  # mirrors Pulse's cap
 _MAX_PRS_PER_REPO = 20
 _MAX_REPOS_PER_INSTALL = 30
 _FETCH_TIMEOUT = 10
+# The listing gives issue comments oldest first, in pages of at most 100. A
+# nudge is posted as the newest comment, so a pull request with more than one
+# page hides its markers from a single page; this bounds the pages read.
+_COMMENT_PAGE_SIZE = 100
+_MAX_COMMENT_PAGES = 5
 _MARKER_PREFIX = "<!-- grug-pulse-comment-nudge:{comment_id} -->"
+# A whole marker as a nudge posted it: the prefix, a root id, then the close.
+_MARKER = re.compile(re.escape(_MARKER_PREFIX.split("{")[0]) + r"\d+ -->")
 
 
 def _headers(token: str) -> dict[str, str]:
@@ -48,6 +55,22 @@ def _parse_ts(ts: str) -> datetime:
     return datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
 
 
+def _posted_markers(threads: list[dict[str, Any]]) -> set[str]:
+    """Every nudge marker already on the pull request, read from each
+    thread's root body and replies.
+
+    A nudge for a review body or an issue comment is posted as a new issue
+    comment, so on the next run its marker is the root body of another
+    thread, never a reply of the thread it answers.
+    """
+    markers: set[str] = set()
+    for t in threads:
+        bodies = [t.get("root_body") or ""]
+        bodies.extend(r.get("body") or "" for r in t.get("replies") or [])
+        markers.update(m.group(0) for body in bodies for m in _MARKER.finditer(body))
+    return markers
+
+
 def find_stale_threads(
     threads: list[dict[str, Any]],
     *,
@@ -60,6 +83,7 @@ def find_stale_threads(
     """
     now = now or datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=_STALE_HOURS)
+    posted = _posted_markers(threads)
     out = []
     for t in threads:
         try:
@@ -76,6 +100,8 @@ def find_stale_threads(
         if any(_MARKER_PREFIX.split("{")[0] in (r.get("body") or "") for r in replies):
             continue
         if _MARKER_PREFIX.split("{")[0] in (t.get("root_body") or ""):
+            continue
+        if _MARKER_PREFIX.format(comment_id=t.get("root_id")) in posted:
             continue
         out.append(t)
     return out
@@ -152,6 +178,36 @@ def _group_inline_comments(
     return list(roots.values())
 
 
+def _issue_comments(
+    client: Any,
+    token: str,
+    base: str,
+    pr_number: int,
+) -> list[dict[str, Any]]:
+    """Every issue comment of a pull request, oldest first.
+
+    The listing gives one page of at most `_COMMENT_PAGE_SIZE` comments at a
+    time, oldest first. A nudge is the newest comment, so on a pull request
+    with more than one page a single page would not show its marker and the
+    same thread would be nudged again. Pages are read to the end, at most
+    `_MAX_COMMENT_PAGES` of them.
+    """
+    comments: list[dict[str, Any]] = []
+    for page in range(1, _MAX_COMMENT_PAGES + 1):
+        r = client.get(
+            f"{base}/issues/{pr_number}/comments",
+            params={"per_page": _COMMENT_PAGE_SIZE, "page": page},
+            headers=_headers(token),
+            timeout=_FETCH_TIMEOUT,
+        )
+        r.raise_for_status()
+        found = r.json()
+        comments.extend(found)
+        if len(found) < _COMMENT_PAGE_SIZE:
+            break
+    return comments
+
+
 def _threads_for_pr(
     client: Any,
     token: str,
@@ -218,14 +274,7 @@ def _threads_for_pr(
 
     # 3. Issue-level PR comments (linear; each is its own thread).
     try:
-        r = client.get(
-            f"{base}/issues/{pr_number}/comments",
-            params={"per_page": 100},
-            headers=headers,
-            timeout=_FETCH_TIMEOUT,
-        )
-        r.raise_for_status()
-        for c in r.json():
+        for c in _issue_comments(client, token, base, pr_number):
             threads.append(
                 {
                     "root_id": c["id"],
