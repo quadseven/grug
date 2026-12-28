@@ -231,6 +231,8 @@ When a pitfall costs a retry or a wrong turn, add one line under `## Pitfalls` b
 
 `grug` is an AGPL-3.0 GitHub App that reviews pull requests. Each persona posts its own result: Chief checks the plan, Elder reviews the code by LLM, Guard scans for security problems. It reviews this repo too, using the deployed version, so a change to a persona does not apply to its own PR.
 
+Three folders have their own guide with their test command, what a merge does and their traps: read `services/webhook/AGENTS.md`, `services/_shared/personas/AGENTS.md` or `k8s/AGENTS.md` before you change a file below it.
+
 Write American English spelling: enroll, color, behavior, canceled, organize, not enrol, colour, behaviour, cancelled, organise.
 
 - `services/webhook/`: `grug-webhook`, `grug-consumer` (Elder from SQS) and `grug-poller`. Slash commands are in `grug_commands.py`.
@@ -275,19 +277,15 @@ Read the live list with `gh api repos/quadseven/grug/rules/branches/main`. Rules
 
 - This repo's leak scan also reads the private deny-list, which catches names no shape rule can. A fork PR fails it for lack of credentials; reopen the change from a branch here.
 - `attest_no_vendor_names.py` fails on a competitor's product name. Use the codeword.
-- `services/_shared/code_review_prompt.py` is pinned by SHA in the `elder_eval` baseline. Any edit, even a comment, fails CI until `baseline.json` is re-recorded in the same PR by a run against live models.
+- `scripts/shared_leak_guard.py` is a copy of the scanner on `quadseven/infra-public` main, and CI compares the two. When the scanner changes there, `test_hook_scanner_matches_ci` turns red on every pull request here; copy the new file and set its digest and commit in that test, in one pull request of its own.
 - `check.python.yml` must keep no path filter on `pull_request`: a required check that never starts blocks docs PRs.
-- `opengrep` is pinned in `services/Dockerfile` and `check.python.yml`. `test_supply_chain_pins.py` fails if the two differ.
 - `make pulumi-preview` and `make pulumi-up` target stack `dev`; CI deploys `prod`. `make tear-down` and `make rebuild` destroy infrastructure and are for people only.
 - A new issue needs an epic link and the shape in `docs/agents/issue-tracker.md`.
-- Consumer and poller logs are not in the log search, and a rollout takes them with the old pods. Save `kubectl -n grug logs <pod>` for every consumer pod, including `Terminating` ones, before tracing a review.
 - Edit `AGENTS.md` and `CLAUDE.md` only below the repo-specific marker. `sync.public-repo-docs.yml` replaces the text above it from `quadseven/infra-public`, and the fleet-rules block below the marker is rewritten by provisioning.
-- A test that pins how one short empty answer on a large diff is classified fails with a clean review instead of `low confidence:`, because the window recheck (#2164) asks again in pieces under 8,000 diff chars. Set `llm_client._MAX_EMPTY_RECHECK_WINDOWS` to 0 in that test.
-- Elder runs as action `review` from the durable queue and as `rerun` from `/grug improve`. A gate keyed on `run.action == "review"` misses every command run: that is how command runs reviewed merged pull requests (#2160).
 
 ## Deploy
 
-Deploys run from pushes to main. The path filters have no exception for Markdown, so a guide added under `services/`, `k8s/` or `grugthink/` would roll those pods; keep such text in this file.
+Deploys run from pushes to main. Markdown under `services/` and `k8s/` starts no deploy and no image build (`scripts/tests/test_markdown_does_not_deploy.py`); under `grugthink/` it still rolls the pod.
 
 - `deploy.k8s.yml` on `services/**`, `k8s/**` and its rollout scripts. It promotes the PR's `pr-<n>` image digest when ADR-0016's checks pass and rebuilds otherwise. `deploy.rollback.yml` re-applies the last good digests.
 - `iac.deploy.yml` runs `pulumi up` on stack `prod` on every push, then a smoke test.
@@ -311,15 +309,8 @@ The section `How work moves here` above is synced. These lines are where this re
 
 ## Pitfalls
 
-One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
+One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it. A trap of one folder goes into that folder's `AGENTS.md`; this list holds what is true everywhere.
 
-- A Chief hold title may end in a skipped-row notice when an optional plan is absent. Test the required hold text and the optional row's notice separately.
-- Importing Elder's finding types in Chief's ticket checks loads the model client and breaks local checks without a cloud region. Keep text classifiers dependency-free and run the isolated import test in `services/webhook/tests/test_dor_ticket_evidence.py` (#2145).
-- Settle threads only after complete model coverage, but preserve the separate same-head approval rule for a degraded re-review with no new blocking verdict and no omitted paths (the formal-verdict regression test covers both modes).
-- A new thread comparison must use the existing shared listing, preserve the resolver fallback when listing fails, and mock the comparison token in dispatch fixtures; otherwise the listing identity and offline re-review tests fail (#2297).
-- A test fake for a compare request can catch the existing review diff ancestry request too. Match the original finding commit in the URL and return the appropriate response for each compare path (#2297).
-- A renamed repository returns a redirect on the open pull request list. Resolve the stored ID within the installation and scope retries to one repository so a stale name cannot stop check recovery for its neighbors.
-- A test path can contain prose or quoted assertions. Check the added syntax in the head file before exempting verification work (#2240).
 - A test whose expected value is copied from the code's own output: Elder raises `unsourced-test-oracle`; write the expected value from the ticket or the rule, and name that source in the test's docstring.
 - A ticket box proven by a command run rather than a diff hunk: Elder raises `partial-delivery`; quote the box with its `Evidence:` line under `## Ticket evidence` and answer the thread with the run link.
 - A broad `except Exception` around an HTTP read: Elder raises `broad-except-masks-bug`; catch the exceptions the call can raise, such as `httpx.HTTPError` and `ValueError`.
@@ -333,4 +324,3 @@ One line per trap that cost an agent a retry or a wrong turn: the trap, the symp
 - A deleted test or assertion with no named replacement: Elder raises `weakened-test` (5 findings on 5 PRs, #1948, #2029, #2056); name in the PR body the test that now covers the behavior, or the ticket line that removes it.
 - A text sanitizer with no test that ordinary text survives: Elder raises `sanitizer-missing-negative-test` (5 findings on 4 PRs, #1973, #2069, #2158); add a case asserting plain text comes back unchanged.
 - A fully qualified issue reference alone passes Chief's link check but leaves the epic and box checks unevaluated. Include a plain `Refs #N` line for a same-repository ticket and verify that Chief reports its boxes.
-- A diff hunk names its file `file_path` and an evidence hunk names it `path`. Reading `path` on a diff hunk raises AttributeError, the security pass logs `unavailable`, and `grug python tests` fails (#2167). Count sensitive characters on evidence hunks with `path`.
