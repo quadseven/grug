@@ -362,8 +362,8 @@ def test_hook_scanner_matches_ci():
     ref = job["with"].get("scanner-ref", "main")
     assert ref == "main", "Update the offline scanner and its digest for the new ref"
     scanner = (REPO_ROOT / "scripts" / "shared_leak_guard.py").read_bytes()
-    # Offline snapshot of the public scanner at 2c9a73b6d5e4af8f4c0fb9e0e9b8bbebc257daaf.
-    assert hashlib.sha256(scanner).hexdigest() == "d359e7599dd4a9b6b1c26ade4ccd119d0a3efab9c692bbbc871afcfde5a232ca"
+    # Offline snapshot of the public scanner on infra-public main, with its token index for the deny list.
+    assert hashlib.sha256(scanner).hexdigest() == "64c8624775e2f102f4dfc89aead2e635aa4aa8ca57619dba87e1344dfaa1591a"
     if os.environ.get("GITHUB_ACTIONS") == "true":
         url = f"https://raw.githubusercontent.com/quadseven/infra-public/{ref}/.github/scripts/check_private_leaks.py"
         with urlopen(url, timeout=15) as response:

@@ -135,7 +135,8 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from operator import itemgetter
 
 # Generic shapes only. Every entry must be safe to read in a public repo, so
 # describe the SHAPE of a private identifier, never an instance of one. Each
@@ -443,14 +444,118 @@ def deny_rule(term: str) -> re.Pattern[str]:
     return re.compile(lead + re.escape(term) + trail, re.I)
 
 
+TOKEN_RE = re.compile(r"[0-9a-z_]+")
+
+
+class DenyRule(tuple):
+    """A (name, pattern, why) 3-tuple carrying the literal deny-list term."""
+
+    term: str
+
+    def __new__(
+        cls, name: str, pattern: re.Pattern[str], why: str, term: str
+    ) -> DenyRule:
+        self = super().__new__(cls, (name, pattern, why))
+        self.term = term
+        return self
+
+
 def deny_rules(terms: list[str]) -> list[tuple[str, re.Pattern[str], str]]:
     """Compile deny-list terms, telling household values from the rest."""
     return [
-        (HOUSEHOLD, deny_rule(t), "a household mail or street value")
+        DenyRule(HOUSEHOLD, deny_rule(t), "a household mail or street value", t)
         if HOUSEHOLD_TERM.search(t)
-        else (DENY, deny_rule(t), "an explicitly denied term")
+        else DenyRule(DENY, deny_rule(t), "an explicitly denied term", t)
         for t in terms
     ]
+
+
+class _DenyBatch:
+    """Token-indexed batch of contiguous DenyRule entries."""
+
+    __slots__ = ("all_rules", "by_token", "fallback")
+
+    def __init__(
+        self,
+        all_rules: tuple[DenyRule, ...],
+        by_token: dict[str, tuple[tuple[int, DenyRule], ...]],
+        fallback: tuple[tuple[int, DenyRule], ...],
+    ) -> None:
+        self.all_rules = all_rules
+        self.by_token = by_token
+        self.fallback = fallback
+
+    def candidates(self, tokens: set[str]) -> Iterable[DenyRule]:
+        matched = tokens & self.by_token.keys()
+        if not matched:
+            return () if not self.fallback else (rule for _, rule in self.fallback)
+        if not self.fallback and len(matched) == 1:
+            (tok,) = matched
+            return (rule for _, rule in self.by_token[tok])
+        picked = list(self.fallback)
+        for tok in matched:
+            picked.extend(self.by_token[tok])
+        if len(picked) > 1:
+            picked.sort(key=itemgetter(0))
+        return (rule for _, rule in picked)
+
+
+class CompiledRules:
+    """Pre-indexed rule sequence preserving exact original rule order."""
+
+    __slots__ = ("steps", "has_indexed")
+
+    def __init__(self, steps: tuple[_DenyBatch | tuple[tuple, ...], ...]) -> None:
+        self.steps = steps
+        self.has_indexed = any(
+            isinstance(step, _DenyBatch) and bool(step.by_token) for step in steps
+        )
+
+
+def _build_deny_batch(batch: list[DenyRule]) -> _DenyBatch:
+    """Index a contiguous run of DenyRule entries by rarest, longest ASCII token."""
+    indexable: list[tuple[int, DenyRule, set[str]]] = []
+    fallback: list[tuple[int, DenyRule]] = []
+    freq: dict[str, int] = {}
+    for idx, rule in enumerate(batch):
+        tokens = set(TOKEN_RE.findall(rule.term.lower())) if rule.term.isascii() else set()
+        if not tokens:
+            fallback.append((idx, rule))
+            continue
+        indexable.append((idx, rule, tokens))
+        for tok in tokens:
+            freq[tok] = freq.get(tok, 0) + 1
+    buckets: dict[str, list[tuple[int, DenyRule]]] = {}
+    for idx, rule, tokens in indexable:
+        best = min(tokens, key=lambda tok: (freq[tok], -len(tok), tok))
+        buckets.setdefault(best, []).append((idx, rule))
+    by_token = {tok: tuple(entries) for tok, entries in buckets.items()}
+    return _DenyBatch(tuple(batch), by_token, tuple(fallback))
+
+
+def compile_rules(rules) -> CompiledRules:
+    """Group contiguous deny-list rules into token-indexed batches in order."""
+    if isinstance(rules, CompiledRules):
+        return rules
+    steps: list[_DenyBatch | tuple[tuple, ...]] = []
+    plain: list[tuple] = []
+    deny: list[DenyRule] = []
+    for rule in rules:
+        if isinstance(rule, DenyRule):
+            if plain:
+                steps.append(tuple(plain))
+                plain.clear()
+            deny.append(rule)
+        else:
+            if deny:
+                steps.append(_build_deny_batch(deny))
+                deny.clear()
+            plain.append(rule)
+    if plain:
+        steps.append(tuple(plain))
+    if deny:
+        steps.append(_build_deny_batch(deny))
+    return CompiledRules(tuple(steps))
 
 
 def exempt(rule: str, payload: str) -> bool:
@@ -566,6 +671,25 @@ def diff_payloads(text: str, rules, label: str) -> Iterator[tuple[str, str]]:
             yield f"{label}:{lineno}", line.removeprefix("+")
 
 
+def _scan_line(payload: str, compiled: CompiledRules) -> dict[str, str]:
+    """Return {rule_name: why} for every rule `payload` hits, in rule order."""
+    tokens = (
+        set(TOKEN_RE.findall(payload.lower()))
+        if (compiled.has_indexed and payload.isascii())
+        else None
+    )
+    found: dict[str, str] = {}
+    for step in compiled.steps:
+        if isinstance(step, _DenyBatch):
+            candidates = step.candidates(tokens) if tokens is not None else step.all_rules
+        else:
+            candidates = step
+        for name, rx, why in candidates:
+            if rx.search(payload) and not exempt(name, payload):
+                found[name] = why
+    return found
+
+
 def scan(text: str, rules, *, label: str, diff_mode: bool = False) -> list[str]:
     """Scan text for private identifiers: one finding for each rule a line hits.
 
@@ -581,17 +705,14 @@ def scan(text: str, rules, *, label: str, diff_mode: bool = False) -> list[str]:
     PUBLIC Actions log, which outlives the edit that takes the match out of the
     text. The author is looking at their own diff or text.
     """
+    compiled = compile_rules(rules)
     if diff_mode:
-        parts = diff_payloads(text, rules, label)
+        parts = diff_payloads(text, compiled, label)
     else:
         parts = ((f"{label}:{n}", line) for n, line in enumerate(text.splitlines(), 1))
     hits: list[str] = []
     for where, payload in parts:
-        found = {
-            name: why
-            for name, rx, why in rules
-            if rx.search(payload) and not exempt(name, payload)
-        }
+        found = _scan_line(payload, compiled)
         hits += [f"  {where}  [{name}] - {why}" for name, why in found.items()]
     return hits
 
@@ -656,6 +777,7 @@ def scan_commits(shas: list[str], rules) -> list[str]:
     a merge itself changed, which plain `show` omits. --text and --no-textconv
     keep gitattributes from turning content into "Binary files differ", so
     no file is skipped."""
+    compiled = compile_rules(rules)
     hits: list[str] = []
     for sha in shas:
         label = sha[:12]
@@ -663,9 +785,9 @@ def scan_commits(shas: list[str], rules) -> list[str]:
             ["show", "-U0", "--format=", "--no-color", "--no-ext-diff", "--text",
              "--no-textconv", "--remerge-diff", sha]
         )
-        hits += scan(patch, rules, label=f"{label} patch", diff_mode=True)
+        hits += scan(patch, compiled, label=f"{label} patch", diff_mode=True)
         message = git_read(["log", "-1", "--format=%B", sha])
-        hits += scan(message, rules, label=f"{label} message")
+        hits += scan(message, compiled, label=f"{label} message")
     return hits
 
 
@@ -749,6 +871,7 @@ def scan_tree(paths: list[str], rules) -> tuple[list[str], int, int]:
     symlink is scanned as its target string (what git stores), and a
     submodule (a directory entry) is someone else's tree.
     """
+    compiled = compile_rules(rules)
     hits: list[str] = []
     lines = 0
     binaries = 0
@@ -757,9 +880,9 @@ def scan_tree(paths: list[str], rules) -> tuple[list[str], int, int]:
         # finding - that would print the name the redaction hides. It is
         # named by its position in `git ls-files` order instead.
         label = path
-        if scan(path, rules, label=path):
+        if scan(path, compiled, label=path):
             label = f"<tracked file #{index} in git ls-files order, name redacted>"
-            hits += scan(path, rules, label=f"{label} (path)")
+            hits += scan(path, compiled, label=f"{label} (path)")
         try:
             if os.path.islink(path):
                 data = os.readlink(path).encode("utf-8", "replace")
@@ -776,7 +899,7 @@ def scan_tree(paths: list[str], rules) -> tuple[list[str], int, int]:
             continue
         text = data.decode("utf-8", "replace")
         lines += len(text.splitlines())
-        hits += scan(text, rules, label=label)
+        hits += scan(text, compiled, label=label)
     return hits, lines, binaries
 
 
