@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 import httpx
 
+import http_pool
 import model_availability as availability
 import private_code
 from llm_backend import Backend, BackendConfig
@@ -20,11 +21,12 @@ log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.llm_client")
 
 
 def post(url: str, **kwargs: Any) -> httpx.Response:
-    """Send one HTTP request. Tests can substitute the provider at this boundary.
+    """Send one HTTP request via the pooled LLM client. Tests can substitute
+    the provider at this boundary or via `httpx.post` monkeypatches.
 
     A redirect is an answer, never followed: it would carry the request to an
     address nobody checked."""
-    return httpx.post(url, follow_redirects=False, **kwargs)
+    return http_pool.llm_post(url, follow_redirects=False, **kwargs)
 
 
 # A call with less than this left is not sent: it could not finish a review.
@@ -105,9 +107,10 @@ def _post_with_retries(
     *, public: bool = False, sleep: Callable[[float], None] = time.sleep,
     cancel_event: threading.Event | None = None,
 ) -> httpx.Response:
-    """The actual 429/503-retrying HTTP call, shared by both dispatch paths below. Always goes through the bare `httpx.post()` convenience
-    function (not an explicit `httpx.Client`) - tests mock `httpx.post`
-    directly, and this keeps that working unmodified for every caller.
+    """The actual 429/503-retrying HTTP call, shared by both dispatch paths below.
+    Routes through `post()` -> `http_pool.llm_post()` so production reuses the
+    shared pooled LLM `httpx.Client` while tests that mock `httpx.post` directly
+    keep working unmodified for every caller.
 
     `deadline` (grug#1216) is passed explicitly, not read from the context
     var, because the cancellable path runs this on a fresh thread that does

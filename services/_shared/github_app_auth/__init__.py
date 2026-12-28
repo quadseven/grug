@@ -18,6 +18,7 @@ from enum import Enum
 import httpx
 import jwt
 
+import http_pool
 from ports.token_cache import InMemoryTokenCache
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.github_app_auth")
@@ -223,7 +224,7 @@ def _installation_grant(installation_id: int, *, force_refresh: bool = False) ->
         cached = _cache.get(key)
         if cached:
             return json.loads(cached.value)
-    resp = httpx.get(
+    resp = http_pool.github_get(
         f"{_GH_API}/app/installations/{installation_id}",
         headers={
             "Authorization": f"Bearer {get_app_jwt()}",
@@ -284,7 +285,7 @@ def get_install_token(
         raise RuntimeError(
             f"installation {installation_id} grants nothing usable for {purpose.value}"
         )
-    resp = httpx.post(
+    resp = http_pool.github_post(
         f"{_GH_API}/app/installations/{installation_id}/access_tokens",
         headers={
             "Authorization": f"Bearer {get_app_jwt()}",
@@ -348,7 +349,7 @@ def get_scoped_install_token(
     NOT cached: a scoped token is minted per Trial for a one-shot clone and must
     never be reused as if it were the full-scope cached token. The response body
     is never logged (it carries a token-shaped value)."""
-    resp = httpx.post(
+    resp = http_pool.github_post(
         f"{_GH_API}/app/installations/{installation_id}/access_tokens",
         headers={
             "Authorization": f"Bearer {get_app_jwt()}",
@@ -440,7 +441,7 @@ def list_app_installations() -> list[dict]:
     """
     out: list[dict] = []
     for page in range(1, _APP_INSTALLATIONS_MAX_PAGES + 1):
-        resp = httpx.get(
+        resp = http_pool.github_get(
             f"{_GH_API}/app/installations",
             params={"per_page": 100, "page": page},
             headers={
@@ -529,7 +530,7 @@ def core_rate_limit(token: str) -> tuple[int, int, int] | None:
     be held back while there is budget left, instead of discovering the wall
     by getting 403'd (grug#1270)."""
     try:
-        resp = httpx.get(
+        resp = http_pool.github_get(
             f"{_GH_API}/rate_limit",
             headers={
                 "Authorization": f"Bearer {token}",

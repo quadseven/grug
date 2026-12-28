@@ -27,9 +27,12 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any
 
 import httpx
+
+import http_pool
 
 log = logging.getLogger("grug.github_rest")
 
@@ -78,7 +81,7 @@ def github_request(
     rate-limit responses propagate to the caller
     (`with_install_token_retry` owns cache invalidation + retry).
     """
-    resp = httpx.request(
+    resp = http_pool.github_request(
         method,
         url,
         headers=github_headers(token, bearer=bearer),
@@ -160,16 +163,24 @@ def paginate_all(
     """
     items: list[dict[str, Any]] = []
     page = 1
-    with httpx.Client(timeout=timeout) as client:
+    use_patched_client = http_pool.is_client_patched()
+    client_cm = (
+        httpx.Client(timeout=timeout)
+        if use_patched_client
+        else nullcontext(http_pool.get_github_client())
+    )
+    with client_cm as client:
         while True:
             req_params = {**params} if params else {}
             req_params["per_page"] = per_page
             req_params["page"] = page
-            resp = client.get(
-                url,
-                headers=github_headers(token),
-                params=req_params,
-            )
+            get_kwargs: dict[str, Any] = {
+                "headers": github_headers(token),
+                "params": req_params,
+            }
+            if not use_patched_client:
+                get_kwargs["timeout"] = timeout
+            resp = client.get(url, **get_kwargs)
             resp.raise_for_status()
             batch = _extract_page_batch(
                 resp.json() or {}, url=url, page=page, item_key=item_key

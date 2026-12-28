@@ -15,6 +15,8 @@ import asyncio
 import logging
 import os
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response, status
@@ -22,6 +24,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 from cf_auth import CfAuthMiddleware
 from hmac_verify import verify_signature
 from aws_identity import prove_roles_anywhere_identity
+from http_pool import close_all_clients
 from observability import configure_logging
 from secrets_loader import get_webhook_secret
 
@@ -59,12 +62,21 @@ async def _read_capped_body(request: Request, *, cap: int) -> bytes | None:
     return b"".join(chunks)
 
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        close_all_clients()
+
+
 app = FastAPI(
     title="grug-webhook",
     version="0.1.0",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
+    lifespan=_lifespan,
 )
 
 # CF→AWS auth boundary — reject direct Function URL hits that bypass

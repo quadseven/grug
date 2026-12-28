@@ -15,6 +15,8 @@ from urllib.parse import quote
 
 import httpx
 
+import http_pool
+
 _GH_API = "https://api.github.com"
 
 GRUG_RULESET_PREFIX = "Grug - "
@@ -135,7 +137,7 @@ def _get_with_retry(
     for attempt in range(_GET_RETRY_ATTEMPTS):
         last = attempt == _GET_RETRY_ATTEMPTS - 1
         try:
-            resp = httpx.get(url, headers=headers, timeout=timeout)
+            resp = http_pool.github_get(url, headers=headers, timeout=timeout)
         except httpx.RequestError as e:
             last_exc = e
             if last:
@@ -224,7 +226,7 @@ def create_ruleset(
             },
         ],
     }
-    resp = httpx.post(
+    resp = http_pool.github_post(
         f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/rulesets",
         json=body,
         headers=_auth_headers(install_token),
@@ -272,7 +274,7 @@ def update_ruleset(
     with the minimal targeted edit applied.
     """
     body = {"rules": rules}
-    resp = httpx.put(
+    resp = http_pool.github_put(
         f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/rulesets/{ruleset_id}",
         json=body,
         headers=_auth_headers(install_token),
@@ -298,7 +300,7 @@ def delete_ruleset(
     ruleset_id: int,
 ) -> None:
     """Delete a ruleset by ID."""
-    resp = httpx.delete(
+    resp = http_pool.github_delete(
         f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/rulesets/{ruleset_id}",
         headers=_auth_headers(install_token),
         timeout=10,

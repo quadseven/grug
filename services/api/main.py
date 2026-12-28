@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Response
@@ -27,6 +29,7 @@ from auth.github_oauth import (
 )
 from body_limit import BodySizeLimitMiddleware
 from cf_auth import CfAuthMiddleware
+from http_pool import close_all_clients
 from installations import router as installations_router
 from learnings import router as learnings_router
 from pre_pr_review import router as pre_pr_review_router
@@ -46,12 +49,21 @@ prove_roles_anywhere_identity()
 # Production must have a provisioned session signing key (#1870).
 require_session_signing_secret_at_startup()
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        close_all_clients()
+
+
 app = FastAPI(
     title="grug-api",
     version=_BUILD_SHA,
     docs_url=None,  # public docs UI deferred to v1.5
     redoc_url=None,
     openapi_url=None,
+    lifespan=_lifespan,
 )
 
 # Compress JSON payloads >= 500 bytes when clients send Accept-Encoding: gzip.

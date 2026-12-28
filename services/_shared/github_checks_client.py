@@ -13,6 +13,8 @@ from urllib.parse import quote
 
 import httpx
 
+import http_pool
+
 log = logging.getLogger("grug.checks_client")
 
 _GH_API = "https://api.github.com"
@@ -120,7 +122,7 @@ def post_check_run(
     if external_id:
         body["external_id"] = external_id
 
-    resp = httpx.post(
+    resp = http_pool.github_post(
         f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/check-runs",
         json=body,
         headers={
@@ -169,7 +171,7 @@ def list_check_runs_for_ref(
     runs: list[dict] = []
     seen = 0
     for page in range(1, _MAX_PAGES + 1):
-        resp = httpx.get(
+        resp = http_pool.github_get(
             f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
             f"/commits/{quote(ref, safe='')}/check-runs",
             params={"filter": "latest", "per_page": 100, "page": page},
@@ -195,7 +197,7 @@ def list_named_check_runs(
     only."""
     runs: list[dict] = []
     for page in range(1, 11):
-        resp = httpx.get(
+        resp = http_pool.github_get(
             f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
             f"/commits/{quote(ref, safe='')}/check-runs",
             params={"app_id": app_id, "check_name": name, "filter": "all", "per_page": 100, "page": page},
@@ -215,7 +217,7 @@ def has_completed_check_run(
     app_id: str, name: str, external_id: str,
 ) -> bool:
     """Look for one exact verdict with a single, bounded webhook-path read."""
-    resp = httpx.get(
+    resp = http_pool.github_get(
         f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
         f"/commits/{quote(head_sha, safe='')}/check-runs",
         params={"app_id": app_id, "check_name": name, "filter": "all", "per_page": 100},
@@ -266,7 +268,7 @@ def patch_check_run(
         body.update(name=result.name, status=result.status)
         if result.conclusion:
             body["conclusion"] = result.conclusion
-    resp = httpx.patch(
+    resp = http_pool.github_patch(
         f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
         f"/check-runs/{int(check_run_id)}",
         json=body,
