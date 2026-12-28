@@ -82,7 +82,12 @@ def _reset_personality_engine() -> None:
 
 
 def build_personality_context(
-    statement: str, server_db, server_id: str, personality_engine, external_info: str = ""
+    statement: str,
+    server_db,
+    server_id: str,
+    personality_engine,
+    external_info: str = "",
+    relevant_lore: Optional[list[str]] = None,
 ) -> str:
     """Build personality context with semantically relevant lore for this server.
 
@@ -96,6 +101,9 @@ def build_personality_context(
         server_id: The unique identifier for the Discord server.
         personality_engine: The personality engine instance managing personalities.
         external_info: Optional external text placed in the base context, before the lore.
+        relevant_lore: Optional pre-fetched lore facts. When ``None``, queries
+            ``server_db.search_facts(statement, k=5)``; an empty list ``[]``
+            explicitly skips searching.
 
     Returns:
         str: The complete personality context including base context and relevant lore,
@@ -116,7 +124,8 @@ def build_personality_context(
     base_context = personality_engine.get_context_prompt(server_id, external_info)
 
     # Find lore relevant to the current statement from this server's knowledge
-    relevant_lore = server_db.search_facts(statement, k=5)
+    if relevant_lore is None:
+        relevant_lore = server_db.search_facts(statement, k=5)
 
     if relevant_lore:
         # Format lore based on personality style
@@ -134,7 +143,12 @@ def build_personality_context(
 
 
 def build_personality_prompt(
-    statement: str, server_db, server_id: str, personality_engine, external_info: str = ""
+    statement: str,
+    server_db,
+    server_id: str,
+    personality_engine,
+    external_info: str = "",
+    relevant_lore: Optional[list[str]] = None,
 ) -> str:
     """Build complete personality verification prompt with lore and external info.
 
@@ -148,6 +162,9 @@ def build_personality_prompt(
         personality_engine: The personality engine instance managing personalities.
         external_info: Optional external information (e.g., from Google search or
             cross-bot memories) to include in the context. Defaults to empty string.
+        relevant_lore: Optional pre-fetched lore facts forwarded to
+            ``build_personality_context``. When ``None``, the context builder
+            queries ``server_db.search_facts(statement, k=5)``.
 
     Returns:
         str: A complete prompt ready to send to the LLM, including personality context,
@@ -162,7 +179,14 @@ def build_personality_prompt(
         ...     external_info="Weather data confirms clear skies"
         ... )
     """
-    personality_context = build_personality_context(statement, server_db, server_id, personality_engine, external_info)
+    personality_context = build_personality_context(
+        statement,
+        server_db,
+        server_id,
+        personality_engine,
+        external_info,
+        relevant_lore=relevant_lore,
+    )
 
     return f"""{personality_context}
 
@@ -521,7 +545,7 @@ def query_model(
         "Searching internal knowledge",
         extra={"bot_id": current_bot_id, "server_id": server_id, "search_term": clean_stmt[:50]},
     )
-    relevant_lore = server_db.search_facts(clean_stmt, k=1)
+    relevant_lore = server_db.search_facts(clean_stmt, k=5) or []
     external_info = ""
 
     log.info(
@@ -529,7 +553,7 @@ def query_model(
         extra={
             "bot_id": current_bot_id,
             "server_id": server_id,
-            "facts_found": len(relevant_lore) if relevant_lore else 0,
+            "facts_found": len(relevant_lore),
         },
     )
 
@@ -559,7 +583,14 @@ def query_model(
     if cross_bot_memories:
         combined_external_info += f" Other bots know: {cross_bot_memories}"
 
-    prompt_text = build_personality_prompt(clean_stmt, server_db, server_id, personality_engine, combined_external_info)
+    prompt_text = build_personality_prompt(
+        clean_stmt,
+        server_db,
+        server_id,
+        personality_engine,
+        combined_external_info,
+        relevant_lore=relevant_lore,
+    )
 
     # Track personality evolution
     personality_engine.evolve_personality(server_id, clean_stmt)
