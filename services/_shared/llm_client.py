@@ -53,6 +53,7 @@ from typing import (
 
 import httpx
 
+from best_practices import practices_identity
 from code_review_prompt import _RULE_NAME_RE, PromptVariant, build_system_prompt
 from direction_claims import DIRECTION_GUIDANCE, is_direction_claim
 from openrouter_free_limiter import is_free_tier_model
@@ -2528,7 +2529,7 @@ def _coerce_finding(raw: Any) -> tuple[Optional[Finding], str]:
         return None, "non_dict"
     try:
         path = str(raw["path"])
-        line = int(raw["line"])
+        raw_line = raw["line"]
         rule = str(raw["rule"])
         severity = str(raw["severity"])
         message = str(raw.get("message", ""))
@@ -2536,6 +2537,14 @@ def _coerce_finding(raw: Any) -> tuple[Optional[Finding], str]:
         return None, f"missing_field:{e.args[0]}"
     except (TypeError, ValueError) as e:
         return None, f"bad_type:{type(e).__name__}"
+    if isinstance(raw_line, bool):
+        return None, "invalid_line"
+    try:
+        line = int(raw_line)
+    except (TypeError, ValueError, OverflowError):
+        return None, "invalid_line"
+    if line < 1 or isinstance(raw_line, float) and not math.isfinite(raw_line):
+        return None, "invalid_line"
     if severity not in SEVERITIES:
         return None, f"invalid_severity:{severity[:32]}"
     # The rule reaches log lines and comment markers. Model output that is not
@@ -5241,6 +5250,8 @@ class _Tier1Review:
           before an approval.
         - the review map's numbering and grouping. The changed files it names
           stay, because a cohort is asked to reason about them.
+        - the counts, order and examples of the team practices, which move with
+          every verdict in the repository. The kinds of findings stay.
 
         A new prompt section is part of the identity unless it is left out
         here."""
@@ -5257,7 +5268,7 @@ class _Tier1Review:
                     self._scoped_evidence(cohort, hunks),
                     pr_context=without_shas, ci_context=None,
                 ),
-                self.installation_id, self.voice, changed_files, log_composition=False,
+                self.installation_id, self.voice, changed_files, for_key=True,
             )[1])
             for cohort in cohorts
         )
@@ -6928,23 +6939,25 @@ def _review_diff_dispatch(
 
 def _review_messages(
     evidence: ElderEvidence, installation_id: int, voice: VoiceSelection, review_map: str,
-    *, log_composition: bool = True,
+    *, for_key: bool = False,
 ) -> tuple[PromptVariant, list[dict[str, str]]]:
-    """The Tier-1 prompt for one chunk, as every tier of its walk sends it."""
+    """The Tier-1 prompt for one chunk, as every tier of its walk sends it.
+    `for_key` gives the text a finished cohort is known by (`_keys`) instead."""
     # Recall-oriented v2 for tiered + deep; fast keeps the SSM experiment.
     variant: PromptVariant = (
         "v2" if _review_depth() != "fast" else select_prompt_variant(installation_id)
     )
     pr_context = evidence.pr_context
+    team_practices = _team_practices_block(pr_context)
     return variant, _build_messages(
         evidence, variant,
-        team_practices=_team_practices_block(pr_context),
+        team_practices=practices_identity(team_practices) if for_key else team_practices,
         few_shot_examples=_few_shot_block(pr_context),
         learnings=_repo_learnings_block(pr_context),
         guidelines=_repo_guidelines_block(pr_context),
         voice=voice,
         review_map=review_map,
-        log_composition=log_composition,
+        log_composition=not for_key,
     )
 
 
@@ -8328,8 +8341,19 @@ def _parse_judge_verdicts(content: str) -> tuple[FindingJudgement, ...]:
             dropped += 1
             continue
         try:
-            idx = int(entry["index"])
-        except (KeyError, TypeError, ValueError):
+            raw_index = entry["index"]
+        except KeyError:
+            dropped += 1
+            continue
+        if isinstance(raw_index, bool):
+            dropped += 1
+            continue
+        try:
+            idx = int(raw_index)
+        except (TypeError, ValueError, OverflowError):
+            dropped += 1
+            continue
+        if idx < 0:
             dropped += 1
             continue
         raw_is_real = entry.get("is_real_bug")
@@ -8339,13 +8363,17 @@ def _parse_judge_verdicts(content: str) -> tuple[FindingJudgement, ...]:
             dropped += 1
             continue
         is_real = raw_is_real
-        # A missing / non-numeric confidence defaults to 0.0 (below any
-        # floor -> never suppresses, #467 fail-safe). Clamp to [0, 1] so a
-        # hallucinated 5.0 can't skew the gate.
-        try:
-            confidence = min(1.0, max(0.0, float(entry.get("confidence", 0.0))))
-        except (TypeError, ValueError):
-            confidence = 0.0
+        # A missing, wrong-kind, non-finite or out-of-range confidence counts
+        # as none (below any floor -> never suppresses, #467 fail-safe).
+        raw_confidence = entry.get("confidence", 0.0)
+        confidence = 0.0
+        if not isinstance(raw_confidence, bool):
+            try:
+                value = float(raw_confidence)
+            except (TypeError, ValueError):
+                value = math.nan
+            if math.isfinite(value) and 0.0 <= value <= 1.0:
+                confidence = value
         out.append(FindingJudgement(
             finding_index=idx,
             is_real_bug=is_real,

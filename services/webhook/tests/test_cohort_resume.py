@@ -19,6 +19,7 @@ import llm_client as lc
 import model_availability as availability
 from adapters import pg_cohort_store
 from adapters.pg_cohort_store import CohortStoreUnavailable
+from best_practices import Practice, practices_block
 from cohort_resume import CohortResume
 from llm_client import Hunk, cohort_resume_scope, review_diff
 from personas import review_publish
@@ -212,6 +213,27 @@ def test_a_changed_diff_a_changed_rule_or_another_model_is_a_miss(run, monkeypat
     model = Model()
     run(store, model)
     assert sorted(model.asked) == sorted(FILES)
+
+
+@pytest.mark.parametrize(("later", "asked"), [
+    ([("null-deref", "b", 12, [9, 7]), ("doc-drift", "a", 13, [8])], ()),
+    ([("null-deref", "b", 12, [9, 7]), ("injection", "c", 13, [9])], FILES),
+], ids=["counts, order and examples moved", "another kind of finding"])
+def test_only_another_kind_of_finding_in_the_practices_costs_a_part(run, monkeypatch, later, asked) -> None:
+    """The practices are counted again with every verdict in the repository.
+    What they ask for is the kinds of findings; the counts, the order and the
+    newest example of a kind do not cost a finished part."""
+    def practices(rows):
+        block = practices_block([Practice(*row, last_pr=max(row[3])) for row in rows])
+        monkeypatch.setattr(lc, "_team_practices_block", lambda *_a: block)
+
+    practices([("doc-drift", "a", 12, [8, 7]), ("null-deref", "a", 11, [7])])
+    store = Store()
+    run(store, Model())
+    practices(later)
+    model = Model()
+    run(store, model)
+    assert sorted(model.asked) == sorted(asked)
 
 
 def test_a_store_that_fails_means_a_full_pass(run) -> None:

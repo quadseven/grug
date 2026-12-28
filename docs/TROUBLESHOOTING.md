@@ -19,6 +19,8 @@ for the full slash-command reference.
 | `Grug - Elder` ends `failure` (or `neutral`) with `diff_too_large` / HTTP 406 | [`diff_too_large` (HTTP 406)](#diff_too_large-http-406) |
 | `/grug fix` refuses a fork, moved head, missing session, or skips suggestions | [`/grug fix` refusals and skipped suggestions](#grug-fix-refusals-and-skipped-suggestions) |
 | `/grug ask` stays on the thinking placeholder or says `The thinking-rock is tired` | [`/grug ask` placeholder and tired-rock fallback](#grug-ask-placeholder-and-tired-rock-fallback) |
+| Teller walkthrough has no AI summary or per-file blurbs on a private repository | [Summary-free Teller walkthroughs on private repositories](#summary-free-teller-walkthroughs-on-private-repositories) |
+| Replying to a finding on a private repository gets a `confused` reaction | [`confused` reaction on private-repo finding replies](#confused-reaction-on-private-repo-finding-replies) |
 | Grug replies `Grug's GitHub budget is spent` | [Rate-limit deferrals (<10% budget)](#rate-limit-deferrals-10-budget) |
 | `/grug improve` only adds an `eyes` reaction while `/grug resume` or `/grug review` posts a queued reply | [Queued command reactions vs. replies](#queued-command-reactions-vs-replies) |
 | A queued command hits the 109-minute hold cap, or Elder pauses after 5 pushes in 10 minutes | [109-minute hold cap and Elder auto-pause](#109-minute-hold-cap-and-elder-auto-pause) |
@@ -156,14 +158,56 @@ Elder re-review.
     received, then fetches the diff (and review thread context, if asked inside
     a thread), calls the LLM, and patches that same placeholder comment in
     place.
-  - If the diff fetch fails, the model backend errors or returns no answer, or
-    patching the full answer fails (for example, an over-long response or
-    transient GitHub 5xx), Grug patches the placeholder with the tired-rock
-    message and swaps `eyes` for `-1` so the placeholder does not hang.
-- **Resolution:** Post `/grug ask <question>` again in a new comment once the
-  transient issue clears, or narrow the question to a specific file or hunk. If
-  the placeholder itself remains stuck without updating, the consumer pod could
-  not edit the comment—check service health or re-ask in a new comment.
+  - **Private repositories (ADR-0030):** `/grug ask` uses cloud-only interactive
+    models and is disabled on private repositories, repositories with unknown
+    visibility, and `engine:private` pull requests (see
+    [ADR-0030](adr/0030-reviews-of-private-repositories-run-on-self-hosted-models-only.md)).
+    On those pull requests, `/grug ask` deterministically replaces the
+    placeholder with the tired-rock message and `-1` reaction without calling a
+    model.
+  - On public repositories, if the diff fetch fails, the model backend errors or
+    returns no answer, or patching the full answer fails (for example, an
+    over-long response or transient GitHub 5xx), Grug patches the placeholder
+    with the tired-rock message and swaps `eyes` for `-1` so the placeholder
+    does not hang.
+- **Resolution:**
+  - On private repositories (or `engine:private` pull requests), do not retry:
+    `/grug ask` is unavailable under ADR-0030 and retrying will not succeed.
+  - On public repositories, post `/grug ask <question>` again in a new comment
+    once the transient issue clears, or narrow the question to a specific file
+    or hunk. If the placeholder itself remains stuck without updating, the
+    consumer pod could not edit the comment—check service health or re-ask in a
+    new comment.
+
+### Summary-free Teller walkthroughs on private repositories
+
+- **Symptom:** `Grug - Teller` completes with `success` and lists the changed
+  files and heuristic review effort, but omits the AI summary paragraph and
+  per-file blurbs (recording `(LLM summary degraded to fallback)` in its
+  verdict summary).
+- **Cause:** Under
+  [ADR-0030](adr/0030-reviews-of-private-repositories-run-on-self-hosted-models-only.md),
+  Teller's cloud-only AI summarizer is disabled on private repositories,
+  repositories with unknown visibility, and `engine:private` pull requests.
+  Teller falls back to the deterministic file-stats-only walkthrough instead of
+  failing the check.
+- **Resolution:** Expected behavior on private repositories; no retry is needed.
+  Use the changed-files table and heuristic effort estimate directly.
+
+### `confused` reaction on private-repo finding replies
+
+- **Symptom:** Replying to an Elder review finding on a private repository
+  receives a `confused` reaction and no rule is added to `/grug learnings list`.
+- **Cause:** Under
+  [ADR-0030](adr/0030-reviews-of-private-repositories-run-on-self-hosted-models-only.md),
+  the cloud-only reply-learning classifier is disabled on private repositories,
+  repositories with unknown visibility, and `engine:private` pull requests. The
+  reply is not classified, no learning is stored, and Grug reacts with
+  `confused`.
+- **Resolution:** Expected behavior on private repositories; re-replying will
+  not store a learning while reply-based learning remains cloud-only. To inspect
+  or remove previously stored markings, use `/grug learnings list` or
+  `/grug learnings delete <digest>`.
 
 ---
 

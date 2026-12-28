@@ -15,6 +15,7 @@ tracks current team norms instead of ossifying.
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 
@@ -135,3 +136,17 @@ def practices_block(
             break
         lines.append(line)
     return "\n".join(lines)
+
+
+_PRACTICE_LINE = re.compile(r"- \[REPORT (.+?) x\d+\] ")
+
+
+def practices_identity(block: str) -> str:
+    """What `block` asks Elder to seek: the kinds of findings it lists.
+
+    The counts, the order and the example of a kind move with every verdict in
+    the repository, so they say nothing about whether an answer still holds.
+    Any other line stays as it is."""
+    lines = block.splitlines()
+    kinds = sorted(m[1] for line in lines if (m := _PRACTICE_LINE.match(line)))
+    return "\n".join([line for line in lines if not _PRACTICE_LINE.match(line)] + kinds)

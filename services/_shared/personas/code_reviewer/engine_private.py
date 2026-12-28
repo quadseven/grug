@@ -148,11 +148,19 @@ def chain_marked(refs: tuple[tuple[str, str, int], ...], fetch_facts: FactsFetch
             return True
         parent = facts.parent_number
         if parent:
-            parent_facts = read_facts(fetch_facts, owner, repo, parent)
+            # The epic can be in another repository, where the same number
+            # here is a different issue or none. Unnamed is unreadable.
+            epic_owner, _, epic_repo = facts.parent_repo.partition("/")
+            parent_facts = (
+                read_facts(fetch_facts, epic_owner, epic_repo, parent)
+                if epic_repo else None
+            )
             if parent_facts is None:
                 log.warning(
                     "engine_private_fail_closed",
-                    extra={"ticket": f"{owner}/{repo}#{parent} (parent)"},
+                    extra={
+                        "ticket": f"{facts.parent_repo or 'unknown'}#{parent} (parent)",
+                    },
                 )
                 return True
             if _carries_marker(parent_facts):

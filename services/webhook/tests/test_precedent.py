@@ -79,7 +79,7 @@ class TestMatchPrecedent:
         assert [pr for pr, _ in m.citations] == [400, 366]   # recency desc, FP excluded
         assert m.labeled_history == 3
         assert round(m.class_precision, 3) == 0.667
-        assert m.confidence_label == "medium"
+        assert m.rejected == 1
 
     def test_no_cross_class_or_cross_file_citation(self):
         m = match_precedent(
@@ -100,7 +100,7 @@ class TestMatchPrecedent:
         assert not m.has_precedent
         assert m.labeled_history == 0
         assert m.class_precision == 0.5
-        assert m.confidence_label == "unproven"
+        assert m.rejected == 0
 
     def test_one_pr_cited_once_even_with_multiple_rows(self):
         rows = [
@@ -154,7 +154,23 @@ class TestRenderNote:
         )
         note = render_precedent_note(m)
         assert "#400" in note
-        assert "confidence" in note
+        assert "1 fixed or agreed, 0 marked wrong" in note
+
+    def test_the_note_gives_counts_and_never_a_rate(self):
+        # #707: a posted finding read "100% of 41 past calls stuck". Nothing in
+        # the ledger counts a finding declined in words, so no rate is known.
+        rows = [
+            _row(n, "null-deref", "fixed", path="services/api/store.py")
+            for n in range(1, 42)
+        ] + [_row(50, "null-deref", "false-positive", path="services/api/store.py")]
+        note = render_precedent_note(match_precedent(
+            finding_class="null-deref", finding_path="services/webhook/other.py",
+            ledger_rows=rows,
+        ))
+        assert "41 fixed or agreed, 1 marked wrong" in note
+        assert "answered in words alone are not counted" in note
+        assert "%" not in note
+        assert "confidence" not in note
 
     def test_silent_when_no_precedent_and_no_history(self):
         m = match_precedent(
