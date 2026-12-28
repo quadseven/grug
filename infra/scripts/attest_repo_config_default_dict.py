@@ -81,6 +81,15 @@ def _is_persona_enabled_builds_key_correctly(func: ast.FunctionDef) -> bool:
     return False
 
 
+def _calls_function(func: ast.FunctionDef, name: str) -> bool:
+    for node in ast.walk(func):
+        if (isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == name):
+            return True
+    return False
+
+
 def main() -> int:
     if not INSTALL_STORE_PATHS:
         print("FAIL: INSTALL_STORE_PATHS empty — refusing to pass vacuously")
@@ -109,13 +118,21 @@ def main() -> int:
             failures.append(f"FAIL: {path}: `get_repo_config` not defined")
 
         is_enabled = _has_function(tree, "is_persona_enabled")
+        is_enabled_in_cfg = _has_function(tree, "is_persona_enabled_in_config")
         if is_enabled is None:
             failures.append(f"FAIL: {path}: `is_persona_enabled` not defined")
-        elif not _is_persona_enabled_builds_key_correctly(is_enabled):
-            failures.append(
-                f"FAIL: {path}: is_persona_enabled doesn't build `<persona>_enabled` lookup key "
-                f"(f-string or str-concat with suffix `_enabled` expected)."
+        else:
+            builds_directly = _is_persona_enabled_builds_key_correctly(is_enabled)
+            delegates_to_helper = (
+                is_enabled_in_cfg is not None
+                and _calls_function(is_enabled, "is_persona_enabled_in_config")
+                and _is_persona_enabled_builds_key_correctly(is_enabled_in_cfg)
             )
+            if not (builds_directly or delegates_to_helper):
+                failures.append(
+                    f"FAIL: {path}: is_persona_enabled doesn't build `<persona>_enabled` lookup key "
+                    f"(f-string or str-concat with suffix `_enabled` expected)."
+                )
 
     if failures:
         print("\n".join(failures))

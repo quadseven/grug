@@ -244,8 +244,11 @@ def test_reconcile_repo_queues_missing_elder_on_durable_lane(monkeypatch, caplog
          patch("check_run_reconciler.list_check_runs_for_ref",
                return_value=[{"name": "Grug - Chief", "status": "completed"}]), \
          patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", side_effect=lambda _i, _r, key: key == "code_reviewer"), \
-         patch("dispatcher.get_repo_config", return_value={}), \
+         patch("dispatcher.get_repo_config", return_value={
+             "tpm_enabled": False, "code_reviewer_enabled": True,
+             "guard_enabled": False, "smasher_enabled": False,
+             "walkthrough_enabled": False,
+         }), \
          patch("rerun.enqueue_review") as enqueue, \
          patch("rerun.enqueue_rerun") as recovery_enqueue, \
          patch("async_dispatch.self_recover_review") as recover, \
@@ -306,8 +309,11 @@ def test_webhook_elder_keeps_durable_snapshot_queue(monkeypatch):
         },
     }
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", side_effect=lambda _i, _r, key: key == "code_reviewer"), \
-         patch("dispatcher.get_repo_config", return_value={}), \
+         patch("dispatcher.get_repo_config", return_value={
+             "tpm_enabled": False, "code_reviewer_enabled": True,
+             "guard_enabled": False, "smasher_enabled": False,
+             "walkthrough_enabled": False,
+         }), \
          patch("rerun.enqueue_review") as enqueue, \
          patch("rerun.enqueue_rerun") as recovery_enqueue, \
          patch("async_dispatch.self_recover_review") as recover, \

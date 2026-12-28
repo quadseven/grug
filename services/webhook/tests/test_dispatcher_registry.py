@@ -68,8 +68,9 @@ def test_toy_persona_dispatches_via_registry_only(monkeypatch):
 
     with patch.object(persona_registry, "REGISTRY", extended), \
          patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={"code_reviewer_blocking": False}), \
+         patch("dispatcher.get_repo_config", return_value={
+             "code_reviewer_blocking": False, "smasher_enabled": True,
+         }), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "pass"}), \
@@ -111,8 +112,9 @@ def test_toy_persona_exception_is_isolated(monkeypatch):
 
     with patch.object(persona_registry, "REGISTRY", extended), \
          patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={"code_reviewer_blocking": False}), \
+         patch("dispatcher.get_repo_config", return_value={
+             "code_reviewer_blocking": False, "smasher_enabled": True,
+         }), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "pass"}), \
@@ -138,8 +140,9 @@ def test_toy_persona_missing_module_is_isolated(monkeypatch):
 
     with patch.object(persona_registry, "REGISTRY", extended), \
          patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={"code_reviewer_blocking": False}), \
+         patch("dispatcher.get_repo_config", return_value={
+             "code_reviewer_blocking": False, "smasher_enabled": True,
+         }), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "pass"}), \
@@ -172,8 +175,9 @@ def test_async_persona_handoff_failure_raises_not_swallowed(monkeypatch):
 
     with patch.object(persona_registry, "REGISTRY", extended), \
          patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={"code_reviewer_blocking": False}), \
+         patch("dispatcher.get_repo_config", return_value={
+             "code_reviewer_blocking": False, "smasher_enabled": True,
+         }), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation") as mock_pub, \
          patch("async_dispatch.enqueue_elder_review", return_value=True):
@@ -201,13 +205,15 @@ def test_toy_persona_missing_repo_policy_disabled_skips(monkeypatch):
 
     with patch.object(persona_registry, "REGISTRY", extended), \
          patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
+         patch("dispatcher.get_repo_config") as mock_cfg, \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "pass"}), \
          patch("async_dispatch.enqueue_elder_review") as mock_enq:
         mock_eval.return_value = type("R", (), {"passed": True})()
         out = dispatch("pull_request", payload)
+
+    mock_cfg.assert_not_called()
 
     # TPM + Elder (both policy: enabled) ran; the toy (policy: disabled) skipped.
     # Elder's missing_repo_policy is now "enabled" (reviews every repo, advisory-
@@ -232,8 +238,9 @@ def test_dispatch_leaves_payload_unmutated():
     baseline = copy.deepcopy(payload)
 
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={"code_reviewer_blocking": False}), \
+         patch("dispatcher.get_repo_config", return_value={
+             "code_reviewer_blocking": False, "smasher_enabled": True,
+         }), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "pass"}), \
@@ -274,8 +281,9 @@ def test_mutating_persona_cannot_corrupt_later_personas(monkeypatch):
 
     with patch.object(persona_registry, "REGISTRY", extended), \
          patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={"code_reviewer_blocking": False}), \
+         patch("dispatcher.get_repo_config", return_value={
+             "code_reviewer_blocking": False, "smasher_enabled": True,
+         }), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "pass"}), \
@@ -310,8 +318,9 @@ def test_enqueue_failure_self_recovers_via_rerun_lane():
     recovered: list = []
 
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={"code_reviewer_blocking": False}), \
+         patch("dispatcher.get_repo_config", return_value={
+             "code_reviewer_blocking": False, "smasher_enabled": True,
+         }), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "pass"}), \

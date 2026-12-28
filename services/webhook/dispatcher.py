@@ -37,6 +37,7 @@ from adapters.install_store import (
     get_repo_config,
     is_install_allowlisted,
     is_persona_enabled,
+    is_persona_enabled_in_config,
     record_installation,
 )
 from personas import registry as persona_registry
@@ -220,14 +221,14 @@ def _handle_repository_ruleset(payload: dict[str, Any]) -> dict[str, str]:
     if not is_install_allowlisted(int(install_id)):
         return {"status": "no_op", "reason": "installer not allowlisted"}
 
-    if not is_persona_enabled(int(install_id), int(repo_id), "tpm"):
+    cfg = get_repo_config(int(install_id), int(repo_id))
+    if not is_persona_enabled_in_config(cfg, "tpm"):
         log.info(
             "self_heal_skip_tpm_disabled",
             extra={"install_id": install_id, "repo": f"{owner}/{repo_name}"},
         )
         return {"status": "no_op", "reason": "tpm disabled for this repo"}
 
-    cfg = get_repo_config(int(install_id), int(repo_id))
     if cfg.get("force_disable_enforcement", False):
         log.info(
             "self_heal_skip_force_disable",
@@ -292,6 +293,8 @@ def _ensure_enforcement_on_pr(
     owner: str,
     repo_name: str,
     default_branch: str,
+    *,
+    repo_config: dict[str, Any] | None = None,
 ) -> None:
     """Best-effort enforcement creation on PR events (empty-repo bootstrap).
 
@@ -302,21 +305,24 @@ def _ensure_enforcement_on_pr(
     force_disable_enforcement): never gate an excluded repo. Never raises:
     a failure here must not block the persona reviews on this PR.
     """
-    if not is_persona_enabled(install_id, repo_id, "tpm"):
-        return
-    from psycopg import Error as PsycopgError  # type: ignore
+    if repo_config is None:
+        from psycopg import Error as PsycopgError  # type: ignore
 
-    try:
-        cfg = get_repo_config(install_id, repo_id)
-    except PsycopgError:
-        # Store outage: fail open (skip the ensure), never block PR reviews.
-        # Narrow on purpose: a programming error in the config read itself
-        # must surface, not hide behind the outage posture.
-        log.warning(
-            "pr_enforcement_config_read_failed",
-            extra={"install_id": install_id, "repo": f"{owner}/{repo_name}"},
-            exc_info=True,
-        )
+        try:
+            cfg = get_repo_config(install_id, repo_id)
+        except PsycopgError:
+            # Store outage: fail open (skip the ensure), never block PR reviews.
+            # Narrow on purpose: a programming error in the config read itself
+            # must surface, not hide behind the outage posture.
+            log.warning(
+                "pr_enforcement_config_read_failed",
+                extra={"install_id": install_id, "repo": f"{owner}/{repo_name}"},
+                exc_info=True,
+            )
+            return
+    else:
+        cfg = repo_config
+    if not is_persona_enabled_in_config(cfg, "tpm"):
         return
     if cfg.get("force_disable_enforcement", False):
         return
@@ -407,6 +413,24 @@ def _enforce_on_repos(install_id: int, repositories: list[dict]) -> None:
             )
 
 
+def _persona_enabled_for_pr(
+    spec: persona_registry.PersonaSpec,
+    repo_config: dict[str, Any] | None,
+) -> bool:
+    if repo_config is None:
+        return spec.missing_repo_policy == "enabled"
+    return is_persona_enabled_in_config(repo_config, spec.key)
+
+
+def _persona_blocking_for_pr(
+    spec: persona_registry.PersonaSpec,
+    repo_config: dict[str, Any] | None,
+) -> bool:
+    if spec.blocking_flag is None or repo_config is None:
+        return spec.blocking_default
+    return bool(repo_config.get(spec.blocking_flag, spec.blocking_default))
+
+
 def _handle_pull_request(
     payload: dict[str, Any],
     *,
@@ -471,6 +495,7 @@ def _handle_pull_request(
     # a function-local re-import would shadow it and silently defeat
     # `patch("dispatcher.get_repo_config")` in tests (#272).
     repo_id = repo.get("id")
+    repo_config: dict[str, Any] | None = None
 
     # Empty-repo bootstrap: a repo enrolled while empty defers enforcement
     # creation at install time (see enforcement.ensure_enforcement) so the
@@ -480,9 +505,11 @@ def _handle_pull_request(
     # as the ruleset self-heal (tpm disabled / force_disable): never gate a
     # repo the operator excluded. Best-effort: must not block the reviews.
     if repo_id is not None:
+        repo_config = get_repo_config(int(installation_id), int(repo_id))
         _ensure_enforcement_on_pr(
             int(installation_id), int(repo_id), owner, repo_name,
             repo.get("default_branch") or "main",
+            repo_config=repo_config,
         )
 
     # Registry dispatch loop (ADR-0010): every registered persona whose
@@ -522,17 +549,7 @@ def _handle_pull_request(
             )
             continue
 
-        if repo_id is None:
-            # Rare payload-shape glitch: no repository.id. What that
-            # means is the persona's own declared policy (Chief: run
-            # anyway — a missing id must not skip DoR; Elder: skip —
-            # never run an LLM review blind).
-            enabled = spec.missing_repo_policy == "enabled"
-        else:
-            enabled = is_persona_enabled(
-                int(installation_id), int(repo_id), spec.key,
-            )
-        if not enabled:
+        if not _persona_enabled_for_pr(spec, repo_config):
             # Distinguishable from "persona ran and found nothing."
             log.info(
                 "persona_disabled_skip",
@@ -540,7 +557,7 @@ def _handle_pull_request(
                     "installation_id": installation_id,
                     "owner": owner, "repo": repo_name, "pr_number": pr_number,
                     "persona": spec.key,
-                    "reason": "no_repo_id" if repo_id is None else "toggle_off",
+                    "reason": "no_repo_id" if repo_config is None else "toggle_off",
                 },
             )
             continue
@@ -548,14 +565,8 @@ def _handle_pull_request(
         # Future-persona edge (unreachable with today's registry): a
         # persona with missing_repo_policy="enabled" AND a blocking_flag
         # dispatches with blocking_default on a missing repo_id - the
-        # cfg read below needs the id. Deliberate, not an oversight.
-        blocking = spec.blocking_default
-        if spec.blocking_flag is not None and repo_id is not None:
-            # One config read, only for personas with a blocking mode —
-            # same store call pattern as the hand-wired era (zero reads
-            # for TPM, one for an enabled Elder).
-            cfg = get_repo_config(int(installation_id), int(repo_id))
-            blocking = bool(cfg.get(spec.blocking_flag, spec.blocking_default))
+        # cfg read above needs the id. Deliberate, not an oversight.
+        blocking = _persona_blocking_for_pr(spec, repo_config)
 
         # Each persona gets its OWN deep copy of the payload (audit #477
         # H2 / codex peer-review): the isolation guarantee is structural,
@@ -574,6 +585,7 @@ def _handle_pull_request(
             payload=copy.deepcopy(payload),
             delivery_id=delivery_id,
             blocking=blocking,
+            repo_config=dict(repo_config) if repo_config is not None else None,
         )
         try:
             module = importlib.import_module(spec.dispatch_module)
