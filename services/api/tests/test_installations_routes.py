@@ -608,3 +608,404 @@ def test_fix_enforcement_admin_bypasses_install_allowlist(monkeypatch):
     )
     out = inst.fix_enforcement(1, 2, user=_user("100", role="admin"))
     assert out == {"repo_id": 2, "enforcement_state": "grug_managed"}
+
+
+# --- batch enforcement + two-tier enforcement cache (#1462) -----------------
+
+
+def test_batch_enforcement_validation_422_unknown_field_and_over_100_unique(monkeypatch):
+    """Requirement 1 & acceptance criterion: unknown fields and >100 unique
+    repo_ids return HTTP 422; 100 unique IDs (even with duplicates) succeed."""
+    import auth.dependencies as deps
+    import installations as inst
+    import main
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("GRUG_CF_AUTH_FAIL_OPEN", "1")
+    monkeypatch.setattr(deps, "verify_active_session", lambda _cookie: "100")
+    monkeypatch.setattr(deps, "get_user", lambda _gh_id: _user("100"))
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "100"})
+    monkeypatch.setattr(inst, "get_repo_configs", lambda iid: {})
+    monkeypatch.setattr(inst, "with_install_token_retry", lambda iid, fn, **_: fn("tok"))
+    inst._repo_index_cache.put(
+        1, {i: (f"org/r{i}", "main") for i in range(1, 102)},
+    )
+    inst._enforcement_cache.put(1, {i: "grug_managed" for i in range(1, 102)})
+
+    client = TestClient(main.app)
+    client.cookies.set("grug_session", "valid")
+
+    # Unknown field -> 422 (ConfigDict(extra="forbid"))
+    resp_extra = client.post(
+        "/api/v1/installations/1/enforcement/batch",
+        json={"repo_ids": [1], "unknown_field": True},
+    )
+    assert resp_extra.status_code == 422
+
+    # 101 unique IDs -> 422
+    resp_over = client.post(
+        "/api/v1/installations/1/enforcement/batch",
+        json={"repo_ids": list(range(1, 102))},
+    )
+    assert resp_over.status_code == 422
+
+    # 100 unique IDs (with duplicates) -> 200
+    resp_ok = client.post(
+        "/api/v1/installations/1/enforcement/batch",
+        json={"repo_ids": list(range(1, 101)) + [1, 2]},
+    )
+    assert resp_ok.status_code == 200
+    assert len(resp_ok.json()["results"]) == 100
+
+
+def test_batch_enforcement_cross_installation_returns_403(monkeypatch):
+    """Requirement 2 & acceptance criterion: cross-installation caller gets 403."""
+    import installations as inst
+
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "999"})
+    with pytest.raises(HTTPException) as exc:
+        inst.get_enforcement_batch(
+            1, inst.EnforcementBatchRequest(repo_ids=[10]), user=_user("100"),
+        )
+    assert exc.value.status_code == 403
+
+
+def test_batch_enforcement_all_five_states_and_omits_foreign_repos(monkeypatch):
+    """Requirements 4, 6 & guardrail: preserve all 5 EnforcementState values
+    and omit any repo_id not visible to install_id (do not leak foreign repos)."""
+    from unittest.mock import patch
+
+    import github_rulesets_client
+    import installations as inst
+
+    state_by_repo = {
+        "r1": "grug_managed",
+        "r2": "external",
+        "r3": "none",
+        "r4": "unknown",
+        "r5": "permission_denied",
+    }
+    pages = [[
+        {"id": i, "full_name": f"myorg/r{i}", "default_branch": "main"}
+        for i in range(1, 6)
+    ]]
+    client_cls, calls = _make_paginated_client(pages)
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "100"})
+    monkeypatch.setattr(inst, "get_repo_configs", lambda iid: {})
+    monkeypatch.setattr(inst, "with_install_token_retry", lambda iid, fn, **_: fn("tok"))
+    monkeypatch.setattr(
+        github_rulesets_client,
+        "detect_enforcement",
+        lambda _tok, _owner, repo, _br, _chk: github_rulesets_client.EnforcementDetection(
+            state_by_repo[repo], None,
+        ),
+    )
+
+    with patch("github_rest.httpx.Client", client_cls):
+        out = inst.get_enforcement_batch(
+            42,
+            inst.EnforcementBatchRequest(repo_ids=[1, 2, 3, 4, 5, 9999]),
+            user=_user("100"),
+        )
+
+    assert out == {
+        "results": [
+            {"repo_id": 1, "enforcement_state": "grug_managed"},
+            {"repo_id": 2, "enforcement_state": "external"},
+            {"repo_id": 3, "enforcement_state": "none"},
+            {"repo_id": 4, "enforcement_state": "unknown"},
+            {"repo_id": 5, "enforcement_state": "permission_denied"},
+        ],
+    }
+    assert calls["count"] == 1
+
+
+def test_batch_enforcement_429_degrades_single_repo_and_never_caches_degraded(monkeypatch):
+    """Acceptance criterion: a GitHub 429 on 1 repo in a batch returns
+    degraded: True (grug_managed if stored ruleset id, else unknown) for that
+    repo only, returns live states for all others, and never caches degraded."""
+    import httpx
+    import github_rulesets_client
+    import installations as inst
+
+    inst._repo_index_cache.put(
+        7,
+        {
+            1: ("myorg/ok", "main"),
+            2: ("myorg/rate-stored", "main"),
+            3: ("myorg/rate-unstored", "main"),
+        },
+    )
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "100"})
+    monkeypatch.setattr(
+        inst,
+        "get_repo_configs",
+        lambda iid: {2: {"enforcement_ruleset_id": 777}},
+    )
+    monkeypatch.setattr(inst, "with_install_token_retry", lambda iid, fn, **_: fn("tok"))
+
+    detect_calls: list[str] = []
+    fail_rate_limited = True
+
+    def _detect(_tok, _owner, repo, _br, _chk):
+        detect_calls.append(repo)
+        if fail_rate_limited and repo.startswith("rate-"):
+            req = httpx.Request("GET", f"https://api.github.com/repos/myorg/{repo}/rulesets")
+            raise httpx.HTTPStatusError(
+                "429", request=req, response=httpx.Response(429, request=req),
+            )
+        return github_rulesets_client.EnforcementDetection("grug_managed", 1)
+
+    monkeypatch.setattr(github_rulesets_client, "detect_enforcement", _detect)
+
+    first = inst.get_enforcement_batch(
+        7, inst.EnforcementBatchRequest(repo_ids=[1, 2, 3]), user=_user("100"),
+    )
+    assert first == {
+        "results": [
+            {"repo_id": 1, "enforcement_state": "grug_managed"},
+            {"repo_id": 2, "enforcement_state": "grug_managed", "degraded": True},
+            {"repo_id": 3, "enforcement_state": "unknown", "degraded": True},
+        ],
+    }
+    # Healthy repo 1 is cached; degraded repos 2 & 3 are NOT cached.
+    assert inst._enforcement_cache.get(7, 1) == "grug_managed"
+    assert inst._enforcement_cache.get(7, 2) is None
+    assert inst._enforcement_cache.get(7, 3) is None
+
+    # Once GitHub recovers, retrying only calls detect_enforcement for repos 2 & 3.
+    detect_calls.clear()
+    fail_rate_limited = False
+    second = inst.get_enforcement_batch(
+        7, inst.EnforcementBatchRequest(repo_ids=[1, 2, 3]), user=_user("100"),
+    )
+    assert second == {
+        "results": [
+            {"repo_id": 1, "enforcement_state": "grug_managed"},
+            {"repo_id": 2, "enforcement_state": "grug_managed"},
+            {"repo_id": 3, "enforcement_state": "grug_managed"},
+        ],
+    }
+    assert sorted(detect_calls) == ["rate-stored", "rate-unstored"]
+
+
+def test_enforcement_two_tier_cache_shared_store_and_error_resilience(monkeypatch):
+    """Requirements 3, 9 & guardrail: warm shared grug_kv cache serves 0 live
+    GitHub calls for both batch and single GET endpoints; psycopg.Error and
+    DatabaseUrlMissingError on store reads/writes never break live detection."""
+    import github_rulesets_client
+    import installations as inst
+    import psycopg
+    from adapters.pg_base import DatabaseUrlMissingError
+
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "100"})
+    monkeypatch.setattr(inst, "get_repo_configs", lambda iid: {})
+    monkeypatch.setattr(inst, "with_install_token_retry", lambda iid, fn, **_: fn("tok"))
+
+    # 1. Cold in-memory cache + warm shared grug_kv -> 0 live GitHub calls.
+    monkeypatch.setattr(
+        inst,
+        "get_install_enforcement_cache",
+        lambda iid: {10: "external", 20: "none"},
+    )
+    monkeypatch.setattr(
+        github_rulesets_client,
+        "detect_enforcement",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not call GitHub")),
+    )
+    batch_out = inst.get_enforcement_batch(
+        8, inst.EnforcementBatchRequest(repo_ids=[10, 20]), user=_user("100"),
+    )
+    assert batch_out == {
+        "results": [
+            {"repo_id": 10, "enforcement_state": "external"},
+            {"repo_id": 20, "enforcement_state": "none"},
+        ],
+    }
+    single_out = inst.get_enforcement(8, 10, user=_user("100"))
+    assert single_out == {"repo_id": 10, "enforcement_state": "external"}
+
+    # 2. Store hiccups (DatabaseUrlMissingError / psycopg.Error) never break live detection.
+    inst._enforcement_cache.invalidate(8)
+    inst._repo_index_cache.put(8, {30: ("myorg/r30", "main")})
+    monkeypatch.setattr(
+        github_rulesets_client,
+        "detect_enforcement",
+        lambda *a, **k: github_rulesets_client.EnforcementDetection("grug_managed", 3),
+    )
+    for exc in (DatabaseUrlMissingError("missing"), psycopg.OperationalError("down")):
+        inst._enforcement_cache.invalidate(8)
+        monkeypatch.setattr(
+            inst,
+            "get_install_enforcement_cache",
+            lambda _iid, _e=exc: (_ for _ in ()).throw(_e),
+        )
+        monkeypatch.setattr(
+            inst,
+            "put_install_enforcement_cache",
+            lambda _iid, _st, merge=True, _e=exc: (_ for _ in ()).throw(_e),
+        )
+        out = inst.get_enforcement_batch(
+            8, inst.EnforcementBatchRequest(repo_ids=[30]), user=_user("100"),
+        )
+        assert out == {"results": [{"repo_id": 30, "enforcement_state": "grug_managed"}]}
+
+
+def test_enforcement_cache_invalidation_on_fix_and_sync_after_save(monkeypatch):
+    """Requirement 7: fix_enforcement and _sync_enforcement_after_save
+    invalidate the affected repo_id in both memory and grug_kv."""
+    import installations as inst
+
+    deleted: list[tuple[int, int | None]] = []
+    monkeypatch.setattr(
+        inst,
+        "delete_install_enforcement_cache",
+        lambda iid, rid=None: deleted.append((iid, rid)),
+    )
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "100"})
+    monkeypatch.setattr(
+        inst,
+        "with_install_token_retry",
+        lambda iid, fn, **_: {"repo_id": 5, "enforcement_state": "grug_managed"},
+    )
+
+    inst._enforcement_cache.put(3, {5: "none", 6: "grug_managed"})
+    inst.fix_enforcement(3, 5, user=_user("100"))
+    assert inst._enforcement_cache.get(3, 5) is None
+    assert inst._enforcement_cache.get(3, 6) == "grug_managed"
+    assert deleted == [(3, 5)]
+
+    # _sync_enforcement_after_save on tpm_enabled toggle
+    monkeypatch.setattr(inst, "_toggle_enforcement", lambda *a, **k: None)
+    monkeypatch.setattr(inst, "_reconcile_required_checks", lambda *a, **k: None)
+    inst._enforcement_cache.put(3, {6: "grug_managed"})
+    inst._sync_enforcement_after_save(
+        3, 6, "myorg/r6", "main",
+        {"tpm_enabled": True}, {"tpm_enabled": False},
+    )
+    assert inst._enforcement_cache.get(3, 6) is None
+    assert deleted == [(3, 5), (3, 6)]
+
+
+def _run_enforcement_benchmark_case(
+    n: int,
+    monkeypatch: pytest.MonkeyPatch,
+    inst: object,
+    github_rulesets_client: object,
+    *,
+    simulated_gh_latency_s: float = 0.005,
+) -> dict[str, float | int]:
+    """Run one before-vs-after benchmark measurement for `n` guarded repos."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    repo_ids = list(range(1, n + 1))
+    repo_index = {rid: (f"org/repo-{rid}", "main") for rid in repo_ids}
+
+    pg_queries = {"count": 0}
+    gh_calls = {"count": 0}
+
+    def _fake_get_installation(_iid: int) -> dict[str, str]:
+        pg_queries["count"] += 1
+        return {"installed_by_user_id": "100"}
+
+    def _fake_get_repo_configs(_iid: int) -> dict:
+        pg_queries["count"] += 1
+        return {}
+
+    def _fake_detect(_tok: str, _owner: str, _repo: str, _br: str, _chk: str):
+        gh_calls["count"] += 1
+        time.sleep(simulated_gh_latency_s)
+        return github_rulesets_client.EnforcementDetection("grug_managed", 1)
+
+    monkeypatch.setattr(inst, "get_installation", _fake_get_installation)
+    monkeypatch.setattr(inst, "get_repo_configs", _fake_get_repo_configs)
+    monkeypatch.setattr(inst, "with_install_token_retry", lambda iid, fn, **_: fn("tok"))
+    monkeypatch.setattr(inst, "get_install_enforcement_cache", lambda iid: None)
+    monkeypatch.setattr(inst, "put_install_enforcement_cache", lambda iid, st, merge=True: None)
+    monkeypatch.setattr(github_rulesets_client, "detect_enforcement", _fake_detect)
+
+    # BEFORE: N individual GET /enforcement requests in waves of 5, uncached.
+    # Each HTTP request also runs 1 get_user query in require_authenticated.
+    inst._repo_index_cache.put(n, repo_index)
+    inst._enforcement_cache.invalidate(n)
+    pg_queries["count"] = 0
+    gh_calls["count"] = 0
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=5) as wave_pool:
+        def _single_get(rid: int) -> dict:
+            inst._enforcement_cache.invalidate(n, rid)
+            pg_queries["count"] += 1  # get_user in require_authenticated
+            return inst.get_enforcement(n, rid, user=_user("100"))
+
+        before_out = list(wave_pool.map(_single_get, repo_ids))
+    before_ms = (time.perf_counter() - t0) * 1000.0
+    before_http = n
+    before_pg = pg_queries["count"]
+    before_gh = gh_calls["count"]
+    assert len(before_out) == n
+    assert before_pg == 2 * n
+    assert before_gh == n
+
+    # AFTER (cold cache): 1 POST /enforcement/batch request.
+    inst._repo_index_cache.put(n, repo_index)
+    inst._enforcement_cache.invalidate(n)
+    pg_queries["count"] = 0
+    gh_calls["count"] = 0
+    t1 = time.perf_counter()
+    pg_queries["count"] += 1  # get_user in require_authenticated
+    cold_out = inst.get_enforcement_batch(
+        n, inst.EnforcementBatchRequest(repo_ids=repo_ids), user=_user("100"),
+    )
+    after_cold_ms = (time.perf_counter() - t1) * 1000.0
+    after_http = 1
+    after_cold_pg = pg_queries["count"]
+    after_cold_gh = gh_calls["count"]
+    assert len(cold_out["results"]) == n
+    assert after_cold_pg == 3  # get_user + get_installation + get_repo_configs
+    assert after_cold_gh == n
+
+    # AFTER (warm cache): 1 POST /enforcement/batch request, 0 live GitHub calls.
+    pg_queries["count"] = 0
+    gh_calls["count"] = 0
+    t2 = time.perf_counter()
+    pg_queries["count"] += 1  # get_user in require_authenticated
+    warm_out = inst.get_enforcement_batch(
+        n, inst.EnforcementBatchRequest(repo_ids=repo_ids), user=_user("100"),
+    )
+    after_warm_ms = (time.perf_counter() - t2) * 1000.0
+    after_warm_pg = pg_queries["count"]
+    after_warm_gh = gh_calls["count"]
+    assert len(warm_out["results"]) == n
+    assert after_warm_pg == 2  # get_user + get_installation
+    assert after_warm_gh == 0
+
+    assert after_http < before_http
+    assert after_cold_pg < before_pg
+    assert after_warm_ms < before_ms
+
+    return {
+        "before_http": before_http,
+        "after_http": after_http,
+        "before_pg": before_pg,
+        "after_cold_pg": after_cold_pg,
+        "after_warm_pg": after_warm_pg,
+        "before_ms": round(before_ms, 2),
+        "after_cold_ms": round(after_cold_ms, 2),
+        "after_warm_ms": round(after_warm_ms, 2),
+    }
+
+
+def test_benchmark_batch_enforcement_15_50_100_repos(monkeypatch):
+    """Repeatable benchmark measuring before (per-repo GET /enforcement in
+    waves of 5, uncached) vs. after (POST /enforcement/batch, cold + warm)
+    HTTP request counts, Postgres query counts, and wall-clock latency for
+    15, 50, and 100 guarded repositories."""
+    import github_rulesets_client
+    import installations as inst
+
+    metrics = {
+        n: _run_enforcement_benchmark_case(n, monkeypatch, inst, github_rulesets_client)
+        for n in (15, 50, 100)
+    }
+    assert set(metrics.keys()) == {15, 50, 100}

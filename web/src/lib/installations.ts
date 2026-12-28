@@ -99,6 +99,14 @@ export function useInstallRepos(installId: number | undefined) {
 // access. Enforcement is unknown there, not absent, and "fix" cannot help.
 export type EnforcementState = "grug_managed" | "external" | "none" | "unknown" | "permission_denied";
 
+export interface EnforcementResult {
+  repo_id: number;
+  enforcement_state: EnforcementState;
+  degraded?: boolean;
+}
+
+export const ENFORCEMENT_BATCH_SIZE = 100;
+
 // Jittered exponential backoff for the client retry. The dashboard fires one
 // of these per repo in parallel; without jitter their retries re-sync into a
 // fresh burst against the same rate-limited endpoint. Equal jitter spreads
@@ -109,7 +117,7 @@ function jitteredBackoff(attempt: number): number {
 }
 
 export function useEnforcement(installId: number | undefined, repoId: number | undefined) {
-  return useQuery<{ repo_id: number; enforcement_state: EnforcementState; degraded?: boolean }>({
+  return useQuery<EnforcementResult>({
     queryKey: ["enforcement", installId, repoId],
     queryFn: () =>
       enforcementGate(() =>
@@ -127,6 +135,45 @@ export function useEnforcement(installId: number | undefined, repoId: number | u
   });
 }
 
+export function useBatchEnforcement(installId: number | undefined, repoIds: number[]) {
+  const uniqueSortedIds = Array.from(new Set(repoIds)).sort((a, b) => a - b);
+  const keyIds = uniqueSortedIds.join(",");
+  return useQuery<Record<number, EnforcementResult>>({
+    queryKey: ["enforcement", installId, "batch", keyIds],
+    queryFn: async () => {
+      const chunks: number[][] = [];
+      for (let i = 0; i < uniqueSortedIds.length; i += ENFORCEMENT_BATCH_SIZE) {
+        chunks.push(uniqueSortedIds.slice(i, i + ENFORCEMENT_BATCH_SIZE));
+      }
+      const pages = await Promise.all(
+        chunks.map((chunk) =>
+          enforcementGate(() =>
+            api<{ results: EnforcementResult[] }>(
+              `/api/v1/installations/${installId}/enforcement/batch`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ repo_ids: chunk }),
+              },
+            ),
+          ),
+        ),
+      );
+      const byRepoId: Record<number, EnforcementResult> = {};
+      for (const page of pages) {
+        for (const item of page.results) {
+          byRepoId[item.repo_id] = item;
+        }
+      }
+      return byRepoId;
+    },
+    enabled: installId != null && uniqueSortedIds.length > 0,
+    staleTime: 60_000,
+    retry: 3,
+    retryDelay: jitteredBackoff,
+  });
+}
+
 export function useFixEnforcement(installId: number) {
   const qc = useQueryClient();
   return useMutation({
@@ -134,8 +181,8 @@ export function useFixEnforcement(installId: number) {
       api(`/api/v1/installations/${installId}/repos/${repoId}/enforcement`, {
         method: "POST",
       }),
-    onSuccess: (_data, repoId) => {
-      qc.invalidateQueries({ queryKey: ["enforcement", installId, repoId] });
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["enforcement", installId] });
       qc.invalidateQueries({ queryKey: ["installations", installId, "repos"] });
     },
   });
@@ -192,7 +239,10 @@ export function useSetRepoConfig(installId: number) {
           }),
         },
       ),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["installations", installId, "repos"] }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["installations", installId, "repos"] });
+      qc.invalidateQueries({ queryKey: ["enforcement", installId] });
+    },
   });
 }
 

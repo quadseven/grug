@@ -2519,6 +2519,75 @@ def test_install_repo_index_roundtrip_merge_ttl_and_delete(pg):
     assert store.get_install_repo_index(42) is None
 
 
+def test_install_enforcement_cache_roundtrip_merge_ttl_and_delete(pg):
+    """Real-Postgres coverage for the shared ENFORCEMENT_CACHE row:
+    write, live-row merge, per-entry TTL expiry, row TTL expiry, single-repo
+    atomic JSONB key deletion, and full installation deletion."""
+    from adapters import pg_install_store as store
+
+    assert store.get_install_enforcement_cache(42) is None
+
+    store.put_install_enforcement_cache(
+        42, {1: "grug_managed", 2: "external"}, merge=False,
+    )
+    assert store.get_install_enforcement_cache(42) == {
+        1: "grug_managed",
+        2: "external",
+    }
+
+    # Merge into a live row preserves existing entries and adds new ones.
+    store.put_install_enforcement_cache(
+        42, {3: "none", 4: "permission_denied", 5: "unknown"}, merge=True,
+    )
+    assert store.get_install_enforcement_cache(42) == {
+        1: "grug_managed",
+        2: "external",
+        3: "none",
+        4: "permission_denied",
+        5: "unknown",
+    }
+
+    # Single-repo invalidation removes only that repo_id via atomic JSONB key delete.
+    store.delete_install_enforcement_cache(42, repo_id=3)
+    assert store.get_install_enforcement_cache(42) == {
+        1: "grug_managed",
+        2: "external",
+        4: "permission_denied",
+        5: "unknown",
+    }
+
+    # Per-entry expires_at hides an individually expired entry even while the row is live.
+    with pg.get_pool().connection() as conn:
+        conn.execute(
+            """
+            UPDATE grug_kv
+            SET data = jsonb_set(data, '{states,1,expires_at}', to_jsonb(1::double precision))
+            WHERE pk = %s AND sk = %s
+            """,
+            (store._inst_pk(42), store._ENFORCEMENT_CACHE_SK),
+        )
+    assert store.get_install_enforcement_cache(42) == {
+        2: "external",
+        4: "permission_denied",
+        5: "unknown",
+    }
+
+    # Expired row is hidden by TTL_LIVE and replaced (not merged) on next write.
+    with pg.get_pool().connection() as conn:
+        conn.execute(
+            "UPDATE grug_kv SET ttl = 1 WHERE pk = %s AND sk = %s",
+            (store._inst_pk(42), store._ENFORCEMENT_CACHE_SK),
+        )
+    assert store.get_install_enforcement_cache(42) is None
+
+    store.put_install_enforcement_cache(42, {9: "grug_managed"}, merge=True)
+    assert store.get_install_enforcement_cache(42) == {9: "grug_managed"}
+
+    # Full-installation delete removes the row.
+    store.delete_install_enforcement_cache(42)
+    assert store.get_install_enforcement_cache(42) is None
+
+
 def test_list_check_verdicts_sql_verdict_filter_matches_review_types_and_limits(pg):
     """SQL verdict filter in list_check_verdicts must match review_types.verdict
     from raw JSONB fields (ADR-0003) and apply LIMIT after filtering."""
