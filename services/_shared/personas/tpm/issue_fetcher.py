@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import Callable
 from datetime import datetime
+from typing import Any
 
 from personas.tpm.dor_checks import IssueFacts, IssueFactsFetcher, IssueFetcher
 from personas.tpm.sibling_evidence import SiblingFetcher, SiblingPr
@@ -253,6 +255,16 @@ def build_merged_siblings_fetcher(
     return _fetch
 
 
+def _repo_of(issue: dict[str, Any]) -> str:
+    """`owner/name` of the repository an issue payload is in, or empty when
+    it names none. A native parent can be in another repository than its
+    sub-issue, so its number alone does not say which issue it is."""
+    found = re.search(
+        r"/repos/([\w.-]+/[\w.-]+)\Z", str(issue.get("repository_url") or ""),
+    )
+    return found[1] if found else ""
+
+
 def issue_facts(token: str, owner: str, repo: str, number: int) -> IssueFacts:
     """One issue's epic facts, read with a token already in hand (grug#1034,
     #1035). Two reads: the issue, and its native parent, where a 404 means "no
@@ -274,10 +286,11 @@ def issue_facts(token: str, owner: str, repo: str, number: int) -> IssueFacts:
     issue = r.json() or {}
     p = httpx.get(f"{base}/parent", headers=headers, timeout=10)
     if p.status_code == 404:
-        parent = None
+        parent, parent_repo = None, ""
     else:
         p.raise_for_status()
-        parent = (p.json() or {}).get("number")
+        epic = p.json() or {}
+        parent, parent_repo = epic.get("number"), _repo_of(epic)
     return IssueFacts(
         number=int(number),
         title=issue.get("title") or "",
@@ -289,6 +302,7 @@ def issue_facts(token: str, owner: str, repo: str, number: int) -> IssueFacts:
         sub_issue_count=int((issue.get("sub_issues_summary") or {}).get("total") or 0),
         parent_number=parent,
         is_pull_request=bool(issue.get("pull_request")),
+        parent_repo=parent_repo,
     )
 
 
