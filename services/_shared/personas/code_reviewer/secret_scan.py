@@ -123,7 +123,11 @@ _RUNTIME_EXPR_RE = re.compile(
     rf"[A-Za-z_][A-Za-z0-9_]*{_RUNTIME_SEGMENT}+"
 )
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_MULTILINE_CALL_START_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\??\.[A-Za-z_][A-Za-z0-9_]*)*\(")
+_MULTILINE_CALL_START_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\(")
+# `module.call(`. Lower-case words of up to 14 letters only: a random token has
+# capitals, digits or a longer run of letters, and must still be reported.
+_WORDS = r"_*[a-z]{1,14}(?:_+[a-z]{1,14})*_*"
+_MULTILINE_MODULE_CALL_RE = re.compile(rf"{_WORDS}(?:\??\.{_WORDS})+\(")
 _QUOTED_RUNTIME_REFERENCE_RE = re.compile(
     r"(?:"
     r"\$\{\{[^{}\r\n]+\}\}"
@@ -141,6 +145,7 @@ def _is_runtime_reference(value: str) -> bool:
         _QUOTED_RUNTIME_REFERENCE_RE.fullmatch(value)
         or _RUNTIME_EXPR_RE.fullmatch(value)
         or _MULTILINE_CALL_START_RE.fullmatch(value)
+        or _MULTILINE_MODULE_CALL_RE.fullmatch(value)
         or (value.startswith("{") and value.endswith("}"))
         or (value.startswith("[") and value.endswith("]"))
     )

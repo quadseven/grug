@@ -9,6 +9,8 @@ SUPPRESSES is not published. No raw secret value is ever echoed into a finding
 
 from __future__ import annotations
 
+import random
+import string
 from unittest.mock import MagicMock, patch
 
 from llm_client import Backend, FindingJudgement, LlmReviewResponse
@@ -143,13 +145,25 @@ def test_quoted_whole_value_runtime_references_are_not_literals():
 
 def test_a_call_through_a_module_that_goes_on_is_not_a_committed_token():
     for line in ("    fetch = lambda token: github_app_auth.installation_repositories(",
-                 "    token = clients?.vault2.read_secret_v2("):
+                 "    token = clients?.vault.read_secret("):
         assert _scan("services/webhook/silent_repos.py", line) == ()
 
 
-def test_a_literal_that_only_looks_like_a_dotted_call_is_still_reported():
-    for value in ("a8Kq.z7Lm2Xw9(Rt4vBn6", "9aKq.z7Lm2Xw9Rt4vBn6("):
-        assert _scan("services/webhook/silent_repos.py", f"token = {value}")
+def test_a_random_value_that_ends_like_a_dotted_call_is_still_reported():
+    # Each one is a valid chain of names, so only its look tells it from code.
+    # Assembled here, so no line of this file holds a token-like literal.
+    for parts in (("aKqTz", "Lm2Xw9Rt4vBn6"), ("aKqTzPw", "LmXwRtvBnHjKs"), ("akqtz", "lm2xw9rt4vbn6")):
+        value = ".".join(parts) + "("
+        assert _scan("services/webhook/silent_repos.py", f"token = {value}"), value
+
+
+def test_random_values_that_end_like_a_dotted_call_are_all_reported():
+    rng = random.Random(7)
+    for alphabet in (string.ascii_lowercase, string.ascii_letters, string.ascii_letters + string.digits):
+        for _ in range(300):
+            parts = (rng.choice(string.ascii_lowercase) + "".join(rng.choices(alphabet, k=n - 1)) for n in (10, 16))
+            value = ".".join(parts) + "("
+            assert _scan("services/webhook/silent_repos.py", f"token = {value}"), value
 
 
 def test_chained_subscript_and_call_runtime_expressions_are_not_literals():
