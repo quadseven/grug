@@ -27,7 +27,7 @@ _SHARED_DIR = _REPO / "services" / "_shared"
 if str(_SHARED_DIR) not in sys.path:
     sys.path.insert(0, str(_SHARED_DIR))
 
-from personas.code_reviewer.degraded_gate import degraded_conclusion
+from personas.code_reviewer.degraded_gate import degraded_conclusion  # noqa: E402
 
 _TROUBLESHOOTING_DOC = _REPO / "docs" / "TROUBLESHOOTING.md"
 _RUNBOOK_DOC = _REPO / "docs" / "RUNBOOK.md"
