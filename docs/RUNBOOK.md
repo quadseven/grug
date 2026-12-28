@@ -53,39 +53,41 @@ boundary (`cf_auth.py`) rejects requests that bypass Cloudflare.
 
 ## Secret rotation
 
-All secrets in SSM under `/grug/*` (per-project) and `/infra/*` (cross-cutting,
-e.g. `/infra/llm/*`). `grug-secrets` is
-re-seeded from SSM on every `deploy.k8s.yml` run, so the rotation pattern is:
-**put the new value in SSM, then re-seed + roll the pods.**
+Runtime app secrets live in SSM under `/grug/*` (per-project) and `/infra/*` (cross-cutting, e.g. `/infra/llm/*`). Pods read those parameters directly from SSM at startup via their `*_SSM` env vars (`secrets_loader`, authorized by Roles Anywhere), so rotating an SSM-loaded runtime secret does **not** require re-running `deploy.k8s.yml`: **put the new value in SSM, then rollout-restart the workloads** (matching `docs/HITL_PREREQUISITES.md`; `grug-poller` reads SSM fresh on its next 15m CronJob run).
 
 ```bash
-# Re-seed grug-secrets from SSM and roll, without a code change:
-gh workflow run deploy.k8s.yml --repo quadseven/grug --ref main
-# (or, if grug-secrets already holds the new value, just force a re-read:)
+# Reload rotated SSM-backed runtime secrets (App key, webhook secret, OAuth secret, LLM keys, CF secret):
 kubectl -n grug rollout restart deploy/grug-api deploy/grug-webhook deploy/grug-consumer
+```
+
+Reserve `deploy.k8s.yml` re-seeding for the `grug-secrets` app-config keys (`AWS_DEFAULT_REGION`, `GRUG_DATABASE_URL` from `/grug/database-url`, `GRUG_KMS_CMK_ARN` from `/grug/kms-cmk-arn`, the three `*_QUEUE_URL`s, and `GRUG_CAVE_DIFF_BUCKET`) or `registry-pull` pull credentials:
+
+```bash
+# Re-seed grug-secrets (app config only) and registry-pull without a code change:
+gh workflow run deploy.k8s.yml --repo quadseven/grug --ref main
 ```
 
 ### App private key (rotate quarterly OR on suspected compromise)
 1. GitHub App settings -> Generate new private key -> download `.pem`.
 2. `aws ssm put-parameter --overwrite --name /grug/github-app-private-key --type SecureString --value "$(cat <new>.pem)"`
-3. Re-seed + roll (above). 4. Old key auto-revokes after ~1h (GitHub side).
+3. Run `kubectl -n grug rollout restart deploy/grug-api deploy/grug-webhook deploy/grug-consumer`. 4. Old key auto-revokes after ~1h (GitHub side).
 
 ### Webhook secret (rotate annually)
 1. `NEW=$(openssl rand -hex 32)`. 2. Update the GH App webhook-secret field.
-3. `aws ssm put-parameter --overwrite --name /grug/github-app-webhook-secret --type SecureString --value "$NEW"`. 4. Re-seed + roll.
+3. `aws ssm put-parameter --overwrite --name /grug/github-app-webhook-secret --type SecureString --value "$NEW"`. 4. Run `kubectl -n grug rollout restart deploy/grug-api deploy/grug-webhook deploy/grug-consumer`.
 
 ### Dashboard session signing key
 
 Pulumi generates the signing key in SSM. To rotate it, bump the signing
 password's `keepers["version"]` in the Pulumi program, deploy the AWS stack,
-then roll both API replicas so they reload the key. The new key invalidates
+then roll both API replicas (`kubectl -n grug rollout restart deploy/grug-api`) so they reload the key. The new key invalidates
 existing dashboard sessions and in-flight OAuth sign-ins.
 
 ### OAuth client secret (on suspected compromise)
-GH App -> Generate new client secret -> `aws ssm put-parameter --overwrite --name /grug/github-app-client-secret ...` -> re-seed + roll.
+GH App -> Generate new client secret -> `aws ssm put-parameter --overwrite --name /grug/github-app-client-secret ...` -> `kubectl -n grug rollout restart deploy/grug-api deploy/grug-webhook deploy/grug-consumer`.
 
-### LLM keys (`/infra/llm/{poolside,openrouter}_api_key`)
-Shared cross-project SecureStrings. Update in SSM -> re-seed + roll.
+### LLM keys (`/infra/llm/{opencode_go,openrouter,poolside}_api_key`)
+Shared cross-project SecureStrings. Update in SSM -> `kubectl -n grug rollout restart deploy/grug-api deploy/grug-webhook deploy/grug-consumer`.
 
 ### Datadog / Discord notify
 Retired: the Pulumi program no longer reads the Datadog keys or builds the
@@ -389,8 +391,11 @@ the async handler delays peers, stretching their ACK toward GitHub's ~10s
 timeout. So the ACK-path sync calls are offloaded with
 `await asyncio.to_thread(...)` (#371): the SSM secret fetch and `dispatch` (its
 remaining sync httpx/store work) run in a worker thread — the same offload
-`cf_auth.py`'s middleware uses. The heavy Elder review is already off-loop on a
-background thread (#368). Any NEW sync I/O added to this handler must be wrapped
+`cf_auth.py`'s middleware uses. The heavy Elder review is offloaded before ACK onto
+the durable SQS review queue (`grug-rerun-jobs.fifo`, consumed by `grug-consumer`
+when `GRUG_ELDER_DURABLE_QUEUE=1`; see `#elder-async-offload`), while the legacy
+in-process worker is compatibility-only when `GRUG_ELDER_DURABLE_QUEUE` is absent
+or false. Any NEW sync I/O added to this handler must be wrapped
 the same way (or moved to `httpx.AsyncClient` + `aioboto3`). (Originally #68;
 re-opened by the k8s move, fixed in #371.)
 
@@ -470,8 +475,9 @@ readable by the Elder workloads; `code_reviewer_enabled=True` and
 `code_reviewer_blocking=False` on the test repo's RepoConfig (defaults).
 Production manifests must show `GRUG_ELDER_DURABLE_QUEUE=1` and
 `GRUG_ELDER_SETTLE_SECONDS=5` on `grug-webhook` (`k8s/webhook-deployment.yaml`),
-plus `GRUG_REVIEW_DEPTH=tiered` (or `deep` only during a deliberate dual-arm
-rollback) and `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`
+plus `GRUG_REVIEW_BACKEND_PRIORITY=subscription`, `GRUG_REVIEW_DEPTH=tiered`
+(or `deep` only during a deliberate dual-arm rollback), and
+`GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`
 on `grug-webhook`, `grug-consumer`, and `grug-poller`
 (`k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`,
 `k8s/poller-cronjob.yaml`), and `GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool` on
@@ -897,7 +903,7 @@ make elder-eval ARGS="--production"
 ```
 
 **3. Read the `backend(s) that actually answered` line before trusting a
-`--production` number.** With `GRUG_REVIEW_BACKEND_PRIORITY=cloud` the
+`--production` number.** With `GRUG_REVIEW_BACKEND_PRIORITY=subscription` the
 chain degrades WITHOUT erroring: a tier-1 timeout is caught and control
 falls through to the Cave arms, so the case still scores and the report
 still says "production". A run whose attribution line names only `cave`
@@ -1167,7 +1173,7 @@ found):
    --delete-emptydir-data --timeout=300s`.
 3. During the drain, verify live:
    `curl -fsS -m 10 https://webhook.grug.lol/readyz` and
-   `curl -fsS -m 10 https://grug.lol/api/me` both exit 0 (-f makes curl
+   `curl -fsS -m 10 https://api.grug.lol/readyz` both exit 0 (-f makes curl
    fail on non-2xx, so the check cannot silently pass on an error page);
    a real PR review
    completing end-to-end (open a throwaway test PR if no organic traffic,
@@ -1400,7 +1406,7 @@ or invalid key still pages.
 
 | Status | Meaning | Fix |
 |---|---|---|
-| 401 / 403 | API key wrong or revoked | Rotate the key in SSM, redeploy |
+| 401 / 403 | API key wrong or revoked | Rotate the key in SSM, then `kubectl -n grug rollout restart deploy/grug-api deploy/grug-webhook deploy/grug-consumer` |
 | 402 | Unpaid / out of credits | Top up the account |
 | 404 | Endpoint or model name gone | Check the vendor changed neither |
 
@@ -1467,21 +1473,11 @@ daily or monthly allowance; a plain 429 (including Poolside's short-lived
 
 ### Why it matters even though reviews still work
 
-The Cave (self-hosted Spark models) is Elder's PRIMARY path. OpenRouter and
-Poolside are a bounded, single-shot **overload valve** behind it - the
-deliberate 2026-07-14 call to stop a Cave outage leaving a review
-`all_failed`.
+Production sets `GRUG_REVIEW_BACKEND_PRIORITY=subscription` across `k8s/webhook-deployment.yaml`, `k8s/consumer-deployment.yaml`, and `k8s/poller-cronjob.yaml`: public-repo reviews try the subscription lane first, then enabled cloud tiers (OpenCode Go), falling back to the self-hosted Cave Spark models (`nemotron-3.5-super-vl`); private repos run on self-hosted Cave models only (ADR-0030). All four workloads also set `GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool` (with `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free` retained for when OpenRouter is re-enabled).
 
-So a dead SaaS backend does not fail reviews on its own. It removes the
-safety net, silently. The next Cave blip then goes straight to "Grug could
-not review this", and the only person told is the PR author, who cannot pay
-an invoice or rotate a key.
+So a dead active backend tier does not fail reviews on its own while another tier can answer — it removes redundancy silently. The next outage on the remaining tier then goes straight to "Grug could not review this", and the only person told is the PR author, who cannot pay an invoice or rotate a key.
 
-That is exactly what happened between 2026-07-27 and 08-03: OpenRouter
-returned `http_402` four times and Poolside `http_404` three times. Both
-halves of the valve were down at once and nothing said so, because the only
-log token was `llm_backend_http_failed`, which also fires for ordinary 429s
-and is therefore not alertable.
+**Historical note (2026-07-14 / 2026-07-27–08-03):** when the Cave was Elder's primary path with OpenRouter and Poolside as a bounded single-shot overload valve behind it, OpenRouter returned `http_402` four times and Poolside `http_404` three times while both halves of the valve were down at once. Nothing alerted because the only log token was `llm_backend_http_failed`, which also fired for ordinary 429s.
 
 ### How an operator hears about it
 
@@ -1531,16 +1527,11 @@ kubectl -n grug logs deploy/grug-webhook --since=24h | grep llm_backend_unusable
 
 The log carries `backend`, `status` and `failure_class:config_or_billing`.
 
-Note the two backends are **not** interchangeable: they run different models
-(OpenRouter serves Claude, Poolside serves Laguna), so losing one halves the
-fallback rather than degrading it evenly.
+Note that the review backends are **not** interchangeable: each tier serves different models (for example, `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free` when OpenRouter is enabled, OpenCode Go's `deepseek-v4.1-flash`, and the self-hosted Cave `nemotron-3.5-super-vl`). With `GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool` active on all four workloads, OpenRouter and Poolside are currently skipped while live reviews run under `GRUG_REVIEW_BACKEND_PRIORITY=subscription`.
 
 ### Check the other personas too
 
-`judge_findings`, `summarize_pr` and `answer_pr_question` use Poolside and
-OpenRouter as their **primary** backend via `select_backend`'s per-install
-round robin - not as a fallback. A dead SaaS backend degrades those directly,
-not just Elder's safety net.
+`judge_findings` uses the in-cluster Cave judge (`GRUG_CAVE_JUDGE_MODEL=nemotron-3.5-super-vl`), with cloud fallback skipped while `GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool` is set. `summarize_pr` and `answer_pr_question` skip disabled backends as well, so losing an active cloud backend (such as OpenCode Go) degrades those flows directly when they rely on it.
 
 The reply-mined learn classifier (`classify_learning`, run from the rerun
 queue) does the same: primary by round robin, the other backend as failover,

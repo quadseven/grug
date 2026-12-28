@@ -3,15 +3,19 @@
 
 Verifies that `docs/RUNBOOK.md` and `docs/NETWORK-TOPOLOGY.md`:
   1. Cite only `make <target>` commands that exist in `Makefile`.
-  2. Contain no active retired monitoring CLI commands (`pup ...`) or live
-     `app.datadoghq.com` URLs outside clearly marked historical sections,
-     and do not list retired Datadog pillars as `live`.
-  3. Match live `k8s/` manifests (`api-deployment.yaml`,
+  2. Contain no active retired monitoring CLI commands (`pup ...`), live
+     `app.datadoghq.com` URLs, or active retired Datadog RUM / Pulumi Monitor
+     Mermaid nodes/edges outside clearly marked historical sections, and do
+     not list retired Datadog pillars as `live`.
+  3. Contain no active broken apex API drill URLs (`grug.lol/api/`), no active
+     `grug-secrets` AWS-credential claims, and no active background-thread
+     Elder claims outside historical sections.
+  4. Match live `k8s/` manifests (`api-deployment.yaml`,
      `webhook-deployment.yaml`, `consumer-deployment.yaml`,
      `poller-cronjob.yaml`) for replica counts, `grug-consumer` rollout
      strategy, `GRUG_RERUN_WORKERS`, `GRUG_ELDER_SETTLE_SECONDS`,
-     `GRUG_REVIEW_DEPTH`, `GRUG_OPENROUTER_REVIEW_MODEL`, and
-     `GRUG_DISABLED_BACKENDS`.
+     `GRUG_REVIEW_BACKEND_PRIORITY`, `GRUG_REVIEW_DEPTH`,
+     `GRUG_OPENROUTER_REVIEW_MODEL`, and `GRUG_DISABLED_BACKENDS`.
 
 Pure Python 3.13 stdlib (no third-party dependencies).
 """
@@ -77,6 +81,30 @@ _DD_APP_URL_RE = re.compile(r"app\.datadoghq\.com", re.I)
 _LIVE_PILLAR_RE = re.compile(
     r"^\|\s*\*\*(?:APM traces|LLM Observability|Logs)\*\*\s*\|\s*live\s*\|",
     re.I | re.M,
+)
+_BROKEN_DRILL_URL_RE = re.compile(
+    r"(?<![A-Za-z0-9.-])grug\.lol/api/", re.IGNORECASE
+)
+_MERMAID_FENCE_OPEN_RE = re.compile(r"^\s*```mermaid\b", re.IGNORECASE)
+_FENCE_CLOSE_RE = re.compile(r"^\s*```\s*$")
+_MERMAID_RETIRED_RUM_RE = re.compile(
+    r"\b(?:DD_RUM|browser-intake-datadoghq\.com|DD\s+RUM|VITE_DD_RUM_|Datadog\s+RUM|RUM\s+ids)\b"
+    r"|\bRUM\[|-->\s*RUM\b",
+    re.IGNORECASE,
+)
+_MERMAID_RETIRED_MON_RE = re.compile(
+    r"\b(?:DD\s+Monitors|Pulumi\s+Monitors)\b|\bMON\[|\bMON\s*-\.",
+    re.IGNORECASE,
+)
+_GRUG_SECRETS_RE = re.compile(r"\bgrug-secrets\b", re.IGNORECASE)
+_AWS_CRED_RE = re.compile(r"\b(?:static\s+)?aws\s+credentials?\b", re.IGNORECASE)
+_CRED_NEGATION_RE = re.compile(
+    r"\b(?:never|no|not|without|refuse|refuses|forbid|forbids)\b", re.IGNORECASE
+)
+_ELDER_RE = re.compile(r"\belder\b", re.IGNORECASE)
+_BG_THREAD_RE = re.compile(r"\bbackground\s+thread\b", re.IGNORECASE)
+_COMPAT_QUALIFIER_RE = re.compile(
+    r"\b(?:compatibility-only|legacy)\b", re.IGNORECASE
 )
 
 _FLOW_ENV_RE = re.compile(
@@ -242,6 +270,111 @@ def active_lines(doc_text: str) -> list[tuple[int, str]]:
     return result
 
 
+def _active_mermaid_lines(doc_text: str) -> list[tuple[int, str]]:
+    """Return (1-based line_no, text) inside active ```mermaid fenced blocks."""
+    result: list[tuple[int, str]] = []
+    in_mermaid = False
+    for line_no, line in active_lines(doc_text):
+        if not in_mermaid and _MERMAID_FENCE_OPEN_RE.match(line):
+            in_mermaid = True
+            continue
+        if in_mermaid and _FENCE_CLOSE_RE.match(line):
+            in_mermaid = False
+            continue
+        if in_mermaid:
+            result.append((line_no, line))
+    return result
+
+
+def _active_paragraphs(doc_text: str) -> list[tuple[int, str]]:
+    """Group active lines into paragraphs, splitting on blanks and table rows."""
+    paragraphs: list[tuple[int, str]] = []
+    start_no = 0
+    buf: list[str] = []
+    for line_no, line in active_lines(doc_text):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("|", "#")):
+            if buf:
+                paragraphs.append((start_no, " ".join(buf)))
+                buf = []
+            if stripped.startswith("|"):
+                paragraphs.append((line_no, stripped))
+            continue
+        if not buf:
+            start_no = line_no
+        buf.append(stripped)
+    if buf:
+        paragraphs.append((start_no, " ".join(buf)))
+    return paragraphs
+
+
+def _check_broken_drill_urls(docs: dict[str, str]) -> list[str]:
+    failures: list[str] = []
+    for rel, text in docs.items():
+        for line_no, line in active_lines(text):
+            if _BROKEN_DRILL_URL_RE.search(line):
+                failures.append(
+                    f"FAIL: {rel}:{line_no} references broken apex API URL "
+                    f"'grug.lol/api/' (use api.grug.lol): {line.strip()}"
+                )
+    return failures
+
+
+def _check_retired_mermaid_observability(docs: dict[str, str]) -> list[str]:
+    failures: list[str] = []
+    for rel, text in docs.items():
+        for line_no, line in _active_mermaid_lines(text):
+            if _MERMAID_RETIRED_RUM_RE.search(line):
+                failures.append(
+                    f"FAIL: {rel}:{line_no} Mermaid diagram depicts retired "
+                    f"Datadog RUM flow: {line.strip()}"
+                )
+            if _MERMAID_RETIRED_MON_RE.search(line):
+                failures.append(
+                    f"FAIL: {rel}:{line_no} Mermaid diagram depicts retired "
+                    f"Datadog/Pulumi Monitor flow: {line.strip()}"
+                )
+    return failures
+
+
+def _claims_grug_secrets_holds_aws_creds(text: str) -> bool:
+    if not _GRUG_SECRETS_RE.search(text):
+        return False
+    for match in _AWS_CRED_RE.finditer(text):
+        prefix = text[max(0, match.start() - 32) : match.start()]
+        if not _CRED_NEGATION_RE.search(prefix):
+            return True
+    return False
+
+
+def _check_grug_secrets_credential_claims(docs: dict[str, str]) -> list[str]:
+    failures: list[str] = []
+    for rel, text in docs.items():
+        for line_no, para in _active_paragraphs(text):
+            if _claims_grug_secrets_holds_aws_creds(para):
+                failures.append(
+                    f"FAIL: {rel}:{line_no} claims grug-secrets carries AWS "
+                    f"credentials (grug-secrets is app config only): {para[:120]}"
+                )
+    return failures
+
+
+def _check_background_thread_elder_claims(docs: dict[str, str]) -> list[str]:
+    failures: list[str] = []
+    for rel, text in docs.items():
+        for line_no, para in _active_paragraphs(text):
+            if (
+                _ELDER_RE.search(para)
+                and _BG_THREAD_RE.search(para)
+                and not _COMPAT_QUALIFIER_RE.search(para)
+            ):
+                failures.append(
+                    f"FAIL: {rel}:{line_no} claims Elder runs on a background "
+                    f"thread outside a historical/compatibility note: {para[:120]}"
+                )
+    return failures
+
+
 def _check_make_targets(
     docs: dict[str, str], makefile_targets: set[str]
 ) -> list[str]:
@@ -374,6 +507,7 @@ def _check_elder_shared_env(
     failures: list[str] = []
     elder_rels = (WEBHOOK_MANIFEST_REL, CONSUMER_MANIFEST_REL, POLLER_MANIFEST_REL)
     for key in (
+        "GRUG_REVIEW_BACKEND_PRIORITY",
         "GRUG_REVIEW_DEPTH",
         "GRUG_OPENROUTER_REVIEW_MODEL",
         "GRUG_DISABLED_BACKENDS",
@@ -386,7 +520,7 @@ def _check_elder_shared_env(
             )
             continue
         expected = next(iter(unique))
-        if key == "GRUG_OPENROUTER_REVIEW_MODEL":
+        if key in ("GRUG_REVIEW_BACKEND_PRIORITY", "GRUG_OPENROUTER_REVIEW_MODEL"):
             failures.extend(
                 _check_exact_env_var(docs, key, expected, WEBHOOK_MANIFEST_REL)
             )
@@ -485,6 +619,10 @@ def check_repo(root: Path | None = None) -> list[str]:
     failures: list[str] = []
     failures.extend(_check_make_targets(docs, makefile_targets))
     failures.extend(_check_retired_monitoring(docs))
+    failures.extend(_check_broken_drill_urls(docs))
+    failures.extend(_check_retired_mermaid_observability(docs))
+    failures.extend(_check_grug_secrets_credential_claims(docs))
+    failures.extend(_check_background_thread_elder_claims(docs))
     failures.extend(_check_replicas_and_strategy(docs, manifests))
     rerun_workers = manifests[CONSUMER_MANIFEST_REL].env.get("GRUG_RERUN_WORKERS", "")
     if not rerun_workers:

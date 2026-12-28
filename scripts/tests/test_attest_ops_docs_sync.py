@@ -200,6 +200,7 @@ def test_rejects_settle_seconds_drift(tmp_path: Path):
 @pytest.mark.parametrize(
     ("env_key", "mutated_val"),
     [
+        ("GRUG_REVIEW_BACKEND_PRIORITY", "synthetic-priority"),
         ("GRUG_REVIEW_DEPTH", "synthetic-mode"),
         ("GRUG_OPENROUTER_REVIEW_MODEL", "vendor/synthetic-model:free"),
         ("GRUG_DISABLED_BACKENDS", "synthetic-backend"),
@@ -437,3 +438,167 @@ def test_reports_missing_single_manifest_env_key(
     assert any(
         f"{manifest_rel} is missing {env_key}" in f for f in failures
     ), failures
+
+
+def test_rejects_single_manifest_review_backend_priority_disagreement(tmp_path: Path):
+    """Changing GRUG_REVIEW_BACKEND_PRIORITY in one Elder manifest fails parity."""
+    root = _copy_minimal_repo(tmp_path)
+    manifest_path = root / "k8s/poller-cronjob.yaml"
+    cfg = PARSE_MANIFEST(
+        manifest_path.read_text(encoding="utf-8"), "k8s/poller-cronjob.yaml"
+    )
+    old_val = cfg.env["GRUG_REVIEW_BACKEND_PRIORITY"]
+    mutated = "cave" if old_val != "cave" else "cloud"
+    _replace_once(
+        manifest_path,
+        f"name: GRUG_REVIEW_BACKEND_PRIORITY, value: {old_val}",
+        f"name: GRUG_REVIEW_BACKEND_PRIORITY, value: {mutated}",
+    )
+    failures = CHECK_REPO(root)
+    assert any("GRUG_REVIEW_BACKEND_PRIORITY" in f for f in failures), failures
+
+
+@pytest.mark.parametrize("doc_rel", ("docs/RUNBOOK.md", "docs/NETWORK-TOPOLOGY.md"))
+def test_rejects_broken_apex_api_drill_url_in_active_section(
+    tmp_path: Path, doc_rel: str
+):
+    """Active grug.lol/api/ URLs fail because Cloudflare Pages defines no /api route."""
+    root = _copy_minimal_repo(tmp_path)
+    doc = root / doc_rel
+    doc.write_text(
+        doc.read_text(encoding="utf-8")
+        + "\nVerify with `curl -fsS https://grug.lol/api/me`.\n",
+        encoding="utf-8",
+    )
+    failures = CHECK_REPO(root)
+    assert any("grug.lol/api/" in f for f in failures), failures
+
+
+def test_historical_section_allows_archived_apex_api_url(tmp_path: Path):
+    """Archived grug.lol/api/ references inside Historical sections are preserved."""
+    root = _copy_minimal_repo(tmp_path)
+    runbook = root / "docs/RUNBOOK.md"
+    runbook.write_text(
+        runbook.read_text(encoding="utf-8")
+        + "\n### Historical drill note\n\n"
+        + "Earlier drills curled https://grug.lol/api/me before the api subdomain split.\n",
+        encoding="utf-8",
+    )
+    assert CHECK_REPO(root) == []
+
+
+def test_allows_api_subdomain_urls_in_active_section(tmp_path: Path):
+    """Valid api.grug.lol endpoints (readyz and /api/v1/*) pass the drill URL check."""
+    root = _copy_minimal_repo(tmp_path)
+    runbook = root / "docs/RUNBOOK.md"
+    runbook.write_text(
+        runbook.read_text(encoding="utf-8")
+        + "\nProbe `https://api.grug.lol/readyz` and `https://api.grug.lol/api/v1/health`.\n",
+        encoding="utf-8",
+    )
+    assert CHECK_REPO(root) == []
+
+
+@pytest.mark.parametrize(
+    ("mermaid_line", "expected"),
+    [
+        (
+            "    Browser->>DD: DD_RUM.init() -> session open",
+            "retired Datadog RUM",
+        ),
+        (
+            "    participant DD as Datadog RUM intake (browser-intake-datadoghq.com)",
+            "retired Datadog RUM",
+        ),
+        (
+            '    RUM["DD RUM service:grug-web"]',
+            "retired Datadog RUM",
+        ),
+        (
+            "    Web->>Web: npm run build (Vite inlines VITE_DD_RUM_*)",
+            "retired Datadog RUM",
+        ),
+        (
+            '    MON["DD Monitors (Pulumi)"]',
+            "retired Datadog/Pulumi Monitor",
+        ),
+        (
+            "    MON -. watches kubernetes_state.* .-> API",
+            "retired Datadog/Pulumi Monitor",
+        ),
+    ],
+)
+def test_rejects_retired_rum_and_monitor_mermaid_nodes(
+    tmp_path: Path, mermaid_line: str, expected: str
+):
+    """Active Mermaid diagrams depicting retired RUM or Pulumi Monitor flows fail."""
+    root = _copy_minimal_repo(tmp_path)
+    topo = root / "docs/NETWORK-TOPOLOGY.md"
+    topo.write_text(
+        topo.read_text(encoding="utf-8")
+        + f"\n```mermaid\nflowchart LR\n{mermaid_line}\n```\n",
+        encoding="utf-8",
+    )
+    failures = CHECK_REPO(root)
+    assert any(expected in f for f in failures), failures
+
+
+@pytest.mark.parametrize("doc_rel", ("docs/RUNBOOK.md", "docs/NETWORK-TOPOLOGY.md"))
+def test_rejects_active_grug_secrets_aws_credential_claim(
+    tmp_path: Path, doc_rel: str
+):
+    """Active claims that grug-secrets carries AWS credentials fail."""
+    root = _copy_minimal_repo(tmp_path)
+    doc = root / doc_rel
+    doc.write_text(
+        doc.read_text(encoding="utf-8")
+        + "\n| `grug-secrets` | Carries the AWS credential for SSM reads |\n",
+        encoding="utf-8",
+    )
+    failures = CHECK_REPO(root)
+    assert any("grug-secrets carries AWS credentials" in f for f in failures), failures
+
+
+def test_allows_negated_grug_secrets_aws_credential_statement(tmp_path: Path):
+    """Explicitly negated grug-secrets statements (never AWS credentials) pass."""
+    root = _copy_minimal_repo(tmp_path)
+    topo = root / "docs/NETWORK-TOPOLOGY.md"
+    topo.write_text(
+        topo.read_text(encoding="utf-8")
+        + "\n`grug-secrets` holds app config only and never AWS credentials.\n",
+        encoding="utf-8",
+    )
+    assert CHECK_REPO(root) == []
+
+
+@pytest.mark.parametrize("doc_rel", ("docs/RUNBOOK.md", "docs/NETWORK-TOPOLOGY.md"))
+def test_rejects_active_background_thread_elder_claim(
+    tmp_path: Path, doc_rel: str
+):
+    """Active claims that Elder runs on a background thread fail (including wrapped lines)."""
+    root = _copy_minimal_repo(tmp_path)
+    doc = root / doc_rel
+    doc.write_text(
+        doc.read_text(encoding="utf-8")
+        + "\nThe heavy Elder review is already off-loop on a\nbackground thread (#368).\n",
+        encoding="utf-8",
+    )
+    failures = CHECK_REPO(root)
+    assert any("background thread" in f for f in failures), failures
+
+
+def test_allows_compatibility_only_and_historical_background_thread_notes(
+    tmp_path: Path,
+):
+    """Compatibility-only or Historical notes mentioning Elder background thread pass."""
+    root = _copy_minimal_repo(tmp_path)
+    runbook = root / "docs/RUNBOOK.md"
+    runbook.write_text(
+        runbook.read_text(encoding="utf-8")
+        + "\nThe Elder background thread is compatibility-only when durable SQS is off.\n"
+        + "\n### Historical async notes\n\n"
+        + "Elder originally ran on a background thread before SQS.\n",
+        encoding="utf-8",
+    )
+    assert CHECK_REPO(root) == []
+

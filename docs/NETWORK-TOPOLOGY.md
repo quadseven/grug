@@ -2,7 +2,7 @@
 
 Mermaid's flowchart auto-layout produces overlapping edges on dense topologies — this doc uses **tables for static state** + **sequence diagrams for flows** (which render cleanly). Only the observability fan-out diagram (Section H) stays as a flowchart because the visual relationship is what's load-bearing.
 
-> **Last meaningful update:** 2026-06-16 — rewritten for the self-hosting cutover (#354/#368). The backend left AWS Lambda for Kubernetes: `api.grug.lol` + `webhook.grug.lol` now resolve through a **Cloudflare tunnel** to in-cluster Services (not CF Workers + Lambda Function URLs), the store is **Postgres `grug_kv` (CNPG)** (not DynamoDB), and async work runs on a **SQS-fed consumer** (not SQS→Lambda event-source mappings). The `grug.lol` landing + SPA + RUM frontend is unchanged (still Cloudflare Pages).
+> **Last meaningful update:** 2026-06-16 — rewritten for the self-hosting cutover (#354/#368). The backend left AWS Lambda for Kubernetes: `api.grug.lol` + `webhook.grug.lol` now resolve through a **Cloudflare tunnel** to in-cluster Services (not CF Workers + Lambda Function URLs), the store is **Postgres `grug_kv` (CNPG)** (not DynamoDB), and async work runs on a **SQS-fed consumer** (not SQS→Lambda event-source mappings). The `grug.lol` landing + SPA frontend is unchanged (still Cloudflare Pages; Datadog RUM was retired in #1223 and is off by default).
 
 External SaaS the stack depends on (flat dependencies, not topology):
 
@@ -37,9 +37,9 @@ Two planes now: a **Kubernetes namespace** (`grug`) holding every runtime worklo
 | Workload | Kind | Shape | Purpose |
 |---|---|---|---|
 | `grug-api` | Deployment (2 replicas) | arm64, 50m/192Mi req, 512Mi limit, RollingUpdate `maxUnavailable:0`, `GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool` | FastAPI HTTP service for the dashboard/OAuth/admin. Serves `:8080`, `/livez` + dependency-aware `/readyz` (#404) |
-| `grug-webhook` | Deployment (2 replicas) | arm64, 50m/448Mi req, 768Mi limit, RollingUpdate `maxUnavailable:0`; `GRUG_K8S_RUNTIME=1`, `GRUG_ELDER_DURABLE_QUEUE=1`, `GRUG_ELDER_SETTLE_SECONDS=5`, `GRUG_REVIEW_DEPTH=tiered`, `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`, `GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool` | GitHub webhook receiver. ACKs in under 10s after persisting a snapshot-scoped Elder job with a 5-second settle duration to SQS |
-| `grug-consumer` | Deployment (2 replicas, RollingUpdate `maxUnavailable: 0`, `maxSurge: 1`) | no HTTP surface; `command: consumer.py`; `GRUG_RERUN_WORKERS=4` per pod (8 total across 2 replicas); `GRUG_REVIEW_DEPTH=tiered`, `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`, `GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool` | Long-polls the SQS FIFO queues, runs quiet-window Elder reviews and explicit reruns, and answers `/grug ask`. Per-PR workload groups preserve local ordering while unrelated work runs concurrently |
-| `grug-poller` | CronJob (`*/15`) | `poller_handler.handler`; `GRUG_REVIEW_DEPTH=tiered`, `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`, `GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool` | Reaction poller, delivery replay, check-run reconciler, and hourly Elder canary (was an EventBridge-scheduled Lambda) |
+| `grug-webhook` | Deployment (2 replicas) | arm64, 50m/448Mi req, 768Mi limit, RollingUpdate `maxUnavailable:0`; `GRUG_K8S_RUNTIME=1`, `GRUG_ELDER_DURABLE_QUEUE=1`, `GRUG_ELDER_SETTLE_SECONDS=5`, `GRUG_REVIEW_BACKEND_PRIORITY=subscription`, `GRUG_REVIEW_DEPTH=tiered`, `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`, `GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool` | GitHub webhook receiver. ACKs in under 10s after persisting a snapshot-scoped Elder job with a 5-second settle duration to SQS |
+| `grug-consumer` | Deployment (2 replicas, RollingUpdate `maxUnavailable: 0`, `maxSurge: 1`) | no HTTP surface; `command: consumer.py`; `GRUG_RERUN_WORKERS=4` per pod (8 total across 2 replicas); `GRUG_REVIEW_BACKEND_PRIORITY=subscription`, `GRUG_REVIEW_DEPTH=tiered`, `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`, `GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool` | Long-polls the SQS FIFO queues, runs quiet-window Elder reviews and explicit reruns, and answers `/grug ask`. Per-PR workload groups preserve local ordering while unrelated work runs concurrently |
+| `grug-poller` | CronJob (`*/15`) | `poller_handler.handler`; `GRUG_REVIEW_BACKEND_PRIORITY=subscription`, `GRUG_REVIEW_DEPTH=tiered`, `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`, `GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool` | Reaction poller, delivery replay, check-run reconciler, and hourly Elder canary (was an EventBridge-scheduled Lambda) |
 
 One Dockerfile (`services/Dockerfile`, ARG SERVICE) builds two images: api runs its own, the rest share the webhook image (full dependency graph); only `command`/env differ. Shared hardening: `runAsNonRoot` (uid 10001), `readOnlyRootFilesystem`, `drop: [ALL]`, `automountServiceAccountToken:false` (the Smasher launcher SA is the exception, #469), arm64 `nodeSelector`, `imagePullSecrets: registry-pull`. Since #389 every workload derives AWS creds from its Roles Anywhere certificate (cert-manager leaf + aws_signing_helper credential_process).
 
@@ -56,7 +56,7 @@ The pods do **not** carry app secrets (App key, OAuth secrets, LLM keys, CF shar
 
 | Resource | Name | Notes |
 |---|---|---|
-| SSM `/grug/*` | App ID, private key, webhook secret, OAuth client id+secret, session-signing secret, CF shared secret, KMS CMK ARN, database URL, DD RUM app id+token, prompt-experiment + fallback flags | Pulumi generates the session-signing and CF shared secrets. See HITL prerequisites for manual inputs. |
+| SSM `/grug/*` | App ID, private key, webhook secret, OAuth client id+secret, session-signing secret, CF shared secret, KMS CMK ARN, database URL, prompt-experiment + fallback flags (DD RUM parameters retired in #1223 and unused while `GRUG_DATADOG_ENABLED` is false) | Pulumi generates the session-signing and CF shared secrets. See HITL prerequisites for manual inputs. |
 | SSM `/infra/llm/*` | `openrouter_api_key`, `poolside_api_key` | Elder LLM backends (shared infra namespace) |
 | SQS FIFO | `grug-rerun-jobs.fifo`, `grug-cave-results.fifo`, `grug-cave-jobs.fifo` (+ DLQs) | `grug-rerun-jobs` carries snapshot-scoped Elder reviews, explicit reruns, and questions in separate bounded workload groups; failures redrive to a DLQ at `maxReceiveCount` |
 | KMS CMK | `grug-tokens` | Envelope-encrypts user OAuth/credential blobs (`crypto/kms_envelope`). `grug-api` holds `kms:Decrypt`; webhook uses the GitHub App JWT instead |
@@ -78,19 +78,14 @@ sequenceDiagram
     participant Browser
     participant CF as Cloudflare Pages<br/>(grug-web)
     participant Bundle as Vite bundle<br/>(dist/index.html + assets/)
-    participant DD as Datadog RUM intake<br/>(browser-intake-datadoghq.com)
 
     Browser->>CF: GET https://grug.lol/
     CF-->>Browser: 200 dist/index.html (no rewrite — implicit index)
     Browser->>Bundle: GET /assets/*.{css,js}
     Bundle-->>Browser: 200 with Cache-Control: max-age=31536000, immutable
-    Browser->>DD: DD_RUM.init() -> session open + first view event
-    Note over DD: service grug-web · env prod
-    DD-->>Browser: 202 Accepted
-    Browser->>DD: (continuous) action / error / resource / long-task events<br/>+ session replay
 ```
 
-Routing rules live in `web/public/_redirects`. **Cardinal rule (learned PR #160):** destinations must NOT end in `.html` — CF Pretty URLs 308-canonicalizes the dest, converting the 200 rewrite into a 301 redirect. This frontend talks only to `api.grug.lol`; the backend migration did not touch it.
+Routing rules live in `web/public/_redirects`. **Cardinal rule (learned PR #160):** destinations must NOT end in `.html` — CF Pretty URLs 308-canonicalizes the dest, converting the 200 rewrite into a 301 redirect. Datadog RUM was retired in #1223 and stays off by default (`GRUG_DATADOG_ENABLED=false` in `.github/workflows/web.deploy.yml`). This frontend talks only to `api.grug.lol`; the backend migration did not touch it.
 
 ---
 
@@ -145,7 +140,7 @@ sequenceDiagram
     participant PG as Postgres grug_kv
     participant SQS as SQS grug-rerun-jobs
     participant C as grug-consumer pod
-    participant LLM as Elder LLM chain<br/>(tiered; OR nvidia/nemotron-3-ultra-550b-a55b:free)
+    participant LLM as Elder LLM chain<br/>(tiered; priority=subscription)
 
     GH->>CFDNS: POST /webhook/github<br/>X-Hub-Signature-256: sha256=...
     CFDNS->>Worker: route webhook.grug.lol/*
@@ -188,7 +183,7 @@ sequenceDiagram
     CFDNS-->>GH: response
 ```
 
-The webhook never decrypts user tokens - it authenticates as the GitHub App (JWT signed with `/grug/github-app-private-key`). Elder's normal hot path is durable before the ACK, so either pod may restart without losing queued work. SQS visibility and ownership-token database leases renew during long reviews. The consumer supplies bounded, redacted intent and code/runtime context to review discovery. Candidate findings are reduced to file-scoped evidence packets for the permanently hot owned judge; only a redacted packet may fall back to the cloud judge. Production runs `GRUG_REVIEW_DEPTH=tiered` (coder arm on every PR; reasoner only on escalation or sample) with `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free` and `GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool`. Write-authorized reactions train only real producer spans: confirmed findings become positive examples and false positives become AVOID guidance. The legacy in-process Elder worker is compatibility-only when `GRUG_ELDER_DURABLE_QUEUE` is absent or false.
+The webhook never decrypts user tokens - it authenticates as the GitHub App (JWT signed with `/grug/github-app-private-key`). Elder's normal hot path is durable before the ACK, so either pod may restart without losing queued work. SQS visibility and ownership-token database leases renew during long reviews. The consumer supplies bounded, redacted intent and code/runtime context to review discovery. Candidate findings are reduced to file-scoped evidence packets for the permanently hot owned judge; only a redacted packet may fall back to the cloud judge. Production runs `GRUG_REVIEW_BACKEND_PRIORITY=subscription` and `GRUG_REVIEW_DEPTH=tiered` (coder arm on every PR; reasoner only on escalation or sample) with `GRUG_OPENROUTER_REVIEW_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free` and `GRUG_DISABLED_BACKENDS=openrouter,poolside,free-pool`. Write-authorized reactions train only real producer spans: confirmed findings become positive examples and false positives become AVOID guidance. The legacy in-process Elder worker is compatibility-only when `GRUG_ELDER_DURABLE_QUEUE` is absent or false.
 
 ---
 
@@ -199,7 +194,7 @@ sequenceDiagram
     autonumber
     participant Q1 as SQS grug-rerun-jobs.fifo
     participant Q2 as SQS grug-cave-results.fifo
-    participant C as grug-consumer pod<br/>(3 rerun workers per pod, 2 replicas)
+    participant C as grug-consumer pod<br/>(4 rerun workers per pod, 2 replicas)
     participant PG as Postgres grug_kv
     participant GH as GitHub Checks API
     participant DLQ as SQS DLQ
@@ -264,8 +259,8 @@ sequenceDiagram
         K8S->>K: seed grug-secrets / registry-pull (SSM+SQS+S3 lookups + registry creds)
         K8S->>K: sed-pin REGISTRY/TAG placeholders -> digest, kubectl apply -k, rollout status, poller smoke job
     and frontend (CF Pages)
-        Web->>OIDC: assume grug-gha-deploy (read CF + RUM ids from SSM)
-        Web->>Web: npm run build (Vite inlines VITE_DD_RUM_*), wrangler pages deploy
+        Web->>OIDC: assume grug-gha-deploy (read CF token + account id from SSM)
+        Web->>Web: npm run build (GRUG_DATADOG_ENABLED=false), wrangler pages deploy
     end
 ```
 
@@ -296,27 +291,32 @@ flowchart LR
     WH["grug-webhook pod"]
     CON["grug-consumer pod"]
     POLL["grug-poller CronJob"]
-    SPA["React SPA + static HTML<br/>(in browser)"]
 
-    AGENT["node-local DD agent<br/>(DD_AGENT_HOST = status.hostIP)<br/>DogStatsD 8125 / APM 8126"]
-    APM["DD APM + LLM Obs<br/>service:grug-api · grug-webhook<br/>grug-consumer · grug-poller<br/>ml_app:grug-elder"]
-    LOGS["DD Logs<br/>(DD_LOGS_INJECTION, trace-correlated)"]
-    RUM["DD RUM<br/>service:grug-web"]
-    MON["DD Monitors (Pulumi)<br/>KSM workload-not-ready / crashloop /<br/>restart-spike / poller-unhealthy +<br/>SQS backlog + cave fallback"]
+    KLOGS["kubectl -n grug logs<br/>(active stdout triage)"]
+    GH["GitHub alert issues<br/>(GRUG_OPERATOR_ALERT_REPO)"]
+    STATE["AWS SQS + Postgres grug_kv<br/>(direct queue/DB inspection)"]
+    AGENT["node-local DD agent (opt-in only)<br/>GRUG_DATADOG_ENABLED=true<br/>DogStatsD 8125 / APM 8126"]
+    APM["DD APM + LLM Obs + Logs<br/>(off by default)"]
 
-    API --> AGENT
-    WH --> AGENT
-    CON --> AGENT
-    POLL --> AGENT
-    AGENT -- traces --> APM
-    AGENT -- logs --> LOGS
-    SPA -- view / action / error + replay --> RUM
-    MON -. watches kubernetes_state.* + logs .-> API
+    API --> KLOGS
+    WH --> KLOGS
+    CON --> KLOGS
+    POLL --> KLOGS
+    WH --> GH
+    CON --> GH
+    POLL --> GH
+    CON --> STATE
+    POLL --> STATE
+    API -. opt-in .-> AGENT
+    WH -. opt-in .-> AGENT
+    CON -. opt-in .-> AGENT
+    POLL -. opt-in .-> AGENT
+    AGENT -. opt-in .-> APM
 
-    classDef green fill:#1b5e20,stroke:#4caf50,stroke-width:2px,color:#fff
-    classDef yellow fill:#f57f17,stroke:#ffc107,stroke-width:2px,color:#fff
-    class APM,LOGS,RUM green
-    class MON,AGENT yellow
+    classDef active fill:#1b5e20,stroke:#4caf50,stroke-width:2px,color:#fff
+    classDef optin fill:#455a64,stroke:#90a4ae,stroke-width:2px,color:#fff,stroke-dasharray: 5 5
+    class KLOGS,GH,STATE active
+    class AGENT,APM optin
 ```
 
 | Pillar | Status | Notes |
@@ -337,7 +337,7 @@ flowchart LR
 | `grug-tokens` KMS CMK | Envelope-encrypts every user OAuth/credential blob; the api OAuth callback 500s without `kms:Decrypt` on it (`GRUG_KMS_CMK_ARN` must be in the pod secret — its omission is exactly what broke first-sign-in once) |
 | Postgres `grug_kv` (CNPG) | The store. Unreachable on 5432 = `/readyz` fails (#404), rollouts stall on the last-good pod, every dashboard/webhook read errors |
 | in-cluster registry + `registry-pull` Secret | Every pod pulls its image from here. A bad/expired pull credential = `ImagePullBackOff` cluster-wide for grug |
-| `grug-secrets` seed (deploy workflow) | Carries the AWS credential that authorizes all runtime SSM reads + the DB URL + queue URLs. A broken seed outages every pod — the workflow fails the deploy on any empty/`None` value before the destructive secret re-create |
+| `grug-secrets` seed (deploy workflow) | Carries app configuration only (`AWS_DEFAULT_REGION`, `GRUG_DATABASE_URL`, `GRUG_KMS_CMK_ARN`, the three `*_QUEUE_URL`s, and `GRUG_CAVE_DIFF_BUCKET`) — never AWS credentials (runtime SSM reads use Roles Anywhere; both the deploy seed and pod boot proofs refuse static AWS keys). A broken seed outages every pod — the workflow fails the deploy on any empty/`None` value before the destructive secret re-create |
 | cert-manager / pki-intermediate | Issues + renews the 6h `grug-pki` leaf every workload's AWS access rides on (#389). A stuck renewal crashes pods loud (boot proofs) and fails the `*/15 * * * *` `grug-poller` CronJob (`k8s/poller-cronjob.yaml`, which runs `_prove_roles_anywhere_identity()` in `services/webhook/poller_handler.py`) |
 | `grug-gha-deploy` IAM role | OIDC-trust-scoped to the repo; reads `/grug/*` for the seed and runs `pulumi up`. Both deploy planes depend on it |
 
@@ -351,8 +351,8 @@ See `docs/SELF_HOST.md` + `docs/HITL_PREREQUISITES.md` for the full operator run
 2. **`pulumi up`** (`iac.deploy.yml`) generates the session-signing and CF shared secrets in SSM and creates the KMS CMK, OIDC role, SQS FIFO queues and DLQs, and S3 cave bucket. The stack still includes the legacy `grug-main` table.
 3. **Provision Postgres** — the `grug_kv` table on the shared CNPG cluster; put its DSN in `/grug/database-url`.
 4. **Stand up the CF edge** — a `cloudflared` tunnel to the in-cluster Services; set `/grug/{api,webhook}-upstream-host` to the tunnel hostnames and `/grug/cf-shared-secret`; deploy the `*-host-rewrite` Workers via `infra/cloudflare/deploy.sh` (binds the routes, injects the secret, points upstream at the tunnel host).
-5. **First `deploy.k8s.yml` run** — builds + pushes the arm64 images, joins the tailnet, seeds the three Secrets, applies `k8s/` by digest, waits on rollout + the poller smoke job.
-6. **First `web.deploy.yml` run** — builds + `wrangler pages deploy` the `grug-web` CF Pages project (with RUM ids from SSM).
+5. **First `deploy.k8s.yml` run** — builds + pushes the arm64 images, joins the tailnet, seeds `grug-secrets` (app config only) and `registry-pull` (in `grug` and `grug-trial`), applies `k8s/` by digest, waits on rollout + the poller smoke job.
+6. **First `web.deploy.yml` run** — builds + `wrangler pages deploy` the `grug-web` CF Pages project (Datadog RUM is retired and off by default unless `GRUG_DATADOG_ENABLED=true`).
 7. **GitHub App registration** — create/point the App: webhook URL `https://webhook.<domain>/webhook/github`, setup URL `https://<domain>/dashboard`; copy the App id + private key into SSM (step 1).
 
 ---
@@ -375,4 +375,4 @@ When a new public surface, workload, or cross-tier edge lands:
 2. If it changes a flow, update the relevant sequence diagram in **C / D / E / F / G**.
 3. If it adds or moves a trust boundary, update **H** (and `k8s/networkpolicy.yaml` if it changes segmentation).
 4. If it adds a single point of failure for multiple surfaces, append to **J**.
-5. If observability changes (new service tag, new monitor, new RUM event type), update **I** — both the diagram AND the matrix.
+5. If observability changes (new service tag, alert, or telemetry path), update **I** — both the diagram AND the matrix.
