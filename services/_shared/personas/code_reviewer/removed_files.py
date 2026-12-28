@@ -43,6 +43,7 @@ from collections.abc import Callable, Mapping
 
 import httpx
 
+from personas.code_reviewer.code_search import CodeSearch
 from personas.code_reviewer.diff_parser import file_changes
 from personas.code_reviewer.persona import Finding
 from personas.code_reviewer.test_paths import is_test_file
@@ -259,24 +260,11 @@ def find_referrer_candidates(
         raise RemovedReferenceCheckIncomplete(
             f"{len(removed)} deleted files, over the {MAX_SEARCHED}-search cap"
         )
+    code_search = CodeSearch(install_token, owner, repo, per_page=MAX_REFERRERS)
     paths: list[str] = []
     for path in removed:
         try:
-            resp = httpx.get(
-                "https://api.github.com/search/code",
-                params={
-                    "q": f'"{search_term(path)}" repo:{owner}/{repo}',
-                    "per_page": MAX_REFERRERS,
-                },
-                headers={
-                    "Authorization": f"Bearer {install_token}",
-                    "Accept": "application/vnd.github+json",
-                    "X-GitHub-Api-Version": "2022-11-28",
-                },
-                timeout=_SEARCH_TIMEOUT,
-            )
-            resp.raise_for_status()
-            body = resp.json()
+            body = code_search.search(search_term(path), timeout=_SEARCH_TIMEOUT).json()
         except (httpx.HTTPStatusError, httpx.RequestError, ValueError) as e:
             raise RemovedReferenceCheckIncomplete(f"search failed: {type(e).__name__}") from e
         items = body.get("items") if isinstance(body, dict) else None

@@ -10,75 +10,31 @@ per-process, so N independently-bucketed replicas would each permit up
 to the full limit on their own - Nx the real ceiling - and the overshoot
 would surface only as silent 429s from the provider.
 
-Admission is a plain pessimistic `SELECT ... FOR UPDATE` read-check-
-write: ensure the (pk, sk) row exists, lock it, read the current count,
-and conditionally increment. A second, concurrent caller's own
-`SELECT ... FOR UPDATE` on the SAME row provably blocks until the first
-commits, then re-reads the FRESH post-commit value - the textbook
-pattern for "check-then-conditionally-increment", not dependent on any
-INSERT-conflict-resolution subtlety.
+All operations reuse the shared `pg_base.get_pool()` connection pool
+(`GRUG_PG_POOL_MAX`, default 5) instead of opening unpooled connections
+per request. Each checked bucket runs a single atomic CTE:
+`INSERT INTO grug_kv ... ON CONFLICT (pk, sk) DO UPDATE ... WHERE count
+< limit RETURNING count`, paired with a `UNION ALL` fallback branch that
+returns `(admitted=False, count)` on rejection without a separate peek
+round-trip. Under PostgreSQL `READ COMMITTED`, `ON CONFLICT DO UPDATE`
+waits for concurrent writers on the same `(pk, sk)` key and re-evaluates
+the `WHERE` predicate against the latest committed tuple. Earlier
+versions of this upsert shape over-admitted under concurrent load
+(including when using `ConnectionPool`, when #875 moved off the pool
+before #877 identified that real-clock `maybe_purge_expired` racing
+against a stale `now`-derived TTL was deleting and resetting rows
+mid-window). With real-wall-clock TTL anchoring in place, the 40-thread
+and 16-process concurrency tests in `services/api/tests/test_pg_stores.py`
+pin the corrected behavior over `pg_base.get_pool()`.
 
-DELIBERATELY bypasses `pg_base.get_pool()` (`psycopg_pool.ConnectionPool`)
-for this specific operation and opens its own short-lived `psycopg.connect()`
-per call instead - see `_connect()`. This is the one adapter in this
-codebase NOT using the shared pool, and that divergence is load-bearing,
-not stylistic:
-
-Two independently-designed admission queries were built and verified
-correct in isolation (raw `psql`, raw `psycopg.connect()`, and every
-local run) - first an `INSERT ... ON CONFLICT DO UPDATE ... WHERE count
-< limit` upsert (the same shape `claim_delivery`'s win-once boolean claim
-uses), then this module's `SELECT ... FOR UPDATE` read-check-write.
-BOTH measurably over-admitted under real concurrent load THROUGH
-`ConnectionPool` - reproduced in CI (7/20 threads, 4/6 and 6/16
-processes, all admitted when only `limit` should have been) and,
-independently, in dozens of repeated local runs (both the thread and the
-multi-process test) - while the IDENTICAL SQL run over `psycopg.connect()`
-directly, with no other change, was clean across 20+ repeated trials at
-the same concurrency. The two queries share only one thing: hitting
-Postgres through the pool. The exact ConnectionPool mechanism responsible
-was not pinned down (candidates include its background connection-health
-check, which briefly flips a checked-out connection's `autocommit` state,
-and its checkout/return bookkeeping under heavy simultaneous contention);
-what is verified, repeatedly and directly, is that removing the pool from
-this one path removes the bug. A short-lived direct connection per call is
-an acceptable tradeoff here: this limiter is called at most a few times
-per second even at OpenRouter's own published ceiling (20/min), nowhere
-near a volume where per-call connection setup matters, and correctness
-under contention is the entire point of the feature. Every other
-adapter's usage of `pg_base.get_pool()` elsewhere in this codebase is
-unaffected by this - only this module's admission queries were ever
-observed to require it.
-
-grug#877: moving off the pool reduced, but did not eliminate, the
-over-admission - it kept reproducing on main after #875 merged (7/16
-processes admitted instead of 5). The remaining cause was NOT the
-admission SQL: isolated from everything else (30 consecutive trials,
-40-way thread concurrency, `pg_base.maybe_purge_expired` stubbed out),
-the exact `SELECT ... FOR UPDATE` pattern above was airtight. The
-culprit was this module's TTL. `maybe_purge_expired` runs unconditionally
-on a fresh process's first call (no cross-process cooldown - `_last_purge`
-is a plain module global) and deletes any `grug_kv` row whose `ttl` is at
-or before Postgres's REAL `now()`. `try_reserve_slot`'s TTL used to be
-computed from the CALLER-supplied `now` (via `_minute_bucket`/`ts`), not
-the real clock. Every caller that matters in production passes no `now`
-(`openrouter_free_limiter.acquire_free_tier_slot` never does), so `ts`
-IS real time there and the TTL was always safely ahead of it - but the
-concurrency test pins `now` to a fixed constant for determinism, and that
-constant goes stale with the passage of real time. Once the fixed value
-is far enough in the past, the row this function creates is already
-"expired" by `maybe_purge_expired`'s real-clock standard from the moment
-it exists: a purge racing in from a DIFFERENT one of the N contending
-processes can delete it mid-window, and the next `_try_increment`'s
-`INSERT ... ON CONFLICT DO NOTHING` then recreates it at count=0 -
-silently resetting the limiter and admitting more than `limit` overall.
-Reproduced directly: forcing `maybe_purge_expired` to run repeatedly
-during a 5-slot/40-caller race pushed admits from 5 to 15. The fix
-anchors the TTL to the real wall clock instead of `ts` - the bucket keys
-(`minute_sk`/`day_sk`) still use `ts`, so a replayed historical `now`
-still lands in the right logical window; only the "when may this row be
-reclaimed" deadline no longer depends on how far `ts` has drifted from
-the actual clock.
+#877: row TTLs are anchored to the REAL wall clock rather than the
+caller-supplied `now` timestamp. `pg_base.maybe_purge_expired` runs once
+per process-hour and deletes any `grug_kv` row whose `ttl` is at or
+before Postgres's `now()`. Pinning `now` to a historical constant in
+tests (or replaying an old timestamp) still places the bucket key
+(`MIN#...`/`DAY#...`) in the right logical window, while anchoring `ttl`
+to the real clock prevents a concurrent purge from deleting an active
+counter mid-window and resetting it to 0.
 """
 
 from __future__ import annotations
@@ -100,16 +56,41 @@ log = logging.getLogger("grug.adapters.pg_rate_limit_store")
 # only has to outlive the window it counts, not be exact.
 _WINDOW_TTL_SLACK_SECONDS = 120
 
+_MINUTES_PER_DAY = 1440
+
+_ATOMIC_INCREMENT_SQL = """
+WITH upserted AS (
+    INSERT INTO grug_kv (pk, sk, data, ttl)
+    VALUES (%(pk)s, %(sk)s, jsonb_build_object('count', 1), %(ttl)s)
+    ON CONFLICT (pk, sk) DO UPDATE
+    SET data = grug_kv.data || jsonb_build_object(
+            'count', COALESCE((grug_kv.data->>'count')::int, 0) + 1
+        ),
+        ttl = %(ttl)s
+    WHERE COALESCE((grug_kv.data->>'count')::int, 0) < %(limit)s
+    RETURNING (data->>'count')::int AS count
+)
+SELECT true AS admitted, count FROM upserted
+UNION ALL
+SELECT false AS admitted, COALESCE((data->>'count')::int, 0) AS count
+FROM grug_kv
+WHERE pk = %(pk)s AND sk = %(sk)s
+  AND NOT EXISTS (SELECT 1 FROM upserted)
+LIMIT 1
+"""
+
 
 @dataclass(frozen=True, slots=True)
 class ReservationResult:
     """Outcome of one `try_reserve_slot` attempt.
 
     `minute_count`/`day_count` are the counters AS OF this attempt (best
-    effort: the post-increment value when this window's increment ran,
-    otherwise a fresh peek) - callers use them for utilisation telemetry,
-    never for a second admission decision (the reservation itself already
-    made the only decision that matters).
+    effort: the post-increment value when admitted, or the current count
+    from the atomic statement on rejection; `day_count` is 0 when the day
+    bucket is skipped or not reached after a minute rejection). Callers
+    use them for utilization telemetry, never for a second admission
+    decision (the reservation itself already made the only decision that
+    matters).
     """
 
     admitted: bool
@@ -125,97 +106,71 @@ def _day_bucket(ts: datetime) -> str:
     return ts.strftime("%Y-%m-%d")
 
 
-def _connect() -> psycopg.Connection:
-    """A short-lived, unpooled connection for the admission queries - see
-    the module docstring for why this bypasses `pg_base.get_pool()`."""
-    return psycopg.connect(pg_base._database_url(), autocommit=False)
-
-
-def _try_increment(pk: str, sk: str, limit: int, ttl: int) -> int | None:
+def _try_increment(
+    conn: psycopg.Connection,
+    pk: str,
+    sk: str,
+    limit: int,
+    ttl: int,
+) -> tuple[bool, int]:
     """Atomically admit ONE more call into the (pk, sk) counter iff
-    `count < limit`, returning the POST-increment count, or None if the
-    window was already at capacity (this call was NOT admitted - the row
-    is left unchanged).
+    `count < limit`, returning `(True, post_increment_count)` when
+    admitted or `(False, current_count)` when already at capacity.
 
-    Three statements, one transaction (one `psycopg.connect()`, committed
-    on clean `with`-block exit): first ensure the row exists (idempotent
-    `ON CONFLICT DO NOTHING`, count=0, so the row is GUARANTEED present
-    for the next statement - a `SELECT ... FOR UPDATE` cannot lock a row
-    that does not exist yet), then lock and read it, then decide.
+    Guards `limit <= 0` before running the upsert so disabled limits
+    never insert or mutate rows. Under `READ COMMITTED`, if a concurrent
+    insert commits after this statement's snapshot starts and fills the
+    bucket, `upserted` is empty and the fallback `SELECT` sees no row;
+    falling back to `limit` preserves a sensible rejection count.
     """
-    with _connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO grug_kv (pk, sk, data, ttl)
-            VALUES (%(pk)s, %(sk)s, jsonb_build_object('count', 0), %(ttl)s)
-            ON CONFLICT (pk, sk) DO NOTHING
-            """,
-            {"pk": pk, "sk": sk, "ttl": ttl},
-        )
-        row = conn.execute(
-            "SELECT (data->>'count')::int FROM grug_kv "
-            "WHERE pk = %s AND sk = %s FOR UPDATE",
-            (pk, sk),
-        ).fetchone()
-        current = row[0] if row and row[0] is not None else 0
-        if current >= limit:
-            return None
-        new_count = current + 1
-        conn.execute(
-            """
-            UPDATE grug_kv
-            SET data = data || jsonb_build_object('count', %(count)s), ttl = %(ttl)s
-            WHERE pk = %(pk)s AND sk = %(sk)s
-            """,
-            {"count": new_count, "ttl": ttl, "pk": pk, "sk": sk},
-        )
-    return new_count
-
-
-def _peek(pk: str, sk: str) -> int:
-    """Current count for a window WITHOUT incrementing it - telemetry-only
-    read, never used for an admit decision, so a stale value under
-    concurrent writers is harmless (it only ever labels a rejection that
-    already happened). Uses the SHARED pool - unlike `_try_increment`,
-    this is a single plain read with no held lock, so it never exhibited
-    the over-admission this module's docstring documents."""
-    with get_pool().connection() as conn:
-        row = conn.execute(
-            "SELECT data->>'count' FROM grug_kv WHERE pk = %s AND sk = %s",
-            (pk, sk),
-        ).fetchone()
-    return int(row[0]) if row and row[0] is not None else 0
+    if limit <= 0:
+        return False, 0
+    row = conn.execute(
+        _ATOMIC_INCREMENT_SQL,
+        {"pk": pk, "sk": sk, "limit": limit, "ttl": ttl},
+    ).fetchone()
+    if row is None:
+        return False, limit
+    admitted = bool(row[0])
+    count = int(row[1]) if row[1] is not None else limit
+    if not admitted:
+        return False, max(count, limit)
+    return True, count
 
 
 def try_reserve_slot(
     *,
     name: str,
     minute_limit: int,
-    day_limit: int,
+    day_limit: int | None = None,
     now: datetime | None = None,
 ) -> ReservationResult:
-    """Attempt to admit one call under BOTH the per-minute and per-day
-    ceilings for the named account-wide limiter.
+    """Attempt to admit one call under the per-minute ceiling and
+    (optionally) per-day ceiling for the named account-wide limiter.
 
     `name` scopes the counters (e.g. "openrouter_free") so a second
     limiter sharing this store never collides with this one's rows.
-    Admission requires BOTH windows to have room; the two checks are two
-    separate atomic statements (minute, then day), not one joint
+    When `day_limit` is `None` or `day_limit >= minute_limit * 1440`,
+    the day bucket is skipped and `day_count` is returned as 0.
+
+    When both windows are active, admission requires BOTH to have room;
+    the two checks are committed as separate atomic statements (minute,
+    then day) on the same checked-out pooled connection, not one joint
     transaction. If the minute check succeeds but the day check then
     rejects, the minute counter is left incremented - deliberately: the
     day cap being the binding constraint means that minute slot was never
     going to be usable by anyone else in THAT window either, so the
     "waste" is not observable as an incorrect admission anywhere. This
     does NOT weaken the per-window guarantee: each `_try_increment` call
-    independently and correctly enforces its OWN limit (proven under
-    concurrency - see the module docstring), so the total ever admitted
-    for a given window can never exceed that window's limit regardless of
-    whether the minute and day checks share one transaction.
+    independently and correctly enforces its OWN limit, so the total ever
+    admitted for a given window can never exceed that window's limit.
     """
+    if minute_limit <= 0 or (day_limit is not None and day_limit <= 0):
+        return ReservationResult(admitted=False, minute_count=0, day_count=0)
+
     ts = now or datetime.now(timezone.utc)
     pk = f"RATELIMIT#{name}"
     minute_sk = f"MIN#{_minute_bucket(ts)}"
-    day_sk = f"DAY#{_day_bucket(ts)}"
     # TTL is a REAL-wall-clock purge deadline, deliberately NOT derived from
     # `ts` - see the module docstring's grug#877 paragraph for why anchoring
     # it to a caller-supplied `now` let `pg_base.maybe_purge_expired` treat
@@ -228,43 +183,59 @@ def try_reserve_slot(
 
     pg_base.maybe_purge_expired()
 
-    minute_count = _try_increment(pk, minute_sk, minute_limit, minute_ttl)
-    if minute_count is None:
-        return ReservationResult(
-            admitted=False,
-            minute_count=_peek(pk, minute_sk),
-            day_count=_peek(pk, day_sk),
+    with get_pool().connection() as conn:
+        minute_admitted, minute_count = _try_increment(
+            conn, pk, minute_sk, minute_limit, minute_ttl,
         )
-
-    day_count = _try_increment(pk, day_sk, day_limit, day_ttl)
-    if day_count is None:
-        return ReservationResult(
-            admitted=False,
-            minute_count=minute_count,
-            day_count=_peek(pk, day_sk),
+        conn.commit()
+        if not minute_admitted:
+            return ReservationResult(
+                admitted=False,
+                minute_count=minute_count,
+                day_count=0,
+            )
+        if day_limit is None or day_limit >= minute_limit * _MINUTES_PER_DAY:
+            return ReservationResult(
+                admitted=True,
+                minute_count=minute_count,
+                day_count=0,
+            )
+        day_sk = f"DAY#{_day_bucket(ts)}"
+        day_admitted, day_count = _try_increment(
+            conn, pk, day_sk, day_limit, day_ttl,
         )
+        conn.commit()
 
     return ReservationResult(
-        admitted=True, minute_count=minute_count, day_count=day_count,
+        admitted=day_admitted,
+        minute_count=minute_count,
+        day_count=day_count,
     )
 
 
 def try_reserve_day_slot(*, name: str, day_limit: int, now: datetime | None = None) -> bool:
     """Atomically admit one call into `name`'s UTC-day window iff it holds
-    fewer than `day_limit`. The same locked check-and-increment as
-    `try_reserve_slot`, with no minute window: concurrent callers can never
-    admit more than `day_limit` between them."""
+    fewer than `day_limit`. Uses the same single-statement upsert over
+    the shared pool as `try_reserve_slot`, with no minute window:
+    concurrent callers can never admit more than `day_limit` between them."""
+    if day_limit <= 0:
+        return False
     ts = now or datetime.now(timezone.utc)
     day_ttl = int(datetime.now(timezone.utc).timestamp()) + 2 * 86400
     pg_base.maybe_purge_expired()
-    return _try_increment(f"RATELIMIT#{name}", f"DAY#{_day_bucket(ts)}", day_limit, day_ttl) is not None
+    with get_pool().connection() as conn:
+        admitted, _ = _try_increment(
+            conn, f"RATELIMIT#{name}", f"DAY#{_day_bucket(ts)}", day_limit, day_ttl,
+        )
+        conn.commit()
+    return admitted
 
 
 def release_day_slot(*, name: str, now: datetime) -> None:
     """Give back one slot `try_reserve_day_slot` admitted at `now`, for a
     call that was never billed. One atomic decrement that never goes below
     zero; `now` is the reservation's time, so the slot returns to its day."""
-    with _connect() as conn:
+    with get_pool().connection() as conn:
         conn.execute(
             """
             UPDATE grug_kv

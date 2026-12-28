@@ -38,7 +38,7 @@ the bot is `grug-tribe[bot]`, and the at-sign handle belongs to someone else.
 
 | Command | What it does |
 |---|---|
-| `/grug improve` | Elder reviews the PR again and re-posts its findings. When Elder is idle on an exact unchanged approved head with unchanged review-thread state and no open carried threads, this fast-path posts `+1` directly without queueing, adding `grug:reviewing`, or adding an `eyes` reaction (and posts no new formal review). Otherwise, Grug queues the review and the `eyes` reaction flips to `+1` once Elder posts a verdict, or `-1` when the review degraded or was not run. |
+| `/grug improve` | Elder reviews the PR again and re-posts its findings. When Elder is idle on an exact unchanged approved head with an unchanged title and description, unchanged review-thread state and no open carried threads, this fast-path posts `+1` directly without queueing, adding `grug:reviewing`, or adding an `eyes` reaction (and posts no new formal review). Otherwise, Grug queues the review and the `eyes` reaction flips to `+1` once Elder posts a verdict, or `-1` when the review degraded or was not run. |
 | `/grug recheck` | Chief re-runs the Hunt Plan checks. |
 | `/grug ask <question>` | Answers a question about the diff as a reply. A placeholder reply goes up first and turns into the answer in place; the eyes reaction on the question flips to +1 (answered) or -1 (no answer). Unavailable on private repositories (ADR-0030): resolves to the tired-rock fallback with a -1 reaction. |
 | `/grug fix` | Applies every unresolved suggested fix as one commit. |

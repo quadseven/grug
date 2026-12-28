@@ -195,10 +195,9 @@ def test_a_failed_search_is_incomplete():
 
 
 def test_a_rate_limited_search_is_incomplete():
-    limited = MagicMock(spec=httpx.Response)
-    limited.raise_for_status = MagicMock(side_effect=httpx.HTTPStatusError(
-        "403", request=MagicMock(), response=limited,
-    ))
+    limited = httpx.Response(
+        403, request=httpx.Request("GET", "https://api.github.com/search/code"),
+    )
     with (
         patch("httpx.get", return_value=limited),
         pytest.raises(RemovedReferenceCheckIncomplete),
