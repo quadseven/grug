@@ -129,6 +129,12 @@ ENV GRUG_ANALYZER_SANDBOX=/usr/local/bin/grug-analyzer-sandbox
 # exact failure this replaces, and it must die pre-merge rather than in a pod.
 RUN ln -s /opt/grug-opengrep/opengrep.bin /usr/local/bin/opengrep \
  && /usr/local/bin/opengrep --version
+
+# Everything above changes about once a week and is stored between builds
+# (.github/workflows/image-layers.yml builds `runtime` alone). Keep whatever
+# changes with a commit below this line, or no version shares it with the next.
+FROM runtime AS service
+ARG SERVICE
 COPY _shared/ ./_shared/
 COPY ${SERVICE}/ ./
 

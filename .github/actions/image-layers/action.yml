@@ -1,0 +1,29 @@
+name: Image layers
+description: >-
+  The layers of services/Dockerfile's `runtime` stage (Python packages,
+  opengrep, helper binaries) change about once a week, but a hosted runner
+  starts empty and built them anew each time. Every version then shared only
+  the Python base with the one before, and each cluster node kept a whole copy
+  per version. This restores this week's layers, which image-layers.yml builds
+  on main, and starts the builder that can read them. No layers is no failure:
+  the build then makes them itself. Only main writes the cache a pull request
+  or a deploy can read, so no pull request changes what another one builds.
+
+runs:
+  using: composite
+  steps:
+    - name: This week
+      id: week
+      shell: bash
+      run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+    # The key never matches: only the newest entry of the week is wanted.
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .image-layers
+        key: image-layers-${{ runner.arch }}-${{ steps.week.outputs.week }}-none
+        restore-keys: image-layers-${{ runner.arch }}-${{ steps.week.outputs.week }}-
+    - name: Start the builder
+      shell: bash
+      run: |
+        docker buildx create --name image-layers --driver docker-container --use \
+          --driver-opt image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c

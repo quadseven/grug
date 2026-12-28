@@ -28,16 +28,35 @@ handle belongs to an unrelated account.
 | --- | --- | --- | --- | --- |
 | `/grug recheck` | — | Chief | PR author, write+ collaborator, or allowed App bot | Re-runs Chief's Hunt Plan checks on the current PR head. |
 | `/grug improve` | — | Elder | PR author, write+ collaborator, or allowed App bot | Queues an Elder re-review and re-posts its findings. Adds the `grug:reviewing` label while running (or queues behind an in-flight review) and flips the eyes reaction to +1 (verdict posted) or -1 (degraded or not run). |
-| `/grug ask <question>` | `/grug <question>` | Elder | PR author or write+ collaborator | Answers a scoped question about the PR diff as a reply. Works in both PR conversation comments and inline review threads (both thread replies and new inline thread roots, with thread and diff-hunk context). Posts a placeholder reply and updates it in place; the eyes reaction flips to +1 (answered) or -1 (no answer). |
+| `/grug ask <question>` | `/grug <question>` | Elder | PR author or write+ collaborator | Answers a scoped question about the PR diff as a reply. Works in both PR conversation comments and inline review threads (both thread replies and new inline thread roots, with thread and diff-hunk context). Posts a placeholder reply and updates it in place; the eyes reaction flips to +1 (answered) or -1 (no answer). Unavailable on private repositories (ADR-0030): resolves to the tired-rock fallback with a -1 reaction. |
 | `/grug test-gaps` | `/grug test_gaps` | Elder | PR author or write+ collaborator | Runs Smasher's test-gap analysis on demand. Checks the repository's **Elder** toggle before dispatching **Smasher**, and Smasher also enforces deployment-wide fail-closed gates (`get_smasher_enabled()` and `get_smasher_network_policy_enforced()`). The eyes reaction flips to +1 (verdict posted) or -1 (none posted, including when a Smasher deployment gate is off and no check run is created). |
 | `/grug resume` | — | Elder | PR author, write+ collaborator, or allowed App bot | Lifts Elder's auto-pause (five pushes in ten minutes) and reviews changes since the last look. Posts an acknowledgment reply comment on receipt (not an eyes reaction) and settles the command comment with +1 (verdict posted) or -1 (none posted) when finished. |
 | `/grug review` | — | Elder | Write+ collaborator or allowed App bot | Runs one Elder review of the whole PR diff now, on an unchanged approved head too, while keeping auto-pause active. `/grug improve` and `/grug resume` answer such a head as already reviewed. Two `/grug review` commands waiting on one head give one review. Posts an acknowledgment reply comment on receipt (not an eyes reaction) and settles the command comment with +1 (verdict posted) or -1 (none posted) when finished. |
-| `/grug learnings list` / `/grug learnings delete <digest>` | — | Elder | `list`: any commenter; `delete`: write+ collaborator | Lists active remembered markings for the repository (hiding teacher logins below write access) or forgets one marking by digest. |
+| `/grug learnings list` / `/grug learnings delete <digest>` | — | Elder | `list`: any commenter; `delete`: write+ collaborator | Lists active remembered markings for the repository (hiding teacher logins below write access) or forgets one marking by digest. Reply-based learning from finding threads is unavailable on private repositories (ADR-0030): replies are not classified, store no learning, and receive a `confused` reaction. |
 | `/grug accept-removal <path> <sha>` | `/grug accept_removal` | Elder | Repo admin or SSM-listed trusted operator (human `User` only) | Accepts a flagged deletion of a guarded path (`removed-guarded-path`) on the exact 40-character head SHA and queues an Elder re-review. Reacts with eyes when accepted. |
-| `/grug walkthrough` | — | Teller | PR author or write+ collaborator | Adds the `grug:walkthrough` opt-in label and queues a Teller walkthrough immediately on the current head (and on later pushes while the label remains). |
+| `/grug walkthrough` | — | Teller | PR author or write+ collaborator | Adds the `grug:walkthrough` opt-in label and queues a Teller walkthrough immediately on the current head (and on later pushes while the label remains). On private repositories (ADR-0030), Teller publishes a degraded file-stats-only walkthrough with heuristic effort and no AI summary or per-file blurbs. |
 | `/grug fix` | — | Elder | PR author or write+ collaborator | Applies all unresolved committable review suggestions as one bot commit on the PR branch. Refuses fork PRs. Adds an eyes reaction on receipt and settles it to +1 (completed or no-op) or -1 (skipped or failed). |
 | `/grug docstrings` | — | Elder | PR author or write+ collaborator | Generates docstrings for changed public functions in `.py` files only as one bot commit on the PR branch. Refuses fork PRs. Adds an eyes reaction on receipt and settles it to +1 (completed or no-op) or -1 (skipped or failed). |
 | `/grug tests` | — | Elder | PR author or write+ collaborator | Generates unit tests for uncovered changed Python paths as one bot commit on the PR branch. Refuses fork PRs. Adds an eyes reaction on receipt and settles it to +1 (completed or no-op) or -1 (skipped or failed). |
+
+## Private-repository behavior (ADR-0030)
+
+Per [ADR-0030](adr/0030-reviews-of-private-repositories-run-on-self-hosted-models-only.md),
+private repositories, repositories with unknown visibility, and `engine:private`
+pull requests run reviews on self-hosted models only and do not run cloud-only
+interactive features:
+
+- **`/grug ask`:** Unavailable on private repositories. Grug posts the thinking
+  placeholder, then deterministically replaces it with the tired-rock fallback
+  (`Grug not know. The thinking-rock is tired - try again.`) and swaps `eyes`
+  for `-1`.
+- **`/grug walkthrough` (Teller):** Publishes a degraded file-stats-only
+  walkthrough with heuristic effort and no AI summary or per-file blurbs.
+- **Reply-based learning (alongside `/grug learnings`):** Replies to Elder
+  findings on private repositories are not classified, store no learning, and
+  receive a `confused` reaction. `/grug learnings list` and
+  `/grug learnings delete <digest>` still read and manage existing stored
+  markings.
 
 ## Persona toggles
 
