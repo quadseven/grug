@@ -96,9 +96,9 @@ _MERMAID_RETIRED_MON_RE = re.compile(
     r"\b(?:DD\s+Monitors|Pulumi\s+Monitors)\b|\bMON\[|\bMON\s*-\.",
     re.IGNORECASE,
 )
-_GRUG_SECRETS_RE = re.compile(r"\bgrug-secrets\b", re.IGNORECASE)
-_AWS_CRED_RE = re.compile(r"\b(?:static\s+)?aws\s+credentials?\b", re.IGNORECASE)
-_CRED_NEGATION_RE = re.compile(
+_APP_CONFIG_NAME_RE = re.compile(r"\bgrug-secrets\b", re.IGNORECASE)
+_STATIC_AWS_AUTH_RE = re.compile(r"\b(?:static\s+)?aws\s+credentials?\b", re.IGNORECASE)
+_AUTH_NEGATION_RE = re.compile(
     r"\b(?:never|no|not|without|refuse|refuses|forbid|forbids)\b", re.IGNORECASE
 )
 _ELDER_RE = re.compile(r"\belder\b", re.IGNORECASE)
@@ -337,24 +337,24 @@ def _check_retired_mermaid_observability(docs: dict[str, str]) -> list[str]:
     return failures
 
 
-def _claims_grug_secrets_holds_aws_creds(text: str) -> bool:
-    if not _GRUG_SECRETS_RE.search(text):
+def _claims_static_aws_auth(text: str) -> bool:
+    if not _APP_CONFIG_NAME_RE.search(text):
         return False
-    for match in _AWS_CRED_RE.finditer(text):
+    for match in _STATIC_AWS_AUTH_RE.finditer(text):
         prefix = text[max(0, match.start() - 32) : match.start()]
-        if not _CRED_NEGATION_RE.search(prefix):
+        if not _AUTH_NEGATION_RE.search(prefix):
             return True
     return False
 
 
-def _check_grug_secrets_credential_claims(docs: dict[str, str]) -> list[str]:
+def _check_app_config_boundary_claims(docs: dict[str, str]) -> list[str]:
     failures: list[str] = []
     for rel, text in docs.items():
         for line_no, para in _active_paragraphs(text):
-            if _claims_grug_secrets_holds_aws_creds(para):
+            if _claims_static_aws_auth(para):
                 failures.append(
                     f"FAIL: {rel}:{line_no} claims grug-secrets carries AWS "
-                    f"credentials (grug-secrets is app config only): {para[:120]}"
+                    "credentials (grug-secrets is app config only)"
                 )
     return failures
 
@@ -621,7 +621,7 @@ def check_repo(root: Path | None = None) -> list[str]:
     failures.extend(_check_retired_monitoring(docs))
     failures.extend(_check_broken_drill_urls(docs))
     failures.extend(_check_retired_mermaid_observability(docs))
-    failures.extend(_check_grug_secrets_credential_claims(docs))
+    failures.extend(_check_app_config_boundary_claims(docs))
     failures.extend(_check_background_thread_elder_claims(docs))
     failures.extend(_check_replicas_and_strategy(docs, manifests))
     rerun_workers = manifests[CONSUMER_MANIFEST_REL].env.get("GRUG_RERUN_WORKERS", "")
