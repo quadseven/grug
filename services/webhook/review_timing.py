@@ -33,3 +33,10 @@ ELDER_QUEUE_WAIT_MINUTES = 90
 # on the next poll: a check closed earlier queues a second review beside the
 # first.
 ELDER_STUCK_MINUTES = ELDER_QUEUE_WAIT_MINUTES + math.ceil(MAX_REVIEW_LIFE_S / 60)
+
+# What a check says when it is closed because its review was taken for gone.
+# The closed check keeps the external id Elder gave it, so a redelivered
+# review reads these titles to know that nobody reviewed the commit.
+LOST_CHECK_TITLE = "Grug lost track of this review"
+ABANDONED_CHECK_TITLE = "Elder review abandoned"
+UNFINISHED_CHECK_TITLES = frozenset({LOST_CHECK_TITLE, ABANDONED_CHECK_TITLE})
