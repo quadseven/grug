@@ -32,7 +32,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Annotated, Any
@@ -940,48 +940,41 @@ def _resolve_batch_repo_index(
 
 
 def _detect_repo_in_batch(
-    token: str,
     install_id: int,
     repo_id: int,
     full_name: str,
     default_branch: str,
     from_cache: bool,
     cfg: Mapping[str, Any],
-    detect_fn: Any,
-    check_name: str,
+    detect_state: Callable[[str, str], str],
 ) -> tuple[dict[str, Any], bool, bool]:
     """Run live enforcement detection for one repo inside a batch worker.
 
     Returns `(result_dict, cacheable, stale_repo_index)`. Re-raises 401 so
     `with_install_token_retry` can refresh the installation token once.
     """
-    owner, repo_name = full_name.split("/", 1)
     try:
-        state = detect_fn(
-            token, owner, repo_name, default_branch, check_name,
-        ).state
+        state = detect_state(full_name, default_branch)
     except httpx.HTTPStatusError as e:
         if e.response is not None and e.response.status_code == 401:
             raise
         stale = from_cache and e.response is not None and e.response.status_code in (403, 404)
         return _degraded_enforcement_result(install_id, repo_id, cfg, e), False, stale
-    except (httpx.RequestError, ValueError, TypeError, AttributeError, KeyError) as e:
-        # Unreachable, no JSON, or JSON of another shape: it costs this repo's
-        # badge, never the whole batch.
+    except (httpx.RequestError, ValueError) as e:
+        # Unreachable, or an answer that is no JSON (JSONDecodeError): it costs
+        # this repo's badge, never the whole batch.
         return _degraded_enforcement_result(install_id, repo_id, cfg, e), False, False
     stale = from_cache and state == "permission_denied"
     return {"repo_id": repo_id, "enforcement_state": state}, True, stale
 
 
 def _fan_out_batch_detection(
-    token: str,
     install_id: int,
     visible_missed: Sequence[int],
     repo_index: Mapping[int, tuple[str, str]],
     from_cache: bool,
     configs: Mapping[int, Mapping[str, Any]],
-    detect_fn: Any,
-    check_name: str,
+    detect_state: Callable[[str, str], str],
 ) -> dict[int, dict[str, Any]]:
     """Fan out live enforcement detection across visible cache-missed repos
     using a bounded ThreadPoolExecutor and write non-degraded hits to cache."""
@@ -995,15 +988,13 @@ def _fan_out_batch_detection(
         futures = {
             pool.submit(
                 _detect_repo_in_batch,
-                token,
                 install_id,
                 rid,
                 repo_index[rid][0],
                 repo_index[rid][1],
                 from_cache,
                 configs.get(rid, {}),
-                detect_fn,
-                check_name,
+                detect_state,
             ): rid
             for rid in visible_missed
         }
@@ -1069,15 +1060,15 @@ def get_enforcement_batch(
         visible_missed_ref = visible_missed
         if not visible_missed:
             return {}
+
+        def _state(full_name: str, default_branch: str) -> str:
+            owner, repo_name = full_name.split("/", 1)
+            return detect_enforcement(
+                token, owner, repo_name, default_branch, GRUG_DOR_CHECK_NAME,
+            ).state
+
         return _fan_out_batch_detection(
-            token,
-            install_id,
-            visible_missed,
-            repo_index,
-            from_cache,
-            configs,
-            detect_enforcement,
-            GRUG_DOR_CHECK_NAME,
+            install_id, visible_missed, repo_index, from_cache, configs, _state,
         )
 
     try:

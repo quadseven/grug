@@ -1084,8 +1084,9 @@ def test_a_malformed_repo_list_degrades_the_repos_instead_of_dropping_them(monke
     assert rows == {}
 
 
-@pytest.mark.parametrize("error", [ValueError("no JSON"), AttributeError("a str, not a dict")])
-def test_one_unreadable_answer_degrades_only_its_repo(monkeypatch, error):
+def test_one_unreadable_answer_degrades_only_its_repo(monkeypatch):
+    import json
+
     import github_rulesets_client as rules
     import installations as inst
 
@@ -1094,7 +1095,7 @@ def test_one_unreadable_answer_degrades_only_its_repo(monkeypatch, error):
 
     def _detect(_t, _o, repo, _b, _c):
         if repo == "r1":
-            raise error
+            json.loads("<html>")  # what resp.json() raises on a page that is no JSON
         return rules.EnforcementDetection("none", None)
 
     monkeypatch.setattr(rules, "detect_enforcement", _detect)
