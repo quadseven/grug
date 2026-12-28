@@ -172,7 +172,7 @@ steering files never load and a PR cannot loosen its own review.
 | `ignore` | Path globs Elder never reviews |
 | `corpus` | Path globs marking a labeled defect corpus: Elder reads them as data, drops findings anchored on them, counts them as reviewed, and names them in the check summary |
 | `path_instructions` | Extra review instructions for files matching a path |
-| `min_inline_severity` | Findings below this level stay in the summary, with no inline comment |
+| `min_inline_severity` | Findings below this level (default `medium`, security findings excepted) get no inline comment and need no answer: the summary lists them, and the one board comment gives each with its message, up to 1500 characters and 20 notes, and says how many more the summary holds. `low` posts every finding inline |
 | `skip_prs` | Skip Elder and Teller for PRs matching `authors`, `labels` or `title_patterns` |
 | `security_review_paths` | Path globs that replace the default sensitive-path list for the code-only security pass (an empty list turns the pass off for the repo) |
 | `elder_blocking_cap` | Max blocking model findings per PR that post inline (default `5`; `0` for no cap); requires `GRUG_COMMENT_BUDGET` on the deployment |
@@ -187,7 +187,7 @@ ignore:
 path_instructions:
   - path: "k8s/**"
     instructions: Check every container sets resource requests and limits.
-min_inline_severity: medium
+min_inline_severity: high
 ```
 
 [`docs/REPO_CONFIG.md`](docs/REPO_CONFIG.md) has the details. Which
