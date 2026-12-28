@@ -147,11 +147,12 @@ _CREATE_MUST_EVALUATE = frozenset(
 
 
 def ticket_skeleton(run: Runner, repo: str, number: int) -> str:
-    """Verbatim unticked boxes with empty slots; evidence is never invented."""
+    """Each unticked box verbatim, in the two forms Chief takes. Keep one:
+    neither passes until its evidence, or what is read later, is written."""
     data = json.loads(run(["gh", "api", f"repos/{repo}/issues/{int(number)}"]) or "{}")
     lines = ["## Ticket evidence", "", f"#{int(number)}"]
     for box in unticked_boxes(str(data.get("body") or "")):
-        lines += [f"- [ ] {box}", "  Evidence:", "  Proof:"]
+        lines += [f"- [x] {box}", "  Evidence:", f"- After the merge: {box}"]
     return "\n".join(lines) + "\n"
 
 
@@ -178,7 +179,7 @@ def main(argv: list[str] | None = None, *, run: Runner = _subprocess_runner) -> 
     src.add_argument("--body-file", help="PR body file, or - for stdin")
     src.add_argument("--pr", type=int, help="check an open PR's current body and diff")
     src.add_argument("--skeleton-ticket", type=int,
-                     help="print verbatim unticked boxes with empty Evidence/Proof slots")
+                     help="print verbatim unticked boxes with an empty Evidence slot and an After the merge line, keep one of the two")
     parser.add_argument("--token-env", help="environment variable holding an App "
                         "installation token; its value is never printed")
     parser.add_argument("--create-pr", action="store_true",

@@ -223,10 +223,12 @@ def unclaimed_deferrals(
 ) -> frozenset[tuple[int, str]]:
     """A delivery claim outside a required quote keeps intent-mismatch in scope (#2145)."""
     # Chief accepts either field on a partial delivery. Elder can still
-    # check code named in a Proof quote when this diff can deliver it.
+    # check code left for after the merge when this diff can deliver it.
     deferred = frozenset(
         (issue, key)
-        for (issue, key), marker in partial_ticket_quotes(body).items()
+        for (issue, key), marker in partial_ticket_quotes(
+            body, ((box[0], box[3]) for box in boxes),
+        ).items()
         if marker == "deferred" or (marker == "proof" and is_deferred_observation(key))
     )
     if not deferred:
