@@ -259,23 +259,40 @@ Elder re-review.
 
 - **Symptom:** You comment `/grug improve` while an Elder review is already in
   flight on the same head commit and see an `eyes` reaction on your comment
-  with no new reply comment. By contrast, commenting `/grug resume` or
-  `/grug review` while a review is in flight posts a reply comment saying
+  with no new reply comment; or you comment `/grug improve` while Elder is idle
+  on an unchanged approved head and see an immediate `+1` reaction with no
+  `eyes` reaction, no `grug:reviewing` label, and no queued review. By contrast,
+  commenting `/grug resume` or `/grug review` while a review is in flight posts
+  a reply comment saying
   `Elder is already reviewing <sha>. Grug queued this command: Elder will look again when that review ends.`
   (or `Grug queued this command. Elder will review this PR once any review already in flight ends.`).
-- **Cause:** Both paths queue your command behind the active Elder review, but
-  they use different acknowledgment surfaces by design:
-  - **`/grug improve`** acknowledges comment commands with an **`eyes` reaction
-    only** (and no reaction for the `grug:improve` label trigger, which has no
-    comment). When the queued review finishes, the consumer swaps `eyes` for
-    `+1` (verdict posted) or `-1` (degraded or not run).
+- **Cause:** `/grug improve`, `/grug resume`, and `/grug review` use different
+  acknowledgment surfaces by design, and idle `/grug improve` also has a
+  pre-enqueue idempotency fast-path:
+  - **Queued `/grug improve` (in-flight review or fresh re-review):**
+    acknowledges comment commands with an **`eyes` reaction only** (and no
+    reaction for the `grug:improve` label trigger, which has no comment). When
+    the queued review finishes, the consumer swaps `eyes` for `+1` (verdict
+    posted) or `-1` (degraded or not run).
+  - **Idle `/grug improve` on an unchanged approved head (pre-enqueue
+    fast-path):** when Elder is idle on an unchanged approved head with
+    unchanged review-thread state and no open carried threads, Grug posts an
+    immediate `+1` with no `eyes` reaction, no `grug:reviewing` label, and no
+    queued review. Any active Elder review, new commit, edited title or
+    description, changed `engine:private` label, changed `.grug.yaml` on the
+    base, withdrawn approval, thread reply, thread resolution, new thread,
+    thread count at or above `MAX_DIGEST_THREADS` (500), missing stored digest,
+    or API read failure falls back to queueing a normal re-review.
   - **`/grug resume` and `/grug review`** post the queued reply comment so the
     commenter also sees whether Elder's auto-pause was lifted or remains active.
 - **Resolution:** No action is needed while the `eyes` reaction is present—wait
-  for the in-flight Elder review to finish. If a newer review on the same head
-  already covers your command, Grug coalesces the duplicate run automatically.
-  A `/grug review` is covered only by another `/grug review` that started after
-  it was written and ended with a verdict.
+  for the in-flight Elder review to finish. An immediate `+1` means the
+  unchanged approved head already passed and needs no new review (use
+  `/grug review` if you want to force a full re-review on an unchanged head).
+  If a newer review on the same head already covers your command, Grug
+  coalesces the duplicate run automatically. A `/grug review` is covered only by
+  another `/grug review` that started after it was written and ended with a
+  verdict.
 
 ### 109-minute hold cap and Elder auto-pause
 

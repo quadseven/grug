@@ -142,6 +142,20 @@ def _check_command_behavior_contracts(
 
     row_contracts: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         (
+            "improve",
+            (
+                "unchanged approved head",
+                "unchanged title and description",
+                "unchanged review-thread state",
+                "no open carried threads",
+                "immediate +1",
+                "no eyes reaction",
+                "no `grug:reviewing` label",
+                "no queued review",
+            ),
+            (),
+        ),
+        (
             "ask",
             (
                 "inline review threads",
@@ -189,6 +203,17 @@ def _check_command_behavior_contracts(
     doc_contracts: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("inline ask disabled no_op", ("inline review-thread", "no_op", "elder is disabled")),
         ("manual grug:walkthrough timing", ("queues a teller walkthrough immediately", "next push or reopen", "labeled")),
+        (
+            "grug:improve label fast-path",
+            (
+                "grug:improve",
+                "skips queueing",
+                "grug:reviewing",
+                "unchanged approved head",
+                "removing `grug:improve`",
+                "no comment reactions",
+            ),
+        ),
         (
             "ADR-0030 private-repository behavior",
             (
@@ -250,6 +275,64 @@ def _check_readme_private_repo_contracts(readme: str) -> list[str]:
         ),
     )
     return _check_phrase_contracts(readme, "README.md", contracts)
+
+
+def _check_readme_improve_idempotency_contracts(readme: str) -> list[str]:
+    """Verify `README.md` retains `/grug improve` pre-enqueue idempotency fast-path wording."""
+    contracts: tuple[tuple[str, tuple[str, ...]], ...] = (
+        (
+            "/grug improve pre-enqueue fast-path",
+            (
+                "unchanged approved head",
+                "unchanged title and description",
+                "unchanged review-thread state",
+                "no open carried threads",
+                "posts `+1` directly",
+                "without queueing",
+                "adding an `eyes` reaction",
+                "`eyes` reaction flips to `+1`",
+                "`-1`",
+            ),
+        ),
+    )
+    return _check_phrase_contracts(readme, "README.md", contracts)
+
+
+def _check_troubleshooting_improve_idempotency_contracts(
+    doc: str, *, max_digest_threads: int,
+) -> list[str]:
+    """Verify `docs/TROUBLESHOOTING.md` distinguishes queued `/grug improve` from the
+    idle pre-enqueue fast-path and lists its fallback conditions."""
+    contracts: tuple[tuple[str, tuple[str, ...]], ...] = (
+        (
+            "/grug improve fast-path vs queued reactions",
+            (
+                "immediate `+1`",
+                "no `eyes` reaction",
+                "no `grug:reviewing` label",
+                "no queued review",
+                "swaps `eyes` for `+1`",
+            ),
+        ),
+        (
+            "/grug improve fast-path fallback conditions",
+            (
+                "active elder review",
+                "new commit",
+                "edited title or description",
+                "withdrawn approval",
+                "thread reply",
+                "thread resolution",
+                "new thread",
+                "max_digest_threads",
+                f"({max_digest_threads})",
+                "missing stored digest",
+                "api read failure",
+                "falls back to queueing",
+            ),
+        ),
+    )
+    return _check_phrase_contracts(doc, "docs/TROUBLESHOOTING.md", contracts)
 
 
 def _check_troubleshooting_private_repo_contracts(
@@ -517,6 +600,10 @@ def test_commands_doc_drift_detector_catches_contract_regressions():
     baseline = (repo_root / "docs" / "COMMANDS.md").read_text(encoding="utf-8")
 
     mutations = [
+        (r"immediate \+1 reaction", "eyes reaction", "`improve` row"),
+        (r"unchanged review-thread state", "unchanged diff", "`improve` row"),
+        (r"unchanged title and description", "unchanged diff", "`improve` row"),
+        (r"skips queueing", "always queues", "grug:improve label fast-path"),
         (r"inline review threads", "PR comments", "`ask` row"),
         (r"`no_op`", "skip", "inline ask disabled no_op"),
         (r"in `\.py` files only", "", "`docstrings` row"),
@@ -627,6 +714,86 @@ def test_adr0030_private_repo_doc_drift_detectors_catch_mutations():
             mutated,
             tired_msg=ask_job._ASK_TIRED,
             unjudged_reaction=learn_job.LEARN_REACTION_UNJUDGED,
+        )
+        assert any(expected in e for e in errors), f"expected {expected!r}, got {errors}"
+
+
+def test_improve_idempotency_docs_match_runtime_sources():
+    """Pin `/grug improve` and `grug:improve` pre-enqueue idempotency docs in
+    `docs/COMMANDS.md`, `README.md`, and `docs/TROUBLESHOOTING.md` against the
+    shipped runtime contracts in:
+    - `services/webhook/interactive.py` (`_run_persona_rerun`, `_already_reviewed_answer`)
+    - `services/webhook/rerun.py` (`already_reviewed_before_enqueue`)
+    - `services/_shared/personas/code_reviewer/carry_verdict.py` (`already_reviewed`, `MAX_DIGEST_THREADS`, `thread_digest`)
+    - `services/webhook/dispatcher.py` (`_handle_grug_command_label`)
+    """
+    from pathlib import Path
+
+    import dispatcher
+    import interactive
+    import rerun
+    from personas.code_reviewer import carry_verdict
+
+    # Ground expectations in shipped runtime symbols and threshold.
+    assert callable(interactive._already_reviewed_answer)
+    assert callable(rerun.already_reviewed_before_enqueue)
+    assert callable(carry_verdict.already_reviewed)
+    assert callable(dispatcher._handle_grug_command_label)
+    max_threads = carry_verdict.MAX_DIGEST_THREADS
+    assert max_threads > 0
+    assert carry_verdict.thread_digest([{"id": str(i)} for i in range(max_threads)]) == ""
+
+    repo_root = Path(__file__).resolve().parents[3]
+    commands_md = (repo_root / "docs" / "COMMANDS.md").read_text(encoding="utf-8")
+    readme_md = (repo_root / "README.md").read_text(encoding="utf-8")
+    troubleshooting_md = (repo_root / "docs" / "TROUBLESHOOTING.md").read_text(encoding="utf-8")
+
+    assert _check_commands_doc_drift(commands_md) == []
+    assert _check_readme_improve_idempotency_contracts(readme_md) == []
+    assert _check_troubleshooting_improve_idempotency_contracts(
+        troubleshooting_md,
+        max_digest_threads=max_threads,
+    ) == []
+
+
+def test_improve_idempotency_doc_drift_detectors_catch_mutations():
+    """Verify the `/grug improve` idempotency drift detectors fail when the
+    immediate `+1` fast-path wording, review-thread-state condition, or
+    `MAX_DIGEST_THREADS` fallback is removed from `README.md` or
+    `docs/TROUBLESHOOTING.md` (grounded in `interactive.py`, `rerun.py`, and
+    `carry_verdict.py`)."""
+    import re
+    from pathlib import Path
+
+    from personas.code_reviewer import carry_verdict
+
+    repo_root = Path(__file__).resolve().parents[3]
+    readme_md = (repo_root / "README.md").read_text(encoding="utf-8")
+    troubleshooting_md = (repo_root / "docs" / "TROUBLESHOOTING.md").read_text(encoding="utf-8")
+    max_threads = carry_verdict.MAX_DIGEST_THREADS
+
+    readme_mutations = [
+        (r"posts `\+1` directly", "queues a review", "/grug improve pre-enqueue fast-path"),
+        (r"unchanged review-thread state", "unchanged diff", "/grug improve pre-enqueue fast-path"),
+    ]
+    for pattern, replacement, expected in readme_mutations:
+        mutated, count = re.subn(pattern, replacement, readme_md)
+        assert count > 0, f"README.md mutation pattern not found: {pattern!r}"
+        errors = _check_readme_improve_idempotency_contracts(mutated)
+        assert any(expected in e for e in errors), f"expected {expected!r}, got {errors}"
+
+    troubleshooting_mutations = [
+        (r"immediate `\+1`", "queued `eyes`", "/grug improve fast-path vs queued reactions"),
+        (r"MAX_DIGEST_THREADS", "thread cap", "/grug improve fast-path fallback conditions"),
+        (r"edited title or\s+description", "edit", "/grug improve fast-path fallback conditions"),
+        (r"thread\s+resolution", "thread update", "/grug improve fast-path fallback conditions"),
+    ]
+    for pattern, replacement, expected in troubleshooting_mutations:
+        mutated, count = re.subn(pattern, replacement, troubleshooting_md)
+        assert count > 0, f"TROUBLESHOOTING.md mutation pattern not found: {pattern!r}"
+        errors = _check_troubleshooting_improve_idempotency_contracts(
+            mutated,
+            max_digest_threads=max_threads,
         )
         assert any(expected in e for e in errors), f"expected {expected!r}, got {errors}"
 
