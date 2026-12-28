@@ -7,14 +7,18 @@ React + Vite + TS + Tailwind. Splash + signin + dashboard for grug.lol.
 - `/` — splash (no auth)
 - `/signin` — bounces to `${VITE_API_BASE}/api/v1/auth/github/login`
 - `/dashboard` — auth-gated; awaiting-allowlist banner when `me.allowlisted=false`
-- `/admin` — admin-only; allowlist mgmt UI lands in slice 8 (#29)
+- `/admin` — admin-only; live allowlist, role, session revocation, and installations management UI (mounted in `src/main.tsx`)
 
 ## Local dev
+
+Requires Node 24 (matches `.github/workflows/check.web.yml` and `.github/workflows/web.deploy.yml`).
 
 ```bash
 cd web
 npm install
-npm run dev      # http://localhost:5173
+npm test             # vitest run
+npm run typecheck    # tsc --noEmit
+npm run dev          # http://localhost:5173
 ```
 
 `VITE_API_BASE` defaults to `https://api.grug.lol`. To talk to a local
@@ -23,7 +27,8 @@ api service, set `VITE_API_BASE=http://localhost:8080` in `.env.local`.
 ## Build + deploy
 
 ```bash
-npm run build    # → dist/
+npm run typecheck    # tsc --noEmit
+npm run build        # tsc -b && vite build → dist/
 ```
 
 CI (`.github/workflows/web.deploy.yml`) builds + uploads `dist/` to

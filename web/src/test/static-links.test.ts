@@ -10,6 +10,10 @@ import { describe, expect, it } from "vitest";
 //   self-hosting links must target docs/SELF_HOST.md instead.
 // - web/public/assets/ticker-controls.js: dynamically wires .tape-toggle
 //   buttons; any other static <button> without a handler is a dead control.
+// - README.md ("Quick start"): hosted instance is allowlist-gated and access is
+//   requested by opening a GitHub issue; landing copy must not contradict this.
+// - .github/workflows/web.deploy.yml: production smoke checks assert the raw
+//   landing HTML contains href="/signin", quadseven/grug, and AGPL-3.0.
 
 const fsModule = "node:fs";
 const pathModule = "node:path";
@@ -244,5 +248,43 @@ describe("static HTML links, anchors, buttons, and CTAs", () => {
         }
       }
     }
+  });
+
+  it("aligns landing hosted access copy with README.md allowlist policy", async () => {
+    // Contract source: README.md ("Quick start") and web/public/index.html hero
+    // state that hosted access is allowlist-gated via a GitHub issue.
+    const html = await readPublicFile("index.html");
+    const doc = parseDoc(html);
+
+    expect(html.toLowerCase()).not.toContain("not a signup, not a waitlist, not a product");
+    expect(html.toLowerCase()).not.toContain("invite-only");
+
+    const freeSection = doc.getElementById("free");
+    expect(freeSection, "index.html must contain #free section").not.toBeNull();
+
+    const tiers = Array.from(freeSection!.querySelectorAll(".tier"));
+    const privateCaveCard = tiers.find((tier) =>
+      tier.querySelector(".name")?.textContent?.trim() === "This cave",
+    );
+    expect(privateCaveCard, '#free section must contain "This cave" card').toBeDefined();
+
+    const cardText = (privateCaveCard!.textContent ?? "").toLowerCase();
+    expect(cardText).toContain("allowlist");
+    expect(cardText).toContain("github issue");
+
+    const howToRunLink = privateCaveCard!.querySelector("a.pick[href]");
+    const howToRunHref = howToRunLink?.getAttribute("href") ?? "";
+    expect(howToRunHref).toContain("quadseven/grug");
+    expect(howToRunHref.endsWith("/docs/SELF_HOST.md")).toBe(true);
+  });
+
+  it("preserves web.deploy.yml production smoke-test strings in index.html", async () => {
+    // Contract source: .github/workflows/web.deploy.yml step "02b. Build smoke
+    // endpoints for the configured domain" asserts these substrings on `/`.
+    const html = await readPublicFile("index.html");
+
+    expect(html).toContain('href="/signin"');
+    expect(html).toContain("quadseven/grug");
+    expect(html).toContain("AGPL-3.0");
   });
 });
