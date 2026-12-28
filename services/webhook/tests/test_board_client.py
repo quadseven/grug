@@ -210,3 +210,42 @@ def test_clear_when_board_vanished_is_quiet(monkeypatch):
 
     assert ok is False
     assert writes == []
+
+
+def test_upsert_board_section_with_existing_board_skips_comment_scan(monkeypatch):
+    """When existing_board is pre-fetched, upsert_board_section PATCHes directly
+    without calling GET /issues/{pr}/comments again."""
+    existing = board.set_header(board.new_board(), "### verdict")
+    existing = board.upsert_section(existing, "elder", "ELDER-BODY")
+    gets: list[str] = []
+    writes: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(bc.httpx, "get", lambda url, **kw: gets.append(url) or _resp(200, []))
+    monkeypatch.setattr(
+        bc.httpx, "patch",
+        lambda url, **kw: writes.append(("patch", url, kw["json"]["body"])) or _resp(200, {}),
+    )
+
+    out = bc.upsert_board_section(
+        "tok", "o", "r", 5,
+        key="chief", section="CHIEF-CLEARED",
+        create_if_absent=False,
+        existing_board=(7, existing),
+    )
+    assert out == {"board": "updated", "section": "chief", "comment_id": "7"}
+    assert gets == []
+    assert len(writes) == 1 and writes[0][1].endswith("/issues/comments/7")
+    assert "ELDER-BODY" in writes[0][2] and "CHIEF-CLEARED" in writes[0][2]
+
+
+def test_upsert_board_section_with_existing_board_none_skips_scan_when_create_disabled(monkeypatch):
+    """Passing existing_board=None with create_if_absent=False skips both scan and write."""
+    gets: list[str] = []
+    monkeypatch.setattr(bc.httpx, "get", lambda url, **kw: gets.append(url) or _resp(200, []))
+    out = bc.upsert_board_section(
+        "tok", "o", "r", 5,
+        key="chief", section="C",
+        create_if_absent=False,
+        existing_board=None,
+    )
+    assert out == {"board": "skipped", "section": "chief", "reason": "nothing_to_say"}
+    assert gets == []

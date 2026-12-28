@@ -34,42 +34,231 @@ log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.persona.tpm.issue_fe
 # any ticket seen so far, and the ones past them only cost evidence.
 _MAX_TIMELINE_PAGES = 3
 _MAX_SIBLINGS = 20
+_MAX_FILES = 300
+
+
+def _github_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github+json",
+    }
+
+
+def _issue_url(owner: str, repo: str, number: int) -> str:
+    from urllib.parse import quote
+    return (
+        f"https://api.github.com/repos/{quote(owner, safe='')}/"
+        f"{quote(repo, safe='')}/issues/{int(number)}"
+    )
+
+
+def _fetch_issue_payload(token: str, owner: str, repo: str, number: int) -> dict[str, Any]:
+    import httpx  # type: ignore
+
+    r = httpx.get(
+        _issue_url(owner, repo, number),
+        headers=_github_headers(token),
+        timeout=10,
+    )
+    r.raise_for_status()
+    return r.json() or {}
+
+
+def _fetch_parent_info(token: str, owner: str, repo: str, number: int) -> tuple[int | None, str]:
+    import httpx  # type: ignore
+
+    p = httpx.get(
+        f"{_issue_url(owner, repo, number)}/parent",
+        headers=_github_headers(token),
+        timeout=10,
+    )
+    if p.status_code == 404:
+        return None, ""
+    p.raise_for_status()
+    epic = p.json() or {}
+    return epic.get("number"), _repo_of(epic)
+
+
+def _fetch_changed_files_paginated(
+    token: str, owner: str, repo: str, pr_number: int,
+) -> list[str]:
+    from urllib.parse import quote
+    import httpx  # type: ignore
+
+    url = (
+        f"https://api.github.com/repos/{quote(owner, safe='')}/"
+        f"{quote(repo, safe='')}/pulls/{int(pr_number)}/files"
+    )
+    files: list[str] = []
+    page = 1
+    while len(files) < _MAX_FILES:
+        r = httpx.get(
+            url,
+            params={"per_page": 100, "page": page},
+            headers=_github_headers(token),
+            timeout=10,
+        )
+        r.raise_for_status()
+        batch = r.json() or []
+        if not batch:
+            break
+        files.extend(f["filename"] for f in batch)
+        if len(batch) < 100:
+            break
+        page += 1
+    return files[:_MAX_FILES]
+
+
+def _build_issue_facts(
+    number: int, issue: dict[str, Any], parent: int | None, parent_repo: str,
+) -> IssueFacts:
+    return IssueFacts(
+        number=int(number),
+        title=issue.get("title") or "",
+        body=issue.get("body") or "",
+        labels=tuple(
+            (label.get("name") or "") if isinstance(label, dict) else str(label)
+            for label in issue.get("labels") or []
+        ),
+        sub_issue_count=int((issue.get("sub_issues_summary") or {}).get("total") or 0),
+        parent_number=parent,
+        is_pull_request=bool(issue.get("pull_request")),
+        parent_repo=parent_repo,
+    )
+
+
+class ChiefFetchContext:
+    """Request-scoped in-memory cache for GitHub reads during one Chief evaluation.
+
+    Lifetime is strictly one webhook dispatch or `/grug recheck` invocation:
+    nothing is stored at module scope, so stale GitHub state never leaks
+    across deliveries. Transient errors are not cached, preserving each
+    check's fail-open `skipped` semantics.
+    """
+
+    def __init__(
+        self, *, installation_id: int, owner: str, repo: str, pr_number: int = 0,
+    ) -> None:
+        self.installation_id = installation_id
+        self.owner = owner
+        self.repo = repo
+        self.pr_number = pr_number
+        self._issues: dict[int, dict[str, Any]] = {}
+        self._parents: dict[int, tuple[int | None, str]] = {}
+        self._changed_files: list[str] | None = None
+        self._siblings: dict[int, tuple[SiblingPr, ...]] = {}
+
+    def _ensure_issue(self, token: str, number: int) -> dict[str, Any]:
+        key = int(number)
+        if key not in self._issues:
+            self._issues[key] = _fetch_issue_payload(token, self.owner, self.repo, key)
+        return self._issues[key]
+
+    def _ensure_parent(self, token: str, number: int) -> tuple[int | None, str]:
+        key = int(number)
+        if key not in self._parents:
+            self._parents[key] = _fetch_parent_info(token, self.owner, self.repo, key)
+        return self._parents[key]
+
+    def fetch_issue(self, number: int) -> str:
+        key = int(number)
+        if key in self._issues:
+            return self._issues[key].get("body") or ""
+        from github_app_auth import with_install_token_retry  # type: ignore
+
+        issue = with_install_token_retry(
+            self.installation_id, lambda token: self._ensure_issue(token, key),
+        )
+        return issue.get("body") or ""
+
+    def fetch_issue_facts(self, number: int) -> IssueFacts:
+        key = int(number)
+        if key in self._issues and key in self._parents:
+            parent, parent_repo = self._parents[key]
+            return _build_issue_facts(key, self._issues[key], parent, parent_repo)
+        from github_app_auth import with_install_token_retry  # type: ignore
+
+        def _load(token: str) -> IssueFacts:
+            issue = self._ensure_issue(token, key)
+            parent, parent_repo = self._ensure_parent(token, key)
+            return _build_issue_facts(key, issue, parent, parent_repo)
+
+        return with_install_token_retry(self.installation_id, _load)
+
+    def fetch_changed_files(self) -> list[str]:
+        if self._changed_files is not None:
+            return list(self._changed_files)
+        from github_app_auth import with_install_token_retry  # type: ignore
+
+        files = with_install_token_retry(
+            self.installation_id,
+            lambda token: _fetch_changed_files_paginated(
+                token, self.owner, self.repo, self.pr_number,
+            ),
+        )
+        self._changed_files = list(files)
+        return list(self._changed_files)
+
+    def fetch_siblings(self, number: int) -> tuple[SiblingPr, ...]:
+        key = int(number)
+        if key in self._siblings:
+            return self._siblings[key]
+        from github_app_auth import with_install_token_retry  # type: ignore
+
+        siblings = with_install_token_retry(
+            self.installation_id,
+            lambda token: merged_siblings(
+                token, self.owner, self.repo, key, pr_number=self.pr_number,
+            ),
+        )
+        self._siblings[key] = siblings
+        return siblings
+
+
+def build_chief_fetch_context(
+    *, installation_id: int, owner: str, repo: str, pr_number: int = 0,
+) -> ChiefFetchContext:
+    """Create a fresh request-scoped fetch cache for one Chief evaluation."""
+    return ChiefFetchContext(
+        installation_id=installation_id,
+        owner=owner,
+        repo=repo,
+        pr_number=pr_number,
+    )
 
 
 def build_issue_fetcher(
-    *, installation_id: int, owner: str, repo: str,
+    *,
+    installation_id: int,
+    owner: str,
+    repo: str,
+    fetch_context: ChiefFetchContext | None = None,
 ) -> IssueFetcher:
     """Return a `number -> issue body` callable reading via the install
     token. Raises on any fetch failure (HTTP status, transport, auth) -
     `check_linked_issue_completeness` catches that and fails OPEN with the
     check marked `skipped`, so a GitHub blip never blocks merges and never
     masquerades as a pass either."""
+    if fetch_context is not None:
+        return fetch_context.fetch_issue
 
     def _fetch_issue_body(number: int) -> str:
-        from urllib.parse import quote
-        import httpx  # type: ignore
-
-        def _get(token: str) -> str:
-            r = httpx.get(
-                f"https://api.github.com/repos/{quote(owner, safe='')}/"
-                f"{quote(repo, safe='')}/issues/{int(number)}",
-                headers={
-                    "Authorization": f"token {token}",
-                    "Accept": "application/vnd.github+json",
-                },
-                timeout=10,
-            )
-            r.raise_for_status()
-            return (r.json() or {}).get("body") or ""
-
         from github_app_auth import with_install_token_retry  # type: ignore
-        return with_install_token_retry(installation_id, _get)
+        return with_install_token_retry(
+            installation_id,
+            lambda token: _fetch_issue_payload(token, owner, repo, number).get("body") or "",
+        )
 
     return _fetch_issue_body
 
 
 def build_changed_files_fetcher(
-    *, installation_id: int, owner: str, repo: str, pr_number: int,
+    *,
+    installation_id: int,
+    owner: str,
+    repo: str,
+    pr_number: int,
+    fetch_context: ChiefFetchContext | None = None,
 ) -> Callable[[], list[str]]:
     """Return a `() -> changed file paths` callable for the PR's diff.
 
@@ -78,26 +267,15 @@ def build_changed_files_fetcher(
     the PR coordinates, so `evaluate_pull_request` stays pure (the fetcher
     is a parameter, not a call inside it). Raises on fetch failure; the
     check fails OPEN with the check marked `skipped`."""
+    if fetch_context is not None:
+        return fetch_context.fetch_changed_files
 
     def _fetch_changed_files() -> list[str]:
-        from urllib.parse import quote
-        import httpx  # type: ignore
-
-        def _get(token: str) -> list[str]:
-            r = httpx.get(
-                f"https://api.github.com/repos/{quote(owner, safe='')}/"
-                f"{quote(repo, safe='')}/pulls/{int(pr_number)}/files",
-                headers={
-                    "Authorization": f"token {token}",
-                    "Accept": "application/vnd.github+json",
-                },
-                timeout=10,
-            )
-            r.raise_for_status()
-            return [f["filename"] for f in (r.json() or [])]
-
         from github_app_auth import with_install_token_retry  # type: ignore
-        return with_install_token_retry(installation_id, _get)
+        return with_install_token_retry(
+            installation_id,
+            lambda token: _fetch_changed_files_paginated(token, owner, repo, pr_number),
+        )
 
     return _fetch_changed_files
 
@@ -240,10 +418,17 @@ def _unedited_merged_prs(
 
 
 def build_merged_siblings_fetcher(
-    *, installation_id: int, owner: str, repo: str, pr_number: int,
+    *,
+    installation_id: int,
+    owner: str,
+    repo: str,
+    pr_number: int,
+    fetch_context: ChiefFetchContext | None = None,
 ) -> SiblingFetcher:
     """Return an `issue number -> merged sibling PRs` callable. Failures
     raise; a caller then has no sibling evidence, which is the plain check."""
+    if fetch_context is not None:
+        return fetch_context.fetch_siblings
 
     def _fetch(number: int) -> tuple[SiblingPr, ...]:
         from github_app_auth import with_install_token_retry  # type: ignore
@@ -270,49 +455,24 @@ def issue_facts(token: str, owner: str, repo: str, number: int) -> IssueFacts:
     #1035). Two reads: the issue, and its native parent, where a 404 means "no
     parent" rather than a failure. Anything else raises; every caller treats
     that as fail-open."""
-    from urllib.parse import quote
-    import httpx  # type: ignore
-
-    base = (
-        f"https://api.github.com/repos/{quote(owner, safe='')}/"
-        f"{quote(repo, safe='')}/issues/{int(number)}"
-    )
-    headers = {
-        "Authorization": f"token {token}",
-        "Accept": "application/vnd.github+json",
-    }
-    r = httpx.get(base, headers=headers, timeout=10)
-    r.raise_for_status()
-    issue = r.json() or {}
-    p = httpx.get(f"{base}/parent", headers=headers, timeout=10)
-    if p.status_code == 404:
-        parent, parent_repo = None, ""
-    else:
-        p.raise_for_status()
-        epic = p.json() or {}
-        parent, parent_repo = epic.get("number"), _repo_of(epic)
-    return IssueFacts(
-        number=int(number),
-        title=issue.get("title") or "",
-        body=issue.get("body") or "",
-        labels=tuple(
-            (label.get("name") or "") if isinstance(label, dict) else str(label)
-            for label in issue.get("labels") or []
-        ),
-        sub_issue_count=int((issue.get("sub_issues_summary") or {}).get("total") or 0),
-        parent_number=parent,
-        is_pull_request=bool(issue.get("pull_request")),
-        parent_repo=parent_repo,
-    )
+    issue = _fetch_issue_payload(token, owner, repo, number)
+    parent, parent_repo = _fetch_parent_info(token, owner, repo, number)
+    return _build_issue_facts(number, issue, parent, parent_repo)
 
 
 def build_issue_facts_fetcher(
-    *, installation_id: int, owner: str, repo: str,
+    *,
+    installation_id: int,
+    owner: str,
+    repo: str,
+    fetch_context: ChiefFetchContext | None = None,
 ) -> IssueFactsFetcher:
     """Return a `number -> IssueFacts` callable for the `which epic` check
     (grug#1034), acquiring the install token per call. Failures raise, and
     `check_linked_issue_in_epic` fails OPEN with the check marked `skipped`.
     """
+    if fetch_context is not None:
+        return fetch_context.fetch_issue_facts
 
     def _fetch(number: int) -> IssueFacts:
         from github_app_auth import with_install_token_retry  # type: ignore
