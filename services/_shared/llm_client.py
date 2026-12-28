@@ -499,6 +499,13 @@ _REVIEW_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
 # answer (Poolside's 45s chain timeout) plus parsing. Replaces the
 # worst-case ladder walk as the scheduler's reserve.
 _MIN_DEADLINE_COHORT_SECONDS = 60.0
+# The same for a review that keeps its finished cohorts (#2342). A later pass
+# takes the ones this pass does not reach, so it starts fewer and finishes them.
+# Measured on 470 calls to the self-hosted model on 2026-12-27, a call that was
+# cut counted as at least that long: 11% answer within 60s, 34% within 100s,
+# 79% within 210s and 90% within 300s. In a 700s pass that is 1.4 finished
+# cohorts at 60s and 4.1 at 210s; a longer share adds next to nothing.
+_KEPT_COHORT_SECONDS = 210.0
 # Keep call limits separate from the job deadline used to pace later cohorts.
 _COHORT_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
     "grug_cohort_deadline", default=None,
@@ -5156,12 +5163,14 @@ class _Tier1Review:
     # review that keeps none.
     resume: CohortResume | None = None
 
-    @staticmethod
-    def reserve_s() -> float:
+    def reserve_s(self) -> float:
         # Not the ladder's worst case (Cave timeout + two SaaS fallbacks +
         # every cloud tier, 480-575s live): calls are clamped to the
         # deadline, so a started cohort cannot overrun the budget (grug#1216).
-        return _MIN_DEADLINE_COHORT_SECONDS
+        return (
+            _MIN_DEADLINE_COHORT_SECONDS if self.resume is None
+            else _KEPT_COHORT_SECONDS
+        )
 
     @contextlib.contextmanager
     def _deadline(self) -> Iterator[None]:
