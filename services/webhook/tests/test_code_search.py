@@ -5,6 +5,9 @@ its reset. Without the wait a review lost its neighbour files, and the same
 review with them kept no cohort of the one without."""
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 import httpx
 import pytest
 
@@ -19,20 +22,24 @@ class GitHub:
 
     def __init__(self, monkeypatch, *answers: httpx.Response) -> None:
         self.answers, self.searched, self.slept, self.mono = list(answers), [], [], 0.0
+        self._lock = threading.Lock()
         monkeypatch.setattr(httpx, "get", self.get)
+        monkeypatch.setattr(httpx.Client, "get", lambda _self, url, **kw: self.get(url, **kw))
         monkeypatch.setattr(code_search.time, "sleep", self.sleep)
         monkeypatch.setattr(code_search.time, "time", lambda: NOW + sum(self.slept))
         monkeypatch.setattr(code_search.time, "monotonic", lambda: self.mono)
 
     def sleep(self, seconds: float) -> None:
-        self.slept.append(seconds)
-        self.mono += seconds
+        with self._lock:
+            self.slept.append(seconds)
+            self.mono += seconds
 
     def get(self, url, *, params=None, **_kw) -> httpx.Response:
         if "/search/code" not in url:
             return _answer(200, text="def caller():\n    fetch_user(1)\n")
-        self.searched.append(params["q"])
-        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        with self._lock:
+            self.searched.append(params["q"])
+            return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
 
 
 def _answer(status: int, **kw) -> httpx.Response:
@@ -65,6 +72,7 @@ def test_a_review_that_meets_the_limit_still_gets_its_neighbour_files(monkeypatc
 
 
 def test_the_limit_is_waited_out_once_for_one_review(monkeypatch):
+    monkeypatch.setattr(cross_file, "_SEARCH_MAX_WORKERS", 1)
     github = GitHub(monkeypatch, _limited(5), _hits("src/caller.py"), _limited(50))
 
     assert list(_context("fetch_user", "other", "third")) == ["src/caller.py"]
@@ -105,3 +113,53 @@ def test_a_limit_that_stays_leaves_the_removed_file_check_incomplete(monkeypatch
     with pytest.raises(removed_files.RemovedReferenceCheckIncomplete):
         removed_files.find_referrer_candidates("t", "o", "r", ("scripts/x.py",))
     assert github.slept == [21.0]
+
+
+def _limited_until_waited(monkeypatch, limited_from: int, *, workers: int = 4):
+    """GitHub refuses from search number `limited_from` on until somebody has slept."""
+    lock, seen, slept = threading.Lock(), [], []
+    all_entered = threading.Event()
+
+    def get(url, **kwargs):
+        with lock:
+            seen.append(kwargs["params"]["q"])
+            limited = not slept and len(seen) >= limited_from
+            if len(seen) >= workers:
+                all_entered.set()
+        request = httpx.Request("GET", url)
+        if limited:
+            return httpx.Response(429, headers={"retry-after": "5"}, request=request)
+        return httpx.Response(200, json={"items": []}, request=request)
+
+    def sleep(seconds):
+        all_entered.wait(timeout=5.0)
+        slept.append(seconds)
+
+    monkeypatch.setattr(code_search.httpx, "get", get)
+    monkeypatch.setattr(code_search.time, "sleep", sleep)
+    return seen, slept
+
+
+@pytest.mark.parametrize("limited_from", [1, 3])
+def test_searches_side_by_side_share_the_one_wait(monkeypatch, limited_from):
+    """All of them find their files, and the limit is waited out once, not once each."""
+    seen, slept = _limited_until_waited(monkeypatch, limited_from)
+    search = code_search.CodeSearch("t", "o", "r", per_page=5)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        answers = list(pool.map(lambda n: search.search(f"name_{n}", timeout=5), range(4)))
+    assert [a.status_code for a in answers] == [200] * 4
+    assert slept == [6.0]
+    assert search.waited == 6.0
+    assert len(seen) == 4 + (4 - limited_from + 1)
+
+
+def test_a_search_sent_after_the_wait_is_not_waited_for_again(monkeypatch):
+    slept = []
+    refuse = lambda url, **_kw: httpx.Response(429, headers={"retry-after": "5"}, request=httpx.Request("GET", url))
+    monkeypatch.setattr(code_search.httpx, "get", refuse)
+    monkeypatch.setattr(code_search.time, "sleep", slept.append)
+    search = code_search.CodeSearch("t", "o", "r", per_page=5)
+    for _ in range(2):
+        with pytest.raises(httpx.HTTPStatusError):
+            search.search("name", timeout=5)
+    assert slept == [6.0]

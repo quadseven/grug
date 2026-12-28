@@ -506,7 +506,13 @@ class GraphQLBlobsError(RuntimeError):
         self.types = types
 
 
-def _post_graphql(install_token: str, query: str, variables: dict[str, str]) -> dict:
+def _post_graphql(
+    install_token: str,
+    query: str,
+    variables: dict[str, str],
+    *,
+    timeout: float | None = None,
+) -> dict:
     """POST one GraphQL query and return its `data`. Raises on a transport
     failure, a non-2xx status, or an `errors` array."""
     resp = httpx.post(
@@ -516,7 +522,7 @@ def _post_graphql(install_token: str, query: str, variables: dict[str, str]) -> 
             "Authorization": f"Bearer {install_token}",
             "Accept": "application/vnd.github+json",
         },
-        timeout=DIFF_FETCH_TIMEOUT,
+        timeout=DIFF_FETCH_TIMEOUT if timeout is None else timeout,
     )
     resp.raise_for_status()
     payload = resp.json()
@@ -542,7 +548,13 @@ def _blob_query(count: int) -> str:
 
 
 def _read_blobs_graphql(
-    install_token: str, owner: str, repo: str, paths: tuple[str, ...], ref: str,
+    install_token: str,
+    owner: str,
+    repo: str,
+    paths: tuple[str, ...],
+    ref: str,
+    *,
+    timeout: float | None = None,
 ) -> tuple[dict[str, str], set[str]]:
     """Read `paths` at `ref` through GraphQL, which bills its own budget
     rather than the installation's REST core budget (grug#2020).
@@ -556,7 +568,11 @@ def _read_blobs_graphql(
         chunk = paths[start:start + _GRAPHQL_BLOBS_PER_QUERY]
         variables = {"owner": owner, "name": repo}
         variables.update({f"e{i}": f"{ref}:{path}" for i, path in enumerate(chunk)})
-        data = _post_graphql(install_token, _blob_query(len(chunk)), variables)
+        query = _blob_query(len(chunk))
+        if timeout is None:
+            data = _post_graphql(install_token, query, variables)
+        else:
+            data = _post_graphql(install_token, query, variables, timeout=timeout)
         repository = data.get("repository")
         if not isinstance(repository, dict):
             raise GraphQLBlobsError(("NO_REPOSITORY",))

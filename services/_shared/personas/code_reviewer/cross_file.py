@@ -33,14 +33,17 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 import time
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from enum import Enum
 from urllib.parse import quote
 
 import httpx
 
+from personas import review_publish
 from personas.code_reviewer.code_search import CodeSearch
 from personas.code_reviewer.diff_parser import DiffHunk
 
@@ -54,6 +57,8 @@ _MAX_SYMBOLS = 5
 _MAX_FILES = 5
 _MAX_FILE_BYTES = 60_000
 _SEARCH_TIMEOUT = 10  # seconds, per call
+_SEARCH_MAX_WORKERS = 4
+_CONTENT_MAX_WORKERS = 5
 # GLOBAL wall-clock budget for the WHOLE cross-file phase (codex
 # peer-review HIGH, PR #480): per-call timeouts alone allow up to
 # (_MAX_SYMBOLS + _MAX_FILES) x _SEARCH_TIMEOUT ~= 100s of slow-but-not-
@@ -496,6 +501,251 @@ def extract_symbols(
     return tuple(out)
 
 
+def _remaining_budget(deadline: float, code_search: CodeSearch) -> float:
+    return deadline + code_search.waited - time.monotonic()
+
+
+def _search_symbol_paths(
+    code_search: CodeSearch,
+    sym: str,
+    deadline: float,
+    stop_event: threading.Event,
+) -> list[str]:
+    if stop_event.is_set():
+        return []
+    remaining = _remaining_budget(deadline, code_search)
+    if remaining <= 0:
+        stop_event.set()
+        log.info(
+            "cross_file_context_degraded",
+            extra={"stage": "budget", "phase": "search"},
+        )
+        return []
+    try:
+        resp = code_search.search(sym, timeout=min(_SEARCH_TIMEOUT, remaining))
+        items = (resp.json() or {}).get("items", [])
+    except (httpx.HTTPStatusError, httpx.RequestError, ValueError) as e:
+        if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (403, 429):
+            stop_event.set()
+        log.info(
+            "cross_file_context_degraded",
+            extra={"stage": "search", "symbol": sym, "error": str(e)},
+        )
+        return []
+    return [p for item in items if (p := item.get("path"))]
+
+
+def _discover_candidate_paths(
+    code_search: CodeSearch,
+    target_symbols: tuple[str, ...],
+    deadline: float,
+    exclude_paths: frozenset[str],
+) -> tuple[list[str], dict[str, list[str]]]:
+    stop_event = threading.Event()
+    workers = min(_SEARCH_MAX_WORKERS, len(target_symbols))
+    if workers <= 1:
+        results = [
+            (sym, _search_symbol_paths(code_search, sym, deadline, stop_event))
+            for sym in target_symbols
+        ]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                (sym, pool.submit(_search_symbol_paths, code_search, sym, deadline, stop_event))
+                for sym in target_symbols
+            ]
+            results = [(sym, fut.result()) for sym, fut in futures]
+
+    candidate_paths: list[str] = []
+    javascript_paths: dict[str, list[str]] = {}
+    search_javascript = any(_is_javascript_path(path) for path in exclude_paths)
+    for sym, paths in results:
+        for p in paths:
+            if p in exclude_paths:
+                continue
+            if p.endswith(".py") and p not in candidate_paths:
+                candidate_paths.append(p)
+            elif search_javascript and _is_javascript_path(p) and re.fullmatch(_JS_NAME, sym):
+                javascript_paths.setdefault(p, []).append(sym)
+    return candidate_paths, javascript_paths
+
+
+def _fetch_content_rest(
+    client: httpx.Client,
+    install_token: str,
+    owner: str,
+    repo: str,
+    path: str,
+    head_sha: str,
+    deadline: float,
+    code_search: CodeSearch,
+    stop_event: threading.Event,
+) -> tuple[str, str | None]:
+    if stop_event.is_set():
+        return path, None
+    remaining = _remaining_budget(deadline, code_search)
+    if remaining <= 0:
+        stop_event.set()
+        log.info(
+            "cross_file_context_degraded",
+            extra={"stage": "budget", "phase": "content"},
+        )
+        return path, None
+    try:
+        resp = client.get(
+            f"https://api.github.com/repos/{owner}/{repo}/contents/{quote(path, safe='/')}",
+            params={"ref": head_sha},
+            headers={
+                "Authorization": f"Bearer {install_token}",
+                "Accept": "application/vnd.github.raw",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            timeout=min(_SEARCH_TIMEOUT, remaining),
+        )
+        resp.raise_for_status()
+        if len(resp.content) > _MAX_FILE_BYTES:
+            log.info(
+                "cross_file_context_degraded",
+                extra={"stage": "size", "path": path, "bytes": len(resp.content)},
+            )
+            return path, None
+        return path, resp.text
+    except (httpx.HTTPStatusError, httpx.RequestError) as e:
+        log.info(
+            "cross_file_context_degraded",
+            extra={"stage": "content", "path": path, "error": str(e)},
+        )
+        return path, None
+
+
+def _fetch_rest_fallback(
+    client: httpx.Client,
+    install_token: str,
+    owner: str,
+    repo: str,
+    rest_paths: list[str],
+    head_sha: str,
+    deadline: float,
+    code_search: CodeSearch,
+) -> dict[str, str]:
+    stop_event = threading.Event()
+    workers = min(_CONTENT_MAX_WORKERS, len(rest_paths))
+    if workers <= 1:
+        fetched = [
+            _fetch_content_rest(
+                client, install_token, owner, repo, p, head_sha,
+                deadline, code_search, stop_event,
+            )
+            for p in rest_paths
+        ]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(
+                    _fetch_content_rest,
+                    client, install_token, owner, repo, p, head_sha,
+                    deadline, code_search, stop_event,
+                )
+                for p in rest_paths
+            ]
+            fetched = [fut.result() for fut in futures]
+    return {path: text for path, text in fetched if text is not None}
+
+
+def _fetch_candidate_texts(
+    client: httpx.Client,
+    install_token: str,
+    owner: str,
+    repo: str,
+    paths: tuple[str, ...],
+    head_sha: str,
+    deadline: float,
+    code_search: CodeSearch,
+) -> dict[str, str]:
+    if not paths:
+        return {}
+    remaining = _remaining_budget(deadline, code_search)
+    if remaining <= 0:
+        log.info(
+            "cross_file_context_degraded",
+            extra={"stage": "budget", "phase": "content", "collected": 0},
+        )
+        return {}
+    try:
+        texts, absent = review_publish._read_blobs_graphql(
+            install_token, owner, repo, paths, head_sha,
+            timeout=min(_SEARCH_TIMEOUT, remaining),
+        )
+    except (httpx.HTTPError, review_publish.GraphQLBlobsError, ValueError) as e:
+        log.info(
+            "cross_file_context_degraded",
+            extra={"stage": "graphql", "files": len(paths), "error": str(e)[:200]},
+        )
+        texts, absent = {}, set()
+
+    collected: dict[str, str] = {}
+    for path, text in texts.items():
+        size = len(text.encode("utf-8"))
+        if size > _MAX_FILE_BYTES:
+            log.info(
+                "cross_file_context_degraded",
+                extra={"stage": "size", "path": path, "bytes": size},
+            )
+            continue
+        collected[path] = text
+
+    rest_paths = [p for p in paths if p not in texts and p not in absent]
+    if not rest_paths:
+        return collected
+    if _remaining_budget(deadline, code_search) <= 0:
+        log.info(
+            "cross_file_context_degraded",
+            extra={"stage": "budget", "phase": "content", "collected": len(collected)},
+        )
+        return collected
+    collected.update(
+        _fetch_rest_fallback(
+            client, install_token, owner, repo, rest_paths, head_sha,
+            deadline, code_search,
+        )
+    )
+    return collected
+
+
+def _build_candidates(
+    ordered_paths: tuple[str, ...],
+    texts: dict[str, str],
+    symbols: tuple[str, ...],
+    javascript_paths: dict[str, list[str]],
+) -> list[CrossFileCandidate]:
+    candidates: list[CrossFileCandidate] = []
+    for path in ordered_paths:
+        text = texts.get(path)
+        if text is None:
+            continue
+        js_symbols = javascript_paths.get(path)
+        candidate_symbols = tuple(js_symbols) if js_symbols else symbols
+        evidence = _symbol_snippet(
+            text, candidate_symbols, javascript_definition=js_symbols is not None,
+        )
+        if evidence is None:
+            log.info(
+                "cross_file_context_degraded",
+                extra={"stage": "no_symbol_match", "path": path},
+            )
+            continue
+        snippet, matched = evidence
+        candidates.append(
+            CrossFileCandidate(
+                path=path,
+                content=snippet,
+                matched_symbols=matched,
+                tag=FileTag.DEFINITION if js_symbols is not None else FileTag.CALLER,
+            )
+        )
+    return candidates
+
+
 def fetch_cross_file_context(
     install_token: str,
     owner: str,
@@ -507,11 +757,11 @@ def fetch_cross_file_context(
 ) -> dict[str, str]:
     """Resolve `symbols` to UNCHANGED files via code-search (path discovery
     on the default-branch index) and fetch each file's content AT
-    `head_sha` (contents API - SHA-accurate). Returns {path: content};
-    `exclude_paths` (the diff's own files, already in #336 context) are
-    skipped. Results are ranked (CALLER > TEST > DEFINITION, then by
-    matched symbol count) and trimmed to a character budget. FAIL-SAFE:
-    any error degrades to partial-or-empty, logged.
+    `head_sha` (GraphQL batch with REST fallback - SHA-accurate). Returns
+    {path: content}; `exclude_paths` (the diff's own files, already in #336
+    context) are skipped. Results are ranked (CALLER > TEST > DEFINITION,
+    then by matched symbol count) and trimmed to a character budget.
+    FAIL-SAFE: any error degrades to partial-or-empty, logged.
     """
     if not symbols:
         return {}
@@ -521,97 +771,21 @@ def fetch_cross_file_context(
     # must finish inside _TOTAL_BUDGET_SECONDS. The one wait for GitHub's
     # code-search limit is not counted: without it the step finds nothing.
     deadline = time.monotonic() + _TOTAL_BUDGET_SECONDS
-    code_search = CodeSearch(install_token, owner, repo, per_page=_MAX_FILES)
 
-    # Collect candidate paths from search (per symbol, up to _MAX_FILES each).
-    # We gather more than the old _MAX_FILES limit because ranking will
-    # trim to the character budget.
-    candidate_paths: list[str] = []
-    javascript_paths: dict[str, list[str]] = {}
-    search_javascript = any(_is_javascript_path(path) for path in exclude_paths)
-    for sym in symbols[:_MAX_SYMBOLS]:
-        remaining = deadline + code_search.waited - time.monotonic()
-        if remaining <= 0:
-            log.info(
-                "cross_file_context_degraded",
-                extra={"stage": "budget", "phase": "search"},
-            )
-            break
-        try:
-            resp = code_search.search(sym, timeout=min(_SEARCH_TIMEOUT, remaining))
-            items = (resp.json() or {}).get("items", [])
-        except (httpx.HTTPStatusError, httpx.RequestError, ValueError) as e:
-            log.info(
-                "cross_file_context_degraded",
-                extra={"stage": "search", "symbol": sym, "error": str(e)},
-            )
-            break
-        for item in items:
-            p = item.get("path")
-            if not p or p in exclude_paths:
-                continue
-            if p.endswith(".py") and p not in candidate_paths:
-                candidate_paths.append(p)
-            elif search_javascript and _is_javascript_path(p) and re.fullmatch(_JS_NAME, sym):
-                javascript_paths.setdefault(p, []).append(sym)
-        # Continue searching for more symbols even if we have many paths;
-        # ranking will select the best ones.
+    with httpx.Client() as client:
+        code_search = CodeSearch(
+            install_token, owner, repo, per_page=_MAX_FILES, client=client,
+        )
+        candidate_paths, javascript_paths = _discover_candidate_paths(
+            code_search, symbols[:_MAX_SYMBOLS], deadline, exclude_paths,
+        )
+        # Preserve the legacy Python fetch order under the shared wall-clock cap.
+        ordered_paths = (*candidate_paths, *javascript_paths)
+        texts = _fetch_candidate_texts(
+            client, install_token, owner, repo, ordered_paths, head_sha,
+            deadline, code_search,
+        )
 
-    # Fetch content for candidate paths and build CrossFileCandidate objects.
-    candidates: list[CrossFileCandidate] = []
-    # Preserve the legacy Python fetch order under the shared wall-clock cap.
-    for path in (*candidate_paths, *javascript_paths):
-        remaining = deadline + code_search.waited - time.monotonic()
-        if remaining <= 0:
-            log.info(
-                "cross_file_context_degraded",
-                extra={"stage": "budget", "phase": "content", "collected": len(candidates)},
-            )
-            break
-        try:
-            resp = httpx.get(
-                f"https://api.github.com/repos/{owner}/{repo}/contents/{quote(path, safe='/')}",
-                params={"ref": head_sha},
-                headers={
-                    "Authorization": f"Bearer {install_token}",
-                    "Accept": "application/vnd.github.raw",
-                    "X-GitHub-Api-Version": "2022-11-28",
-                },
-                timeout=min(_SEARCH_TIMEOUT, remaining),
-            )
-            resp.raise_for_status()
-            if len(resp.content) > _MAX_FILE_BYTES:
-                log.info(
-                    "cross_file_context_degraded",
-                    extra={"stage": "size", "path": path, "bytes": len(resp.content)},
-                )
-                continue
-            js_symbols = javascript_paths.get(path)
-            candidate_symbols = tuple(js_symbols) if js_symbols else symbols
-            evidence = _symbol_snippet(
-                resp.text, candidate_symbols, javascript_definition=js_symbols is not None,
-            )
-            if evidence is None:
-                log.info(
-                    "cross_file_context_degraded",
-                    extra={"stage": "no_symbol_match", "path": path},
-                )
-                continue
-            snippet, matched = evidence
-            candidates.append(
-                CrossFileCandidate(
-                    path=path,
-                    content=snippet,
-                    matched_symbols=matched,
-                    tag=FileTag.DEFINITION if js_symbols is not None else FileTag.CALLER,
-                )
-            )
-        except (httpx.HTTPStatusError, httpx.RequestError) as e:
-            log.info(
-                "cross_file_context_degraded",
-                extra={"stage": "content", "path": path, "error": str(e)},
-            )
-
-    # Rank and trim to character budget.
+    candidates = _build_candidates(ordered_paths, texts, symbols, javascript_paths)
     ranked = rank_cross_file_candidates(candidates)
     return {c.path: c.content for c in ranked}

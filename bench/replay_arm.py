@@ -217,7 +217,23 @@ def _evidence(case: FrozenCase, llm_client):
             contents[path] = blob.decode()
     symbols = cross_file.extract_symbols(hunks, contents)
     owner, repository = case.repo.split("/", 1)
-    with patch.object(cross_file.httpx, "get", case.github_get):
+    with ExitStack() as context_stack:
+        context_stack.enter_context(patch.object(cross_file.httpx, "get", case.github_get))
+        context_stack.enter_context(
+            patch.object(
+                cross_file.httpx.Client,
+                "get",
+                lambda _self, url, **kw: case.github_get(url, **kw),
+            )
+        )
+        review_publish = getattr(cross_file, "review_publish", None)
+        if review_publish is not None and hasattr(review_publish, "_post_graphql"):
+            def _offline_graphql(*_args, **_kwargs):
+                raise review_publish.GraphQLBlobsError(("OFFLINE_REPLAY",))
+
+            context_stack.enter_context(
+                patch.object(review_publish, "_post_graphql", _offline_graphql)
+            )
         callers = cross_file.fetch_cross_file_context(
             "replay", owner, repository, symbols,
             head_sha=case.head_sha, exclude_paths=frozenset(paths),
