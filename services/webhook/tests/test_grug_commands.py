@@ -145,6 +145,7 @@ def _check_command_behavior_contracts(
             "improve",
             (
                 "unchanged approved head",
+                "unchanged title and description",
                 "unchanged review-thread state",
                 "no open carried threads",
                 "immediate +1",
@@ -283,6 +284,7 @@ def _check_readme_improve_idempotency_contracts(readme: str) -> list[str]:
             "/grug improve pre-enqueue fast-path",
             (
                 "unchanged approved head",
+                "unchanged title and description",
                 "unchanged review-thread state",
                 "no open carried threads",
                 "posts `+1` directly",
@@ -317,6 +319,8 @@ def _check_troubleshooting_improve_idempotency_contracts(
             (
                 "active elder review",
                 "new commit",
+                "edited title or description",
+                "withdrawn approval",
                 "thread reply",
                 "thread resolution",
                 "new thread",
@@ -598,6 +602,7 @@ def test_commands_doc_drift_detector_catches_contract_regressions():
     mutations = [
         (r"immediate \+1 reaction", "eyes reaction", "`improve` row"),
         (r"unchanged review-thread state", "unchanged diff", "`improve` row"),
+        (r"unchanged title and description", "unchanged diff", "`improve` row"),
         (r"skips queueing", "always queues", "grug:improve label fast-path"),
         (r"inline review threads", "PR comments", "`ask` row"),
         (r"`no_op`", "skip", "inline ask disabled no_op"),
@@ -780,6 +785,7 @@ def test_improve_idempotency_doc_drift_detectors_catch_mutations():
     troubleshooting_mutations = [
         (r"immediate `\+1`", "queued `eyes`", "/grug improve fast-path vs queued reactions"),
         (r"MAX_DIGEST_THREADS", "thread cap", "/grug improve fast-path fallback conditions"),
+        (r"edited title or\s+description", "edit", "/grug improve fast-path fallback conditions"),
         (r"thread\s+resolution", "thread update", "/grug improve fast-path fallback conditions"),
     ]
     for pattern, replacement, expected in troubleshooting_mutations:

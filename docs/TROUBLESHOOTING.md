@@ -278,10 +278,11 @@ Elder re-review.
     fast-path):** when Elder is idle on an unchanged approved head with
     unchanged review-thread state and no open carried threads, Grug posts an
     immediate `+1` with no `eyes` reaction, no `grug:reviewing` label, and no
-    queued review. Any active Elder review, new commit, thread reply, thread
-    resolution, new thread, thread count at or above `MAX_DIGEST_THREADS`
-    (500), missing stored digest, or API read failure falls back to queueing a
-    normal re-review.
+    queued review. Any active Elder review, new commit, edited title or
+    description, changed `engine:private` label, changed `.grug.yaml` on the
+    base, withdrawn approval, thread reply, thread resolution, new thread,
+    thread count at or above `MAX_DIGEST_THREADS` (500), missing stored digest,
+    or API read failure falls back to queueing a normal re-review.
   - **`/grug resume` and `/grug review`** post the queued reply comment so the
     commenter also sees whether Elder's auto-pause was lifted or remains active.
 - **Resolution:** No action is needed while the `eyes` reaction is present—wait
