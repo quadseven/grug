@@ -1030,7 +1030,7 @@ def _open_prs_naming(
 
 
 def _recheck_chief_on_pr(
-    installation_id: int, owner: str, repo_name: str, pr: dict[str, Any],
+    installation_id: int, repo_id: int, owner: str, repo_name: str, pr: dict[str, Any],
     coords: dict[str, Any],
 ) -> bool:
     """Re-run Chief on one PR through `run_chief_recheck`. Returns whether it
@@ -1042,7 +1042,7 @@ def _recheck_chief_on_pr(
     head_sha = str(pr["head"]["sha"])
     try:
         _, result_map = run_chief_recheck(
-            installation_id=installation_id, owner=owner, repo=repo_name,
+            installation_id=installation_id, repo_id=repo_id, owner=owner, repo=repo_name,
             head_sha=head_sha, pr_number=pr_number,
             pr_body=pr.get("body") or "",
             author_trusted=is_trusted_operator(pr),
@@ -1095,7 +1095,7 @@ def _recheck_chief_for_ticket(
         return {"chief_recheck": "skip: open PR list failed"}
 
     results = [
-        _recheck_chief_on_pr(int(installation_id), owner, repo_name, pr, coords)
+        _recheck_chief_on_pr(int(installation_id), int(repo["id"]), owner, repo_name, pr, coords)
         for pr in matched[:_TICKET_RECHECK_MAX_PRS]
     ]
     rechecked = sum(results)
@@ -1848,14 +1848,14 @@ def _handle_issue_comment(payload: dict[str, Any]) -> dict[str, str]:
         )
 
     return _dispatch_recheck(
-        pr=pr, head_sha=head_sha, installation_id=int(installation_id), owner=owner,
+        pr=pr, head_sha=head_sha, installation_id=int(installation_id), repo_id=repo.get("id"), owner=owner,
         repo_name=repo_name, pr_number=int(pr_number), sender_login=sender_login,
         sender_type=sender_type, comment_id=int(comment_id) if comment_id and not label_trigger else 0,
     )
 
 
 def _dispatch_recheck(
-    *, pr: dict[str, Any], head_sha: str, installation_id: int, owner: str,
+    *, pr: dict[str, Any], head_sha: str, installation_id: int, repo_id: Any, owner: str,
     repo_name: str, pr_number: int, sender_login: str, sender_type: str,
     comment_id: int,
 ) -> dict[str, str]:
@@ -1871,7 +1871,7 @@ def _dispatch_recheck(
     try:
         from personas.tpm.persona import is_trusted_operator  # type: ignore
         evaluation, result_map = run_chief_recheck(
-            installation_id=installation_id, owner=owner,
+            installation_id=installation_id, repo_id=int(repo_id), owner=owner,
             repo=repo_name, head_sha=head_sha, pr_number=pr_number,
             pr_body=pr_body, author_trusted=is_trusted_operator(pr),
         )
@@ -1934,7 +1934,7 @@ def _dispatch_recheck(
 
 
 def run_chief_recheck(
-    *, installation_id: int, owner: str, repo: str, head_sha: str,
+    *, installation_id: int, repo_id: int, owner: str, repo: str, head_sha: str,
     pr_number: int, pr_body: str, author_trusted: bool = False,
 ) -> tuple[Any, dict[str, str]]:
     """Evaluate Chief's DoR checks for a PR and publish the check-run.
@@ -1953,7 +1953,7 @@ def run_chief_recheck(
         build_merged_siblings_fetcher,
     )
     from personas.tpm.persona import (  # type: ignore
-        _ADVISORY_CHECKS, evaluate_pull_request, publish_tpm_evaluation,
+        advisory_checks_for, evaluate_pull_request, publish_tpm_evaluation,
     )
 
     # Same fetcher builder and request-scoped fetch context as the pull_request
@@ -1982,9 +1982,10 @@ def run_chief_recheck(
         installation_id=installation_id, owner=owner, repo=repo,
         pr_number=pr_number, fetch_context=fetch_ctx,
     )
-    # in-scope is advisory by default here (no repo config read at this
-    # surface); the pull_request webhook path may promote it to blocking.
-    advisory_checks = _ADVISORY_CHECKS
+    # The same settings as the pull_request webhook path. A failed read is not
+    # caught: this run replaces a check that may be red, and without the
+    # settings nobody knows whether green is right.
+    advisory_checks = advisory_checks_for(get_repo_config(installation_id, int(repo_id)))
     evaluation = evaluate_pull_request(
         pr_body,
         fetch_issue=fetcher, fetch_issue_facts=facts_fetcher,

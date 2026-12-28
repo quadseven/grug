@@ -123,7 +123,7 @@ def _parse_ts(value: Any) -> datetime | None:
 
 
 def _heal_chief(
-    run: _Run, install_id: int, owner: str, repo: str, pr: dict[str, Any],
+    run: _Run, install_id: int, repo_id: int, owner: str, repo: str, pr: dict[str, Any],
 ) -> None:
     from dispatcher import run_chief_recheck  # local import: heavy persona graph
     from personas.publish_check import PUBLISH_FAILED
@@ -135,7 +135,7 @@ def _heal_chief(
     run.attempts += 1
     try:
         _, result_map = run_chief_recheck(
-            installation_id=install_id, owner=owner, repo=repo,
+            installation_id=install_id, repo_id=repo_id, owner=owner, repo=repo,
             head_sha=head_sha, pr_number=int(pr_number),
             pr_body=pr.get("body") or "",
             author_trusted=is_trusted_operator(pr),
@@ -200,7 +200,7 @@ def _heal_repo(
             continue
         names = {r.get("name") for r in checks if is_own_check_run(r)}
         if chief_enabled and names.isdisjoint(_CHIEF_NAMES) and not run.exhausted():
-            _heal_chief(run, install_id, owner, repo, pr)
+            _heal_chief(run, install_id, repo_id, owner, repo, pr)
         if (
             elder_enabled and names.isdisjoint(_ELDER_NAMES)
             and not pr.get("draft") and not run.exhausted()
