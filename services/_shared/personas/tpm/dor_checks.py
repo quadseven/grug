@@ -16,6 +16,7 @@ example bullets live in comments the rendered PR never shows.
   linked-issue-completeness - linked issue(s) have all non-exempt checkboxes ticked or evidenced
   linked-issue-epic - every ticket the PR names is an epic or belongs to one (grug#1034)
   in-scope     - all changed files trace to the linked issue's scope (advisory)
+  open-box      - no unticked checkbox anywhere in the PR text (advisory)
   operator-hold - no unticked `## Operator steps before merge` step or do-not-merge box
   plan          - optional `## Plan` section accepted (skipped pass when absent)
 """
@@ -870,6 +871,54 @@ def check_operator_hold(body: str) -> CheckResult:
     return CheckResult("operator-hold", True, "no operator steps or hold boxes pending")
 
 
+# --- open box ----------------------------------------------------------------
+#
+# A box in a pull request is something already proven. An unticked one is work
+# that merges undone, wherever it stands. The row warns, and blocks where the
+# repository or the deployment asks for it (`advisory_checks_for`). The merge gate reads boxes the same
+# way: every kind of list, quoted too; an example in a code fence is none.
+OPEN_BOX = "open-box"
+_OPEN_BOX_PAT = re.compile(r"[\s>]*(?:(?:[-*+]|\d+[.)])\s+)+\[\s\](?=\s|$)(.*)")
+_BOX_FENCE_PAT = re.compile(r"[\s>]*(`{3,}(?=[^`]*$)|~{3,})(.*)")
+_OPEN_BOXES_NAMED = 5
+
+
+def open_boxes(body: str) -> list[str]:
+    """The text of each unticked box. A fence that never ends hides nothing:
+    GitHub may have ended it with its quote or list item."""
+    found: list[str] = []
+    inside: list[str] = []
+    fence = ""
+    for line in (body or "").splitlines():
+        mark = _BOX_FENCE_PAT.match(line)
+        if fence:
+            if mark and mark[1].startswith(fence) and not mark[2].strip():
+                fence, inside = "", []
+                continue
+        elif mark:
+            fence = mark[1]
+            continue
+        if box := _OPEN_BOX_PAT.match(line):
+            (inside if fence else found).append(box[1].strip() or "(a box with no text)")
+    return found + inside
+
+
+def check_open_box(body: str) -> CheckResult:
+    """Fail while the PR text holds an unticked box."""
+    boxes = open_boxes(body)
+    if not boxes:
+        return CheckResult(OPEN_BOX, True, "no unticked box in the body")
+    named = "; ".join(text[:100] for text in boxes[:_OPEN_BOXES_NAMED])
+    more = f"; and {len(boxes) - _OPEN_BOXES_NAMED} more" if len(boxes) > _OPEN_BOXES_NAMED else ""
+    return CheckResult(
+        OPEN_BOX, False,
+        f"{len(boxes)} unticked box(es) in the body: {named}{more}. Tick a box once it is "
+        "proven, with its proof beside it. What only a later reading can prove is a plain "
+        "line `- After the merge: <box>: <what is read, and what good looks like>` here, "
+        "and stays an unticked box on the ticket",
+    )
+
+
 # --- ticket evidence ---------------------------------------------------------
 #
 # A PR that delivers a ticket (`Refs #N` or a closing keyword) quotes each of
@@ -887,7 +936,8 @@ def check_operator_hold(body: str) -> CheckResult:
 #
 # A box in a pull request is something proven. What only a later reading can
 # prove is a plain line here, and stays an unticked box on the ticket. The
-# older form, `- [ ] <box>` with a `Proof:` or `Deferred:` line, still counts.
+# older form, `- [ ] <box>` with a `Proof:` or `Deferred:` line, is still read,
+# but `open-box` names it.
 #
 # On merge, the shared ticket evidence workflow (infra-public
 # ticket-evidence.yml) ticks each quoted box that carries evidence and closes
@@ -1213,6 +1263,7 @@ _PURE_CHECKS = (
     check_issue_link,
     check_loom_footer,
     check_operator_hold,
+    check_open_box,
     check_plan,
 )
 

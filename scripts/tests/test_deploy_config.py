@@ -256,6 +256,7 @@ def test_api_domain_and_spa_api_base_follow_the_configured_domain():
 _HOSTED_FLEET_ENV_VARS = frozenset(
     {
         "GRUG_OPERATOR_ALERT_REPO",
+        "GRUG_OPEN_BOX_BLOCKING_OWNERS",
         "GRUG_REVIEW_BACKEND_PRIORITY",
         "GRUG_DISABLED_BACKENDS",
         "GRUG_CAVE_GATEWAY_URL",

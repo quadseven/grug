@@ -22,7 +22,7 @@ import re
 from pathlib import Path
 
 import pytest
-from personas.tpm.dor_checks import _CLOSING_KEYWORD_PAT, _PURE_CHECKS
+from personas.tpm.dor_checks import _CLOSING_KEYWORD_PAT, _PURE_CHECKS, check_open_box
 
 REPO = Path(__file__).resolve().parents[3]
 _ISSUE_TEMPLATES = sorted((REPO / ".github" / "ISSUE_TEMPLATE").glob("*.md"))
@@ -75,7 +75,9 @@ def test_issue_templates_exist():
 @pytest.mark.parametrize("path", _ISSUE_TEMPLATES, ids=_ids(_ISSUE_TEMPLATES))
 def test_issue_template_filled_as_directed_passes_chief(path):
     body = _fill_as_directed(path.read_text(encoding="utf-8"))
-    failed = [r for r in (check(body) for check in _PURE_CHECKS) if not r.passed]
+    # A ticket holds open boxes by design; only a pull request may not.
+    checks = [check for check in _PURE_CHECKS if check is not check_open_box]
+    failed = [r for r in (check(body) for check in checks) if not r.passed]
     assert not failed, failed
 
 

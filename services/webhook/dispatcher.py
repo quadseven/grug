@@ -2139,7 +2139,7 @@ def run_chief_recheck(
     # The same settings as the pull_request webhook path. A failed read is not
     # caught: this run replaces a check that may be red, and without the
     # settings nobody knows whether green is right.
-    advisory_checks = advisory_checks_for(get_repo_config(installation_id, int(repo_id)))
+    advisory_checks = advisory_checks_for(get_repo_config(installation_id, int(repo_id)), owner)
     evaluation = evaluate_pull_request(
         pr_body,
         fetch_issue=fetcher, fetch_issue_facts=facts_fetcher,

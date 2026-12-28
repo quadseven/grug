@@ -185,7 +185,8 @@ def test_loom_footer_passes_not_skipped_for_non_loom_pr():
 
 
 def test_run_all_returns_12():
-    results = run_all("")
+    # Besides `open-box`, which test_dor_open_box.py holds.
+    results = [r for r in run_all("") if r.name != "open-box"]
     assert len(results) == 12
     assert {r.name for r in results} == {
         "why", "acceptance", "estimate", "scope-fence", "issue-link",

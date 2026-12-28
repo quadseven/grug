@@ -307,6 +307,8 @@ class RepoConfigPayload(BaseModel):
     check_run_reconcile_enabled: bool | None = Field(default=None)
     # Chief's `in-scope` row blocks instead of advising when True.
     tpm_in_scope_blocking: bool | None = Field(default=None)
+    # Chief's `open-box` row blocks instead of advising when True.
+    tpm_open_box_blocking: bool | None = Field(default=None)
     # grug#1041: per-repo Elder complexity caps. None = leave the stored value
     # alone; unset falls back to the env default. ge=1 so a typo cannot flag
     # every function; le keeps an absurd value from disabling the source.
@@ -864,6 +866,7 @@ def update_repo_config(
         issue_dor_enabled=body.issue_dor_enabled,
         check_run_reconcile_enabled=body.check_run_reconcile_enabled,
         tpm_in_scope_blocking=body.tpm_in_scope_blocking,
+        tpm_open_box_blocking=body.tpm_open_box_blocking,
         complexity_cyclomatic_cap=body.complexity_cyclomatic_cap,
         complexity_cognitive_cap=body.complexity_cognitive_cap,
     )

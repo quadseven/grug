@@ -293,6 +293,9 @@ spec:
             # paths. It reviews without author text and runs on the same subscription
             # lane and cap as the normal review, so it costs quota, not money.
             - {name: GRUG_QUARANTINED_SECURITY_PASS, value: "1"}
+            # Chief's `open-box` row blocks in every repository of these owners,
+            # besides those whose own settings ask for it. The same in all three.
+            - {name: GRUG_OPEN_BOX_BLOCKING_OWNERS, value: quadseven}
             # Private precedent (#2454): the second GPU host's vLLM resident is not a
             # fixed identity (a private change swapped poolside/Laguna-S-2.1-NVFP4 ->
             # Qwen/Qwen3.8-27B-FP8 same-day). spark_gateway.py's `spark:warm-any`

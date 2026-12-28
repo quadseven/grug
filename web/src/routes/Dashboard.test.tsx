@@ -35,6 +35,7 @@ function baseConfig(over: Cfg = {}): Cfg {
     issue_dor_enabled: false,
     check_run_reconcile_enabled: false,
     tpm_in_scope_blocking: false,
+    tpm_open_box_blocking: false,
     ...over,
   };
 }

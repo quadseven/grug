@@ -215,6 +215,8 @@ _EXTRA_REPO_FLAGS = frozenset(
         # Chief's `in-scope` row: advisory unless this is set, then it blocks.
         # Default OFF.
         "tpm_in_scope_blocking",
+        # Chief's `open-box` row, the same way. Default OFF.
+        "tpm_open_box_blocking",
     }
 )
 

@@ -1456,6 +1456,20 @@ def test_in_scope_blocking_round_trip(pg):
     assert store.get_repo_config(5, 401)["tpm_in_scope_blocking"] is True
 
 
+def test_open_box_blocking_round_trip(pg):
+    """Chief reads `tpm_open_box_blocking`; a store that does not keep it
+    leaves the `open-box` row advisory whatever the operator saved."""
+    from adapters import pg_install_store as store
+
+    assert store.get_repo_config(5, 401)["tpm_open_box_blocking"] is False
+    store.set_repo_config(install_id=5, repo_id=401, repo_full_name="o/r",
+                          updated_by_user_id="9", tpm_open_box_blocking=True)
+    assert store.get_repo_config(5, 401)["tpm_open_box_blocking"] is True
+    store.set_repo_config(install_id=5, repo_id=401, repo_full_name="o/r",
+                          updated_by_user_id="9", dep_watch_enabled=True)
+    assert store.get_repo_config(5, 401)["tpm_open_box_blocking"] is True
+
+
 def test_complexity_caps_round_trip(pg):
     """grug#1041: per-repo complexity caps are ints. An absent row and an
     absent field both read back as None (the scanner then applies its env
