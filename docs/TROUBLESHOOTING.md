@@ -193,22 +193,21 @@ Both `/grug docstrings` (`Grug docstring results:`) and `/grug tests` (`Grug tes
     received, then fetches the diff (and review thread context, if asked inside
     a thread), calls the LLM, and patches that same placeholder comment in
     place.
-  - **Private repositories (ADR-0030):** `/grug ask` uses cloud-only interactive
-    models and is disabled on private repositories, repositories with unknown
-    visibility, and `engine:private` pull requests (see
+  - **Private repositories (ADR-0030):** on private repositories, repositories
+    with unknown visibility, and `engine:private` pull requests, `/grug ask`
+    asks the self-hosted model only (see
     [ADR-0030](adr/0030-reviews-of-private-repositories-run-on-self-hosted-models-only.md)).
-    On those pull requests, `/grug ask` deterministically replaces the
-    placeholder with the tired-rock message and `-1` reaction without calling a
-    model.
-  - On public repositories, if the diff fetch fails, the model backend errors or
+    While that model is busy or down there is no other one to ask, so Grug
+    replaces the placeholder with the tired-rock message and a `-1` reaction.
+  - Everywhere, if the diff fetch fails, the model backend errors or
     returns no answer, or patching the full answer fails (for example, an
     over-long response or transient GitHub 5xx), Grug patches the placeholder
     with the tired-rock message and swaps `eyes` for `-1` so the placeholder
     does not hang.
 - **Resolution:**
-  - On private repositories (or `engine:private` pull requests), do not retry:
-    `/grug ask` is unavailable under ADR-0030 and retrying will not succeed.
-  - On public repositories, post `/grug ask <question>` again in a new comment
+  - On an installation without a self-hosted model (`GRUG_CAVE_GATEWAY_URL` is
+    empty), private repositories get no answer and retrying will not succeed.
+  - Otherwise, post `/grug ask <question>` again in a new comment
     once the transient issue clears, or narrow the question to a specific file
     or hunk. If the placeholder itself remains stuck without updating, the
     consumer pod could not edit the comment—check service health or re-ask in a
@@ -222,12 +221,12 @@ Both `/grug docstrings` (`Grug docstring results:`) and `/grug tests` (`Grug tes
   verdict summary).
 - **Cause:** Under
   [ADR-0030](adr/0030-reviews-of-private-repositories-run-on-self-hosted-models-only.md),
-  Teller's cloud-only AI summarizer is disabled on private repositories,
-  repositories with unknown visibility, and `engine:private` pull requests.
-  Teller falls back to the deterministic file-stats-only walkthrough instead of
-  failing the check.
-- **Resolution:** Expected behavior on private repositories; no retry is needed.
-  Use the changed-files table and heuristic effort estimate directly.
+  only the self-hosted model summarizes private repositories, repositories with
+  unknown visibility, and `engine:private` pull requests. When it gives no
+  usable answer, or the installation has none, Teller falls back to the
+  deterministic file-stats-only walkthrough instead of failing the check.
+- **Resolution:** Use the changed-files table and heuristic effort estimate, or
+  post `/grug walkthrough` again once the self-hosted model answers.
 
 ### `confused` reaction on private-repo finding replies
 
@@ -235,12 +234,12 @@ Both `/grug docstrings` (`Grug docstring results:`) and `/grug tests` (`Grug tes
   receives a `confused` reaction and no rule is added to `/grug learnings list`.
 - **Cause:** Under
   [ADR-0030](adr/0030-reviews-of-private-repositories-run-on-self-hosted-models-only.md),
-  the cloud-only reply-learning classifier is disabled on private repositories,
-  repositories with unknown visibility, and `engine:private` pull requests. The
-  reply is not classified, no learning is stored, and Grug reacts with
-  `confused`.
-- **Resolution:** Expected behavior on private repositories; re-replying will
-  not store a learning while reply-based learning remains cloud-only. To inspect
+  only the self-hosted model classifies replies on private repositories,
+  repositories with unknown visibility, and `engine:private` pull requests. When
+  the installation has none, or the model stayed away until Grug stopped asking
+  again, the reply is not classified, no learning is stored, and Grug reacts
+  with `confused`.
+- **Resolution:** Reply again once the self-hosted model answers. To inspect
   or remove previously stored markings, use `/grug learnings list` or
   `/grug learnings delete <digest>`.
 

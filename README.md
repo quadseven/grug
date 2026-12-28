@@ -25,8 +25,9 @@ Also on by default:
   requires per-PR opt-in via `/grug walkthrough` (queues immediately) or
   manually adding the `grug:walkthrough` label (runs on the next push or
   reopen) to write a walkthrough into its check run and the PR's board comment.
-  On private repositories (ADR-0030), Teller publishes a degraded
-  file-stats-only walkthrough without an AI summary or per-file blurbs.
+  On private repositories (ADR-0030), a self-hosted model writes the summary.
+  When it gives none, Teller publishes a degraded file-stats-only walkthrough
+  without an AI summary or per-file blurbs.
 - **Haunt** comments once when a PR closes over an unresolved critical
   finding.
 
@@ -41,7 +42,7 @@ the bot is `grug-tribe[bot]`, and the at-sign handle belongs to someone else.
 |---|---|
 | `/grug improve` | Elder reviews the PR again and re-posts its findings. When Elder is idle on an exact unchanged approved head with an unchanged title and description, unchanged review-thread state and no open carried threads, this fast-path posts `+1` directly without queueing, adding `grug:reviewing`, or adding an `eyes` reaction (and posts no new formal review). Otherwise, Grug queues the review and the `eyes` reaction flips to `+1` once Elder posts a verdict, or `-1` when the review degraded or was not run. |
 | `/grug recheck` | Chief re-runs the Hunt Plan checks. |
-| `/grug ask <question>` | Answers a question about the diff as a reply. A placeholder reply goes up first and turns into the answer in place; the eyes reaction on the question flips to +1 (answered) or -1 (no answer). Unavailable on private repositories (ADR-0030): resolves to the tired-rock fallback with a -1 reaction. |
+| `/grug ask <question>` | Answers a question about the diff as a reply. A placeholder reply goes up first and turns into the answer in place; the eyes reaction on the question flips to +1 (answered) or -1 (no answer). On private repositories (ADR-0030) a self-hosted model answers; without an answer it resolves to the tired-rock fallback with a -1 reaction. |
 | `/grug fix` | Applies every unresolved suggested fix as one commit. |
 | `/grug review` | One Elder review of the whole PR diff now, on an unchanged approved head too, and even while Elder is paused. Needs a write role on the repo or an allowed App. |
 | `/grug resume` | Lifts the auto-pause (five pushes in ten minutes) and reviews what changed. |

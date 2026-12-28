@@ -695,11 +695,52 @@ def test_the_public_criteria_judge_still_reaches_the_cloud(network, refused) -> 
     assert net.outside and refused() == 0
 
 
-# --- the calls that have cloud backends only --------------------------------
+# --- the summary, the question and the reply ---------------------------------
 
 
 @private_kinds
-def test_a_private_ask_summary_or_reply_makes_no_call(network, refused, context) -> None:
+def test_a_private_ask_summary_or_reply_asks_the_self_hosted_model_only(
+    network, refused, context,
+) -> None:
+    net = network(own=lambda: _chat(json.dumps({
+        "answer": "a", "summary": "s",
+        "durable": True, "learning": "keep it", "scope_path": "",
+    })))
+    assert lc.answer_pr_question("why?", "diff", 2, pr_context=context) == "a"
+    summary = lc.summarize_pr("diff", ["x.py"], 2, pr_context=context)
+    assert summary is not None and summary.summary == "s"
+    learned = lc.classify_learning("reply", "finding", {}, 2, pr_context=context)
+    assert learned is not None and learned["learning"] == "keep it"
+    assert net.urls == [OWN] * 3 and refused() == 0
+
+
+@pytest.mark.parametrize(
+    "answer", ["garbage", "http-500", "refused", "slow"],
+)
+@private_kinds
+def test_a_private_ask_summary_or_reply_never_falls_back_to_the_cloud(
+    network, refused, context, answer,
+) -> None:
+    net = network(
+        own=_OWN_MODEL_ANSWERS[answer],
+        cloud=lambda: _chat('{"answer": "a", "summary": "s", "durable": false}'),
+    )
+    assert lc.answer_pr_question("why?", "diff", 2, pr_context=context) is None
+    assert lc.summarize_pr("diff", ["x.py"], 2, pr_context=context) is None
+    if answer == "garbage":
+        assert lc.classify_learning("reply", "finding", {}, 2, pr_context=context) is None
+    else:
+        with pytest.raises(lc.LearnClassifierUnavailable):
+            lc.classify_learning("reply", "finding", {}, 2, pr_context=context)
+    assert net.urls and net.outside == [] and refused() == 0
+
+
+@private_kinds
+def test_a_private_ask_summary_or_reply_makes_no_call(
+    monkeypatch, network, refused, context,
+) -> None:
+    """On an installation without a self-hosted model."""
+    monkeypatch.delenv("GRUG_CAVE_GATEWAY_URL")
     net = network(cloud=lambda: _chat('{"answer": "a", "summary": "s"}'))
     assert lc.answer_pr_question("why?", "diff", 2, pr_context=context) is None
     assert lc.summarize_pr("diff", ["x.py"], 2, pr_context=context) is None
@@ -852,13 +893,17 @@ def _payload(private, **pr) -> dict:
 VISIBILITY = pytest.mark.parametrize("private", [False, True, None], ids=["public", "private", "unknown"])
 
 
-# The calls with cloud backends only ask for the mark on the pull request too.
+# The summary, the question and the reply read the mark on the pull request too.
 # `marked` is None for a pull request that cannot be read.
 VISIBILITY_AND_MARK = pytest.mark.parametrize(
     ("private", "marked"),
     [(False, False), (True, False), (None, False), (False, True), (False, None)],
     ids=["public", "private", "unknown", "marked", "mark-unreadable"],
 )
+
+
+DOWN = httpx.ConnectError("down")
+OWN_UP_OR_DOWN = pytest.mark.parametrize("own", [True, False], ids=["own-up", "own-down"])
 
 
 def _labels(marked) -> list[dict]:
@@ -926,8 +971,9 @@ def test_guard_from_the_payload_to_the_wire(monkeypatch, network, private) -> No
     _assert_side(net, private)
 
 
+@OWN_UP_OR_DOWN
 @VISIBILITY_AND_MARK
-def test_the_walkthrough_from_the_payload_to_the_wire(monkeypatch, network, private, marked) -> None:
+def test_the_walkthrough_from_the_payload_to_the_wire(monkeypatch, network, private, marked, own) -> None:
     def get(url, **_kwargs):
         body = [{"filename": "x.py", "additions": 3, "deletions": 1}] if url.endswith("/files") else []
         response = MagicMock(status_code=200, text="diff --git a/x.py b/x.py\n")
@@ -940,7 +986,7 @@ def test_the_walkthrough_from_the_payload_to_the_wire(monkeypatch, network, priv
         monkeypatch.setattr(wt_dispatch, name, lambda *_a, **_kw: {"id": 1})
     verdicts: list[str] = []
     monkeypatch.setattr(wt_dispatch, "record_check_verdict", lambda **kw: verdicts.append(kw["summary"]))
-    net = network(cloud=lambda: _chat('{"summary": "s"}'))
+    net = network(own=_chat('{"summary": "s"}') if own else DOWN, cloud=lambda: _chat('{"summary": "s"}'))
     # The payload carries the mark; what cannot be read is the linked ticket.
     monkeypatch.setattr(engine_private, "read_facts", lambda *_a: None)
     wt_dispatch.dispatch_walkthrough_review(
@@ -949,9 +995,10 @@ def test_the_walkthrough_from_the_payload_to_the_wire(monkeypatch, network, priv
     )
     models = [url for url in net.urls if "api.github.com" not in url]
     public = (private, marked) == (False, False)
-    assert models == ([lc._POOLSIDE_URL] if public else [])
+    assert set(models) == {lc._POOLSIDE_URL if public else OWN}
     # docs/TROUBLESHOOTING.md quotes this text.
-    assert [text.endswith("(LLM summary degraded to fallback)") for text in verdicts] == [not public]
+    fell_back = not public and not own
+    assert [text.endswith("(LLM summary degraded to fallback)") for text in verdicts] == [fell_back]
 
 
 def _github_says(monkeypatch, module, private, marked) -> None:
@@ -971,8 +1018,9 @@ def _github_says(monkeypatch, module, private, marked) -> None:
         monkeypatch.setattr(target, "with_install_token_retry", lambda _i, fn: fn("tok"))
 
 
+@OWN_UP_OR_DOWN
 @VISIBILITY_AND_MARK
-def test_ask_from_the_job_to_the_wire(monkeypatch, network, private, marked) -> None:
+def test_ask_from_the_job_to_the_wire(monkeypatch, network, private, marked, own) -> None:
     _github_says(monkeypatch, ask_job, private, marked)
     posted: list[str] = []
     monkeypatch.setattr(ask_job, "_gh_get_text", lambda *_a, **_kw: "diff")
@@ -980,17 +1028,46 @@ def test_ask_from_the_job_to_the_wire(monkeypatch, network, private, marked) -> 
     monkeypatch.setattr(ask_job, "_gh_patch", lambda _t, _u, body: posted.append(body["body"]))
     monkeypatch.setattr(ask_job, "_comment_react", lambda *_a: 0)
     monkeypatch.setattr(ask_job, "_comment_unreact", lambda *_a: None)
-    net = network(cloud=lambda: _chat('{"answer": "because"}'))
+    net = network(own=_chat('{"answer": "because"}') if own else DOWN, cloud=lambda: _chat('{"answer": "because"}'))
     result = ask_job.run_ask(2, "o/r", 7, "why?")
     if (private, marked) == (False, False):
         assert result == "answered" and net.urls == [lc._POOLSIDE_URL]
+    elif own:
+        assert result == "answered" and net.urls == [OWN]
+        assert "because" in posted[0]
     else:
-        assert result == "ask_no_answer" and net.urls == []
+        assert result == "ask_no_answer" and set(net.urls) == {OWN}
         assert ask_job._ASK_TIRED in posted[0]
+
+
+@OWN_UP_OR_DOWN
+@VISIBILITY_AND_MARK
+def test_a_reply_is_judged_by_the_own_model_or_waits(monkeypatch, network, private, marked, own) -> None:
+    _github_says(monkeypatch, learn_job, private, marked)
+    store = "adapters.install_store."
+    monkeypatch.setattr(store + "get_learning_by_source_comment", lambda *_a: None)
+    monkeypatch.setattr(store + "get_comment_record", lambda *_a: {"finding_text": "f", "finding_tags": {}})
+    monkeypatch.setattr(store + "claim_delivery", lambda _k: True)
+    reactions: list[dict] = []
+    monkeypatch.setattr(learn_job, "_gh_post", lambda _t, _u, body: reactions.append(body))
+    one_off = '{"durable": false, "learning": "", "scope_path": ""}'
+    net = network(own=_chat(one_off) if own else DOWN, cloud=lambda: _chat(one_off))
+    deferred: list[tuple] = []
+    monkeypatch.setattr(learn_job, "_defer_learn", lambda *a: deferred.append(a) or True)
+    result = learn_job._run_learn(2, "o/r", 7, 5001, 4000, "it is fine here", "someone")
+    if (private, marked) == (False, False):
+        assert result == "learn_one_off" and net.urls == [lc._POOLSIDE_URL]
+    elif own:
+        assert result == "learn_one_off" and net.urls == [OWN]
+    else:
+        assert result == "learn_deferred" and set(net.urls) == {OWN}
+        assert len(deferred) == 1 and reactions == []
 
 
 @VISIBILITY_AND_MARK
 def test_a_reply_from_the_job_to_the_wire(monkeypatch, network, private, marked) -> None:
+    """On an installation without a self-hosted model."""
+    monkeypatch.delenv("GRUG_CAVE_GATEWAY_URL")
     _github_says(monkeypatch, learn_job, private, marked)
     store = "adapters.install_store."
     monkeypatch.setattr(store + "get_learning_by_source_comment", lambda *_a: None)

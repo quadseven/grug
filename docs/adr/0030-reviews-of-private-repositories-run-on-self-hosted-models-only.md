@@ -14,7 +14,7 @@ Reviews of private repositories run on self-hosted models only.
 
 ## What a private repository does without
 
-- Summaries in the walkthrough, `/grug ask` and learning from replies answer "not available".
+- The walkthrough's summary, `/grug ask` and learning from replies have no cloud model behind them. Since 2026-12-28 they ask the self-hosted judge model; before that they answered "not available". Without an answer the walkthrough shows file counts only, the question gets the tired-rock reply, and a reply to a finding is asked about again later.
 - Guard does not look up known advisories for newly pinned Python packages, because package names are part of the change. Its check says that the dependency check did not run. A vulnerable version pinned in a private repository is therefore not reported by Grug. The advisory database offers its full data for download, per ecosystem too (<https://google.github.io/osv.dev/data/>), so a lookup against a local copy can be added later.
 - The fallback queue does not take the diff.
 

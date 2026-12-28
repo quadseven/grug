@@ -221,7 +221,8 @@ def _check_command_behavior_contracts(
                 "0030-reviews-of-private-repositories-run-on-self-hosted-models-only.md",
                 "unknown visibility",
                 "engine:private",
-                "cloud-only",
+                "self-hosted models only",
+                "no cloud model behind them",
             ),
         ),
     )
@@ -270,8 +271,8 @@ def _check_readme_private_repo_contracts(readme: str) -> list[str]:
             ("file-stats-only", "without an ai summary", "per-file blurbs"),
         ),
         (
-            "/grug ask private-repo refusal",
-            ("unavailable on private repositories", "tired-rock", "-1 reaction"),
+            "/grug ask private-repo answer",
+            ("on private repositories (adr-0030) a self-hosted model answers", "tired-rock", "-1 reaction"),
         ),
     )
     return _check_phrase_contracts(readme, "README.md", contracts)
@@ -629,9 +630,9 @@ def test_adr0030_private_repo_docs_match_runtime_sources():
     - `services/webhook/learn_job.py` (`LEARN_REACTION_UNJUDGED`)
     - `services/_shared/personas/guard/dispatch.py` (`_DEPS_NOT_CHECKED`)
 
-    That the ask, walkthrough and learn jobs make no model call for such code,
-    and what they show instead, is held in `test_private_code.py`, from each
-    job to the wire.
+    That the ask, walkthrough and learn jobs ask only the self-hosted model for
+    such code, and what they show without an answer, is held in
+    `test_private_code.py`, from each job to the wire.
     """
     from pathlib import Path
 
@@ -694,7 +695,7 @@ def test_adr0030_private_repo_doc_drift_detectors_catch_mutations():
     readme_mutations = [
         (r"skips dependency CVE lookups", "runs CVE lookups", "Guard private-repo CVE skip"),
         (r"file-stats-only", "full", "Teller private-repo fallback"),
-        (r"Unavailable on private repositories", "Works everywhere", "/grug ask private-repo refusal"),
+        (r"On private repositories \(ADR-0030\) a self-hosted model answers", "Works everywhere", "/grug ask private-repo answer"),
     ]
     for pattern, replacement, expected in readme_mutations:
         mutated, count = re.subn(pattern, replacement, readme_md)

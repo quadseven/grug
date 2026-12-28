@@ -3088,13 +3088,21 @@ def _interactive_tags(
     return tags
 
 
-def _interactive_refused(call: str, pr_context: Optional[PrContext]) -> bool:
-    """Teller, /grug ask and the learn classifier have cloud backends only,
-    so private code gets their "no answer" result and no call is made."""
+def _interactive_configs(
+    call: str, installation_id: int, pr_context: Optional[PrContext],
+) -> tuple[BackendConfig, ...]:
+    """Whom Teller, /grug ask and the learn classifier ask, in order.
+
+    Private code asks the self-hosted judge model and nobody else (ADR-0030).
+    An installation without one has nobody to ask, so no call is made and the
+    caller gives its "no answer" result."""
     if not private_code.private_or_unknown(pr_context):
-        return False
-    log.info("llm_interactive_not_available_for_private_code", extra={"call": call})
-    return True
+        return tuple(_BACKEND_CONFIGS[b] for b in _interactive_backend_order(installation_id))
+    own = _cave_judge_config()
+    if own is None:
+        log.info("llm_interactive_no_model_for_private_code", extra={"call": call})
+        return ()
+    return (own,)
 
 
 def _choices_content(body: Any) -> str:
@@ -3188,9 +3196,7 @@ def summarize_pr(
     Emits one `teller_walkthrough` LLMObs span per backend attempt so DD
     can filter walkthrough latency/quality separately from Elder review.
     `pr_context` attaches repo/pr_number/head_sha tags and says whether the
-    repo is public; without that there is no summary."""
-    if _interactive_refused("teller", pr_context):
-        return None
+    repo is public; without that only a self-hosted model is asked."""
     diff_text = _redact_secrets(diff_text)[:24000]
     paths_block = "\n".join(file_paths[:200])
     messages = [
@@ -3211,11 +3217,10 @@ def summarize_pr(
         )},
     ]
     pr_tags = _interactive_tags(installation_id, pr_context)
-    for backend in _interactive_backend_order(installation_id):
-        config = _BACKEND_CONFIGS[backend]
+    for config in _interactive_configs("teller", installation_id, pr_context):
         with _spark_job_scope(pr_context):
             attempt = _run_llm_attempt(
-                backend=backend, config=config, messages=messages, variant="default",
+                backend=config.backend, config=config, messages=messages, variant="default",
                 pr_tags=pr_tags, span_name=_LLMOBS_TELLER_NAME,
                 success_kind="summarized",
                 response_parser=lambda resp: _parse_interactive_attempt(resp, "summary"),
@@ -3252,9 +3257,7 @@ def answer_pr_question(
 
     Emits one `grug_ask` LLMObs span per backend attempt. `pr_context`
     attaches repo/pr_number tags for DD filtering and says whether the repo
-    is public; without that there is no answer."""
-    if _interactive_refused("ask", pr_context):
-        return None
+    is public; without that only a self-hosted model is asked."""
     diff_text = _redact_secrets(diff_text)[:24000]  # bound the context + scrub secrets
     system = (
         "You are Grug, a caveman code reviewer with a plain, terse voice. "
@@ -3279,11 +3282,10 @@ def answer_pr_question(
         {"role": "user", "content": f"QUESTION: {question}\n\nDIFF:\n{diff_text}"},
     ]
     pr_tags = _interactive_tags(installation_id, pr_context)
-    for backend in _interactive_backend_order(installation_id):
-        config = _BACKEND_CONFIGS[backend]
+    for config in _interactive_configs("ask", installation_id, pr_context):
         with _spark_job_scope(pr_context):
             attempt = _run_llm_attempt(
-                backend=backend, config=config, messages=messages, variant="default",
+                backend=config.backend, config=config, messages=messages, variant="default",
                 pr_tags=pr_tags, span_name=_LLMOBS_ASK_NAME,
                 success_kind="answered",
                 response_parser=lambda resp: _parse_interactive_attempt(resp, "answer"),
@@ -3437,7 +3439,7 @@ def classify_learning(
 ) -> Optional[LearningClassification]:
     """Decide whether a maintainer's reply to a finding is a DURABLE team
     preference to remember, or a one-off (#670, ADR-0020). Every backend in
-    `_interactive_backend_order` is tried before giving up. Returns the
+    `_interactive_configs` is tried before giving up. Returns the
     classification, or None when the backends answered but no answer parsed
     (a model flake a prompt redrive clears). Raises LearnClassifierUnavailable
     when at least one backend refused for a retry-later reason (429, free-tier
@@ -3450,9 +3452,11 @@ def classify_learning(
     rule Grug can apply verbatim, and `scope_path` is an optional glob (e.g.
     `**/middleware/*.py`) or "" for repo-wide. Emits a `grug_learn` span.
 
-    Private code, or a repo whose visibility is unknown, raises
-    LearnClassifierUnusable at once: no retry finds a backend for it."""
-    if _interactive_refused("learn", pr_context):
+    Private code, or a repo whose visibility is unknown, asks the self-hosted
+    model alone. Without one it raises LearnClassifierUnusable at once: no
+    retry finds a backend for it."""
+    configs = _interactive_configs("learn", installation_id, pr_context)
+    if not configs and private_code.private_or_unknown(pr_context):
         raise LearnClassifierUnusable(("private_code",))
     rule = finding_tags.get("rule_name", "")
     reply = _redact_secrets(reply_text)[:4000]
@@ -3488,7 +3492,6 @@ def classify_learning(
         )},
     ]
     pr_tags = _interactive_tags(installation_id, pr_context)
-    backends = _interactive_backend_order(installation_id)
     # Backends that refused for a reason no retry changes. When this covers
     # EVERY backend the failure is not transient, and saying so is what
     # keeps a dead key from walking each learn job into the rerun DLQ.
@@ -3496,8 +3499,8 @@ def classify_learning(
     # Backends that refused for a reason that clears on its own. Any one of
     # these makes the whole miss an outage to wait out, not a verdict.
     unavailable: list[str] = []
-    for backend in backends:
-        config = _BACKEND_CONFIGS[backend]
+    for config in configs:
+        backend = config.backend
         start_ns = time.monotonic_ns()
         with _llmobs_llm(
             model_name=config.model,
@@ -3550,7 +3553,7 @@ def classify_learning(
             return result
     if unavailable:
         raise LearnClassifierUnavailable(tuple(unavailable + unusable))
-    if len(unusable) == len(backends):
+    if len(unusable) == len(configs):
         raise LearnClassifierUnusable(tuple(unusable))
     return None
 
