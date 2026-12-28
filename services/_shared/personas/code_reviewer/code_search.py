@@ -1,0 +1,74 @@
+"""One way to ask GitHub's code search, which waits out its limit once.
+
+Code search has a limit of its own: 10 requests a minute for an App
+installation, shared by every review of that installation. A review asks up to
+five times, so three reviews in one minute meet the limit. The refusal names
+the moment the limit resets. A review that gave up there ran without its
+neighbour files, and, because those files are part of what a kept cohort is
+keyed by (`cohort_resume`), a later pass that did get them kept nothing.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import time
+
+import httpx
+
+from github_app_auth import primary_rate_limit_reset_epoch
+from retry_after import parse_retry_after
+
+log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.persona.code_reviewer.code_search")
+
+# The limit's window is a minute, so a longer wait is some other refusal.
+MAX_WAIT_SECONDS = 60.0
+
+
+def _named_wait(resp: httpx.Response) -> float | None:
+    """Seconds until the moment a rate-limit refusal names, or None when the
+    response is no such refusal or names none. A plain 403 is never waited on."""
+    if resp.status_code not in (403, 429):
+        return None
+    seconds = parse_retry_after(resp.headers.get("Retry-After"))
+    if seconds is not None:
+        return max(float(seconds), 0.0)
+    reset = primary_rate_limit_reset_epoch(resp)
+    return max(reset - time.time(), 0.0) if reset else None
+
+
+class CodeSearch:
+    """The code searches of one review step. The first refusal for the limit
+    is waited out and asked again; a second one is raised like any error.
+    `waited` is the time spent, so a caller can keep it out of its budget."""
+
+    def __init__(self, install_token: str, owner: str, repo: str, *, per_page: int) -> None:
+        self._token, self._repo, self._per_page = install_token, f"{owner}/{repo}", per_page
+        self.waited = 0.0
+        self._may_wait = True
+
+    def _get(self, term: str, timeout: float) -> httpx.Response:
+        return httpx.get(
+            "https://api.github.com/search/code",
+            params={"q": f'"{term}" repo:{self._repo}', "per_page": self._per_page},
+            headers={
+                "Authorization": f"Bearer {self._token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            timeout=timeout,
+        )
+
+    def search(self, term: str, *, timeout: float) -> httpx.Response:
+        """The answer for the quoted `term`. Raises what httpx raises."""
+        resp = self._get(term, timeout)
+        named = _named_wait(resp) if self._may_wait else None
+        if named is not None and named <= MAX_WAIT_SECONDS:
+            self._may_wait = False
+            # One second more: the stamp has whole seconds.
+            wait = min(named + 1.0, MAX_WAIT_SECONDS)
+            log.info("code_search_limit_waited", extra={"repo": self._repo, "seconds": round(wait, 1)})
+            time.sleep(wait)
+            self.waited += wait
+            resp = self._get(term, timeout)
+        resp.raise_for_status()
+        return resp
