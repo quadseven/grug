@@ -658,6 +658,33 @@ jobs:
           done
           echo "synthetic PASS: edge endpoints + signed public ping + 60s zero-restart soak + post-soak readiness" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Import the judged escape rows once (#1568)
+        # One time: the finished job keeps its name, so a later deploy skips
+        # it. It writes telemetry rows only, so a failure warns and is tried
+        # again by the next deploy; it never rolls this one back.
+        if: steps.synthetic.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          JOB=escape-import-1568
+          if [ "$(kubectl -n grug get job "$JOB" --ignore-not-found -o jsonpath='{.status.succeeded}')" = "1" ]; then
+            echo "$JOB is done, nothing to import"
+            exit 0
+          fi
+          kubectl -n grug delete job "$JOB" --ignore-not-found
+          kubectl -n grug create job "$JOB" --from=cronjob/grug-poller \
+            --dry-run=client -o json \
+            | jq '.spec.template.spec.containers[0].command = ["python", "escape_import.py"] | del(.spec.ttlSecondsAfterFinished)' \
+            | kubectl -n grug create -f -
+          if ! kubectl -n grug wait --for=condition=complete "job/$JOB" --timeout=180s; then
+            echo "::warning::$JOB did not finish; the next deploy tries it again"
+            kubectl -n grug logs "job/$JOB" --tail=50 || true
+            # A failed job that stays would keep the job monitor in alert.
+            kubectl -n grug delete job "$JOB" --ignore-not-found
+            exit 1
+          fi
+          kubectl -n grug logs "job/$JOB" --tail=5 | tee -a "$GITHUB_STEP_SUMMARY" || true
+
       - name: Auto-rollback to last-good (#499)
         # Fires on ANY post-anchor deploy failure: a failed apply/rollout/
         # smoke OR a failed synthetic. IMAGE-ONLY contract (ADR-0017): the
