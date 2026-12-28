@@ -1896,6 +1896,172 @@ def test_reserve_slot_concurrent_processes_admit_exactly_the_limit(pg):
     assert row is not None and int(row[0]) == limit
 
 
+def test_reserve_slot_skips_day_bucket_when_day_limit_none_or_non_binding(pg):
+    """#1915: day_limit=None or day_limit >= minute_limit * 1440 skips the
+    day bucket completely, returning day_count=0 and writing no DAY# row."""
+    from adapters import pg_base
+    from adapters import pg_rate_limit_store as store
+
+    for day_limit in (None, 2 * 1440, 2 * 1440 + 5):
+        name = f"rl-noday-{uuid.uuid4()}"
+        r1 = store.try_reserve_slot(
+            name=name, minute_limit=2, day_limit=day_limit, now=_RL_FIXED_NOW,
+        )
+        r2 = store.try_reserve_slot(
+            name=name, minute_limit=2, day_limit=day_limit, now=_RL_FIXED_NOW,
+        )
+        r3 = store.try_reserve_slot(
+            name=name, minute_limit=2, day_limit=day_limit, now=_RL_FIXED_NOW,
+        )
+        assert (r1.admitted, r1.minute_count, r1.day_count) == (True, 1, 0)
+        assert (r2.admitted, r2.minute_count, r2.day_count) == (True, 2, 0)
+        assert (r3.admitted, r3.minute_count, r3.day_count) == (False, 2, 0)
+
+        with pg_base.get_pool().connection() as conn:
+            sks = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT sk FROM grug_kv WHERE pk = %s",
+                    (f"RATELIMIT#{name}",),
+                ).fetchall()
+            ]
+        assert len(sks) == 1 and sks[0].startswith("MIN#")
+
+
+def test_reserve_slot_non_positive_limit_rejects_without_writing(pg):
+    """#1915: disabled limits (<= 0) must reject before running the upsert
+    so no counter row is ever inserted into grug_kv."""
+    from adapters import pg_base
+    from adapters import pg_rate_limit_store as store
+
+    for minute_limit, day_limit in ((0, None), (-3, 100), (5, 0), (5, -1)):
+        name = f"rl-zero-{uuid.uuid4()}"
+        res = store.try_reserve_slot(
+            name=name, minute_limit=minute_limit, day_limit=day_limit, now=_RL_FIXED_NOW,
+        )
+        assert (res.admitted, res.minute_count, res.day_count) == (False, 0, 0)
+        with pg_base.get_pool().connection() as conn:
+            rows = conn.execute(
+                "SELECT sk FROM grug_kv WHERE pk = %s",
+                (f"RATELIMIT#{name}",),
+            ).fetchall()
+        assert rows == []
+
+    for day_limit in (0, -2):
+        name = f"rl-dayzero-{uuid.uuid4()}"
+        assert store.try_reserve_day_slot(
+            name=name, day_limit=day_limit, now=_RL_FIXED_NOW,
+        ) is False
+        with pg_base.get_pool().connection() as conn:
+            rows = conn.execute(
+                "SELECT sk FROM grug_kv WHERE pk = %s",
+                (f"RATELIMIT#{name}",),
+            ).fetchall()
+        assert rows == []
+
+
+def test_rate_limit_uses_pool_and_one_statement_per_bucket(pg, monkeypatch):
+    """#1915: all rate-limit operations reuse pg_base.get_pool() with zero
+    direct psycopg.connect calls and execute at most 1 SQL statement per
+    checked bucket on both admitted and rejected calls."""
+    from contextlib import contextmanager
+
+    import psycopg
+    from adapters import pg_base
+    from adapters import pg_rate_limit_store as store
+
+    # Warm the pool and run the hourly purge check once so subsequent calls
+    # measure only rate-limit statements.
+    real_pool = pg_base.get_pool()
+    pg_base.maybe_purge_expired()
+
+    def _forbid_connect(*_args, **_kwargs):
+        raise AssertionError("rate-limit store must reuse pg_base.get_pool(), not psycopg.connect")
+
+    monkeypatch.setattr(psycopg, "connect", _forbid_connect)
+
+    executed: list[str] = []
+
+    class _CountingConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, query, params=None):
+            executed.append(str(query))
+            return self._inner.execute(query, params)
+
+        def commit(self):
+            return self._inner.commit()
+
+        def __getattr__(self, attr):
+            return getattr(self._inner, attr)
+
+    class _CountingPool:
+        @contextmanager
+        def connection(self):
+            with real_pool.connection() as inner:
+                yield _CountingConn(inner)
+
+    monkeypatch.setattr(store, "get_pool", lambda: _CountingPool())
+
+    # 1. Minute-only (day_limit=None): 1 SQL statement admitted, 1 rejected.
+    min_only = f"rl-sql-min-{uuid.uuid4()}"
+    executed.clear()
+    r = store.try_reserve_slot(
+        name=min_only, minute_limit=1, day_limit=None, now=_RL_FIXED_NOW,
+    )
+    assert (r.admitted, r.minute_count, r.day_count) == (True, 1, 0)
+    assert len(executed) == 1
+
+    executed.clear()
+    r = store.try_reserve_slot(
+        name=min_only, minute_limit=1, day_limit=None, now=_RL_FIXED_NOW,
+    )
+    assert (r.admitted, r.minute_count, r.day_count) == (False, 1, 0)
+    assert len(executed) == 1
+
+    # 2. Dual-window: 2 statements when both buckets run, 1 on minute rejection.
+    dual = f"rl-sql-dual-{uuid.uuid4()}"
+    executed.clear()
+    r = store.try_reserve_slot(
+        name=dual, minute_limit=2, day_limit=1, now=_RL_FIXED_NOW,
+    )
+    assert (r.admitted, r.minute_count, r.day_count) == (True, 1, 1)
+    assert len(executed) == 2
+
+    executed.clear()
+    r = store.try_reserve_slot(
+        name=dual, minute_limit=2, day_limit=1, now=_RL_FIXED_NOW,
+    )
+    assert (r.admitted, r.minute_count, r.day_count) == (False, 2, 1)
+    assert len(executed) == 2
+
+    executed.clear()
+    r = store.try_reserve_slot(
+        name=dual, minute_limit=2, day_limit=1, now=_RL_FIXED_NOW,
+    )
+    assert (r.admitted, r.minute_count, r.day_count) == (False, 2, 0)
+    assert len(executed) == 1
+
+    # 3. Day-only reserve & release: 1 SQL statement each.
+    day_only = f"rl-sql-day-{uuid.uuid4()}"
+    executed.clear()
+    assert store.try_reserve_day_slot(
+        name=day_only, day_limit=1, now=_RL_FIXED_NOW,
+    ) is True
+    assert len(executed) == 1
+
+    executed.clear()
+    assert store.try_reserve_day_slot(
+        name=day_only, day_limit=1, now=_RL_FIXED_NOW,
+    ) is False
+    assert len(executed) == 1
+
+    executed.clear()
+    store.release_day_slot(name=day_only, now=_RL_FIXED_NOW)
+    assert len(executed) == 1
+
+
 # --- grug#1188: Elder auto-pause push log + pause row ------------------------
 
 
