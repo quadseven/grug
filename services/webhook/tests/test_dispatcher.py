@@ -97,10 +97,9 @@ def test_pull_request_skip_personas_omits_named_persona_only(monkeypatch):
     )
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
          patch(
-             "dispatcher.is_persona_enabled",
-             side_effect=lambda *a: a[2] in {"tpm", "code_reviewer"},
+             "dispatcher.get_repo_config",
+             return_value=_repo_cfg("tpm", "code_reviewer"),
          ), \
-         patch("dispatcher.get_repo_config", return_value={}), \
          patch("personas.tpm.persona.evaluate_pull_request", mock_tpm_eval), \
          patch("personas.tpm.persona.publish_tpm_evaluation", mock_tpm_pub):
         out = dispatch(
@@ -130,15 +129,18 @@ def test_pull_request_ensures_enforcement():
     """The first PR on a repo enrolled while empty is the moment the repo
     provably has commits - the handler ensures the enforcement gate then
     (idempotent when it already exists)."""
+    cfg = _repo_cfg("tpm")
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", side_effect=lambda *a: _only_tpm(a[2])), \
+         patch("dispatcher.get_repo_config", return_value=cfg), \
          patch("dispatcher._ensure_enforcement_on_pr") as mock_ensure, \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation") as _mock_pub:
         mock_eval.return_value = type("R", (), {"passed": True})()
         _mock_pub.return_value = {"persona": "tpm", "result": "pass"}
         dispatch("pull_request", _full_pr_payload())
-    mock_ensure.assert_called_once_with(999, 7777, "quadseven", "infra", "main")
+    mock_ensure.assert_called_once_with(
+        999, 7777, "quadseven", "infra", "main", repo_config=cfg,
+    )
 
 
 def test_pull_request_skips_enforcement_when_no_repo_id():
@@ -148,13 +150,15 @@ def test_pull_request_skips_enforcement_when_no_repo_id():
     payload["repository"]["name"] = "r"
     del payload["repository"]["id"]
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", side_effect=lambda *a: _only_tpm(a[2])), \
+         patch("dispatcher.get_repo_config") as mock_cfg, \
          patch("dispatcher._ensure_enforcement_on_pr") as mock_ensure, \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
-         patch("personas.tpm.persona.publish_tpm_evaluation") as _mock_pub:
+         patch("personas.tpm.persona.publish_tpm_evaluation") as _mock_pub, \
+         patch("async_dispatch.enqueue_elder_review", return_value=True):
         mock_eval.return_value = type("R", (), {"passed": True})()
         _mock_pub.return_value = {"persona": "tpm", "result": "pass"}
         dispatch("pull_request", payload)
+    mock_cfg.assert_not_called()
     mock_ensure.assert_not_called()
 
 
@@ -170,8 +174,7 @@ def _fresh_enforcement_memo(monkeypatch):
 def _run_ensure(state, *, cfg=None, times=1):
     """Run the PR-event ensure `times` times with ensure_enforcement
     returning `state`; returns the ensure mock."""
-    with patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value=cfg or {}), \
+    with patch("dispatcher.get_repo_config", return_value=cfg or {}), \
          patch("github_app_auth.with_install_token_retry") as mock_retry, \
          patch("enforcement.ensure_enforcement", return_value=state) as mock_ensure:
         mock_retry.side_effect = lambda install_id, fn, **_: fn("tok")
@@ -195,8 +198,7 @@ def test_ensure_enforcement_on_pr_never_memoizes_an_unenforced_state(state):
 
 def test_ensure_enforcement_on_pr_retries_after_a_failure():
     """A failed ensure is not a confirmation: the next event tries again."""
-    with patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={}), \
+    with patch("dispatcher.get_repo_config", return_value={}), \
          patch("github_app_auth.with_install_token_retry") as mock_retry:
         mock_retry.side_effect = RuntimeError("boom")
         _real_ensure_enforcement_on_pr(1, 2, "o", "r", "main")
@@ -257,16 +259,15 @@ def test_low_budget_defers_a_repo_already_confirmed(monkeypatch):
 
 def test_ensure_enforcement_on_pr_skips_when_tpm_disabled():
     """Operator opt-out (tpm disabled) -> never gate the repo."""
-    with patch("dispatcher.is_persona_enabled", return_value=False), \
-         patch("dispatcher.get_repo_config") as mock_cfg:
+    with patch("dispatcher.get_repo_config", return_value={"tpm_enabled": False}), \
+         patch("github_app_auth.with_install_token_retry") as mock_retry:
         _real_ensure_enforcement_on_pr(1, 2, "o", "r", "main")
-    mock_cfg.assert_not_called()
+    mock_retry.assert_not_called()
 
 
 def test_ensure_enforcement_on_pr_skips_when_force_disabled():
     """Escape hatch (force_disable_enforcement) -> never gate the repo."""
-    with patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={"force_disable_enforcement": True}), \
+    with patch("dispatcher.get_repo_config", return_value={"force_disable_enforcement": True}), \
          patch("github_app_auth.with_install_token_retry") as mock_retry:
         _real_ensure_enforcement_on_pr(1, 2, "o", "r", "main")
     mock_retry.assert_not_called()
@@ -274,8 +275,7 @@ def test_ensure_enforcement_on_pr_skips_when_force_disabled():
 
 def test_ensure_enforcement_on_pr_calls_ensure():
     """Happy path: token minted, ensure_enforcement runs, never raises."""
-    with patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={}), \
+    with patch("dispatcher.get_repo_config", return_value={}), \
          patch("github_app_auth.with_install_token_retry") as mock_retry, \
          patch("enforcement.ensure_enforcement") as mock_ensure:
         mock_retry.side_effect = lambda install_id, fn, **_: fn("tok")
@@ -285,8 +285,7 @@ def test_ensure_enforcement_on_pr_calls_ensure():
 
 def test_ensure_enforcement_on_pr_failure_does_not_raise():
     """A token/API failure here must not block the persona reviews."""
-    with patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={}), \
+    with patch("dispatcher.get_repo_config", return_value={}), \
          patch("github_app_auth.with_install_token_retry", side_effect=RuntimeError("boom")):
         _real_ensure_enforcement_on_pr(1, 2, "o", "r", "main")  # must not raise
 
@@ -295,8 +294,7 @@ def test_ensure_enforcement_on_pr_store_outage_skips_silently():
     """A config-store outage fails open: skip the ensure, never block reviews."""
     from psycopg import Error as PsycopgError
 
-    with patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", side_effect=PsycopgError("conn down")), \
+    with patch("dispatcher.get_repo_config", side_effect=PsycopgError("conn down")), \
          patch("github_app_auth.with_install_token_retry") as mock_retry:
         _real_ensure_enforcement_on_pr(1, 2, "o", "r", "main")  # must not raise
     mock_retry.assert_not_called()
@@ -318,16 +316,28 @@ def _full_pr_payload(with_walkthrough_label: bool = False):
     }
 
 
-def _only_tpm(persona: str) -> bool:
-    """is_persona_enabled stub — keep TPM-only behavior for legacy
-    test cases that predate the Elder persona (so they assert TPM-only
-    response shapes)."""
-    return persona == "tpm"
+_ALL_PERSONA_KEYS = (
+    "tpm",
+    "code_reviewer",
+    "guard",
+    "warder",
+    "sentinel",
+    "pulse",
+    "smasher",
+    "walkthrough",
+)
+
+
+def _repo_cfg(*enabled: str, **overrides: object) -> dict:
+    """Build a repo-config dict enabling only the named persona keys."""
+    cfg: dict = {f"{key}_enabled": key in enabled for key in _ALL_PERSONA_KEYS}
+    cfg.update(overrides)
+    return cfg
 
 
 def test_pull_request_dispatches_when_allowlisted():
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", side_effect=lambda *a: _only_tpm(a[2])), \
+         patch("dispatcher.get_repo_config", return_value=_repo_cfg("tpm")), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation") as _mock_pub:
         mock_eval.return_value = type("R", (), {"passed": True})()
@@ -345,7 +355,7 @@ def test_pull_request_no_op_when_all_personas_disabled():
     allowlist with `no_op`. Previously only TPM existed; now an opt-out
     must cover both."""
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=False), \
+         patch("dispatcher.get_repo_config", return_value=_repo_cfg()), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation") as _mock_pub:
         out = dispatch("pull_request", _full_pr_payload())
@@ -355,7 +365,7 @@ def test_pull_request_no_op_when_all_personas_disabled():
 
 def test_pull_request_fail_propagates():
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", side_effect=lambda *a: _only_tpm(a[2])), \
+         patch("dispatcher.get_repo_config", return_value=_repo_cfg("tpm")), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation") as _mock_pub:
         mock_eval.return_value = type("R", (), {"passed": False})()
@@ -382,7 +392,7 @@ def test_pull_request_publish_failure_surfaces_sentinel():
     errored Activity row, and returns the "publish_failed" sentinel.
     The dispatch must surface it per-persona without short-circuiting."""
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", side_effect=lambda *a: _only_tpm(a[2])), \
+         patch("dispatcher.get_repo_config", return_value=_repo_cfg("tpm")), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "publish_failed"}):
@@ -401,7 +411,7 @@ def test_pull_request_publish_failure_skips_ticket_compliance():
     migration must preserve that flow: publish_failed -> return
     immediately, run_ticket_compliance never called."""
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", side_effect=lambda *a: _only_tpm(a[2])), \
+         patch("dispatcher.get_repo_config", return_value=_repo_cfg("tpm")), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "publish_failed"}), \
@@ -419,7 +429,7 @@ def test_pull_request_publish_unexpected_raise_hits_final_guard():
     failure: those are classified inside the seam) must still be
     contained by the final guard, not propagate into main.py."""
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", side_effect=lambda *a: _only_tpm(a[2])), \
+         patch("dispatcher.get_repo_config", return_value=_repo_cfg("tpm")), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                side_effect=RuntimeError("seam contract bug")):
@@ -437,15 +447,16 @@ def test_pull_request_dispatches_all_personas_independently():
     fourth (#469), Teller fifth (#554) - Warder/Pulse are filtered by
     `actions`/`events`, not by this test's universal enable patch."""
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={"code_reviewer_blocking": False}), \
+         patch("dispatcher.get_repo_config", return_value=_repo_cfg(
+             *_ALL_PERSONA_KEYS, code_reviewer_blocking=False,
+         )), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "pass"}), \
-patch("async_dispatch.enqueue_elder_review", return_value=True) as mock_enq, \
-          patch("async_dispatch.enqueue_guard_review", return_value=True) as mock_guard_enq, \
-          patch("async_dispatch.enqueue_smasher_review", return_value=True) as mock_smasher_enq, \
-          patch("async_dispatch.enqueue_walkthrough_review", return_value=True) as mock_teller_enq:
+         patch("async_dispatch.enqueue_elder_review", return_value=True) as mock_enq, \
+         patch("async_dispatch.enqueue_guard_review", return_value=True) as mock_guard_enq, \
+         patch("async_dispatch.enqueue_smasher_review", return_value=True) as mock_smasher_enq, \
+         patch("async_dispatch.enqueue_walkthrough_review", return_value=True) as mock_teller_enq:
         mock_eval.return_value = type("R", (), {"passed": True})()
         out = dispatch("pull_request", _full_pr_payload(with_walkthrough_label=True))
 
@@ -467,8 +478,9 @@ def test_pull_request_walkthrough_opt_in_required_without_label():
     """Walkthrough requires the grug:walkthrough label on the PR.
     Without it, the persona returns opt_in_required instead of queued."""
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={"code_reviewer_blocking": False}), \
+         patch("dispatcher.get_repo_config", return_value=_repo_cfg(
+             *_ALL_PERSONA_KEYS, code_reviewer_blocking=False,
+         )), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "pass"}), \
@@ -496,8 +508,9 @@ def test_pull_request_tpm_failure_does_not_skip_elder_enqueue():
     the load-bearing property. With #272, "Elder runs" means "Elder is
     enqueued": a TPM publish failure must not stop the self-invoke."""
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={"code_reviewer_blocking": False}), \
+         patch("dispatcher.get_repo_config", return_value=_repo_cfg(
+             *_ALL_PERSONA_KEYS, code_reviewer_blocking=False,
+         )), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "publish_failed"}), \
@@ -518,8 +531,9 @@ def test_pull_request_tpm_evaluator_exception_does_not_skip_elder_enqueue():
     enqueue. The broad final guard in personas/tpm/webhook_dispatch.py
     catches it (moved from the old dispatcher._dispatch_tpm, #465)."""
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={"code_reviewer_blocking": False}), \
+         patch("dispatcher.get_repo_config", return_value=_repo_cfg(
+             *_ALL_PERSONA_KEYS, code_reviewer_blocking=False,
+         )), \
          patch("personas.tpm.persona.evaluate_pull_request",
                side_effect=RuntimeError("evaluator regression")), \
          patch("async_dispatch.enqueue_elder_review", return_value=True) as mock_enq:
@@ -537,8 +551,9 @@ def test_pull_request_elder_enqueue_failure_does_not_skip_tpm_status():
     sync path does NOT fall back to a synchronous Elder run (that would
     re-block the <10s ACK guarantee, #272)."""
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={"code_reviewer_blocking": False}), \
+         patch("dispatcher.get_repo_config", return_value=_repo_cfg(
+             *_ALL_PERSONA_KEYS, code_reviewer_blocking=False,
+         )), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "pass"}), \
@@ -555,8 +570,9 @@ def test_pull_request_elder_enqueue_failure_does_not_skip_tpm_status():
 def test_pull_request_durable_enqueue_error_propagates_for_retry():
     """A failed durable handoff must become a non-2xx webhook response."""
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={"code_reviewer_blocking": False}), \
+         patch("dispatcher.get_repo_config", return_value=_repo_cfg(
+             *_ALL_PERSONA_KEYS, code_reviewer_blocking=False,
+         )), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation") as mock_pub, \
          patch("async_dispatch.enqueue_elder_review",
@@ -578,8 +594,9 @@ def test_pull_request_threads_delivery_id_to_enqueue():
     """The X-GitHub-Delivery id must reach the enqueue so the async
     worker can key its idempotency claim on it (#272)."""
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
-         patch("dispatcher.get_repo_config", return_value={"code_reviewer_blocking": True}), \
+         patch("dispatcher.get_repo_config", return_value=_repo_cfg(
+             *_ALL_PERSONA_KEYS, code_reviewer_blocking=True,
+         )), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "pass"}), \
@@ -602,7 +619,7 @@ def test_pull_request_missing_repo_id_runs_elder_and_tpm():
     payload["repository"].pop("id", None)
 
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
+         patch("dispatcher.get_repo_config") as mock_cfg, \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "pass"}), \
@@ -610,6 +627,7 @@ def test_pull_request_missing_repo_id_runs_elder_and_tpm():
         mock_eval.return_value = type("R", (), {"passed": True})()
         out = dispatch("pull_request", payload)
 
+    mock_cfg.assert_not_called()
     personas_ran = [p["persona"] for p in out["personas"]]
     assert "tpm" in personas_ran
     assert "code_reviewer" in personas_ran
@@ -622,11 +640,8 @@ def test_pull_request_missing_repo_id_runs_elder_and_tpm():
 def test_pull_request_code_reviewer_disabled_skips_only_elder():
     """When `code_reviewer_enabled=False`, the Elder dispatch is skipped
     but TPM still runs (and vice versa)."""
-    def _only_tpm_enabled(install_id, repo_id, persona):
-        return persona == "tpm"
-
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", side_effect=_only_tpm_enabled), \
+         patch("dispatcher.get_repo_config", return_value=_repo_cfg("tpm")), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "pass"}), \
@@ -778,7 +793,6 @@ def test_repository_ruleset_non_grug_ruleset_noop():
 def test_repository_ruleset_heals_when_tpm_enabled():
     payload = _ruleset_deleted_payload()
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
          patch("dispatcher.get_repo_config", return_value={
              "tpm_enabled": True, "enforcement_ruleset_id": 42,
              "force_disable_enforcement": False,
@@ -799,7 +813,7 @@ def test_repository_ruleset_skips_when_not_allowlisted():
 def test_repository_ruleset_skips_when_tpm_disabled():
     payload = _ruleset_deleted_payload()
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=False):
+         patch("dispatcher.get_repo_config", return_value={"tpm_enabled": False}):
         out = dispatch("repository_ruleset", payload)
     assert out["status"] == "no_op" and "tpm disabled" in out["reason"]
 
@@ -807,7 +821,6 @@ def test_repository_ruleset_skips_when_tpm_disabled():
 def test_repository_ruleset_skips_when_force_disable():
     payload = _ruleset_deleted_payload()
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", return_value=True), \
          patch("dispatcher.get_repo_config", return_value={
              "tpm_enabled": True, "enforcement_ruleset_id": 42,
              "force_disable_enforcement": True,
@@ -823,7 +836,7 @@ def test_pull_request_publish_success_runs_ticket_compliance():
     silently kill compliance comments forever with no error anywhere.
     Pin that a clean publish still invokes run_ticket_compliance."""
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled", side_effect=lambda *a: _only_tpm(a[2])), \
+         patch("dispatcher.get_repo_config", return_value=_repo_cfg("tpm")), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "pass"}), \
@@ -1774,3 +1787,170 @@ def test_allowed_app_recheck_with_chief_disabled_gets_refusal(monkeypatch):
     assert out["status"] == "no_op" and "tpm disabled" in out["reason"]
     run_cmd.assert_not_called()
     assert len(replies) == 1 and "Chief" in replies[0] and "turned off" in replies[0]
+
+
+# --- Single-read repo config per webhook event (Refs #1915) -----------------
+
+
+def test_is_persona_enabled_in_config_respects_defaults_and_overrides():
+    """Pure helper matches _DEFAULT_PERSONA_CONFIG fallbacks and explicit flags."""
+    from adapters.install_store import is_persona_enabled_in_config
+
+    assert is_persona_enabled_in_config({}, "tpm") is True
+    assert is_persona_enabled_in_config({}, "smasher") is False
+    assert is_persona_enabled_in_config({}, "unknown_future_persona") is True
+    assert is_persona_enabled_in_config({"tpm_enabled": False}, "tpm") is False
+    assert is_persona_enabled_in_config({"smasher_enabled": True}, "smasher") is True
+
+
+def test_pull_request_loads_repo_config_once():
+    """One PR update event with all 5 update personas and enforcement active
+    must call get_repo_config exactly once (down from up to 10 queries)."""
+    cfg = _repo_cfg(
+        *_ALL_PERSONA_KEYS,
+        tpm_in_scope_blocking=True,
+        code_reviewer_blocking=True,
+        guard_blocking=True,
+        force_disable_enforcement=False,
+    )
+    mock_cfg = MagicMock(return_value=cfg)
+
+    with patch("dispatcher.is_install_allowlisted", return_value=True), \
+         patch("dispatcher.get_repo_config", mock_cfg), \
+         patch("adapters.install_store.get_repo_config", mock_cfg), \
+         patch("dispatcher._ensure_enforcement_on_pr", _real_ensure_enforcement_on_pr), \
+         patch("github_app_auth.with_install_token_retry",
+               side_effect=lambda _i, fn, **_: fn("tok")), \
+         patch("enforcement.ensure_enforcement", return_value="grug_managed") as mock_enf, \
+         patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
+         patch("personas.tpm.persona.publish_tpm_evaluation",
+               return_value={"persona": "tpm", "result": "pass"}), \
+         patch("personas.tpm.ticket_compliance_run.run_ticket_compliance", return_value={}), \
+         patch("async_dispatch.enqueue_elder_review", return_value=True) as mock_elder, \
+         patch("async_dispatch.enqueue_guard_review", return_value=True) as mock_guard, \
+         patch("async_dispatch.enqueue_smasher_review", return_value=True), \
+         patch("async_dispatch.enqueue_walkthrough_review", return_value=True):
+        mock_eval.return_value = type("R", (), {"passed": True})()
+        out = dispatch("pull_request", _full_pr_payload(with_walkthrough_label=True))
+
+    assert out["status"] == "dispatched"
+    assert len(out["personas"]) == 5
+    mock_cfg.assert_called_once_with(999, 7777)
+    mock_enf.assert_called_once()
+    assert "in-scope" not in mock_eval.call_args.kwargs["advisory_checks"]
+    assert mock_elder.call_args.kwargs["blocking"] is True
+    assert mock_guard.call_args.kwargs["blocking"] is True
+
+
+def test_repository_ruleset_loads_repo_config_once():
+    """One repository_ruleset deleted event must call get_repo_config once
+    (checking both tpm enablement and force_disable_enforcement on that dict)."""
+    mock_cfg = MagicMock(return_value={
+        "tpm_enabled": True,
+        "enforcement_ruleset_id": 42,
+        "force_disable_enforcement": False,
+    })
+    with patch("dispatcher.is_install_allowlisted", return_value=True), \
+         patch("dispatcher.get_repo_config", mock_cfg), \
+         patch("adapters.install_store.get_repo_config", mock_cfg), \
+         patch("dispatcher._heal_enforcement_on_repo") as mock_heal:
+        out = dispatch("repository_ruleset", _ruleset_deleted_payload())
+
+    assert out["status"] == "healed"
+    mock_cfg.assert_called_once_with(999, 7777)
+    mock_heal.assert_called_once()
+
+
+def test_mutating_persona_repo_config_cannot_corrupt_later_personas(monkeypatch):
+    """Each persona receives a fresh shallow copy of repo_config so mutation
+    in an earlier persona cannot leak into later personas or the source dict."""
+    import sys
+    import types
+    from personas import registry as persona_registry
+
+    seen_second: list[dict | None] = []
+
+    mod_first = types.ModuleType("mutator_cfg_first")
+
+    def _first(ctx):
+        assert ctx.repo_config is not None
+        ctx.repo_config["tpm_in_scope_blocking"] = False
+        ctx.repo_config["injected"] = True
+        return {"persona": "first", "result": "pass"}
+
+    mod_first.dispatch_pull_request = _first
+
+    mod_second = types.ModuleType("mutator_cfg_second")
+
+    def _second(ctx):
+        seen_second.append(ctx.repo_config)
+        return {"persona": "second", "result": "pass"}
+
+    mod_second.dispatch_pull_request = _second
+
+    monkeypatch.setitem(sys.modules, "mutator_cfg_first", mod_first)
+    monkeypatch.setitem(sys.modules, "mutator_cfg_second", mod_second)
+
+    specs = (
+        persona_registry.PersonaSpec(
+            key="first", canonical="first", check_run_name="Grug - First",
+            enabled_flag="first_enabled", enabled_default=True,
+            blocking_flag=None, blocking_default=False,
+            dispatch_style="inline", missing_repo_policy="enabled",
+            events=("pull_request",), dispatch_module="mutator_cfg_first",
+        ),
+        persona_registry.PersonaSpec(
+            key="second", canonical="second", check_run_name="Grug - Second",
+            enabled_flag="second_enabled", enabled_default=True,
+            blocking_flag=None, blocking_default=False,
+            dispatch_style="inline", missing_repo_policy="enabled",
+            events=("pull_request",), dispatch_module="mutator_cfg_second",
+        ),
+    )
+    source_cfg = {
+        "first_enabled": True,
+        "second_enabled": True,
+        "tpm_in_scope_blocking": True,
+    }
+    with patch.object(persona_registry, "REGISTRY", specs), \
+         patch("dispatcher.is_install_allowlisted", return_value=True), \
+         patch("dispatcher.get_repo_config", return_value=source_cfg):
+        out = dispatch("pull_request", _full_pr_payload())
+
+    assert out["status"] == "dispatched"
+    assert seen_second == [source_cfg]
+    assert seen_second[0] is not source_cfg
+    assert "injected" not in source_cfg
+    assert source_cfg["tpm_in_scope_blocking"] is True
+
+
+def test_tpm_dispatch_falls_back_to_get_repo_config_when_ctx_repo_config_none():
+    """Direct callers that construct PullRequestContext without repo_config
+    still read tpm_in_scope_blocking via get_repo_config."""
+    from personas.registry import PullRequestContext
+    from personas.tpm.webhook_dispatch import dispatch_pull_request
+
+    ctx = PullRequestContext(
+        installation_id=999,
+        owner="quadseven",
+        repo_name="infra",
+        head_sha="abc123def456",
+        pr_number=42,
+        pr_body="body",
+        payload=_full_pr_payload(),
+        delivery_id="",
+        blocking=False,
+        repo_config=None,
+    )
+    mock_cfg = MagicMock(return_value={"tpm_in_scope_blocking": True})
+    with patch("adapters.install_store.get_repo_config", mock_cfg), \
+         patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
+         patch("personas.tpm.persona.publish_tpm_evaluation",
+               return_value={"persona": "tpm", "result": "pass"}), \
+         patch("personas.tpm.ticket_compliance_run.run_ticket_compliance", return_value={}):
+        mock_eval.return_value = type("R", (), {"passed": True})()
+        out = dispatch_pull_request(ctx)
+
+    assert out == {"persona": "tpm", "result": "pass"}
+    mock_cfg.assert_called_once_with(999, 7777)
+    assert "in-scope" not in mock_eval.call_args.kwargs["advisory_checks"]

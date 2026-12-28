@@ -143,8 +143,14 @@ def chief_replay(monkeypatch):
 
     monkeypatch.setattr(registry, "REGISTRY", (_CHIEF,))
     monkeypatch.setattr(dispatcher, "is_install_allowlisted", lambda _id: True)
-    monkeypatch.setattr(dispatcher, "is_persona_enabled", lambda *_args: True)
-    monkeypatch.setattr(dispatcher, "_ensure_enforcement_on_pr", lambda *_args: None)
+    monkeypatch.setattr(
+        dispatcher,
+        "get_repo_config",
+        lambda *_args: {"check_run_reconcile_enabled": True},
+    )
+    monkeypatch.setattr(
+        dispatcher, "_ensure_enforcement_on_pr", lambda *_args, **_kwargs: None
+    )
     monkeypatch.setattr(reconciler, "expected_personas", lambda *_args: [_CHIEF])
     monkeypatch.setattr(
         reconciler, "_list_open_pull_requests", lambda *_args: [_OPENED_DURING_OUTAGE]

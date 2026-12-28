@@ -59,9 +59,11 @@ def _get(url, **kw):
 def test_dispatch_loop_still_runs_chief_and_guard_on_a_skipped_pr():
     mock_pub = MagicMock(return_value={"persona": "tpm", "result": "pass"})
     with patch("dispatcher.is_install_allowlisted", return_value=True), \
-         patch("dispatcher.is_persona_enabled",
-               side_effect=lambda *a: a[2] in {"tpm", "guard"}), \
-         patch("dispatcher.get_repo_config", return_value={}), \
+         patch("dispatcher.get_repo_config", return_value={
+             "tpm_enabled": True, "code_reviewer_enabled": False,
+             "guard_enabled": True, "smasher_enabled": False,
+             "walkthrough_enabled": False,
+         }), \
          patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
          patch("personas.tpm.persona.publish_tpm_evaluation", mock_pub), \
          patch("async_dispatch.enqueue_guard_review", return_value=True) as mock_guard, \

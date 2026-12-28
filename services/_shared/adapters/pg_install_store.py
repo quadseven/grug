@@ -718,10 +718,14 @@ def set_enforcement_id(
             )
 
 
-def is_persona_enabled(install_id: int, repo_id: int, persona: str) -> bool:
-    cfg = get_repo_config(install_id, repo_id)
+def is_persona_enabled_in_config(cfg: Mapping[str, Any], persona: str) -> bool:
     key = f"{persona}_enabled"
     return bool(cfg.get(key, _DEFAULT_PERSONA_CONFIG.get(key, True)))
+
+
+def is_persona_enabled(install_id: int, repo_id: int, persona: str) -> bool:
+    cfg = get_repo_config(install_id, repo_id)
+    return is_persona_enabled_in_config(cfg, persona)
 
 
 # ---------------------------------------------------------------------------

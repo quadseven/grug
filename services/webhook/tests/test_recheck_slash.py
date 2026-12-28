@@ -461,6 +461,17 @@ def _tpm_only(monkeypatch):
     path's `personas` list holds exactly the tpm result."""
     monkeypatch.setattr(d, "is_install_allowlisted", lambda _id: True)
     monkeypatch.setattr(d, "is_persona_enabled", lambda *a: a[2] == "tpm")
+    monkeypatch.setattr(
+        d,
+        "get_repo_config",
+        lambda *_a: {
+            "tpm_enabled": True,
+            "code_reviewer_enabled": False,
+            "guard_enabled": False,
+            "smasher_enabled": False,
+            "walkthrough_enabled": False,
+        },
+    )
 
 
 def test_recheck_and_webhook_agree_on_unchecked_linked_issue(_tpm_only):

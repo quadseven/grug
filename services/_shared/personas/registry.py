@@ -156,6 +156,7 @@ class PullRequestContext:
     payload: dict[str, Any]
     delivery_id: str
     blocking: bool
+    repo_config: dict[str, Any] | None = None
 
 
 # The personas that ship today (Guard extracted from Elder, #466), declared

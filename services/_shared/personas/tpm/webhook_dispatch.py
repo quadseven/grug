@@ -106,14 +106,17 @@ def dispatch_pull_request(ctx: PullRequestContext) -> dict[str, str]:
         # config (`tpm_in_scope_blocking`) promotes it to blocking. Repo id
         # lives on the webhook payload's repository object.
         advisory_checks = set(_ADVISORY_CHECKS)
-        cfg = {}
+        cfg: dict = {}
         try:
-            from adapters.install_store import get_repo_config  # type: ignore
-            repo_id = ((ctx.payload or {}).get("repository") or {}).get("id")
-            if isinstance(repo_id, int):
-                cfg = get_repo_config(ctx.installation_id, repo_id) or {}
-                if cfg.get("tpm_in_scope_blocking"):
-                    advisory_checks.discard("in-scope")
+            if ctx.repo_config is not None:
+                cfg = ctx.repo_config
+            else:
+                from adapters.install_store import get_repo_config  # type: ignore
+                repo_id = ((ctx.payload or {}).get("repository") or {}).get("id")
+                if isinstance(repo_id, int):
+                    cfg = get_repo_config(ctx.installation_id, repo_id) or {}
+            if cfg.get("tpm_in_scope_blocking"):
+                advisory_checks.discard("in-scope")
         except Exception as exc:  # noqa: BLE001 - config read must not freeze Chief
             log.warning(
                 "tpm_in_scope_config_read_failed",
