@@ -379,8 +379,8 @@ def _ip_bucket(raw: str) -> str | None:
 def _enforce_ip_limit(kind: Literal["login", "callback"], request: Request) -> None:
     """Admit one request for this client IP or raise 429 with Retry-After.
 
-    Only the minute window binds: the store also keeps a day counter, so
-    the day cap is set to a full day of minute caps and never trips first.
+    Only the minute window binds: passing `day_limit=None` skips the day
+    counter completely.
     """
     minute_limit = _LOGIN_PER_MINUTE if kind == "login" else _CALLBACK_PER_MINUTE
     ip = _client_ip(request)
@@ -389,7 +389,7 @@ def _enforce_ip_limit(kind: Literal["login", "callback"], request: Request) -> N
         slot = try_reserve_slot(
             name=f"oauth_{kind}:{ip}",
             minute_limit=minute_limit,
-            day_limit=minute_limit * 1440,
+            day_limit=None,
             now=now,
         )
     except (psycopg.Error, OSError) as e:

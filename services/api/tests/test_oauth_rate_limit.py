@@ -39,10 +39,12 @@ class _FakeSlots:
     def __init__(self) -> None:
         self.counts: dict[tuple[str, int], int] = defaultdict(int)
         self.names: list[str] = []
+        self.day_limits: list[int | None] = []
 
-    def __call__(self, *, name, minute_limit, day_limit, now=None):
+    def __call__(self, *, name, minute_limit, day_limit=None, now=None):
         assert now is not None, "the limiter must pass its clock to the store"
         self.names.append(name)
+        self.day_limits.append(day_limit)
         key = (name, int(now.timestamp() // 60))
         if self.counts[key] >= minute_limit:
             return ReservationResult(admitted=False, minute_count=self.counts[key], day_count=0)
@@ -216,9 +218,19 @@ def test_retry_after_is_at_least_one_second(oauth, monkeypatch):
     assert resp.headers["Retry-After"] == "1"
 
 
+def test_oauth_ip_limit_passes_day_limit_none(oauth):
+    """Per-IP OAuth routes enforce only the minute cap and pass day_limit=None
+    so the store skips the day bucket completely (#1915)."""
+    _mod, client, slots, _clock = oauth
+    assert _login(client).status_code == 302
+    assert _callback(client).status_code == 400
+    assert slots.day_limits == [None, None]
+
+
 def test_limit_trips_against_the_real_store(pg_store, monkeypatch):
     monkeypatch.setenv("GRUG_DOMAIN", "grug.lol")
     import auth.github_oauth as mod
+    from adapters import pg_base
 
     monkeypatch.setattr(mod, "_state_secret", lambda: "test-secret-v1")
     monkeypatch.setattr(mod, "_client_id", lambda: "Iv1.testclientid")
@@ -229,3 +241,9 @@ def test_limit_trips_against_the_real_store(pg_store, monkeypatch):
     responses = [_callback(client) for _ in range(4)]
     assert [r.status_code for r in responses] == [400, 400, 400, 429]
     assert 1 <= int(responses[-1].headers["Retry-After"]) <= 60
+    with pg_base.get_pool().connection() as conn:
+        day_rows = conn.execute(
+            "SELECT sk FROM grug_kv WHERE pk = %s AND sk LIKE 'DAY#%%'",
+            ("RATELIMIT#oauth_callback:203.0.113.7",),
+        ).fetchall()
+    assert day_rows == []
