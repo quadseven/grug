@@ -123,7 +123,7 @@ _RUNTIME_EXPR_RE = re.compile(
     rf"[A-Za-z_][A-Za-z0-9_]*{_RUNTIME_SEGMENT}+"
 )
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_MULTILINE_CALL_START_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\(")
+_MULTILINE_CALL_START_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\??\.[A-Za-z_][A-Za-z0-9_]*)*\(")
 _QUOTED_RUNTIME_REFERENCE_RE = re.compile(
     r"(?:"
     r"\$\{\{[^{}\r\n]+\}\}"

@@ -141,6 +141,17 @@ def test_quoted_whole_value_runtime_references_are_not_literals():
     assert scan_secrets(_hunks(diff)) == ()
 
 
+def test_a_call_through_a_module_that_goes_on_is_not_a_committed_token():
+    for line in ("    fetch = lambda token: github_app_auth.installation_repositories(",
+                 "    token = clients?.vault2.read_secret_v2("):
+        assert _scan("services/webhook/silent_repos.py", line) == ()
+
+
+def test_a_literal_that_only_looks_like_a_dotted_call_is_still_reported():
+    for value in ("a8Kq.z7Lm2Xw9(Rt4vBn6", "9aKq.z7Lm2Xw9Rt4vBn6("):
+        assert _scan("services/webhook/silent_repos.py", f"token = {value}")
+
+
 def test_chained_subscript_and_call_runtime_expressions_are_not_literals():
     """Chains with MORE than one call/subscript segment (`config["a"]["b"]`,
     `credential_provider()[0]`) must be recognized as runtime references too,
