@@ -4,8 +4,8 @@ Derives all expected thresholds, modes, error strings, and command feedback
 rules directly from the live Python handlers under ``services/`` (via AST and
 pure module imports) rather than hardcoded oracles, and verifies that:
 
-1. ``docs/TROUBLESHOOTING.md`` stays in sync with all 9 verified PR and
-   slash-command error categories.
+1. ``docs/TROUBLESHOOTING.md`` stays in sync with all 13 verified PR,
+   slash-command, Elder, Chief, Smasher, and dashboard API error categories.
 2. ``docs/RUNBOOK.md`` accurately separates ``/grug improve`` (``eyes``
    reaction) from ``/grug resume`` / ``/grug review`` (queued reply), and
    accurately states ``diff_too_large`` check conclusions in BLOCK vs WARN mode.
@@ -27,7 +27,7 @@ _SHARED_DIR = _REPO / "services" / "_shared"
 if str(_SHARED_DIR) not in sys.path:
     sys.path.insert(0, str(_SHARED_DIR))
 
-from personas.code_reviewer.degraded_gate import degraded_conclusion  # noqa: E402
+from personas.code_reviewer.degraded_gate import degraded_conclusion
 
 _TROUBLESHOOTING_DOC = _REPO / "docs" / "TROUBLESHOOTING.md"
 _RUNBOOK_DOC = _REPO / "docs" / "RUNBOOK.md"
@@ -39,11 +39,20 @@ _DISPATCHER_PY = _REPO / "services" / "webhook" / "dispatcher.py"
 _ACCEPT_REMOVAL_PY = _REPO / "services" / "webhook" / "accept_removal.py"
 _AUTOFIX_PY = _REPO / "services" / "webhook" / "autofix.py"
 _ASK_JOB_PY = _REPO / "services" / "webhook" / "ask_job.py"
+_DOCSTRING_ACTION_PY = _REPO / "services" / "webhook" / "docstring_action.py"
 _INTERACTIVE_PY = _REPO / "services" / "webhook" / "interactive.py"
 _RERUN_PY = _REPO / "services" / "webhook" / "rerun.py"
 _REVIEW_TIMING_PY = _REPO / "services" / "webhook" / "review_timing.py"
+_TEST_ACTION_PY = _REPO / "services" / "webhook" / "test_action.py"
+_API_AUTH_DEPS_PY = _REPO / "services" / "api" / "auth" / "dependencies.py"
+_API_GITHUB_OAUTH_PY = _REPO / "services" / "api" / "auth" / "github_oauth.py"
+_API_INSTALLATIONS_PY = _REPO / "services" / "api" / "installations.py"
 _AUTOPAUSE_PY = _SHARED_DIR / "personas" / "code_reviewer" / "autopause.py"
 _ELDER_DISPATCH_PY = _SHARED_DIR / "personas" / "code_reviewer" / "dispatch.py"
+_OUTAGE_ADVISORY_PY = _SHARED_DIR / "personas" / "code_reviewer" / "outage_advisory.py"
+_REVIEW_LANE_PY = _SHARED_DIR / "personas" / "code_reviewer" / "review_lane.py"
+_SMASHER_DISPATCH_PY = _SHARED_DIR / "personas" / "smasher" / "dispatch.py"
+_DOR_CHECKS_PY = _SHARED_DIR / "personas" / "tpm" / "dor_checks.py"
 
 _TROUBLESHOOTING_GH_URL = (
     "https://github.com/quadseven/grug/blob/HEAD/docs/TROUBLESHOOTING.md"
@@ -60,9 +69,13 @@ def _module_assign_value(tree: ast.Module, name: str) -> ast.expr:
             for target in node.targets:
                 if isinstance(target, ast.Name) and target.id == name:
                     return node.value
-        elif isinstance(node, ast.AnnAssign):
-            if isinstance(node.target, ast.Name) and node.target.id == name and node.value:
-                return node.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == name
+            and node.value
+        ):
+            return node.value
     raise KeyError(f"Constant {name!r} not found")
 
 
@@ -104,10 +117,68 @@ def _called_names_in_func(path: Path, func_name: str) -> set[str]:
     return names
 
 
+def _top_level_node(path: Path, name: str) -> ast.AST:
+    for node in _parse_ast(path).body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name == name:
+            return node
+    raise KeyError(f"Definition {name!r} not found in {path}")
+
+
+def _static_str_prefix(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.JoinedStr) and expr.values:
+        first = expr.values[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            return first.value.rstrip(" (:")
+    return None
+
+
+def _kwarg_str_values(path: Path, names: tuple[str, ...], kwarg: str) -> set[str]:
+    values: set[str] = set()
+    for name in names:
+        for node in ast.walk(_top_level_node(path, name)):
+            if not isinstance(node, ast.Call):
+                continue
+            for kw in node.keywords:
+                if kw.arg == kwarg:
+                    text = _static_str_prefix(kw.value)
+                    if text:
+                        values.add(text)
+    return values
+
+
+def _dict_keys_with_prefix(path: Path, func_name: str, prefix: str) -> set[str]:
+    keys: set[str] = set()
+    for node in ast.walk(_function_node(path, func_name)):
+        if not isinstance(node, ast.Dict):
+            continue
+        for key in node.keys:
+            if isinstance(key, ast.Constant) and isinstance(key.value, str) and key.value.startswith(prefix):
+                keys.add(key.value)
+    return keys
+
+
+def _heading_slug(heading: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9 _-]", "", heading.strip().lower())
+    return re.sub(r"\s+", "-", cleaned)
+
+
+def _heading_anchors(markdown: str) -> set[str]:
+    return {
+        _heading_slug(match.group(1))
+        for match in re.finditer(r"^#{1,6}\s+(.+?)\s*$", markdown, re.MULTILINE)
+    }
+
+
+def _missing_tokens(doc_text: str, tokens: set[str] | tuple[str, ...], label: str) -> list[str]:
+    return [f"missing {label}: {token}" for token in sorted(tokens) if token not in doc_text]
+
+
 def _extract_section(markdown: str, heading: str) -> str:
     pattern = re.compile(
         rf"^##\s+{re.escape(heading)}\s*$(.*?)(?=^##\s|\Z)",
-        re.M | re.S,
+        re.MULTILINE | re.DOTALL,
     )
     match = pattern.search(markdown)
     return match.group(1) if match else ""
@@ -172,7 +243,7 @@ def _check_autofix_and_ask_doc(doc_text: str) -> list[str]:
 
 def _check_budget_hold_and_autopause_doc(doc_text: str) -> list[str]:
     errors: list[str] = []
-    low_pct = int(round(_literal_const(_DISPATCHER_PY, "_LOW_BUDGET_FRACTION") * 100))
+    low_pct = round(_literal_const(_DISPATCHER_PY, "_LOW_BUDGET_FRACTION") * 100)
     if f"{low_pct}%" not in doc_text:
         errors.append(f"missing {low_pct}% rate-limit deferral threshold")
     # A held command waits by Elder's limit, not by the sweep's general one.
@@ -187,13 +258,119 @@ def _check_budget_hold_and_autopause_doc(doc_text: str) -> list[str]:
     return errors
 
 
+def _check_quick_index_anchors(doc_text: str) -> list[str]:
+    index = _extract_section(doc_text, "Quick index by symptom")
+    if not index:
+        return ["missing Quick index by symptom section"]
+    anchors = _heading_anchors(doc_text)
+    linked = re.findall(r"\(#([a-z0-9_-]+)\)", index)
+    missing = [f"broken quick-index anchor #{anchor}" for anchor in linked if anchor not in anchors]
+    if not linked:
+        missing.append("quick index contains no anchor links")
+    return missing
+
+
+def _check_api_auth_and_oauth_doc(doc_text: str) -> list[str]:
+    auth_details = _kwarg_str_values(
+        _API_AUTH_DEPS_PY, ("require_authenticated", "require_allowlisted", "require_admin"), "detail",
+    )
+    oauth_details = _kwarg_str_values(
+        _API_GITHUB_OAUTH_PY, ("SessionSigningUnavailable", "_enforce_ip_limit", "callback"), "detail",
+    )
+    return (
+        _missing_tokens(doc_text, auth_details, "API auth error")
+        + _missing_tokens(doc_text, oauth_details, "OAuth error")
+    )
+
+
+def _check_api_installations_doc(doc_text: str) -> list[str]:
+    raw_details = _kwarg_str_values(
+        _API_INSTALLATIONS_PY,
+        ("_ensure_can_access", "_ensure_install_allowlisted", "rerun_all_errored", "fix_enforcement"),
+        "detail",
+    )
+    details = {d for d in raw_details if not d.endswith("not found")}
+    literals = _string_literals_in_func(_API_INSTALLATIONS_PY, "fix_enforcement")
+    if "permission_denied" in literals:
+        details.add("permission_denied")
+    return _missing_tokens(doc_text, details, "installation/ruleset error")
+
+
+def _check_elder_outcomes_doc(doc_text: str) -> list[str]:
+    errors: list[str] = []
+    titles = _kwarg_str_values(
+        _RERUN_PY, ("_close_superseded", "close_timed_out_elder_check"), "title",
+    )
+    timeout_reason: str = _literal_const(_RERUN_PY, "_REVIEW_TIMEOUT_REASON")
+    rerun_src = _RERUN_PY.read_text(encoding="utf-8")
+    tokens = set(titles) | {timeout_reason}
+    if "rerun_skipped_pr_closed" in rerun_src:
+        tokens.add("rerun_skipped_pr_closed")
+    errors.extend(_missing_tokens(doc_text, tokens, "Elder outcome"))
+
+    max_lines: int = _literal_const(_REVIEW_LANE_PY, "SMALL_DIFF_MAX_LINES")
+    max_files: int = _literal_const(_REVIEW_LANE_PY, "SMALL_DIFF_MAX_FILES")
+    sensitive_label: str = _literal_const(_REVIEW_LANE_PY, "SENSITIVE_LABEL")
+    lane_tokens = {f"{max_lines} lines", f"{max_files} files", sensitive_label, "Review lane: fast"}
+    errors.extend(_missing_tokens(doc_text, lane_tokens, "fast-lane rule"))
+
+    advisory_title: str = _literal_const(_OUTAGE_ADVISORY_PY, "ADVISORY_TITLE")
+    window_min = int(_literal_const(_OUTAGE_ADVISORY_PY, "DEFAULT_WINDOW_MINUTES"))
+    outage_tokens = {advisory_title, f"{window_min} minutes"}
+    errors.extend(_missing_tokens(doc_text, outage_tokens, "outage advisory rule"))
+    return errors
+
+
+def _check_chief_dor_doc(doc_text: str) -> list[str]:
+    op_heading: str = _literal_const(_DOR_CHECKS_PY, "OPERATOR_STEPS_HEADING")
+    evidence_id: str = _literal_const(_DOR_CHECKS_PY, "TICKET_EVIDENCE")
+    tokens = {
+        _function_node(_DOR_CHECKS_PY, "strip_html_comments").name,
+        f"## {op_heading}",
+        evidence_id,
+    }
+    for fn in ("check_why", "check_acceptance", "check_estimate", "check_scope_fence"):
+        for phrase in _string_literals_in_func(_DOR_CHECKS_PY, fn):
+            if phrase.startswith(("missing ## ", "Size XL --")):
+                tokens.add(phrase)
+    if any("belong to no epic" in s for s in _string_literals_in_func(_DOR_CHECKS_PY, "check_linked_issue_in_epic")):
+        tokens.add("belong to no epic")
+    if any("## Ticket evidence" in s for s in _string_literals_in_func(_DOR_CHECKS_PY, "_evidence_failure")):
+        tokens.add("## Ticket evidence")
+    return _missing_tokens(doc_text, tokens, "Chief DoR rule")
+
+
+def _check_label_smasher_and_action_failures_doc(doc_text: str) -> list[str]:
+    tokens = _dict_keys_with_prefix(_DISPATCHER_PY, "_handle_grug_command_label", "grug:")
+    for literal in _string_literals_in_func(_SMASHER_DISPATCH_PY, "dispatch_smasher_review"):
+        if literal.startswith("disabled_"):
+            tokens.add(literal)
+    for literal in _string_literals_in_func(_ACCEPT_REMOVAL_PY, "run_accept_removal"):
+        if literal in {"flagged_unreadable", "record_failed"}:
+            tokens.add(literal)
+    for literal in _string_literals_in_func(_TEST_ACTION_PY, "_fork_skip"):
+        if "comes from a fork" in literal:
+            tokens.add(literal)
+    for path, fn in ((_DOCSTRING_ACTION_PY, "run_docstrings"), (_TEST_ACTION_PY, "_commit_changes")):
+        for literal in _string_literals_in_func(path, fn):
+            if literal in {"diff_unavailable", "commit_failed", "could not parse PR diff", "commit could not be created"}:
+                tokens.add(literal)
+    return _missing_tokens(doc_text, tokens, "label/Smasher/action failure")
+
+
 def _validate_troubleshooting_doc(doc_text: str) -> list[str]:
     return (
-        _check_allowlist_and_refusals(doc_text)
+        _check_quick_index_anchors(doc_text)
+        + _check_allowlist_and_refusals(doc_text)
         + _check_accept_removal_doc(doc_text)
         + _check_diff_too_large_doc(doc_text)
         + _check_autofix_and_ask_doc(doc_text)
         + _check_budget_hold_and_autopause_doc(doc_text)
+        + _check_api_auth_and_oauth_doc(doc_text)
+        + _check_api_installations_doc(doc_text)
+        + _check_elder_outcomes_doc(doc_text)
+        + _check_chief_dor_doc(doc_text)
+        + _check_label_smasher_and_action_failures_doc(doc_text)
     )
 
 
@@ -205,7 +382,7 @@ def _validate_runbook_queued_feedback(runbook_text: str) -> list[str]:
     row_match = re.search(
         r"^\|[^\n]*Elder is already reviewing[^\n]*$",
         runbook_text,
-        re.M,
+        re.MULTILINE,
     )
     if not row_match:
         return errors + ["missing queued-command row in RUNBOOK.md"]
@@ -266,7 +443,7 @@ def test_interactive_code_matches_queued_feedback_contract() -> None:
 
 
 def test_troubleshooting_doc_matches_live_code() -> None:
-    """All 9 error categories in docs/TROUBLESHOOTING.md stay in sync with live code."""
+    """All 13 error categories in docs/TROUBLESHOOTING.md stay in sync with live code."""
     doc_text = _TROUBLESHOOTING_DOC.read_text(encoding="utf-8")
     assert _validate_troubleshooting_doc(doc_text) == []
 
@@ -314,3 +491,26 @@ def test_drift_validators_catch_mutations() -> None:
         _TROUBLESHOOTING_GH_URL, "https://github.com/quadseven/grug"
     )
     assert _validate_web_link(mutated_html, "index.html")
+
+
+def test_expanded_section_validators_catch_mutations() -> None:
+    """Negative mutation checks for every newly added troubleshooting validator."""
+    baseline = _TROUBLESHOOTING_DOC.read_text(encoding="utf-8")
+    cases = [
+        (_check_quick_index_anchors, "#session-authentication-errors", "#missing-anchor"),
+        (_check_api_auth_and_oauth_doc, "not authenticated", "unauth_changed"),
+        (_check_api_auth_and_oauth_doc, "session_signing_unavailable", "signing_changed"),
+        (_check_api_installations_doc, "not your installation", "wrong_owner_changed"),
+        (_check_api_installations_doc, "permission_denied", "perm_changed"),
+        (_check_elder_outcomes_doc, "Elder superseded - new head", "Elder replaced"),
+        (_check_elder_outcomes_doc, "50 lines", "99 lines"),
+        (_check_elder_outcomes_doc, "Elder advisory: review backends down", "Elder down"),
+        (_check_chief_dor_doc, "Size XL -- split into multiple PRs before review", "Size XXL"),
+        (_check_chief_dor_doc, "## Operator steps before merge", "## Manual steps"),
+        (_check_label_smasher_and_action_failures_doc, "disabled_no_netpol_enforcement", "disabled_cni"),
+        (_check_label_smasher_and_action_failures_doc, "flagged_unreadable", "flags_missing"),
+        (_check_label_smasher_and_action_failures_doc, "diff_unavailable", "diff_missing"),
+    ]
+    for validator, old, new in cases:
+        assert old in baseline, f"mutation target {old!r} not in baseline doc"
+        assert validator(baseline.replace(old, new)), f"{validator.__name__} missed mutation of {old!r}"
