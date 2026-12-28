@@ -37,6 +37,12 @@ _ELDER = _spec("code_reviewer", "Grug - Elder")
 
 
 @pytest.fixture(autouse=True)
+def _first_repo_first(monkeypatch):
+    """The start moves on with the clock; these tests name the repos in the store's order."""
+    monkeypatch.setattr(reconciler, "_TICK_S", 10**12)
+
+
+@pytest.fixture(autouse=True)
 def _unpaused_elder(monkeypatch):
     monkeypatch.setattr(reconciler, "is_elder_paused", lambda **_: False)
     monkeypatch.setattr(reconciler, "budget_is_low", lambda install_id: False)

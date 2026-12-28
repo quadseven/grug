@@ -111,6 +111,7 @@ _STALE_NEUTRAL_REQUEUE_MAX_PER_TICK = int(
 # cannot starve later poller passes or approach the CronJob deadline.
 _DEADLINE_S = float(os.getenv("GRUG_CHECK_RUN_RECONCILE_DEADLINE_S", "120"))
 _MAX_CHECK_LISTS = int(os.getenv("GRUG_CHECK_RUN_RECONCILE_MAX_CHECK_LISTS", "300"))
+_TICK_S = 15 * 60  # the poller CronJob's schedule
 
 
 @dataclass
@@ -957,6 +958,14 @@ def _call_reconcile_repo(
     )
 
 
+def _from_this_ticks_start(items: list[Any], now: float) -> list[Any]:
+    """ITEMS from this tick's start, then the ones before it. The store lists them in
+    one fixed order, so a pass that stops at its deadline or cap would never reach the
+    last ones; the start moves on by one with every 15-minute tick."""
+    start = int(now // _TICK_S) % len(items) if items else 0
+    return items[start:] + items[:start]
+
+
 def _reconcile_install(
     install_id: int,
     stale_budget: StaleNeutralBudget,
@@ -965,7 +974,7 @@ def _reconcile_install(
 ) -> tuple[int, int, int]:
     """Reconcile one installation's opted-in repos. Returns (total, swept, failed)."""
     try:
-        repos = list_check_run_reconcile_repos(install_id)
+        repos = _from_this_ticks_start(list_check_run_reconcile_repos(install_id), time.time())
     except Exception as e:  # noqa: BLE001 - isolate store failures by installation
         log.exception(
             "check_run_reconcile_install_failed",
@@ -1024,7 +1033,7 @@ def reconcile_installs(
         deadline=time.monotonic() + _DEADLINE_S,
         max_check_lists=_MAX_CHECK_LISTS,
     )
-    for install_id in installs:
+    for install_id in _from_this_ticks_start(installs, time.time()):
         if run_budget.exhausted():
             break
         # A tick reads every open PR's head check-runs, hundreds of charged

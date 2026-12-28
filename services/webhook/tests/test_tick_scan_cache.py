@@ -290,6 +290,7 @@ def test_reconcile_installs_halts_cleanly_on_check_list_cap(monkeypatch, caplog)
     is reached and logs a structured check_run_reconcile_tick_summary event."""
     monkeypatch.setattr(reconciler, "_MAX_CHECK_LISTS", 2)
     monkeypatch.setattr(reconciler, "_DEADLINE_S", 60.0)
+    monkeypatch.setattr(reconciler.time, "time", lambda: 0.0)
     monkeypatch.setattr(reconciler, "budget_is_low", lambda _iid: False)
     monkeypatch.setattr(
         reconciler, "list_check_run_reconcile_repos",
@@ -349,3 +350,41 @@ def test_reconcile_installs_halts_cleanly_on_deadline(monkeypatch, caplog):
     assert summary.stopped_early is True
     assert summary.stop_reason == "deadline"
     assert summary.check_lists == 0
+
+
+def test_a_capped_pass_starts_one_repo_further_every_tick(monkeypatch):
+    """The store lists the repos in one fixed order. A pass that always stops at the
+    cap would never reach the last ones, so the start moves on with each tick."""
+    monkeypatch.setattr(reconciler, "_MAX_CHECK_LISTS", 1)
+    monkeypatch.setattr(reconciler, "budget_is_low", lambda _iid: False)
+    monkeypatch.setattr(
+        reconciler, "list_check_run_reconcile_repos",
+        lambda _iid: [{"id": n, "full_name": f"org/r{n}"} for n in (1, 2, 3)],
+    )
+    monkeypatch.setattr(reconciler, "with_install_token_retry", lambda _iid, fn: fn("tok"))
+    monkeypatch.setattr(install_store, "get_repo_configs", lambda _iid: {})
+    monkeypatch.setattr(
+        reconciler, "_list_open_pull_requests",
+        lambda _t, _o, repo, rid: [_open_pr(1, rid, sha=repo)],
+    )
+    monkeypatch.setattr("observability.emit_gauge", lambda *_a, **_k: None)
+    first: list[str] = []
+    monkeypatch.setattr(
+        reconciler, "list_check_runs_for_ref",
+        lambda _t, _o, _r, sha: first.append(sha) or _complete_runs(),
+    )
+    for tick in (300, 301, 302, 303):
+        monkeypatch.setattr(reconciler.time, "time", lambda t=tick: t * 900.0 + 20)
+        reconciler.reconcile_installs([7])
+    assert first == ["r1", "r2", "r3", "r1"]
+
+
+def test_a_capped_pass_starts_one_installation_further_every_tick(monkeypatch):
+    seen: list[int] = []
+    monkeypatch.setattr("observability.emit_gauge", lambda *_a, **_k: None)
+    monkeypatch.setattr(reconciler, "budget_is_low", lambda iid: seen.append(iid) or True)
+    for tick in (4, 5):
+        monkeypatch.setattr(reconciler.time, "time", lambda t=tick: t * 900.0)
+        reconciler.reconcile_installs([10, 20])
+    assert seen == [10, 20, 20, 10]
+    assert reconciler.reconcile_installs([]) == (0, 0)
