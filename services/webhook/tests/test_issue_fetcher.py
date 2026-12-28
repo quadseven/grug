@@ -383,9 +383,10 @@ def test_run_chief_recheck_shares_request_scoped_fetch_context():
     with patch("github_app_auth.with_install_token_retry", side_effect=lambda _i, fn: fn("tok")), \
          patch("personas.tpm.persona.publish_tpm_evaluation",
                return_value={"persona": "tpm", "result": "pass"}), \
+         patch("dispatcher.get_repo_config", return_value={}), \
          patch("httpx.get", side_effect=_fake_get):
         _ev, result_map = dispatcher.run_chief_recheck(
-            installation_id=42, owner="quadseven", repo="grug",
+            installation_id=42, repo_id=7, owner="quadseven", repo="grug",
             head_sha="b" * 40, pr_number=88, pr_body=pr_body,
         )
 

@@ -114,6 +114,14 @@ def is_trusted_operator(pr: Mapping[str, Any] | None) -> bool:
 _ADVISORY_CHECKS: frozenset[str] = frozenset({"issue-link", "loom-footer", "in-scope"})
 
 
+def advisory_checks_for(repo_config: Mapping[str, Any]) -> frozenset[str]:
+    """The advisory rows under one repository's settings. Every path that
+    publishes Chief's check asks this, so they cannot disagree."""
+    if repo_config.get("tpm_in_scope_blocking"):
+        return _ADVISORY_CHECKS - {"in-scope"}
+    return _ADVISORY_CHECKS
+
+
 def _blocking_failures(
     results: Sequence[CheckResult], advisory_checks: frozenset[str] = _ADVISORY_CHECKS,
 ) -> list[CheckResult]:
