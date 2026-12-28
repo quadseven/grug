@@ -54,7 +54,9 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
@@ -78,6 +80,10 @@ from github_budget import budget_is_low
 from github_checks_client import CheckRunResult, list_check_runs_for_ref, patch_check_run
 from personas import registry as persona_registry
 from personas.tribe import CHECK_ELDER, CHECK_GUARD, CHECK_SMASHER, CHECK_TELLER
+from tick_scan_cache import TickScanCache
+
+_REAL_GET_REPO_CONFIG = get_repo_config
+_REAL_IS_PERSONA_ENABLED = is_persona_enabled
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.check_run_reconciler")
 
@@ -100,6 +106,32 @@ _STUCK_IN_PROGRESS_MAX_AGE_MINUTES = int(
 _STALE_NEUTRAL_REQUEUE_MAX_PER_TICK = int(
     os.getenv("GRUG_STALE_NEUTRAL_REQUEUE_MAX_PER_TICK", "10")
 )
+
+# Per-tick runtime and GitHub check-list guardrails so reconcile_installs
+# cannot starve later poller passes or approach the CronJob deadline.
+_DEADLINE_S = float(os.getenv("GRUG_CHECK_RUN_RECONCILE_DEADLINE_S", "120"))
+_MAX_CHECK_LISTS = int(os.getenv("GRUG_CHECK_RUN_RECONCILE_MAX_CHECK_LISTS", "300"))
+
+
+@dataclass
+class _ReconcileBudget:
+    """Mutable per-tick wall-clock and check-list cap for `reconcile_installs`."""
+
+    deadline: float
+    max_check_lists: int
+    check_lists: int = 0
+    deferred_repos: int = 0
+    deferred_prs: int = 0
+
+    def exhausted(self) -> bool:
+        return self.check_lists >= self.max_check_lists or time.monotonic() >= self.deadline
+
+    def stop_reason(self) -> str | None:
+        if self.check_lists >= self.max_check_lists:
+            return "check_list_cap"
+        if time.monotonic() >= self.deadline:
+            return "deadline"
+        return None
 
 
 class StaleNeutralBudget:
@@ -128,7 +160,10 @@ def _list_open_pull_requests(token: str, owner: str, repo: str, repo_id: int) ->
     for page in range(1, _MAX_PR_PAGES + 1):
         resp = httpx.get(
             f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/pulls",
-            params={"state": "open", "per_page": 100, "page": page},
+            params={
+                "state": "open", "sort": "updated", "direction": "desc",
+                "per_page": 100, "page": page,
+            },
             headers=headers,
             timeout=_TIMEOUT,
         )
@@ -144,7 +179,26 @@ def _list_open_pull_requests(token: str, owner: str, repo: str, repo_id: int) ->
     return out
 
 
-def expected_personas(installation_id: int, repo_id: int) -> list[persona_registry.PersonaSpec]:
+def _persona_enabled(
+    installation_id: int, repo_id: int, persona: str,
+    scan_cache: TickScanCache | None,
+) -> bool:
+    if scan_cache is not None and is_persona_enabled is _REAL_IS_PERSONA_ENABLED:
+        return scan_cache.is_persona_enabled(installation_id, repo_id, persona)
+    return is_persona_enabled(installation_id, repo_id, persona)
+
+
+def _repo_config(
+    installation_id: int, repo_id: int, scan_cache: TickScanCache | None,
+) -> dict[str, Any]:
+    if scan_cache is not None and get_repo_config is _REAL_GET_REPO_CONFIG:
+        return scan_cache.get_repo_config(installation_id, repo_id)
+    return get_repo_config(installation_id, repo_id)
+
+
+def expected_personas(
+    installation_id: int, repo_id: int, *, scan_cache: TickScanCache | None = None,
+) -> list[persona_registry.PersonaSpec]:
     """Personas that would post a check-run on an open PR in this repo
     right now. A persona counts only when it posts a real check-run
     (`posts_pr_check_run`), acts on the `synchronize` action this
@@ -162,7 +216,7 @@ def expected_personas(installation_id: int, repo_id: int) -> list[persona_regist
         if "pull_request" in spec.events
         and "synchronize" in spec.actions
         and spec.posts_pr_check_run
-        and is_persona_enabled(installation_id, repo_id, spec.key)
+        and _persona_enabled(installation_id, repo_id, spec.key, scan_cache)
     ]
 
 
@@ -296,7 +350,9 @@ def _synthetic_pull_request_payload(
     }
 
 
-def _elder_blocking_reader(installation_id: int, repo_id: int) -> Callable[[], bool]:
+def _elder_blocking_reader(
+    installation_id: int, repo_id: int, *, scan_cache: TickScanCache | None = None,
+) -> Callable[[], bool]:
     """The repo's Elder mode (`code_reviewer_blocking`, the same store
     field `rerun._elder_blocking_from_pr` reads), read lazily at most once
     per repo pass: only a PR whose head carries a NEUTRAL Elder needs it.
@@ -308,7 +364,7 @@ def _elder_blocking_reader(installation_id: int, repo_id: int) -> Callable[[], b
     def read() -> bool:
         if not cached:
             try:
-                blocking = get_repo_config(installation_id, repo_id).get(
+                blocking = _repo_config(installation_id, repo_id, scan_cache).get(
                     "code_reviewer_blocking", False
                 ) is True
             except Exception as e:  # noqa: BLE001 - unknown mode re-queues nothing
@@ -398,21 +454,16 @@ def _refresh_verified_repo_name(
         )
 
 
-def reconcile_repo(
+def _load_repo_pulls(
     token: str, installation_id: int, owner: str, repo: str, repo_id: int,
-    *, stale_budget: StaleNeutralBudget | None = None,
-) -> tuple[int, int]:
-    """Reconcile + sweep one repo's open PRs. Returns (dispatched, swept):
-    PRs that had a missing (or re-queued) persona run started, and stuck
-    check-runs closed out. Best-effort per PR - one PR's failure must not
-    abort the rest of the repo's pass. `stale_budget` is the tick's shared
-    stale-NEUTRAL cap (grug#1872); a caller without one gets a fresh one."""
-    dispatched = 0
-    swept = 0
-    budget = stale_budget or StaleNeutralBudget(_STALE_NEUTRAL_REQUEUE_MAX_PER_TICK)
-    elder_blocking = _elder_blocking_reader(installation_id, repo_id)
+    scan_cache: TickScanCache,
+) -> tuple[str, str, list[dict[str, Any]]]:
+    """List open PRs for one repo, handling 301 renames and caching verified results."""
     try:
-        pulls = _list_open_pull_requests(token, owner, repo, repo_id)
+        pulls = scan_cache.get_open_prs(
+            owner, repo, lambda: _list_open_pull_requests(token, owner, repo, repo_id),
+        )
+        return owner, repo, pulls
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code != 301:
             raise
@@ -426,8 +477,11 @@ def reconcile_repo(
         if not current:
             raise ValueError("repository absent from installation") from exc
         stale_full_name = f"{owner}/{repo}"
-        owner, repo = current["full_name"].split("/")
-        pulls = _list_open_pull_requests(token, owner, repo, repo_id)
+        new_owner, new_repo = current["full_name"].split("/")
+        pulls = scan_cache.get_open_prs(
+            new_owner, new_repo,
+            lambda: _list_open_pull_requests(token, new_owner, new_repo, repo_id),
+        )
         # #2250: membership proved the numeric ID and the listing
         # above rejected any open PR base that is not this ID, so the
         # rename is verified, not just discovered. Store it or every
@@ -435,28 +489,76 @@ def reconcile_repo(
         _refresh_verified_repo_name(
             installation_id, repo_id, stale_full_name, current["full_name"]
         )
-    for pr in pulls:
+        return new_owner, new_repo, pulls
+
+
+def _fetch_check_runs_with_refresh(
+    token: str, installation_id: int, owner: str, repo: str, head_sha: str,
+    scan_cache: TickScanCache, run_budget: _ReconcileBudget | None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Read head check-runs through `scan_cache`, refreshing once on 401."""
+    current_token = token
+
+    def _load() -> list[dict[str, Any]]:
+        nonlocal current_token
+        if run_budget is not None:
+            run_budget.check_lists += 1
+        try:
+            return list_check_runs_for_ref(current_token, owner, repo, head_sha)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 401:
+                raise
+            current_token = get_install_token(installation_id, force_refresh=True)
+            return list_check_runs_for_ref(current_token, owner, repo, head_sha)
+
+    runs = scan_cache.get_check_runs(owner, repo, head_sha, _load)
+    return current_token, runs
+
+
+def reconcile_repo(
+    token: str, installation_id: int, owner: str, repo: str, repo_id: int,
+    *, stale_budget: StaleNeutralBudget | None = None,
+    scan_cache: TickScanCache | None = None,
+    run_budget: _ReconcileBudget | None = None,
+) -> tuple[int, int]:
+    """Reconcile + sweep one repo's open PRs. Returns (dispatched, swept):
+    PRs that had a missing (or re-queued) persona run started, and stuck
+    check-runs closed out. Best-effort per PR - one PR's failure must not
+    abort the rest of the repo's pass. `stale_budget` is the tick's shared
+    stale-NEUTRAL cap (grug#1872); a caller without one gets a fresh one."""
+    dispatched = 0
+    swept = 0
+    budget = stale_budget or StaleNeutralBudget(_STALE_NEUTRAL_REQUEUE_MAX_PER_TICK)
+    cache = scan_cache if scan_cache is not None else TickScanCache()
+    elder_blocking = _elder_blocking_reader(installation_id, repo_id, scan_cache=cache)
+    owner, repo, pulls = _load_repo_pulls(
+        token, installation_id, owner, repo, repo_id, cache,
+    )
+    for idx, pr in enumerate(pulls):
+        if run_budget is not None and run_budget.exhausted():
+            run_budget.deferred_prs += len(pulls) - idx
+            break
         head_sha = (pr.get("head") or {}).get("sha")
         pr_number = pr.get("number")
         if not head_sha or not pr_number:
             continue
+        sha_str = str(head_sha)
         try:
             # Only the check read is safe to repeat. Refresh once here so
             # subsequent checks and writes use the same replacement token.
-            try:
-                runs = list_check_runs_for_ref(token, owner, repo, str(head_sha))
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code != 401:
-                    raise
-                token = get_install_token(installation_id, force_refresh=True)
-                runs = list_check_runs_for_ref(token, owner, repo, str(head_sha))
+            token, runs = _fetch_check_runs_with_refresh(
+                token, installation_id, owner, repo, sha_str, cache, run_budget,
+            )
             pr_dispatched, pr_swept = _reconcile_pr(
                 token, installation_id, owner, repo, repo_id, pr,
-                elder_blocking, budget, runs,
+                elder_blocking, budget, runs, scan_cache=cache,
             )
+            if pr_dispatched or pr_swept:
+                cache.invalidate_check_runs(owner, repo, sha_str)
             dispatched += pr_dispatched
             swept += pr_swept
         except Exception as e:  # noqa: BLE001 — one PR must not abort the repo pass
+            cache.invalidate_check_runs(owner, repo, sha_str)
             if _installation_blocked(e):
                 raise _InterruptedPass(dispatched, swept) from e
             log.warning(
@@ -498,6 +600,7 @@ def _reconcile_pr(
     token: str, installation_id: int, owner: str, repo: str, repo_id: int,
     pr: dict[str, Any], elder_blocking: Callable[[], bool],
     stale_budget: StaleNeutralBudget, runs: list[dict[str, Any]],
+    *, scan_cache: TickScanCache | None = None,
 ) -> tuple[int, int]:
     """One PR: sweep its stuck runs, re-queue a stuck Elder/Chief once
     (grug#1275), re-queue a stale NEUTRAL Elder once (grug#1872), and
@@ -507,7 +610,7 @@ def _reconcile_pr(
 
     head_sha = str((pr.get("head") or {}).get("sha"))
     pr_number = int(pr["number"])
-    expected = expected_personas(installation_id, repo_id)
+    expected = expected_personas(installation_id, repo_id, scan_cache=scan_cache)
     missing, present_keys, stuck = _split_missing_present_stuck(runs, expected)
     requeue = _queue_stuck_durable(
         installation_id,
@@ -519,6 +622,7 @@ def _reconcile_pr(
             stuck,
             installation_id=installation_id,
             repo_id=repo_id,
+            scan_cache=scan_cache,
         ),
         stuck,
     )
@@ -648,6 +752,7 @@ def _requeue_specs(
     *,
     installation_id: int | None = None,
     repo_id: int | None = None,
+    scan_cache: TickScanCache | None = None,
 ) -> list[persona_registry.PersonaSpec]:
     """grug#1275: a stuck Elder, Chief, or Teller run is not only swept - it is
     re-queued ONCE, in the same pass, with no PR comment posted. Once is
@@ -671,7 +776,7 @@ def _requeue_specs(
         and not any(spec.check_run_name == _TELLER_CHECK_RUN_NAME for spec in specs)
         and installation_id is not None
         and repo_id is not None
-        and is_persona_enabled(installation_id, repo_id, "walkthrough")
+        and _persona_enabled(installation_id, repo_id, "walkthrough", scan_cache)
     ):
         teller_spec = next(
             (spec for spec in persona_registry.REGISTRY if spec.key == "walkthrough"),
@@ -826,7 +931,86 @@ def _emit_stuck_check_run_metric(count: int) -> None:
         log.debug("check_run_stuck_gauge_emit_failed", extra={"kind": type(e).__name__})
 
 
-def reconcile_installs(installs: list[int]) -> tuple[int, int]:
+_REAL_RECONCILE_REPO = reconcile_repo
+
+
+def _call_reconcile_repo(
+    token: str,
+    install_id: int,
+    owner: str,
+    repo: str,
+    repo_id: int,
+    *,
+    stale_budget: StaleNeutralBudget,
+    scan_cache: TickScanCache,
+    run_budget: _ReconcileBudget,
+) -> tuple[int, int]:
+    if reconcile_repo is _REAL_RECONCILE_REPO:
+        return reconcile_repo(
+            token, install_id, owner, repo, repo_id,
+            stale_budget=stale_budget,
+            scan_cache=scan_cache,
+            run_budget=run_budget,
+        )
+    return reconcile_repo(
+        token, install_id, owner, repo, repo_id, stale_budget=stale_budget,
+    )
+
+
+def _reconcile_install(
+    install_id: int,
+    stale_budget: StaleNeutralBudget,
+    scan_cache: TickScanCache,
+    run_budget: _ReconcileBudget,
+) -> tuple[int, int, int]:
+    """Reconcile one installation's opted-in repos. Returns (total, swept, failed)."""
+    try:
+        repos = list_check_run_reconcile_repos(install_id)
+    except Exception as e:  # noqa: BLE001 - isolate store failures by installation
+        log.exception(
+            "check_run_reconcile_install_failed",
+            extra={"install_id": install_id, "kind": type(e).__name__},
+        )
+        return 0, 0, 1
+    total = 0
+    total_swept = 0
+    partial = False
+    for idx, row in enumerate(repos):
+        if run_budget.exhausted():
+            run_budget.deferred_repos += len(repos) - idx
+            break
+        try:
+            owner, repo = row["full_name"].split("/")
+            dispatched, swept = with_install_token_retry(
+                install_id,
+                lambda token, iid=install_id, org=owner, name=repo, rid=row["id"]: _call_reconcile_repo(
+                    token, iid, org, name, rid,
+                    stale_budget=stale_budget,
+                    scan_cache=scan_cache,
+                    run_budget=run_budget,
+                ),
+            )
+        except Exception as e:  # noqa: BLE001 - retain progress and count partial installs once
+            partial = True
+            log.exception(
+                "check_run_reconcile_repo_failed",
+                extra={"install_id": install_id, "repo_id": row.get("id"), "kind": type(e).__name__},
+            )
+            if isinstance(e, _InterruptedPass):
+                total += e.dispatched + e.swept
+                total_swept += e.swept
+                break
+            if _installation_blocked(e):
+                break
+            continue
+        total += dispatched + swept
+        total_swept += swept
+    return total, total_swept, int(partial)
+
+
+def reconcile_installs(
+    installs: list[int], *, scan_cache: TickScanCache | None = None,
+) -> tuple[int, int]:
     """Top-level entry for the poller cron. Returns (dispatched_plus_swept,
     installs_failed) - same two-int shape as `_hygiene_watch_pass`, summed
     across every opted-in repo so a caller that only logs one pair of
@@ -834,8 +1018,15 @@ def reconcile_installs(installs: list[int]) -> tuple[int, int]:
     total = 0
     failed = 0
     total_swept = 0
+    cache = scan_cache if scan_cache is not None else TickScanCache()
     stale_budget = StaleNeutralBudget(_STALE_NEUTRAL_REQUEUE_MAX_PER_TICK)
+    run_budget = _ReconcileBudget(
+        deadline=time.monotonic() + _DEADLINE_S,
+        max_check_lists=_MAX_CHECK_LISTS,
+    )
     for install_id in installs:
+        if run_budget.exhausted():
+            break
         # A tick reads every open PR's head check-runs, hundreds of charged
         # calls on a busy installation. Below the non-urgent share of the
         # budget it waits for a later tick so the reviews keep what is left;
@@ -843,47 +1034,33 @@ def reconcile_installs(installs: list[int]) -> tuple[int, int]:
         if budget_is_low(install_id):
             log.info("check_run_reconcile_deferred_budget_low", extra={"install_id": install_id})
             continue
-        try:
-            repos = list_check_run_reconcile_repos(install_id)
-        except Exception as e:  # noqa: BLE001 - isolate store failures by installation
-            log.exception(
-                "check_run_reconcile_install_failed",
-                extra={"install_id": install_id, "kind": type(e).__name__},
-            )
-            failed += 1
-            continue
-        partial = False
-        for row in repos:
-            try:
-                owner, repo = row["full_name"].split("/")
-                dispatched, swept = with_install_token_retry(
-                    install_id,
-                    lambda token, iid=install_id, org=owner, name=repo, rid=row["id"]: reconcile_repo(
-                        token, iid, org, name, rid, stale_budget=stale_budget,
-                    ),
-                )
-            except Exception as e:  # noqa: BLE001 - retain progress and count partial installs once
-                partial = True
-                log.exception(
-                    "check_run_reconcile_repo_failed",
-                    extra={"install_id": install_id, "repo_id": row.get("id"), "kind": type(e).__name__},
-                )
-                if isinstance(e, _InterruptedPass):
-                    total += e.dispatched + e.swept
-                    total_swept += e.swept
-                    break
-                if _installation_blocked(e):
-                    break
-                continue
-            total += dispatched + swept
-            total_swept += swept
-        failed += int(partial)
+        inst_total, inst_swept, inst_failed = _reconcile_install(
+            install_id, stale_budget, cache, run_budget,
+        )
+        total += inst_total
+        total_swept += inst_swept
+        failed += inst_failed
     _emit_stuck_check_run_metric(total_swept)
     log.info(
         "check_run_stale_neutral_tick",
         extra={
             "requeued": stale_budget.requeued, "deferred": stale_budget.deferred,
             "limit": stale_budget.limit,
+        },
+    )
+    stop_reason = run_budget.stop_reason()
+    log.info(
+        "check_run_reconcile_tick_summary",
+        extra={
+            "total": total,
+            "failed": failed,
+            "swept": total_swept,
+            "check_lists": run_budget.check_lists,
+            "max_check_lists": run_budget.max_check_lists,
+            "stopped_early": stop_reason is not None,
+            "stop_reason": stop_reason,
+            "deferred_repos": run_budget.deferred_repos,
+            "deferred_prs": run_budget.deferred_prs,
         },
     )
     return total, failed

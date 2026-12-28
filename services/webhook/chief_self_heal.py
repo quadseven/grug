@@ -47,6 +47,9 @@ from bot_identity import is_own_check_run
 from github_app_auth import with_install_token_retry
 from github_checks_client import list_check_runs_for_ref
 from personas.tribe import CHECK_CHIEF, CHECK_ELDER, acceptable_check_names
+from tick_scan_cache import TickScanCache
+
+_REAL_IS_PERSONA_ENABLED = is_persona_enabled
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.chief_self_heal")
 
@@ -164,55 +167,103 @@ def _heal_chief(
     _emit("published")
 
 
-def _heal_repo(
-    run: _Run, token: str, install_id: int, owner: str, repo: str, repo_id: int,
-    *, chief_enabled: bool, elder_enabled: bool,
+def _persona_enabled(
+    install_id: int, repo_id: int, persona: str, scan_cache: TickScanCache,
+) -> bool:
+    if is_persona_enabled is _REAL_IS_PERSONA_ENABLED:
+        return scan_cache.is_persona_enabled(install_id, repo_id, persona)
+    return is_persona_enabled(install_id, repo_id, persona)
+
+
+def _fetch_pr_check_runs(
+    run: _Run, token: str, install_id: int, owner: str, repo: str,
+    pr_number: Any, head_sha: str, scan_cache: TickScanCache,
+) -> list[dict[str, Any]] | None:
+    def _load() -> list[dict[str, Any]]:
+        run.check_lists += 1
+        return list_check_runs_for_ref(token, owner, repo, head_sha)
+
+    try:
+        return scan_cache.get_check_runs(owner, repo, head_sha, _load)
+    except Exception as e:  # noqa: BLE001 - keep scanning other PRs
+        run.failed += 1
+        log.warning(
+            "chief_self_heal_failed",
+            extra={
+                "install_id": install_id, "repo": f"{owner}/{repo}",
+                "pr": pr_number, "kind": type(e).__name__,
+            },
+        )
+        _emit("failed")
+        return None
+
+
+def _heal_pr_checks(
+    run: _Run, install_id: int, repo_id: int, owner: str, repo: str,
+    pr: dict[str, Any], checks: list[dict[str, Any]],
+    *, chief_enabled: bool, elder_enabled: bool, scan_cache: TickScanCache,
 ) -> None:
     from check_run_reconciler import enqueue_missing_elder_review
 
+    head_sha = pr["head"]["sha"]
+    names = {r.get("name") for r in checks if is_own_check_run(r)}
+    if chief_enabled and names.isdisjoint(_CHIEF_NAMES) and not run.exhausted():
+        _heal_chief(run, install_id, repo_id, owner, repo, pr)
+        scan_cache.invalidate_check_runs(owner, repo, head_sha)
+    if (
+        elder_enabled and names.isdisjoint(_ELDER_NAMES)
+        and not pr.get("draft") and not run.exhausted()
+    ):
+        run.attempts += 1
+        enqueue_missing_elder_review(install_id, owner, repo, repo_id, pr)
+        scan_cache.invalidate_check_runs(owner, repo, head_sha)
+
+
+def _heal_repo(
+    run: _Run, token: str, install_id: int, owner: str, repo: str, repo_id: int,
+    *, chief_enabled: bool, elder_enabled: bool,
+    scan_cache: TickScanCache | None = None,
+) -> None:
+    cache = scan_cache if scan_cache is not None else TickScanCache()
     now = datetime.now(timezone.utc)
     too_old = now - timedelta(hours=_LOOKBACK_HOURS)
     too_new = now - timedelta(seconds=_QUIET_SECONDS)
-    for pr in _list_recent_open_prs(token, owner, repo):
+    prs = cache.get_open_prs(
+        owner, repo, lambda: _list_recent_open_prs(token, owner, repo),
+    )[:_MAX_PRS_PER_REPO]
+    for pr in prs:
         if run.exhausted():
             return
         updated = _parse_ts(pr.get("updated_at"))
-        if updated is None or not (pr.get("head") or {}).get("sha") or not pr.get("number"):
+        head_sha = (pr.get("head") or {}).get("sha")
+        if updated is None or not head_sha or not pr.get("number"):
             continue
         if updated < too_old:
             return  # sorted newest-first: everything after is older still
         if updated > too_new:
             continue
-        head_sha = pr["head"]["sha"]
-        try:
-            run.check_lists += 1
-            checks = list_check_runs_for_ref(token, owner, repo, head_sha)
-        except Exception as e:  # noqa: BLE001 - keep scanning other PRs
-            run.failed += 1
-            log.warning(
-                "chief_self_heal_failed",
-                extra={
-                    "install_id": install_id, "repo": f"{owner}/{repo}",
-                    "pr": pr["number"], "kind": type(e).__name__,
-                },
-            )
-            _emit("failed")
+        checks = _fetch_pr_check_runs(
+            run, token, install_id, owner, repo, pr["number"], head_sha, cache,
+        )
+        if checks is None:
             continue
-        names = {r.get("name") for r in checks if is_own_check_run(r)}
-        if chief_enabled and names.isdisjoint(_CHIEF_NAMES) and not run.exhausted():
-            _heal_chief(run, install_id, repo_id, owner, repo, pr)
-        if (
-            elder_enabled and names.isdisjoint(_ELDER_NAMES)
-            and not pr.get("draft") and not run.exhausted()
-        ):
-            run.attempts += 1
-            enqueue_missing_elder_review(install_id, owner, repo, repo_id, pr)
+        _heal_pr_checks(
+            run, install_id, repo_id, owner, repo, pr, checks,
+            chief_enabled=chief_enabled, elder_enabled=elder_enabled,
+            scan_cache=cache,
+        )
 
 
-def _heal_install(run: _Run, token: str, install_id: int) -> None:
+def _heal_install(
+    run: _Run, token: str, install_id: int, *, scan_cache: TickScanCache | None = None,
+) -> None:
     from github_rulesets_client import list_installation_repos
 
-    for r in list_installation_repos(token):
+    cache = scan_cache if scan_cache is not None else TickScanCache()
+    repos = cache.get_installation_repos(
+        install_id, lambda: list_installation_repos(token),
+    )
+    for r in repos:
         if run.exhausted():
             return
         owner, sep, name = str(r.get("full_name") or "").partition("/")
@@ -220,13 +271,14 @@ def _heal_install(run: _Run, token: str, install_id: int) -> None:
             continue
         try:
             repo_id = int(r["id"])
-            chief_enabled = is_persona_enabled(install_id, repo_id, "tpm")
-            elder_enabled = is_persona_enabled(install_id, repo_id, "code_reviewer")
+            chief_enabled = _persona_enabled(install_id, repo_id, "tpm", cache)
+            elder_enabled = _persona_enabled(install_id, repo_id, "code_reviewer", cache)
             if not (chief_enabled or elder_enabled):
                 continue
             _heal_repo(
                 run, token, install_id, owner, name, repo_id,
                 chief_enabled=chief_enabled, elder_enabled=elder_enabled,
+                scan_cache=cache,
             )
         except Exception as e:  # noqa: BLE001 - one repo must not starve the rest
             run.failed += 1
@@ -240,8 +292,11 @@ def _heal_install(run: _Run, token: str, install_id: int) -> None:
             _emit("failed")
 
 
-def self_heal_installs(installs: list[int]) -> tuple[int, int]:
+def self_heal_installs(
+    installs: list[int], *, scan_cache: TickScanCache | None = None,
+) -> tuple[int, int]:
     """Poller entry. Returns (published, failed). Never raises."""
+    cache = scan_cache if scan_cache is not None else TickScanCache()
     run = _Run(deadline=time.monotonic() + _DEADLINE_S)
     for install_id in installs:
         if run.exhausted():
@@ -249,7 +304,9 @@ def self_heal_installs(installs: list[int]) -> tuple[int, int]:
         try:
             with_install_token_retry(
                 install_id,
-                lambda token, iid=install_id: _heal_install(run, token, iid),
+                lambda token, iid=install_id: _heal_install(
+                    run, token, iid, scan_cache=cache,
+                ),
             )
         except Exception as e:  # noqa: BLE001 - one install must not abort the cron
             run.failed += 1

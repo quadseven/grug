@@ -21,6 +21,7 @@ current Resolved / Dismissed state.
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import time
@@ -51,6 +52,9 @@ from personas.code_reviewer.publish_retry import retry_due_publications
 from personas.code_reviewer.quarantine import second_lineage_enabled
 from personas.code_reviewer.reaction_cadence import reaction_poll_due, tick_due
 from personas.code_reviewer.reactions import poll_and_annotate
+from tick_scan_cache import TickScanCache
+
+_REAL_GET_REPO_CONFIG = install_store.get_repo_config
 
 # The CronJob entry is a bare `python -c "... handler({}, None)"` - unlike
 # webhook/api there is no main.py to configure logging, so without this the
@@ -338,7 +342,30 @@ def _enforcement_check_due(repo_id: int, last_good: float, now: float) -> bool:
     )
 
 
-def _emit_enforcement_for_install(token: str, install_id: int) -> tuple[int, int]:
+def _enforcement_repo_config(
+    install_id: int, repo_id: int, scan_cache: TickScanCache,
+) -> dict[str, Any]:
+    if install_store.get_repo_config is _REAL_GET_REPO_CONFIG:
+        return scan_cache.get_repo_config(install_id, repo_id)
+    return install_store.get_repo_config(install_id, repo_id)
+
+
+def _call_with_scan_cache(
+    fn: Callable[..., Any], installs: list[int], scan_cache: TickScanCache,
+) -> Any:
+    """Pass `scan_cache` when `fn` accepts it; keeps 1-arg test stubs working."""
+    params = inspect.signature(fn).parameters
+    accepts_kw = "scan_cache" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if accepts_kw:
+        return fn(installs, scan_cache=scan_cache)
+    return fn(installs)
+
+
+def _emit_enforcement_for_install(
+    token: str, install_id: int, *, scan_cache: TickScanCache | None = None,
+) -> tuple[int, int]:
     """Per-repo body of the enforcement re-emission pass (#460), pulled out
     of `_enforcement_reemission_pass` into its own top-level function
     (grug#767): a nested closure adds its OWN nesting depth to the
@@ -349,22 +376,25 @@ def _emit_enforcement_for_install(token: str, install_id: int) -> tuple[int, int
 
     Per-REPO best-effort so one repo's GitHub error can't starve the rest
     of their gauge. Returns (repos emitted for, repos not due this run)."""
-    from adapters.install_store import get_repo_config
     from enforcement import GRUG_DOR_CHECK_NAME
     from github_rulesets_client import detect_enforcement, list_installation_repos
     from observability import emit_enforcement_metric
 
+    cache = scan_cache if scan_cache is not None else TickScanCache()
     n = 0
     skipped = 0
     now = _now_epoch()
     checks = _enforcement_checks(install_id)
-    for r in list_installation_repos(token):
+    repos = cache.get_installation_repos(
+        install_id, lambda: list_installation_repos(token),
+    )
+    for r in repos:
         full = r.get("full_name", "")
         owner, sep, name = full.partition("/")
         if not sep or not name:
             continue
         try:
-            cfg = get_repo_config(install_id, r["id"])
+            cfg = _enforcement_repo_config(install_id, r["id"], cache)
             # #716: EMIT for an opted-out repo, never `continue`. Dropping
             # it from the gauge is what latched the monitor: Datadog holds
             # a silent multi-alert group in its last state for 24h, so a
@@ -426,7 +456,9 @@ def _emit_enforcement_for_install(token: str, install_id: int) -> tuple[int, int
     return n, skipped
 
 
-def _enforcement_reemission_pass(installs: list[int]) -> tuple[int, int, int]:
+def _enforcement_reemission_pass(
+    installs: list[int], *, scan_cache: TickScanCache | None = None,
+) -> tuple[int, int, int]:
     """Enforcement-gauge re-emission (#460): grug.enforcement.state was only
     emitted on enforcement CONFIG events (dashboard toggle, repo-added
     heal), so in steady state the enforcement-gap monitor sat in permanent
@@ -445,6 +477,7 @@ def _enforcement_reemission_pass(installs: list[int]) -> tuple[int, int, int]:
 
     Returns (repos_emitted, installs_failed, repos_skipped), where skipped
     means not due this run, which is neither a failure nor a check."""
+    cache = scan_cache if scan_cache is not None else TickScanCache()
     enforcement_emitted = 0
     enforcement_failed = 0
     enforcement_skipped = 0
@@ -452,7 +485,9 @@ def _enforcement_reemission_pass(installs: list[int]) -> tuple[int, int, int]:
         try:
             emitted, skipped = with_install_token_retry(
                 install_id,
-                lambda token, iid=install_id: _emit_enforcement_for_install(token, iid),
+                lambda token, iid=install_id: _emit_enforcement_for_install(
+                    token, iid, scan_cache=cache,
+                ),
                 # Reading a ruleset's enforcement needs administration:read,
                 # which the review token no longer carries (grug#1577).
                 purpose=TokenPurpose.RULESET,
@@ -589,8 +624,13 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, int | str]:
     from chief_self_heal import self_heal_installs
     from silent_repos import report_silent_repos
 
-    check_run_reconciled, check_run_reconcile_failed = reconcile_installs(installs)
-    chief_healed, chief_heal_failed = self_heal_installs(installs)
+    scan_cache = TickScanCache()
+    check_run_reconciled, check_run_reconcile_failed = _call_with_scan_cache(
+        reconcile_installs, installs, scan_cache,
+    )
+    chief_healed, chief_heal_failed = _call_with_scan_cache(
+        self_heal_installs, installs, scan_cache,
+    )
 
     _report_second_lineage()
     polled_records, submitted, failed_installs = _reaction_poll_pass(installs)
@@ -654,7 +694,7 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, int | str]:
     # passes above, plus per-REPO best-effort so one repo's GitHub error
     # can't starve the rest of their gauge - see _enforcement_reemission_pass.
     enforcement_emitted, enforcement_failed, enforcement_skipped = (
-        _enforcement_reemission_pass(installs)
+        _call_with_scan_cache(_enforcement_reemission_pass, installs, scan_cache)
     )
 
     # Repos the App can no longer see (#2362); never raises.
