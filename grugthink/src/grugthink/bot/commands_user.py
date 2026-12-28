@@ -71,7 +71,7 @@ async def verify(interaction, bot: "GrugThinkBot") -> None:
 
     try:
         # Get the server-specific database
-        server_db = bot.get_server_db(interaction)
+        server_db = await asyncio.to_thread(bot.get_server_db, interaction)
         # to_thread copies the context, so query_model reads this bot's settings.
         result = await asyncio.to_thread(
             query_model, target, server_db, server_id, bot.personality_engine, bot.get_bot_id()
@@ -139,8 +139,8 @@ async def learn(interaction, bot, fact: str) -> None:
         return
 
     # Get the server-specific database
-    server_db = bot.get_server_db(interaction)
-    if server_db.add_fact(fact):
+    server_db = await asyncio.to_thread(bot.get_server_db, interaction)
+    if await asyncio.to_thread(server_db.add_fact, fact):
         log.info(
             "Fact learned",
             extra={
@@ -253,12 +253,12 @@ async def what_know(interaction, bot, page: int = 1, search: str = None) -> None
     server_id = str(interaction.guild_id) if interaction.guild_id else "dm"
     personality = bot.personality_engine.get_personality(server_id)
     bot_name = personality.chosen_name or personality.name
-    server_db = bot.get_server_db(interaction)
+    server_db = await asyncio.to_thread(bot.get_server_db, interaction)
 
     if search:
-        all_facts = server_db.search_facts(search, k=50)  # Search with higher limit
+        all_facts = await asyncio.to_thread(server_db.search_facts, search, k=50)  # Search with higher limit
     else:
-        all_facts = server_db.get_all_facts()
+        all_facts = await asyncio.to_thread(server_db.get_all_facts)
 
     if not all_facts:
         await interaction.followup.send(_no_facts_message(personality, bot_name, search), ephemeral=True)

@@ -5,6 +5,7 @@ Split out of commands.py by command group (grug#1692).
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import TYPE_CHECKING
 
@@ -57,7 +58,7 @@ async def chat_frequency(interaction, bot, percentage: int) -> None:
 
     # Store the chat frequency setting
     bot.chat_frequencies[server_id] = percentage
-    bot._save_chat_frequencies()  # Persist to disk
+    await asyncio.to_thread(bot._save_chat_frequencies, dict(bot.chat_frequencies))  # Persist to disk
 
     # Get bot name for response
     personality = bot.personality_engine.get_personality(server_id)
