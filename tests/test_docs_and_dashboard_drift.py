@@ -114,9 +114,10 @@ def _reconciler_personas() -> set[str]:
     tree = ast.parse(_RECONCILER_PY.read_text(encoding="utf-8"), filename=str(_RECONCILER_PY))
     found: set[str] = set()
     for node in tree.body:
-        if not isinstance(node, ast.Assign):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
             continue
-        if any(isinstance(t, ast.Name) and t.id in _RECONCILER_TARGET_NAMES for t in node.targets):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if any(isinstance(t, ast.Name) and t.id in _RECONCILER_TARGET_NAMES for t in targets):
             found.update(_extract_reconciler_names(node.value))
     return found
 
@@ -302,6 +303,11 @@ def test_review_lane_default_on_contract(monkeypatch) -> None:
 def test_readme_matches_shipped_code() -> None:
     """README.md matches personas, SQS secondary routing, hermetic tests, and 13 Chief checks."""
     assert _validate_readme(_README_DOC.read_text(encoding="utf-8")) == []
+
+
+def test_both_reconciler_tables_are_read() -> None:
+    """One of the two tables is an annotated assignment; Guard and Smasher stand only there."""
+    assert _reconciler_personas() == {"Chief", "Elder", "Guard", "Teller", "Smasher"}
 
 
 def test_context_glossary_matches_shipped_code() -> None:
