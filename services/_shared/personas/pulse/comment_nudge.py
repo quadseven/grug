@@ -183,14 +183,16 @@ def _issue_comments(
     token: str,
     base: str,
     pr_number: int,
-) -> list[dict[str, Any]]:
-    """Every issue comment of a pull request, oldest first.
+) -> list[dict[str, Any]] | None:
+    """Every issue comment of a pull request, oldest first, or None when the
+    listing was not read to its end.
 
     The listing gives one page of at most `_COMMENT_PAGE_SIZE` comments at a
     time, oldest first. A nudge is the newest comment, so on a pull request
     with more than one page a single page would not show its marker and the
     same thread would be nudged again. Pages are read to the end, at most
-    `_MAX_COMMENT_PAGES` of them.
+    `_MAX_COMMENT_PAGES` of them; a full page at that cap leaves the end
+    unknown, and the answer is None.
     """
     comments: list[dict[str, Any]] = []
     for page in range(1, _MAX_COMMENT_PAGES + 1):
@@ -204,8 +206,8 @@ def _issue_comments(
         found = r.json()
         comments.extend(found)
         if len(found) < _COMMENT_PAGE_SIZE:
-            break
-    return comments
+            return comments
+    return None
 
 
 def _threads_for_pr(
@@ -274,23 +276,31 @@ def _threads_for_pr(
 
     # 3. Issue-level PR comments (linear; each is its own thread).
     try:
-        for c in _issue_comments(client, token, base, pr_number):
-            threads.append(
-                {
-                    "root_id": c["id"],
-                    "root_body": c.get("body", ""),
-                    "root_created": c.get("created_at", ""),
-                    "root_author": (c.get("user") or {}).get("login", ""),
-                    "pr_author": pr_author,
-                    "replies": [],
-                    "kind": "issue",
-                    "pr_number": pr_number,
-                }
-            )
+        comments = _issue_comments(client, token, base, pr_number)
     except Exception as e:  # noqa: BLE001 - see above
         log.info(
             "comment_nudge_surface_failed",
             extra={"surface": "issue", "pr": pr_number, "kind": type(e).__name__},
+        )
+        comments = None
+    if comments is None:
+        # The listing failed or stopped short of its end. A nudge for a
+        # review body or an issue comment is posted as an issue comment, and
+        # its marker stands nowhere else, so unread it cannot be told from a
+        # thread never nudged: neither kind is nudged this run.
+        return [t for t in threads if t.get("kind") == "inline"]
+    for c in comments:
+        threads.append(
+            {
+                "root_id": c["id"],
+                "root_body": c.get("body", ""),
+                "root_created": c.get("created_at", ""),
+                "root_author": (c.get("user") or {}).get("login", ""),
+                "pr_author": pr_author,
+                "replies": [],
+                "kind": "issue",
+                "pr_number": pr_number,
+            }
         )
     return threads
 

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import httpx
+
 from personas.pulse.comment_nudge import (
     _MARKER_PREFIX,
     _STALE_HOURS,
@@ -158,3 +160,70 @@ def test_two_runs_post_one_nudge_past_one_page_of_issue_comments():
 
     assert [run(), run()] == [1, 0]
     assert len(gh.posts) == 1
+
+
+class _UnreadListingGH(_PagedGH):
+    """One stale review body beside the old issue comment, and a listing
+    that fails from the moment `listing_fails` is set."""
+
+    listing_fails = False
+
+    def get(self, url, headers=None, params=None, timeout=None):
+        if "/pulls/5/reviews" in url:
+            return _Resp(
+                [
+                    {
+                        "id": 61,
+                        "body": "Please explain this line",
+                        "submitted_at": OLD,
+                        "user": {"login": "grug-tribe[bot]"},
+                    }
+                ]
+            )
+        if "/issues/5/comments" in url and self.listing_fails:
+            raise httpx.ConnectError("the listing did not answer")
+        return _PagedGH.get(self, url, headers=headers, params=params, timeout=timeout)
+
+
+def _runs(gh):
+    repos = [{"id": 1, "full_name": "o/r"}]
+
+    def run():
+        return run_comment_nudge_for_install("tok", 1, repos, http_client=gh, now=NOW)
+
+    return run
+
+
+def test_two_runs_post_one_nudge_each_when_the_listing_fails_in_the_second_run():
+    # Source: the reading of 2026-12-28 on grug#657 at adf33f91 (merge-1,
+    # 04:19Z): the marker of a nudge for a review body or an issue comment
+    # stands only in the issue comments, so when their listing fails none of
+    # those threads is nudged in that run. The first run finds two stale
+    # threads and posts one nudge for each.
+    gh = _UnreadListingGH()
+    run = _runs(gh)
+    assert run() == 2
+    gh.listing_fails = True
+    assert run() == 0
+    assert len(gh.posts) == 2
+
+
+def test_two_runs_post_no_nudge_when_comments_pass_the_page_cap():
+    # Source: the same reading: past the page cap the newest comments, where
+    # a marker stands, are not read, so no review body or issue comment is
+    # nudged in either run. The rule of the persona is five pages of one
+    # hundred; here the old root stands behind five full pages.
+    gh = _UnreadListingGH()
+    for number in range(502, 1003):
+        gh.issue_comments.append(
+            {
+                "id": number,
+                "body": "an ordinary remark",
+                "created_at": RECENT,
+                "user": {"login": "someone-else"},
+            }
+        )
+    assert len(gh.issue_comments) == 502
+    run = _runs(gh)
+    assert [run(), run()] == [0, 0]
+    assert gh.posts == []
