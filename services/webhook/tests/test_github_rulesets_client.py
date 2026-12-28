@@ -705,33 +705,73 @@ def test_list_installation_repos_excludes_empty():
     exclusion. Enforcement creation is deliberately deferred there (see
     ensure_enforcement) and the pull_request handler closes the gap on the
     first PR. The exclusion is self-correcting: once the repo gains a
-    commit, size goes nonzero and it rejoins the denominator."""
+    commit it rejoins the denominator, also while its size is still 0."""
     from github_rulesets_client import list_installation_repos
 
     body = {"total_count": 3, "repositories": [
         {"id": 10, "full_name": "o/live", "default_branch": "main", "size": 42},
         {"id": 11, "full_name": "o/empty", "default_branch": "main", "size": 0},
         {"id": 12, "full_name": "o/no-size-field", "default_branch": "main"},
+        {"id": 13, "full_name": "o/tiny", "default_branch": "main", "size": 0},
+        {"id": 14, "full_name": "o/unread", "default_branch": "main", "size": 0},
     ]}
-    with patch("httpx.get", return_value=_ok_response(body)):
+    get = _github({
+        "/installation/repositories?per_page=100&page=1": (200, body),
+        "/repos/o/empty/commits?per_page=1": (409, {"message": "Git Repository is empty."}),
+        "/repos/o/tiny/commits?per_page=1": (200, [{"sha": "a" * 40}]),
+        "/repos/o/unread/commits?per_page=1": (404, {"message": "Not Found"}),
+    })
+    with patch("httpx.get", side_effect=get):
         out = list_installation_repos("tok")
-    assert [r["full_name"] for r in out] == ["o/live", "o/no-size-field"]
+    assert [r["full_name"] for r in out] == ["o/live", "o/no-size-field", "o/tiny", "o/unread"]
+
+
+def _github(answers: dict):
+    """GitHub answering each path by itself; any other request fails."""
+    def get(url, **_kwargs):
+        status, body = answers[url.removeprefix("https://api.github.com")]
+        return httpx.Response(status, json=body, request=httpx.Request("GET", url))
+    return get
 
 
 def test_repo_is_empty_true_when_size_zero():
     from github_rulesets_client import repo_is_empty
 
-    with patch("httpx.get", return_value=_ok_response({"size": 0})) as mock_get:
+    get = MagicMock(side_effect=_github({
+        "/repos/o/r": (200, {"size": 0}),
+        "/repos/o/r/commits?per_page=1": (409, {"message": "Git Repository is empty."}),
+    }))
+    with patch("httpx.get", get):
         assert repo_is_empty("tok", "o", "r") is True
-    url = mock_get.call_args[0][0]
+    url = get.call_args_list[0][0][0]
     assert url == "https://api.github.com/repos/o/r"
 
 
 def test_repo_is_empty_false_when_size_nonzero():
     from github_rulesets_client import repo_is_empty
 
-    with patch("httpx.get", return_value=_ok_response({"size": 128})):
+    with patch("httpx.get", return_value=_ok_response({"size": 128})) as mock_get:
         assert repo_is_empty("tok", "o", "r") is False
+    assert mock_get.call_count == 1
+
+
+@pytest.mark.parametrize(("commits", "empty"), [
+    ([], True), ([{"sha": "a" * 40}], False),
+], ids=["no commit listed", "a few small files"])
+def test_repo_is_empty_asks_for_a_commit_when_the_size_is_zero(commits, empty):
+    from github_rulesets_client import repo_is_empty
+
+    answers = {"/repos/o/r": (200, {"size": 0}), "/repos/o/r/commits?per_page=1": (200, commits)}
+    with patch("httpx.get", side_effect=_github(answers)):
+        assert repo_is_empty("tok", "o", "r") is empty
+
+
+def test_repo_is_empty_does_not_guess_when_the_commits_cannot_be_read():
+    from github_rulesets_client import repo_is_empty
+
+    get = _github({"/repos/o/r": (200, {"size": 0}), "/repos/o/r/commits?per_page=1": (404, {})})
+    with patch("httpx.get", side_effect=get), pytest.raises(httpx.HTTPStatusError):
+        repo_is_empty("tok", "o", "r")
 
 
 def test_list_installation_repos_fork_exclusion_keeps_real_gaps():
