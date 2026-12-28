@@ -10,8 +10,9 @@ Twelve keys, all optional:
                        check summary names them as corpus data (#2263)
   path_instructions    list of {path: glob, instructions: text}; the text is
                        appended to the review prompt for matching files only
-  min_inline_severity  low|medium|high|critical; findings below it appear in
-                       the check summary but get no inline comment
+  min_inline_severity  low|medium|high|critical, default medium; findings below
+                       it appear in the check summary and as notes in the one
+                       board comment, with no inline comment
   skip_prs             {authors, labels, title_patterns}, each a list of
                        strings; a matching pull request gets a `success`
                        Elder check naming the rule and no review, inline
@@ -39,7 +40,7 @@ Twelve keys, all optional:
 
 The caller reads the file from the PR BASE ref (never the head), so a PR
 cannot loosen its own review. This module is pure: it takes text and returns
-a `RepoConfig`. A missing or blank file is `RepoConfig()` (no change). A
+a `RepoConfig`. A missing or blank file is `RepoConfig()` (the defaults). A
 malformed file or unknown keys never raise; they land in `problems`, which
 `config_note` renders as ONE advisory paragraph for the Elder summary.
 """
@@ -68,6 +69,9 @@ _SKIP_PRS_KEYS = ("authors", "labels", "title_patterns")
 DEFAULT_MUTE_MIN_LABELED = 20
 DEFAULT_BLOCKING_CAP = 5
 DEFAULT_MUTE_BELOW_PRECISION = 0.2
+# A low finding never blocks, but as a thread it needs an answer before the
+# merge. In the measured week 26% of all findings were low (#707).
+DEFAULT_INLINE_FLOOR = "medium"
 _SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 # Bounds so one file cannot blow the prompt budget.
 _MAX_INSTRUCTIONS = 20
@@ -387,11 +391,16 @@ def instructions_block(paths: Iterable[str], config: RepoConfig) -> str | None:
     )
 
 
-def meets_inline_floor(severity: str, config: RepoConfig) -> bool:
-    """True when a finding of `severity` should still be posted inline."""
-    if config.min_inline_severity is None:
+def meets_inline_floor(
+    severity: str, config: RepoConfig, *, protected: bool = False,
+) -> bool:
+    """True when a finding of `severity` should still be posted inline. A
+    `protected` (security or SAST) finding is below no default floor, only
+    below one the repo set itself."""
+    if protected and config.min_inline_severity is None:
         return True
-    return _SEVERITY_RANK.get(severity, 0) >= _SEVERITY_RANK[config.min_inline_severity]
+    floor = config.min_inline_severity or DEFAULT_INLINE_FLOOR
+    return _SEVERITY_RANK.get(severity, 0) >= _SEVERITY_RANK[floor]
 
 
 def config_note(

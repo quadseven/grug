@@ -23,7 +23,7 @@ All keys are optional.
 | `ignore` | list of path globs | Matching files are never reviewed and never reach the model. The summary names them. |
 | `corpus` | list of path globs | Matching files are a labeled defect corpus: they never reach the model as code, findings anchored on them are dropped, they count as reviewed, and the summary names them as corpus data. See below. |
 | `path_instructions` | list of `{path, instructions}` | `instructions` is added to the review prompt only when the diff touches a file matching `path`. |
-| `min_inline_severity` | `low`, `medium`, `high`, or `critical` | Findings below this level appear in the check summary but get no inline comment. |
+| `min_inline_severity` | `low`, `medium`, `high`, or `critical`, default `medium` | Findings below this level get no inline comment and need no answer. They appear in the check summary, and the one board comment lists them with their message under "Notes that need no answer", up to 1500 characters each and 20 notes, and says how many more the summary holds. Without this key a security finding posts inline at any level. `low` posts every finding inline. |
 | `skip_prs` | `{authors, labels, title_patterns}`, each a list of strings | A matching pull request is not reviewed. See below. |
 | `security_review_paths` | list of path globs | Replaces the default sensitive-path list of the code-only security pass. An empty list turns the pass off for this repo. See below. |
 | `elder_blocking_cap` | integer, default `5` | Blocking model findings per PR that get an inline comment; `0` means no cap. The rest appear ranked on the board and still fail the check. See below. |
@@ -131,7 +131,7 @@ path_instructions:
   - path: "migrations/**"
     instructions: Flag any migration that is not safe to run while the old code is live.
 
-min_inline_severity: medium
+min_inline_severity: high
 ```
 
 ## Mistakes
