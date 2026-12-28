@@ -1,8 +1,10 @@
 name: Guard · issue-close completeness
 
-# Thin caller of the shared reusable in quadseven/infra-public — reopens an issue
-# closed as completed while it still has unchecked acceptance/test boxes. Logic +
-# escape hatches live in the reusable. Public repo → ubuntu-latest (default).
+# Thin caller of the shared reusable in quadseven/infra-public: reopens an issue
+# closed for any reason while a box in its text is unticked. A close by the
+# repository owner's own hand stands, and so does a ticket folded word for word
+# into another open one.
+# Public repo: ubuntu-latest (default).
 
 on:
   issues:
@@ -13,4 +15,4 @@ permissions:
 
 jobs:
   guard:
-    uses: quadseven/infra-public/.github/workflows/check.issue-close-completeness.yml@470263c97132bc5eaf60dbe81371a97d4f6bb938
+    uses: quadseven/infra-public/.github/workflows/check.issue-close-completeness.yml@4bb1cb0acb47a38978cfaaae35212167d83245c9
