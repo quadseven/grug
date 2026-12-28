@@ -6,6 +6,8 @@ review with them kept no cohort of the one without."""
 from __future__ import annotations
 
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
@@ -112,3 +114,52 @@ def test_a_limit_that_stays_leaves_the_removed_file_check_incomplete(monkeypatch
     with pytest.raises(removed_files.RemovedReferenceCheckIncomplete):
         removed_files.find_referrer_candidates("t", "o", "r", ("scripts/x.py",))
     assert github.slept == [21.0]
+
+
+def _limited_until_waited(monkeypatch, limited_from: int):
+    """GitHub refuses from search number `limited_from` on until somebody has slept."""
+    lock, seen, slept = threading.Lock(), [], []
+
+    def get(url, **kwargs):
+        with lock:
+            seen.append(kwargs["params"]["q"])
+            limited = not slept and len(seen) >= limited_from
+        request = httpx.Request("GET", url)
+        if limited:
+            return httpx.Response(429, headers={"retry-after": "5"}, request=request)
+        return httpx.Response(200, json={"items": []}, request=request)
+
+    real_sleep = time.sleep
+
+    def sleep(seconds):
+        real_sleep(0.1)  # long enough for every search of the round to be refused
+        slept.append(seconds)
+
+    monkeypatch.setattr(code_search.httpx, "get", get)
+    monkeypatch.setattr(code_search.time, "sleep", sleep)
+    return seen, slept
+
+
+@pytest.mark.parametrize("limited_from", [1, 3])
+def test_searches_side_by_side_share_the_one_wait(monkeypatch, limited_from):
+    """All of them find their files, and the limit is waited out once, not once each."""
+    seen, slept = _limited_until_waited(monkeypatch, limited_from)
+    search = code_search.CodeSearch("t", "o", "r", per_page=5)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        answers = list(pool.map(lambda n: search.search(f"name_{n}", timeout=5), range(4)))
+    assert [a.status_code for a in answers] == [200] * 4
+    assert slept == [6.0]
+    assert search.waited == 6.0
+    assert len(seen) == 4 + (4 - limited_from + 1)
+
+
+def test_a_search_sent_after_the_wait_is_not_waited_for_again(monkeypatch):
+    slept = []
+    refuse = lambda url, **_kw: httpx.Response(429, headers={"retry-after": "5"}, request=httpx.Request("GET", url))
+    monkeypatch.setattr(code_search.httpx, "get", refuse)
+    monkeypatch.setattr(code_search.time, "sleep", slept.append)
+    search = code_search.CodeSearch("t", "o", "r", per_page=5)
+    for _ in range(2):
+        with pytest.raises(httpx.HTTPStatusError):
+            search.search("name", timeout=5)
+    assert slept == [6.0]

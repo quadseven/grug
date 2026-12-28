@@ -40,6 +40,8 @@ def _named_wait(resp: httpx.Response) -> float | None:
 class CodeSearch:
     """The code searches of one review step. The first refusal for the limit
     is waited out and asked again; a second one is raised like any error.
+    Searches that run side by side share that one wait: each one refused before
+    it is over sits it out and asks again.
     `waited` is the time spent, so a caller can keep it out of its budget."""
 
     def __init__(
@@ -54,8 +56,9 @@ class CodeSearch:
         self._token, self._repo, self._per_page = install_token, f"{owner}/{repo}", per_page
         self._client = client
         self._lock = threading.Lock()
+        self._wait_lock = threading.Lock()
         self._waited = 0.0
-        self._may_wait = True
+        self._wait_over = False
 
     @property
     def waited(self) -> float:
@@ -77,20 +80,24 @@ class CodeSearch:
 
     def search(self, term: str, *, timeout: float) -> httpx.Response:
         """The answer for the quoted `term`. Raises what httpx raises."""
+        sent_before_wait_ended = not self._wait_over
         resp = self._get(term, timeout)
         named = _named_wait(resp)
-        if named is not None and named <= MAX_WAIT_SECONDS:
-            with self._lock:
-                should_wait = self._may_wait
-                if should_wait:
-                    self._may_wait = False
-            if should_wait:
-                # One second more: the stamp has whole seconds.
-                wait = min(named + 1.0, MAX_WAIT_SECONDS)
-                log.info("code_search_limit_waited", extra={"repo": self._repo, "seconds": round(wait, 1)})
-                time.sleep(wait)
-                with self._lock:
-                    self._waited += wait
-                resp = self._get(term, timeout)
+        if sent_before_wait_ended and named is not None and named <= MAX_WAIT_SECONDS:
+            self._wait_once(named)
+            resp = self._get(term, timeout)
         resp.raise_for_status()
         return resp
+
+    def _wait_once(self, named: float) -> None:
+        """Sleep out the limit, or hold until the search that already does has done so."""
+        with self._wait_lock:
+            if self._wait_over:
+                return
+            # One second more: the stamp has whole seconds.
+            wait = min(named + 1.0, MAX_WAIT_SECONDS)
+            log.info("code_search_limit_waited", extra={"repo": self._repo, "seconds": round(wait, 1)})
+            time.sleep(wait)
+            with self._lock:
+                self._waited += wait
+            self._wait_over = True
