@@ -585,3 +585,25 @@ def test_intent_says_criteria_were_checked_with_only_a_plain_acceptance_heading(
         {"title": "Tighten the merge gate", "linked_issue_context": linked},
     )
     assert "Linked acceptance criteria were checked" in paragraph
+
+
+def test_removal_boxes_are_collected_whole_past_the_block_caps():
+    # #707: a long ticket names its retired tests in its last boxes, and the
+    # block holds only the first ones. In the measured week 27 of 49 findings
+    # on tests the ticket named were on boxes the block had cut.
+    first = [f"- [ ] The page shows part {n}. {'x' * 280}" for n in range(20)]
+    long_box = f"The old poll is removed with {'y' * 300} and `test_the_old_poll`"
+    body = "\n".join([
+        "## Acceptance criteria", *first,
+        f"- [x] {long_box}", "- [ ] The new poll runs.",
+    ])
+    boxes: list[str] = []
+
+    def fetch(_number):
+        return {"title": "", "body": body}
+
+    block = linked_issue.build_linked_issue_context("Refs #7", fetch_issue=fetch, removal_boxes=boxes)
+    assert boxes == [long_box]
+    assert "test_the_old_poll" not in block
+    # Collecting them leaves the model's prompt as it was.
+    assert block == linked_issue.build_linked_issue_context("Refs #7", fetch_issue=fetch)
