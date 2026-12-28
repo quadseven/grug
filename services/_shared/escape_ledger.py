@@ -115,12 +115,18 @@ def sweep_escape_rows(
     now: datetime,
     defect_paths: Mapping[int, Sequence[str]] | None = None,
     adjudicated_origins: Mapping[int, int] | None = None,
+    excluded: frozenset[int] = frozenset(),
 ) -> tuple[list[dict], list[int]]:
-    """Return new rows and correcting PR numbers awaiting review evidence."""
+    """Return new rows and correcting PR numbers awaiting review evidence.
+
+    An `excluded` pull gets no row of its own. It stays in `pulls`, because it
+    can still be the origin of a later correction."""
     done = recorded_correcting_prs(row for row in existing_rows if row.get("repo") == repo)
     merged_at = {pull.number: pull.merged_at for pull in pulls}
     planned, missing = [], []
     for correction in pending_correcting_prs(pulls, done, now=now):
+        if correction.number in excluded:
+            continue
         pull = sources.get_pull(correction.number)
         if pull is None:
             continue
