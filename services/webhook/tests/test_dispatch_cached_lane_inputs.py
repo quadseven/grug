@@ -2,14 +2,15 @@
 
 Covers:
 - Unchanged PR body/labels on a Living Hunt delta with 1 linked issue + 1 parent epic:
-  post-inference lane checks make 0 calls to fetch_pr_diff, build_issue_details_fetcher,
-  build_merged_siblings_fetcher, and build_facts_fetcher.
+  post-inference lane checks make 0 calls to fetch_pr_diff, build_issue_details_fetcher
+  and build_merged_siblings_fetcher, and read the engine:private chain once more.
 - Mid-inference PR body edit linking a new issue triggers fresh _attach_linked_issue_context
   and _note_engine_private checks.
 - Pre-inference linked-issue attachment failure retries post-inference and stays fail-closed
-  if the retry fails (grug#2156).
+  if the retry fails (#2156).
 - Monotonic engine_private=True short-circuit makes 0 calls to build_facts_fetcher.
-- Mid-inference engine:private label addition flips engine_private from False to True.
+- Mid-inference engine:private label addition, on the PR or on a linked ticket's epic,
+  flips engine_private from False to True.
 - _full_pr_lane_work_inputs preserves run.base_sha separation from living.prior_sha,
   preserves fallback to fetch_pr_diff when full_pr_diff is omitted, and reuses
   cached_file_changes when provided.
@@ -44,6 +45,7 @@ def _issue_facts(
         labels=labels,
         sub_issue_count=0,
         parent_number=parent_number,
+        parent_repo="quadseven/grug" if parent_number else "",
     )
 
 _DELTA_DIFF = (
@@ -237,8 +239,9 @@ def _new_counters() -> dict[str, dict[str, int]]:
 def test_living_hunt_unchanged_body_and_labels_skips_post_inference_refetches(monkeypatch):
     """Contract: when PR body and labels are unchanged on a Living Hunt delta with
     1 linked issue + 1 parent epic, post-inference lane checks make 0 calls to
-    fetch_pr_diff, build_issue_details_fetcher, build_merged_siblings_fetcher,
-    and build_facts_fetcher, and parse full-PR file_changes 0 extra times."""
+    fetch_pr_diff, build_issue_details_fetcher and build_merged_siblings_fetcher,
+    and parse full-PR file_changes 0 extra times. Only the engine:private chain
+    is read again: one ticket and its epic."""
     phase = ["pre"]
     counters = _new_counters()
     base_sha_calls: list[tuple[str, tuple[str, ...]]] = []
@@ -255,13 +258,13 @@ def test_living_hunt_unchanged_body_and_labels_skips_post_inference_refetches(mo
     assert out["persona"] == "code_reviewer"
     # Pre-inference populated the full-PR diff cache once in _decide_review_lane.
     assert counters["fetch_pr_diff"] == {"pre": 1, "post": 0}
-    # Post-inference lane checks must not rebuild or invoke any metadata fetchers.
+    # Post-inference lane checks must not read the linked issue again.
     assert counters["build_issue_details_fetcher"]["post"] == 0
     assert counters["build_merged_siblings_fetcher"]["post"] == 0
-    assert counters["build_facts_fetcher"]["post"] == 0
     assert counters["issue_get"]["post"] == 0
     assert counters["siblings_graphql"]["post"] == 0
-    assert counters["facts_get"]["post"] == 0
+    # The engine:private mark can be set on the ticket or its epic meanwhile.
+    assert counters["facts_get"]["post"] == 2
     # Post-inference lane checks reuse the cached full-PR file_changes from _decide_review_lane.
     assert counters["file_changes"]["post"] == 0
     # Base-file ref separation: _assemble_review_evidence used living.prior_sha,
@@ -295,7 +298,7 @@ def test_mid_inference_pr_body_edit_triggers_fresh_linked_issue_and_engine_priva
 
 
 def test_pre_inference_attach_failure_retries_and_stays_fail_closed_on_retry_failure(monkeypatch):
-    """Contract (grug#2156): if pre-inference _attach_linked_issue_context returned
+    """Contract (#2156): if pre-inference _attach_linked_issue_context returned
     False, post-inference must retry it and keep lane_work_measured empty if retry fails."""
     calls: list[str] = []
 
@@ -467,6 +470,42 @@ def test_full_pr_lane_work_inputs_uses_base_sha_and_optional_caches(monkeypatch)
     assert seen_base_shas == [_BASE_SHA, _BASE_SHA]
 
 
+def test_a_linked_ticket_marked_during_inference_marks_the_review(monkeypatch):
+    """The mark can sit on the linked ticket or its epic alone: the pull request's
+    text and labels stay the same, so only a second read of the chain sees it."""
+    phase = ["pre"]
+    contexts: list[dict[str, Any]] = []
+    _stub_living_hunt_pass(
+        monkeypatch,
+        refreshed_pr_details=("Title", _PR_BODY, []),
+        phase=phase,
+        counters=_new_counters(),
+    )
+
+    def facts_marked_later(**_kw):
+        return lambda _o, _r, n: _issue_facts(
+            n, parent_number=100 if n == 42 else None,
+            labels=("engine:private",) if n == 100 and phase[0] == "post" else (),
+        )
+
+    real_merge = cr_dispatch._merge_lane_work_for_pass
+
+    def merge_and_keep(evaluation, this_pass, pr_context, **kwargs):
+        contexts.append(dict(pr_context))
+        out = real_merge(evaluation, this_pass, pr_context, **kwargs)
+        contexts.append(dict(pr_context))
+        return out
+
+    monkeypatch.setattr(cr_dispatch, "build_facts_fetcher", facts_marked_later)
+    monkeypatch.setattr(cr_dispatch, "_merge_lane_work_for_pass", merge_and_keep)
+
+    cr_dispatch._review_pass(_living_payload(), blocking=True)
+
+    before, after = contexts
+    assert before["engine_private"] is False
+    assert after["engine_private"] is True
+
+
 def test_benchmark_living_hunt_rereview_drops_6_to_11_api_calls_and_1_file_changes_parse(
     monkeypatch,
 ):
@@ -478,7 +517,8 @@ def test_benchmark_living_hunt_rereview_drops_6_to_11_api_calls_and_1_file_chang
       - fetch_pr_diff (2 REST GETs: PR metadata/diff)
       - _attach_linked_issue_context: 1 issue GET + 2 timeline/parent GETs + 1 GraphQL siblings
       - _note_engine_private: 1 issue GET + 1 parent-epic GET
-      = 8 redundant GitHub API calls + 1 redundant file_changes() parse.
+      = 8 GitHub API calls + 1 redundant file_changes() parse.
+    The last two stay: the engine:private chain is read again on purpose.
     Cached pass must drop 6-11 GitHub API calls and 1 file_changes() parse.
     """
     monkeypatch.setattr(cr_dispatch, "with_install_token_retry", lambda _inst, fn: fn("tok"))
@@ -595,6 +635,6 @@ def test_benchmark_living_hunt_rereview_drops_6_to_11_api_calls_and_1_file_chang
     api_call_drop = uncached_api_calls - cached_api_calls
     fc_parse_drop = uncached_fc_calls - cached_fc_calls
 
-    assert cached_api_calls == 0
+    assert cached_api_calls == 2
     assert 6 <= api_call_drop <= 11, f"expected 6..11 API call drop, got {api_call_drop}"
     assert fc_parse_drop == 1, f"expected 1 fewer file_changes parse, got {fc_parse_drop}"

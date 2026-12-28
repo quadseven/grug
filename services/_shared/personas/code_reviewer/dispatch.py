@@ -164,7 +164,7 @@ from personas.code_reviewer.merge_hold import (
     MAX_HOLDS, MAX_ISSUE_READS, find_holds, hold_findings,
 )
 from personas.code_reviewer.engine_private import (
-    ENGINE_PRIVATE_LABEL, build_facts_fetcher, marked_ticket_refs, pr_is_engine_private,
+    build_facts_fetcher, pr_is_engine_private,
 )
 from personas.code_reviewer.linked_issue import (
     IssueDetailsFetcher, build_linked_issue_context, linked_issue_numbers,
@@ -2777,33 +2777,16 @@ def _can_reuse_linked_issue_context(
     )
 
 
-def _can_skip_engine_private(
-    pr_context: PrContext,
-    metadata_snapshot: _PassMetadataSnapshot | None,
-    pr_details: tuple[str, str, list[str]] | None,
-    *, owner: str, repo_name: str,
-) -> bool:
-    """True when `_note_engine_private` cannot change `pr_context['engine_private']`."""
-    if pr_context.get("engine_private"):
-        return True
-    if metadata_snapshot is None or pr_details is None:
-        return False
-    _, cur_body, fetched_labels = pr_details
-    if ENGINE_PRIVATE_LABEL in {label.strip().lower() for label in fetched_labels}:
-        return False
-    effective_body = cur_body or str(pr_context.get("body") or "")
-    return (
-        marked_ticket_refs(effective_body, owner=owner, repo=repo_name)
-        == marked_ticket_refs(metadata_snapshot.body, owner=owner, repo=repo_name)
-    )
-
-
 def _refresh_re_review_metadata(
     pr_context: PrContext, *, installation_id: int, owner: str, repo_name: str,
     pull_number: int, metadata_snapshot: _PassMetadataSnapshot | None,
 ) -> bool:
-    """Refresh PR title/body/labels at review time (#1457), reusing pre-inference
-    linked-issue and `engine:private` reads when the refreshed metadata is unchanged."""
+    """Refresh PR title/body/labels at review time (#1457), reusing the linked-issue
+    read from before inference when the PR body names the same issues.
+
+    The `engine:private` chain is read again unless this review is private
+    already: the mark can sit on a linked ticket or its epic alone, and
+    nothing in the PR changes when it is set there during inference."""
     fetched_labels: Sequence[str] | None = None
     pr_details = _fetch_pr_title_and_body(
         installation_id, owner, repo_name, pull_number,
@@ -2822,12 +2805,10 @@ def _refresh_re_review_metadata(
         attached = _attach_linked_issue_context(
             pr_context, installation_id=installation_id, owner=owner, repo_name=repo_name,
         )
-        # grug#2156: only a pass that read the current body and every
+        # #2156: only a pass that read the current body and every
         # linked ticket may clear an earlier whole-PR thread.
         inputs_complete = pr_details is not None and bool(pr_details[1]) and attached
-    if not _can_skip_engine_private(
-        pr_context, metadata_snapshot, pr_details, owner=owner, repo_name=repo_name,
-    ):
+    if not pr_context.get("engine_private"):
         _note_engine_private(
             pr_context, installation_id=installation_id, owner=owner, repo_name=repo_name,
             pr_labels=fetched_labels,
