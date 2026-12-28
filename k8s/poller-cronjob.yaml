@@ -66,6 +66,8 @@ spec:
                 - {name: DD_SERVICE, value: grug-poller}
                 # grug#818: open one alert issue per dead LLM backend per day here.
                 - {name: GRUG_OPERATOR_ALERT_REPO, value: quadseven/grug}
+                # #2362: ids of repos taken off the App on purpose, comma separated.
+                - {name: GRUG_REPOS_OFF_ON_PURPOSE, value: ""}
                 - {name: DD_ENV, value: prod}
                 - name: DD_VERSION
                   value: TAG_PLACEHOLDER

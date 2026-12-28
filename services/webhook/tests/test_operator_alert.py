@@ -37,7 +37,9 @@ class FakeStreaks:
     def note(self, backend, *, now, min_answers, min_seconds):
         row = self.rows.setdefault(backend, {"since": now, "count": 0, "alerted": False})
         if row["count"] == 0:
-            row["since"] = now
+            # Like the SQL: a streak's first answer never sets `alerted`.
+            row.update(since=now, count=1)
+            return dict(row)
         row["count"] += 1
         if row["count"] >= min_answers and now - row["since"] >= min_seconds:
             row["alerted"] = True

@@ -587,6 +587,7 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, int | str]:
     # Recover PR checks before spending the tick on nonurgent polling.
     from check_run_reconciler import reconcile_installs
     from chief_self_heal import self_heal_installs
+    from silent_repos import report_silent_repos
 
     check_run_reconciled, check_run_reconcile_failed = reconcile_installs(installs)
     chief_healed, chief_heal_failed = self_heal_installs(installs)
@@ -656,6 +657,9 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, int | str]:
         _enforcement_reemission_pass(installs)
     )
 
+    # Repos the App can no longer see (#2362); never raises.
+    silent_repos, silent_repo_failed = report_silent_repos(installs)
+
     # Auto-replay missed webhook deliveries (#407), best-effort: a replay
     # failure must never abort the cron, so it's wrapped here on TOP of
     # replay_since's own per-attempt best-effort.
@@ -692,6 +696,8 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, int | str]:
         "enforcement_emitted": enforcement_emitted,
         "enforcement_skipped": enforcement_skipped,
         "enforcement_failed_installs": enforcement_failed,
+        "silent_repos": silent_repos,
+        "silent_repo_failed_installs": silent_repo_failed,
         **replay,
     }
     # Total failure (auth/config drift, GitHub down) errors EVERY install and

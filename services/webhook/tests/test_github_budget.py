@@ -127,8 +127,13 @@ def test_a_low_budget_holds_reports_and_keeps_repairs(monkeypatch):
         "chief_self_heal.self_heal_installs",
         lambda i: seen.__setitem__("self_heal", list(i)) or (0, 0),
     )
+    monkeypatch.setattr(
+        "silent_repos.report_silent_repos",
+        lambda i: seen.__setitem__("silent_repos", list(i)) or (0, 0),
+    )
     poller_handler.handler({}, None)
     assert seen.pop("reconcile") == [1, 2]
     assert seen.pop("self_heal") == [1, 2]
+    assert seen.pop("silent_repos") == [1, 2]
     assert seen.pop("enforcement") == [1, 2], "ruleset detection never waits"
     assert seen and all(installs == [2] for installs in seen.values()), seen
