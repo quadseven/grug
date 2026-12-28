@@ -462,6 +462,100 @@ def test_redelivery_after_a_retried_degradation_still_reviews(world, monkeypatch
     assert len(world.gh.reviews) == 1
 
 
+def _partial_then_full(gh: FakeGitHub):
+    """Elder runs out of time on the first pass and leaves the check pending
+    for the queue's re-run; every later pass reviews the whole change."""
+    calls: list[int] = []
+
+    def dispatch(payload, *, blocking, **_kw):
+        calls.append(1)
+        if len(calls) > 1:
+            return _publishing_dispatch(gh)[0](payload, blocking=blocking)
+        head = payload["pull_request"]["head"]["sha"]
+        gh.post_check_run(
+            "tok", OWNER, REPO,
+            rerun.CheckRunResult(
+                name=ELDER, head_sha=head, status="in_progress", conclusion=None,
+                title="Elder review degraded - re-run scheduled",
+                summary=rerun.RERUN_SCHEDULED_MARKER,
+            ),
+            external_id=f"grug-cr:{OWNER}/{REPO}#{PR}:{head}",
+        )
+        return {
+            "persona": "code_reviewer", "result": "skipped",
+            "degraded_reason": "partial_review", "rerun_scheduled": "true",
+        }
+
+    return dispatch, calls
+
+
+@pytest.mark.parametrize("closed_by", ["sweep", "command"])
+def test_a_scheduled_rerun_closed_as_lost_is_still_reviewed(world, monkeypatch, closed_by):
+    """The order of events of a commit that was never reviewed whole: a
+    partial pass posts the pending re-run check, the re-run waits in the
+    queue, the check is closed as lost, and then the re-run is delivered. The
+    closed check still carries Elder's own external id, so the re-run read it
+    as its verdict, ended, and stored the commit as reviewed: every later
+    delivery was then skipped as a duplicate."""
+    gh = world.gh
+    dispatch, calls = _partial_then_full(gh)
+    monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
+    monkeypatch.setattr(reconciler, "patch_check_run", gh.patch_check_run)
+    monkeypatch.setattr(rerun, "patch_check_run", gh.patch_check_run)
+    message = _enqueue_review(world)
+
+    with pytest.raises(RuntimeError, match="partial_review"):
+        world.queue.deliver(message)
+    pending = gh.check_runs[-1]
+    assert pending["status"] == "in_progress"
+    if closed_by == "sweep":
+        reconciler._close_stuck_run("tok", OWNER, REPO, pending, requeued=True)
+    else:
+        rerun._supersede_abandoned_run(
+            pending, install_id=11, owner=OWNER, repo_name=REPO,
+            pr_number=PR, head_sha=HEAD, age_s=9_000,
+        )
+    assert pending["status"] == "completed"
+
+    world.queue.deliver(message)
+
+    assert len(calls) == 2
+    assert gh.check_runs[-1]["output"]["title"] == "Elder found 1 issue"
+    # Reviewed whole now, so the same snapshot is a repeat from here on.
+    world.queue.deliver(_enqueue_review(world))
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("review_posted", [False, True])
+def test_a_rerun_is_not_settled_by_another_jobs_partial_review(
+    world, monkeypatch, review_posted,
+):
+    """The recovery job covered only part of the change and said so. That is
+    not a review of the commit, so the waiting re-run still does its work."""
+    gh = world.gh
+    dispatch, calls = _partial_then_full(gh)
+    monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
+    message = _enqueue_review(world)
+    with pytest.raises(RuntimeError, match="partial_review"):
+        world.queue.deliver(message)
+    if review_posted:
+        gh.post_review("COMMENTED")
+    gh.post_check_run(
+        "tok", OWNER, REPO,
+        rerun.CheckRunResult(
+            name=ELDER, head_sha=HEAD, status="completed", conclusion="failure",
+            title="WARN Elder review coverage partial",
+            summary=lead_with_degraded_line("1 of 7 parts read.", "partial_review"),
+        ),
+        external_id=f"grug-cr:{OWNER}/{REPO}#{PR}:{HEAD}",
+    )
+
+    world.queue.deliver(message)
+
+    assert len(calls) == 2
+    assert gh.check_runs[-1]["output"]["title"] == "Elder found 1 issue"
+
+
 def test_a_new_message_for_the_same_head_reviews_again(world, monkeypatch):
     """The guard is per message, not per head: an intent edit on an
     already-reviewed head enqueues a new snapshot, and that one is
@@ -571,7 +665,7 @@ def test_rollout_mid_review_still_concludes_elder_with_no_manual_command(world, 
     orphaned = gh.check_runs[-1]
     orphaned["started_at"] = _iso(
         datetime.now(timezone.utc)
-        - timedelta(minutes=reconciler._STUCK_IN_PROGRESS_MAX_AGE_MINUTES + 5),
+        - timedelta(minutes=reconciler.ELDER_STUCK_MINUTES + 5),
     )
     dispatch, calls = _publishing_dispatch(gh)
     monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)

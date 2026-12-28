@@ -14,6 +14,9 @@ in test_rerun.py / test_cave_fallback.py):
 
 from __future__ import annotations
 
+import time
+import signal
+import contextlib
 import json
 import threading
 import types
@@ -464,6 +467,87 @@ def test_shutdown_hard_exits_when_a_worker_misses_the_join_budget(monkeypatch):
     consumer._exit_if_workers_remain([worker], died=False)
 
     assert exits == [0]
+
+
+@pytest.fixture
+def stopped():
+    consumer._stop.set()
+    yield
+    consumer._stop.clear()
+
+
+def test_a_stop_lets_the_running_work_finish(stopped, monkeypatch):
+    """The wait ends when the last worker ends, long before its limit."""
+    monkeypatch.setattr(consumer, "_cancel_overdue_reviews", set)
+    finished = threading.Event()
+    release = threading.Event()
+
+    def work():
+        release.wait(5)
+        finished.set()
+
+    worker = threading.Thread(target=work)
+    worker.start()
+    threading.Timer(0.2, release.set).start()
+    consumer._finish_held_work([worker], 5.0)
+    assert finished.is_set() and not worker.is_alive()
+
+
+@pytest.mark.parametrize(("limit", "stuck"), [(0.1, set()), (60.0, {"w"})])
+def test_the_wait_ends_at_its_limit_or_at_a_stuck_review(stopped, monkeypatch, limit, stuck):
+    monkeypatch.setattr(consumer, "_cancel_overdue_reviews", lambda: stuck)
+    release = threading.Event()
+    worker = threading.Thread(target=release.wait, args=(10,))
+    worker.start()
+    try:
+        started = time.monotonic()
+        consumer._finish_held_work([worker], limit)
+        assert worker.is_alive() and time.monotonic() - started < 5
+    finally:
+        release.set()
+        worker.join(timeout=5)
+
+
+@pytest.mark.parametrize("by_signal", [True, False])
+def test_only_an_ordered_stop_gets_the_long_wait(monkeypatch, by_signal):
+    handlers: dict[int, object] = {}
+    worker = MagicMock()
+    worker.is_alive.return_value = by_signal
+    worker.start.side_effect = lambda: by_signal and handlers[signal.SIGTERM](15, None)
+    limits: list[float] = []
+    for name, value in {
+        "_warm_trace_writer": lambda: None, "_startup_check": lambda: None,
+        "_specs": list, "_consumer_threads": lambda _specs: [worker],
+        "_cancel_overdue_reviews": set,
+        "_telemetry_loop": lambda: None, "_label_sweep_loop": lambda: None,
+        "_release_inflight_reviews_bounded": lambda: (0, 0),
+        "_exit_if_workers_remain": lambda _threads, *, died: None,
+        "_finish_held_work": lambda _threads, limit: limits.append(limit),
+    }.items():
+        monkeypatch.setattr(consumer, name, value)
+    monkeypatch.setattr(consumer.signal, "signal", handlers.__setitem__)
+    consumer._stop.clear()
+    try:
+        with contextlib.nullcontext() if by_signal else pytest.raises(SystemExit):
+            consumer.main()
+    finally:
+        consumer._stop.clear()
+    assert limits == [consumer._SHUTDOWN_DRAIN_S if by_signal else consumer._SHUTDOWN_JOIN_S]
+
+
+def test_a_message_that_arrives_after_the_stop_is_handed_back_unstarted(stopped):
+    handler = MagicMock()
+    with (
+        patch.object(consumer._sqs, "receive_message", return_value={"Messages": [_MSG]}),
+        patch.object(consumer._sqs, "delete_message") as delete,
+        patch.object(consumer._sqs_cleanup, "change_message_visibility") as visible,
+    ):
+        assert consumer._poll_once(_spec(False, handler), "https://q", "arn") == 0
+    handler.assert_not_called()
+    delete.assert_not_called()
+    visible.assert_called_once_with(
+        QueueUrl="https://q", ReceiptHandle=_MSG["ReceiptHandle"], VisibilityTimeout=0,
+    )
 
 
 def test_poll_handler_raise_still_deletes_when_policy_says_so():
@@ -964,12 +1048,13 @@ def test_the_stuck_check_limit_outlasts_the_longest_review():
     )
     assert review_timing.REVIEW_EXIT_BUDGET_S >= exit_steps
     longest = consumer._MAX_REVIEW_JOB_TIMEOUT_S + consumer._REVIEW_CANCEL_GRACE_S + exit_steps
-    pair = (consumer._REVIEW_CANCEL_GRACE_S, review_timing.ELDER_STUCK_MINUTES)
+    life_min = review_timing.ELDER_STUCK_MINUTES - review_timing.ELDER_QUEUE_WAIT_MINUTES
+    pair = (consumer._REVIEW_CANCEL_GRACE_S, life_min)
     assert pair == (180.0, 19), (
-        "the 180s grace (REVIEW_CANCEL_GRACE_S) and the 19-minute check limit "
-        "(ELDER_STUCK_MINUTES) belong together (#2232): change both or neither"
+        "the 180s grace (REVIEW_CANCEL_GRACE_S) and the 19 minutes a review may "
+        "live inside ELDER_STUCK_MINUTES belong together (#2232): change both or neither"
     )
-    assert review_timing.ELDER_STUCK_MINUTES * 60 >= longest
+    assert life_min * 60 >= longest
 
 
 def test_release_active_review_leases_backs_off_only_stuck_jobs():

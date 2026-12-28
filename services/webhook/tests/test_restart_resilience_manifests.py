@@ -11,6 +11,8 @@ from pathlib import Path
 
 import yaml
 
+import consumer
+
 K8S = Path(__file__).resolve().parents[3] / "k8s"
 
 
@@ -63,9 +65,13 @@ def test_consumer_grace_period_is_sized_to_the_review_deadline():
     pod = doc["spec"]["template"]["spec"]
     container = pod["containers"][0]
     review_timeout = int(_env(container)["GRUG_REVIEW_JOB_TIMEOUT_S"])
-    # Review deadline + shared thread-join (15s) + bounded cleanup (5s),
-    # with margin: SIGTERM drain must be able to finish or hand back.
-    assert pod["terminationGracePeriodSeconds"] >= review_timeout + 60
+    # A review that began right before SIGTERM reaches its deadline and has 60s
+    # to publish; the hand-back of what is left then fits before SIGKILL.
+    assert consumer._SHUTDOWN_DRAIN_S >= review_timeout + 60
+    assert (
+        pod["terminationGracePeriodSeconds"]
+        >= consumer._SHUTDOWN_DRAIN_S + consumer._REVIEW_CLEANUP_TIMEOUT_S + 30
+    )
     assert "preStop" not in container.get("lifecycle", {}), (
         "no endpoints to drain: a preStop delay would keep the pod taking "
         "new reviews after it was told to stop"

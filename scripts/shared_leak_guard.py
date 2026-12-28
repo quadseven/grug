@@ -62,12 +62,16 @@ FULL-TREE MODE (--tree)
 A diff scan only sees what a PR adds, so an identifier that was already in the
 tree when the guard was switched on is never flagged. --tree scans every file
 `git ls-files` reports (plus each path itself, since a file name can carry a
-host name), for a scheduled sweep. Every hit is redacted, shape hits included:
-the log of a sweep is public, and echoing each match would publish a neat
-index of every private identifier left in the repo. The path and line number
-are enough to find it. Binary files (a NUL byte in the first 8 KiB) are
+host name), for a scheduled sweep. Binary files (a NUL byte in the first 8 KiB) are
 skipped and counted. `git ls-files` failing, or listing no files, exits 2: a
 sweep that looked at nothing must not report clean.
+
+WHAT A FINDING SAYS
+-------------------
+A place and a rule, in every mode: the file and line (for a diff, the line in
+the new version), and each rule that line hits. Never the match, and not its
+length: the output lands in a public log, which keeps what an edit takes out of
+the text. A file name that is itself a hit is given by its position instead.
 
 PERSONAL DATA (--personal-data)
 -------------------------------
@@ -86,7 +90,7 @@ model. Two rule kinds serve that, on in every mode:
 
 --personal-data turns the other rules off, so a private repo's own hosts and
 names stay legal there. With --deny-list-ssm it needs at least one household
-term; a list that has none exits 2. Every personal hit is redacted.
+term; a list that has none exits 2.
 
 RELATIONSHIP TO grug's COPY
 ---------------------------
@@ -119,7 +123,7 @@ it must read it the same way:
     while a path or domain fragment still matches mid-path.
   - A deny-list hit is NEVER echoed. The findings print to a PUBLIC Actions
     log; echoing the matched text would republish the protected term there and
-    label it as protected. Only its length and line number are shown.
+    label it as protected. Only its rule and its place are shown.
   - Every run prints how many shape patterns and deny-list terms it loaded, so
     "clean" always says whether the half that matches people was on.
 """
@@ -131,6 +135,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 
 # Generic shapes only. Every entry must be safe to read in a public repo, so
 # describe the SHAPE of a private identifier, never an instance of one. Each
@@ -400,9 +405,8 @@ def build_patterns(
     return rules + PERSONAL_RULES
 
 
-DENY = "deny-list"  # rule name for layer-2 hits; scan() redacts these
+DENY = "deny-list"  # rule name for layer-2 hits
 HOUSEHOLD = "personal-deny-list"  # the same, for a mail or street value
-REDACTED_RULES = (DENY, HOUSEHOLD, PERSONAL, PROVENANCE)
 HOUSEHOLD_TERM = re.compile(r"@|^\d+\s+\S")
 
 
@@ -516,73 +520,79 @@ def load_ssm_deny_list(param: str) -> list[tuple[str, re.Pattern[str], str]]:
     return deny_rules(terms)
 
 
-def scan(
-    text: str,
-    rules,
-    *,
-    label: str,
-    diff_mode: bool = False,
-    redact_all: bool = False,
-) -> list[str]:
-    """Scan text for private identifiers.
+# File headers carry paths, a `-` line is a scrub and is never blocked, and so
+# is the OLD name of a renamed file.
+NOT_ADDED = ("+++", "-", "@@", "rename from ", "copy from ")
+HUNK = re.compile(r"@@ -\S+ \+(\d+)")
 
-    `diff_mode` is NOT cosmetic. In a diff, a line starting with `-` is a
-    REMOVAL - i.e. someone scrubbing a leak - and blocking that would make the
-    guard forbid its own remedy. In plain text (an issue or PR body) a leading
-    `-` is a markdown bullet and must be scanned like any other line. The two
-    cannot be told apart by looking, so the caller says which it has.
 
-    `redact_all` hides shape hits too (full-tree mode; see the module doc).
-    """
-    hits: list[str] = []
+def diff_payloads(text: str, rules, label: str) -> Iterator[tuple[str, str]]:
+    """Each part of a diff that adds something, with its place.
+
+    A place is the file and the line in its new version. A file whose own name
+    is a hit is named by its position in the diff instead."""
+    where, new_line, files = label, 0, 0
     # In diff mode the only line boundary is the \n git prefixes each line at.
     # str.splitlines() ALSO splits at \v, \f, \x1c-\x1e, \x85, \u2028 and
     # \u2029 - bytes a `--text` diff of a deleted binary file carries in
     # bulk. Each split cuts a `-`-prefixed line into a continuation without
     # its prefix, the continuation is scanned as added content, and raw
     # binary bytes produce matches wholesale: 1,114 false positives on one
-    # real PR that pruned unused images (2026-12-13). Text mode keeps
-    # splitlines(): there a split point is a line boundary to a reader too,
-    # and no line can lose a diff prefix.
-    for lineno, line in enumerate(text.split("\n") if diff_mode else text.splitlines(), 1):
-        if diff_mode:
-            if line.startswith(("---", "+++")):
-                continue  # file headers carry paths, not content
-            if line.startswith("@@"):
-                continue  # hunk headers carry line numbers and pre-image context, never added content
-            if line.startswith("-"):
-                continue  # a removal is a scrub; never block it
-            if line.startswith(" "):
-                # Unchanged context: `git diff -U0` has none, but a saved
-                # `gh pr diff` (--diff-file) carries three lines around every
-                # hunk. They repeat what the base already holds, so scanning
-                # them blocked any PR that edited next to an existing line.
-                continue
-            if line.startswith(("rename from ", "copy from ")):
-                continue  # the OLD name of a renamed file: also a scrub
-            if line.startswith("diff --git "):
-                # Carries the old AND new path. Renaming a file whose name
-                # leaked must not be blocked by its old name, so only the
-                # new (b/) side is scanned.
-                payload = line.rsplit(" b/", 1)[-1]
-            else:
-                payload = line[1:] if line.startswith("+") else line
-        else:
-            payload = line
-        for name, rx, why in rules:
-            m = rx.search(payload)
-            if m and not exempt(name, payload):
-                # A layer-2 hit is NEVER echoed: this prints to a PUBLIC
-                # Actions log, and echoing the match would republish the very
-                # term the deny-list exists to keep out. The line number is
-                # enough - the author is looking at their own diff or text.
-                shown = (
-                    f"<redacted, {len(m.group(0))} chars>"
-                    if name in REDACTED_RULES or redact_all
-                    else repr(m.group(0))
-                )
-                hits.append(f"  {label}:{lineno}  [{name}] {shown} - {why}")
-                break
+    # real PR that pruned unused images (2026-12-13).
+    for lineno, line in enumerate(text.split("\n"), 1):
+        hunk = HUNK.match(line)
+        if hunk:
+            # A hunk header carries line numbers and pre-image context, never added content.
+            new_line = int(hunk.group(1))
+        elif line.startswith("diff --git "):
+            # Carries the old AND new path. Renaming a file whose name
+            # leaked must not be blocked by its old name, so only the
+            # new (b/) side is scanned.
+            path = line.rsplit(" b/", 1)[-1]
+            new_line, files = 0, files + 1
+            hidden = scan(path, rules, label="")
+            where = f"{label} " + (f"<changed file #{files}, name redacted>" if hidden else path)
+            yield where, path
+        elif new_line and line.startswith("+"):
+            yield f"{where}:{new_line}", line[1:]
+            new_line += 1
+        elif line.startswith(" "):
+            # Unchanged context: `git diff -U0` has none, but a saved
+            # `gh pr diff` (--diff-file) carries three lines around every
+            # hunk. They repeat what the base already holds, so scanning
+            # them blocked any PR that edited next to an existing line.
+            new_line += 1 if new_line else 0
+        elif not line.startswith(NOT_ADDED):
+            yield f"{label}:{lineno}", line.removeprefix("+")
+
+
+def scan(text: str, rules, *, label: str, diff_mode: bool = False) -> list[str]:
+    """Scan text for private identifiers: one finding for each rule a line hits.
+
+    `diff_mode` is NOT cosmetic. In a diff, a line starting with `-` is a
+    REMOVAL - i.e. someone scrubbing a leak - and blocking that would make the
+    guard forbid its own remedy. In plain text (an issue or PR body) a leading
+    `-` is a markdown bullet and must be scanned like any other line. The two
+    cannot be told apart by looking, so the caller says which it has. Text mode
+    keeps splitlines(): there a split point is a line boundary to a reader too,
+    and no line can lose a diff prefix.
+
+    A finding is a place and a rule. The match is NEVER echoed: this prints to a
+    PUBLIC Actions log, which outlives the edit that takes the match out of the
+    text. The author is looking at their own diff or text.
+    """
+    if diff_mode:
+        parts = diff_payloads(text, rules, label)
+    else:
+        parts = ((f"{label}:{n}", line) for n, line in enumerate(text.splitlines(), 1))
+    hits: list[str] = []
+    for where, payload in parts:
+        found = {
+            name: why
+            for name, rx, why in rules
+            if rx.search(payload) and not exempt(name, payload)
+        }
+        hits += [f"  {where}  [{name}] - {why}" for name, why in found.items()]
     return hits
 
 
@@ -749,7 +759,7 @@ def scan_tree(paths: list[str], rules) -> tuple[list[str], int, int]:
         label = path
         if scan(path, rules, label=path):
             label = f"<tracked file #{index} in git ls-files order, name redacted>"
-            hits += scan(path, rules, label=f"{label} (path)", redact_all=True)
+            hits += scan(path, rules, label=f"{label} (path)")
         try:
             if os.path.islink(path):
                 data = os.readlink(path).encode("utf-8", "replace")
@@ -766,7 +776,7 @@ def scan_tree(paths: list[str], rules) -> tuple[list[str], int, int]:
             continue
         text = data.decode("utf-8", "replace")
         lines += len(text.splitlines())
-        hits += scan(text, rules, label=label, redact_all=True)
+        hits += scan(text, rules, label=label)
     return hits, lines, binaries
 
 
@@ -792,9 +802,9 @@ def report(hits: list[str], coverage: str, personal_only: bool) -> int:
         "infrastructure and people even when they contain no secret. Describe the\n"
         "shape instead: 'an arm64 node', 'the infrastructure repo', 'a tailnet\n"
         "host'. See templates/public-repo/AGENTS.md for the full rule.\n"
-        "\nA [deny-list] hit is a term with no generic shape - a person, a\n"
-        "product, a host codename - and its text is deliberately NOT echoed\n"
-        "here. Open the line above in your own diff to see it.\n"
+        "\nNo match is shown here, because this log is public. Open the line above\n"
+        "in your own diff or text. A [deny-list] hit is a term with no generic\n"
+        "shape: a person, a product, a host codename.\n"
         "\nIf a hit is genuinely fine, add the marker 'leak-guard-allow' to that\n"
         "line - deliberately noisy, so the exemption is visible in review.",
         file=sys.stderr,
@@ -821,7 +831,7 @@ def main() -> int:
     src.add_argument(
         "--tree",
         action="store_true",
-        help="scan every tracked file and path (scheduled sweep; all hits redacted)",
+        help="scan every tracked file and path (scheduled sweep)",
     )
     ap.add_argument("--deny-list-ssm", help="SSM param holding extra terms")
     ap.add_argument(
@@ -894,7 +904,7 @@ def main() -> int:
             return 0
         print(
             f"BLOCKED: {len(hits)} private infrastructure identifier(s) in the "
-            f"tree ({coverage}, {scanned}). Matches are redacted; open each "
+            f"tree ({coverage}, {scanned}). Matches are not shown; open each "
             "path:line below in the repo.\n",
             file=sys.stderr,
         )
