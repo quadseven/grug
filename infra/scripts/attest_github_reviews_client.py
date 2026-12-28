@@ -243,19 +243,20 @@ def _dataclass_field_names(class_def: ast.ClassDef) -> frozenset[str]:
 
 
 def _post_review_uses_asdict(tree: ast.Module) -> bool:
-    """Confirm `httpx.post(... json=asdict(result) ...)` — the codex
+    """Confirm `httpx.post(... json=asdict(result) ...)` or
+    `http_pool.github_post(... json=asdict(result) ...)` — the codex
     peer-review finding pointed out that the URL check alone doesn't
     prove the payload shape. Verify `asdict(...)` is the value passed
-    to `json=` on the httpx.post call inside post_review."""
+    to `json=` on the review POST call inside post_review."""
+    allowed_targets = {("httpx", "post"), ("http_pool", "github_post")}
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name == "post_review":
             for n in ast.walk(node):
                 if (
                     isinstance(n, ast.Call)
                     and isinstance(n.func, ast.Attribute)
-                    and n.func.attr == "post"
                     and isinstance(n.func.value, ast.Name)
-                    and n.func.value.id == "httpx"
+                    and (n.func.value.id, n.func.attr) in allowed_targets
                 ):
                     for kw in n.keywords:
                         if (

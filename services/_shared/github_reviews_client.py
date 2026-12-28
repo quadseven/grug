@@ -31,6 +31,8 @@ from urllib.parse import quote
 
 import httpx
 
+import http_pool
+
 _GH_API = "https://api.github.com"
 _log = logging.getLogger(__name__)
 # A single review's inline comments are finding-bounded, but paginate anyway
@@ -204,7 +206,7 @@ def post_review(
     # /comments with path/line/body). Manual marshalling would have to
     # stay in lockstep with field renames; this stays correct by
     # construction.
-    resp = httpx.post(
+    resp = http_pool.github_post(
         f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/pulls/{pull_number}/reviews",
         json=asdict(result),
         headers={
@@ -228,7 +230,7 @@ def update_review_body(
     body: str,
 ) -> None:
     """Update a submitted review's body while preserving its verdict and comments."""
-    resp = httpx.put(
+    resp = http_pool.github_put(
         f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/pulls/{pull_number}/reviews/{review_id}",
         json={"body": body},
         headers={
@@ -255,7 +257,7 @@ def list_reviews(
     """
     out: list[dict] = []
     for page in range(1, _MAX_REVIEW_COMMENT_PAGES + 1):
-        resp = httpx.get(
+        resp = http_pool.github_get(
             f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/pulls/{pull_number}/reviews",
             params={"per_page": 100, "page": page},
             headers={
@@ -299,7 +301,7 @@ def dismiss_review(
     vouch for the head. Needs `pull_requests: write`, which the app already
     holds.
     """
-    resp = httpx.put(
+    resp = http_pool.github_put(
         f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/pulls/{pull_number}/reviews/{review_id}/dismissals",
         json={"message": message, "event": "DISMISS"},
         headers={
@@ -336,7 +338,7 @@ def get_review_comments(
     """
     out: list[dict] = []
     for page in range(1, _MAX_REVIEW_COMMENT_PAGES + 1):
-        resp = httpx.get(
+        resp = http_pool.github_get(
             f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/pulls/{pull_number}/reviews/{review_id}/comments",
             params={"per_page": 100, "page": page},
             headers={
