@@ -4,13 +4,13 @@ The differentiator no external reviewer has: Grug remembers his own PR history.
 At review time, a draft finding is matched against the repo's review-ledger
 rows (persisted by pg_install_store, ingested from review-ledger.jsonl). When a
 prior ACCEPTED finding of the same class touched the same file region, the new
-finding carries a citation -- "Grug saw this before in PR #N (fixed)" -- and a
-confidence chip derived from the MEASURED precision of that class in the ledger,
-never a model's self-reported vibe.
+finding carries a citation -- "Grug saw this before in PR #N (fixed)" -- and
+the counts of that class's verdicts in the ledger, never a model's
+self-reported vibe and never a rate (see `render_precedent_note`).
 
 Pure + deterministic: LedgerRows in, `PrecedentMatch` out. The dispatch layer
 fetches the rows (`list_ledger_rows`) and renders the citation/chip; this module
-does only the matching + confidence math so it is trivially testable and cannot
+does only the matching + counting so it is trivially testable and cannot
 fabricate a citation (a citation exists only when a real matching row does).
 """
 
@@ -131,22 +131,11 @@ class PrecedentMatch:
     citations: tuple[tuple[int, str], ...]
     class_precision: float
     labeled_history: int
+    rejected: int = 0
 
     @property
     def has_precedent(self) -> bool:
         return bool(self.citations)
-
-    @property
-    def confidence_label(self) -> str:
-        """Human chip. Only a class with real labeled history earns a
-        high/low label; an unproven class is explicitly 'unproven'."""
-        if self.labeled_history == 0:
-            return "unproven"
-        if self.class_precision >= 0.75:
-            return "high"
-        if self.class_precision >= 0.4:
-            return "medium"
-        return "low"
 
 
 _MIN_TOKEN_OVERLAP = 1  # one meaningful shared atom == same region, heuristically
@@ -203,6 +192,7 @@ def match_precedent(
         citations=citations,
         class_precision=cp.precision if cp else 0.5,
         labeled_history=cp.labeled if cp else 0,
+        rejected=cp.rejected if cp else 0,
     )
 
 
@@ -221,9 +211,14 @@ def render_precedent_note(match: PrecedentMatch) -> str:
         n = len(match.citations)
         parts.append(f"Grug see this before -- {n} time(s) here ({cited}).")
     if match.labeled_history:
+        # Counts, never a rate (#707): a finding answered in words alone gets
+        # no ledger verdict, so the labeled rows lean to the accepted side. A
+        # class at "100% of 41" there led to a change in 24% of a week's
+        # findings.
+        right = match.labeled_history - match.rejected
         parts.append(
-            f"Grug tribe judge this kind `{match.confidence_label}` "
-            f"confidence ({match.class_precision:.0%} of {match.labeled_history} "
-            f"past calls stuck)."
+            f"Past verdicts on this kind: {right} fixed or agreed, "
+            f"{match.rejected} marked wrong. Findings answered in words alone "
+            "are not counted."
         )
     return " ".join(parts)
