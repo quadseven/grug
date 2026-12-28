@@ -1048,12 +1048,13 @@ def test_the_stuck_check_limit_outlasts_the_longest_review():
     )
     assert review_timing.REVIEW_EXIT_BUDGET_S >= exit_steps
     longest = consumer._MAX_REVIEW_JOB_TIMEOUT_S + consumer._REVIEW_CANCEL_GRACE_S + exit_steps
-    pair = (consumer._REVIEW_CANCEL_GRACE_S, review_timing.ELDER_STUCK_MINUTES)
+    life_min = review_timing.ELDER_STUCK_MINUTES - review_timing.ELDER_QUEUE_WAIT_MINUTES
+    pair = (consumer._REVIEW_CANCEL_GRACE_S, life_min)
     assert pair == (180.0, 19), (
-        "the 180s grace (REVIEW_CANCEL_GRACE_S) and the 19-minute check limit "
-        "(ELDER_STUCK_MINUTES) belong together (#2232): change both or neither"
+        "the 180s grace (REVIEW_CANCEL_GRACE_S) and the 19 minutes a review may "
+        "live inside ELDER_STUCK_MINUTES belong together (#2232): change both or neither"
     )
-    assert review_timing.ELDER_STUCK_MINUTES * 60 >= longest
+    assert life_min * 60 >= longest
 
 
 def test_release_active_review_leases_backs_off_only_stuck_jobs():
