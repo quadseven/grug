@@ -5,12 +5,13 @@ import { API_BASE } from "../lib/api";
 import {
   useInstallations,
   useInstallRepos,
-  useEnforcement,
+  useBatchEnforcement,
   useFixEnforcement,
   useSetRepoConfig,
   useActivity,
   useRerun,
   useRerunAll,
+  type EnforcementResult,
   type Repo,
   type RepoConfig,
   type RepoConfigPatch,
@@ -350,6 +351,8 @@ function ReposPanel({ installId, reposLoading, fireToast }: { installId?: number
   const searchId = useId();
   const list = repos.data?.repos ?? [];
   const filtered = useMemo(() => list.filter((r) => r.full_name.toLowerCase().includes(q.toLowerCase())), [list, q]);
+  const guardedRepoIds = useMemo(() => list.filter((r) => r.config.tpm_enabled).map((r) => r.repo_id), [list]);
+  const batchEnforcement = useBatchEnforcement(installId, guardedRepoIds);
 
   return (
     <section className="panel">
@@ -371,7 +374,7 @@ function ReposPanel({ installId, reposLoading, fireToast }: { installId?: number
           {(reposLoading || repos.isLoading) && <div role="status" className="mono" style={{ fontSize: 12, color: "var(--muted)", padding: 8 }}>loading repos…</div>}
           {repos.isError && <div role="alert" className="mono" style={{ fontSize: 12, color: "var(--tomato)", padding: 8 }}>failed to load repos</div>}
           {!repos.isLoading && filtered.map((r) => (
-            <RepoRow key={r.repo_id} repo={r} installId={installId!}
+            <RepoRow key={r.repo_id} repo={r} enforcement={batchEnforcement.data?.[r.repo_id]}
               onToggle={(enabled) => { setConfig.mutate({ repo_id: r.repo_id, tpm_enabled: enabled }); const nm = esc(r.full_name.split("/")[1] ?? ""); fireToast(enabled ? `Grug now guard <span class="am">${nm}</span>.` : `Grug sleep on <span class="am">${nm}</span>.`); }}
               onGuardToggle={(enabled) => { setConfig.mutate({ repo_id: r.repo_id, tpm_enabled: r.config.tpm_enabled, guard_enabled: enabled }); const nm = esc(r.full_name.split("/")[1] ?? ""); fireToast(enabled ? `Guard watch <span class="am">${nm}</span>. Evil shall not pass.` : `Guard sleep on <span class="am">${nm}</span>.`); }}
               onDepWatchToggle={(enabled) => { setConfig.mutate({ repo_id: r.repo_id, tpm_enabled: r.config.tpm_enabled, dep_watch_enabled: enabled }); }}
@@ -392,8 +395,8 @@ function ReposPanel({ installId, reposLoading, fireToast }: { installId?: number
   );
 }
 
-function RepoRow({ repo, installId, onToggle, onGuardToggle, onDepWatchToggle, onReopenWatchToggle, onGuardHygieneWatchToggle, onPulseCommentNudgeToggle, onFix, fixPending, fixError }: {
-  repo: Repo; installId: number; onToggle: (e: boolean) => void; onGuardToggle: (e: boolean) => void; onDepWatchToggle: (e: boolean) => void; onReopenWatchToggle: (e: boolean) => void; onGuardHygieneWatchToggle: (e: boolean) => void; onPulseCommentNudgeToggle: (e: boolean) => void; onFix: () => void; fixPending: boolean; fixError?: string;
+function RepoRow({ repo, enforcement, onToggle, onGuardToggle, onDepWatchToggle, onReopenWatchToggle, onGuardHygieneWatchToggle, onPulseCommentNudgeToggle, onFix, fixPending, fixError }: {
+  repo: Repo; enforcement?: EnforcementResult; onToggle: (e: boolean) => void; onGuardToggle: (e: boolean) => void; onDepWatchToggle: (e: boolean) => void; onReopenWatchToggle: (e: boolean) => void; onGuardHygieneWatchToggle: (e: boolean) => void; onPulseCommentNudgeToggle: (e: boolean) => void; onFix: () => void; fixPending: boolean; fixError?: string;
 }) {
   const [owner, name] = repo.full_name.split("/");
   const on = repo.config.tpm_enabled;
@@ -406,9 +409,8 @@ function RepoRow({ repo, installId, onToggle, onGuardToggle, onDepWatchToggle, o
   const guardHygieneWatchOn = repo.config.guard_hygiene_watch_enabled === true;
   // Pulse comment nudge (grug#1482) - default off per repo, like the watches.
   const pulseNudgeOn = repo.config.pulse_comment_nudge_enabled === true;
-  const enforcement = useEnforcement(on ? installId : undefined, on ? repo.repo_id : undefined);
-  const state = enforcement.data?.enforcement_state;
-  const degraded = enforcement.data?.degraded === true;
+  const state = enforcement?.enforcement_state;
+  const degraded = enforcement?.degraded === true;
 
   let enf: { cls: string; label: string; title: string } | null = null;
   if (on) {

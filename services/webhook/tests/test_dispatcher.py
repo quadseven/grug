@@ -228,6 +228,40 @@ def test_repository_ruleset_event_clears_the_memo():
     assert _run_ensure("grug_managed").call_count == 1
 
 
+def test_repository_ruleset_event_invalidates_shared_enforcement_cache(monkeypatch):
+    """Any repository_ruleset webhook invalidates the shared grug_kv enforcement
+    cache for that repo_id, and ignores store hiccups (DatabaseUrlMissingError /
+    psycopg.Error) without breaking webhook handling."""
+    import dispatcher
+    import psycopg
+    from adapters.pg_base import DatabaseUrlMissingError
+
+    deleted: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        dispatcher,
+        "delete_install_enforcement_cache",
+        lambda iid, rid=None: deleted.append((iid, rid)),
+    )
+    payload = {
+        "action": "edited",
+        "installation": {"id": 11},
+        "repository": {"id": 22, "name": "r", "owner": {"login": "o"}},
+        "repository_ruleset": {"id": 9, "name": "anything"},
+    }
+    out = dispatch("repository_ruleset", payload)
+    assert out["status"] == "no_op"
+    assert deleted == [(11, 22)]
+
+    for exc in (DatabaseUrlMissingError("missing"), psycopg.OperationalError("down")):
+        monkeypatch.setattr(
+            dispatcher,
+            "delete_install_enforcement_cache",
+            lambda _iid, _rid=None, _exc=exc: (_ for _ in ()).throw(_exc),
+        )
+        out = dispatch("repository_ruleset", payload)
+        assert out["status"] == "no_op"
+
+
 def test_failed_heal_clears_the_memo():
     import dispatcher
 

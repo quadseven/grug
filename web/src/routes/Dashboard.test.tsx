@@ -77,6 +77,13 @@ function mockApi(input: RequestInfo | URL, init?: RequestInit): Promise<Response
     configs[repoId] = { ...configs[repoId], ...body };
     return Promise.resolve(json({ repo_id: repoId, full_name: "acme/app", config: configs[repoId] }));
   }
+  if (path === "/api/v1/installations/1/enforcement/batch" && method === "POST") {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { repo_ids?: number[] };
+    const ids = body.repo_ids ?? [];
+    return Promise.resolve(json({
+      results: ids.map((id) => ({ repo_id: id, enforcement_state: "grug_managed" })),
+    }));
+  }
   if (/\/enforcement$/.test(path)) {
     return Promise.resolve(json({ repo_id: REPO_ID, enforcement_state: "grug_managed" }));
   }
@@ -590,8 +597,15 @@ describe("ARIA live regions for toasts and status messages (WCAG 2.2 SC 4.1.3)",
       vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
         const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
         const method = (init?.method ?? "GET").toUpperCase();
-        if (path === `/api/v1/installations/1/repos/${REPO_ID}/enforcement` && method === "GET") {
-          return Promise.resolve(json({ repo_id: REPO_ID, enforcement_state: "none" }));
+        if (path === "/api/v1/installations/1/enforcement/batch" && method === "POST") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { repo_ids?: number[] };
+          const ids = body.repo_ids ?? [];
+          return Promise.resolve(json({
+            results: ids.map((id) => ({
+              repo_id: id,
+              enforcement_state: id === REPO_ID ? "none" : "grug_managed",
+            })),
+          }));
         }
         if (path === `/api/v1/installations/1/repos/${REPO_ID}/enforcement` && method === "POST") {
           return deferredFix;
@@ -857,6 +871,190 @@ describe("Canonical persona labels, badge count, and Teller copy", () => {
     expect(screen.getByText("Drum")).toBeTruthy();
     expect(screen.getByText("Haunt")).toBeTruthy();
     expect(screen.getByText("Drum Nudge")).toBeTruthy();
+  });
+});
+
+describe("Batch enforcement loading in ReposPanel (#1462)", () => {
+  function makeRepos(count: number) {
+    return Array.from({ length: count }, (_, idx) => ({
+      repo_id: idx + 1,
+      full_name: `acme/repo-${idx + 1}`,
+      private: false,
+      default_branch: "main",
+      config: baseConfig({ tpm_enabled: true }),
+    }));
+  }
+
+  it("issues a single POST /enforcement/batch request for 50 guarded repos and zero per-row GETs", async () => {
+    const fiftyRepos = makeRepos(50);
+    const batchPayloads: number[][] = [];
+    const perRowGets: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (path === "/api/v1/installations/1/repos") {
+          return Promise.resolve(json({ repos: fiftyRepos }));
+        }
+        if (path === "/api/v1/installations/1/enforcement/batch" && method === "POST") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { repo_ids: number[] };
+          batchPayloads.push(body.repo_ids);
+          return Promise.resolve(json({
+            results: body.repo_ids.map((id) => ({ repo_id: id, enforcement_state: "grug_managed" })),
+          }));
+        }
+        if (/\/repos\/\d+\/enforcement$/.test(path) && method === "GET") {
+          perRowGets.push(path);
+          return Promise.resolve(json({ repo_id: 1, enforcement_state: "grug_managed" }));
+        }
+        return mockApi(input, init);
+      }),
+    );
+
+    mount();
+    const badges = await screen.findAllByText("ENFORCED");
+    expect(badges).toHaveLength(50);
+    expect(batchPayloads).toHaveLength(1);
+    expect(batchPayloads[0]).toHaveLength(50);
+    expect(perRowGets).toHaveLength(0);
+  });
+
+  it("chunks batch enforcement requests at 100 IDs for 150 guarded repos", async () => {
+    const manyRepos = makeRepos(150);
+    const batchPayloads: number[][] = [];
+    const perRowGets: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (path === "/api/v1/installations/1/repos") {
+          return Promise.resolve(json({ repos: manyRepos }));
+        }
+        if (path === "/api/v1/installations/1/enforcement/batch" && method === "POST") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { repo_ids: number[] };
+          batchPayloads.push(body.repo_ids);
+          return Promise.resolve(json({
+            results: body.repo_ids.map((id) => ({ repo_id: id, enforcement_state: "grug_managed" })),
+          }));
+        }
+        if (/\/repos\/\d+\/enforcement$/.test(path) && method === "GET") {
+          perRowGets.push(path);
+        }
+        return mockApi(input, init);
+      }),
+    );
+
+    mount();
+    const badges = await screen.findAllByText("ENFORCED");
+    expect(badges).toHaveLength(150);
+    expect(batchPayloads.map((chunk) => chunk.length).sort((a, b) => b - a)).toEqual([100, 50]);
+    expect(perRowGets).toHaveLength(0);
+  });
+
+  it("renders all 5 EnforcementState badges and degraded unconfirmed badge with exact classes and tooltips", async () => {
+    const sixRepos = [
+      { repo_id: 1, full_name: "acme/r-managed", private: false, default_branch: "main", config: baseConfig() },
+      { repo_id: 2, full_name: "acme/r-external", private: false, default_branch: "main", config: baseConfig() },
+      { repo_id: 3, full_name: "acme/r-none", private: false, default_branch: "main", config: baseConfig() },
+      { repo_id: 4, full_name: "acme/r-unknown", private: false, default_branch: "main", config: baseConfig() },
+      { repo_id: 5, full_name: "acme/r-denied", private: false, default_branch: "main", config: baseConfig() },
+      { repo_id: 6, full_name: "acme/r-degraded", private: false, default_branch: "main", config: baseConfig() },
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (path === "/api/v1/installations/1/repos") {
+          return Promise.resolve(json({ repos: sixRepos }));
+        }
+        if (path === "/api/v1/installations/1/enforcement/batch" && method === "POST") {
+          return Promise.resolve(json({
+            results: [
+              { repo_id: 1, enforcement_state: "grug_managed" },
+              { repo_id: 2, enforcement_state: "external" },
+              { repo_id: 3, enforcement_state: "none" },
+              { repo_id: 4, enforcement_state: "unknown" },
+              { repo_id: 5, enforcement_state: "permission_denied" },
+              { repo_id: 6, enforcement_state: "grug_managed", degraded: true },
+            ],
+          }));
+        }
+        return mockApi(input, init);
+      }),
+    );
+
+    mount();
+    const enforced = await screen.findByText("ENFORCED");
+    expect(enforced.className).toBe("state live");
+    expect(enforced.getAttribute("title")).toContain("Grug-managed ruleset");
+
+    const external = screen.getByText("EXTERNAL");
+    expect(external.className).toBe("state live");
+    expect(external.getAttribute("title")).toContain("non-Grug ruleset");
+
+    const none = screen.getByText("⚠ not enforced");
+    expect(none.className).toBe("state warn");
+    expect(none.getAttribute("title")).toContain("Click 'fix'");
+    expect(screen.getByRole("button", { name: "fix" })).toBeTruthy();
+
+    const unknown = screen.getByText("unknown");
+    expect(unknown.className).toBe("state unknown");
+    expect(unknown.getAttribute("title")).toContain("Couldn't reach GitHub");
+
+    const denied = screen.getByText("no access");
+    expect(denied.className).toBe("state warn");
+    expect(denied.getAttribute("title")).toContain("administration access");
+
+    const degraded = screen.getByText("unconfirmed");
+    expect(degraded.className).toBe("state unknown");
+    expect(degraded.getAttribute("title")).toContain("rate-limited");
+  });
+
+  it("invalidates batch enforcement after clicking fix and toggling tpm_enabled", async () => {
+    let repoState: "none" | "grug_managed" = "none";
+    let batchCalls = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (path === "/api/v1/installations/1/enforcement/batch" && method === "POST") {
+          batchCalls++;
+          const body = JSON.parse(String(init?.body ?? "{}")) as { repo_ids: number[] };
+          return Promise.resolve(json({
+            results: body.repo_ids.map((id) => ({
+              repo_id: id,
+              enforcement_state: id === REPO_ID ? repoState : "grug_managed",
+            })),
+          }));
+        }
+        if (path === `/api/v1/installations/1/repos/${REPO_ID}/enforcement` && method === "POST") {
+          repoState = "grug_managed";
+          return Promise.resolve(json({ repo_id: REPO_ID, enforcement_state: "grug_managed" }));
+        }
+        return mockApi(input, init);
+      }),
+    );
+
+    mount();
+    const fixBtn = await screen.findByRole("button", { name: "fix" });
+    expect(batchCalls).toBe(1);
+
+    await act(async () => { fireEvent.click(fixBtn); });
+    await waitFor(() => expect(screen.queryByText("⚠ not enforced")).toBeNull());
+    expect(batchCalls).toBeGreaterThanOrEqual(2);
+
+    const guardSwitch = screen.getByRole("switch", { name: "Toggle Grug guard for acme/app" });
+    const callsBeforeToggle = batchCalls;
+    await act(async () => { fireEvent.click(guardSwitch); });
+    await waitFor(() => expect(batchCalls).toBeGreaterThan(callsBeforeToggle));
   });
 });
 

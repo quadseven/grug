@@ -32,6 +32,7 @@ from datetime import datetime
 from typing import Any
 
 from adapters.install_store import (
+    delete_install_enforcement_cache,
     delete_installation,
     get_installation,
     get_repo_config,
@@ -40,6 +41,8 @@ from adapters.install_store import (
     is_persona_enabled_in_config,
     record_installation,
 )
+from adapters.pg_base import DatabaseUrlMissingError
+import psycopg
 from personas import registry as persona_registry
 
 log = logging.getLogger("grug.webhook.dispatcher")
@@ -196,6 +199,7 @@ def _handle_repository_ruleset(payload: dict[str, Any]) -> dict[str, str]:
     event_repo_id = (payload.get("repository") or {}).get("id")
     if event_install_id and event_repo_id:
         _forget_enforcement(int(event_install_id), int(event_repo_id))
+        _invalidate_shared_enforcement_cache(int(event_install_id), int(event_repo_id))
     if action != "deleted":
         return {"status": "no_op", "reason": f"repository_ruleset action={action} not gated"}
 
@@ -285,6 +289,28 @@ def _config_fingerprint(cfg: Any) -> str:
 
 def _forget_enforcement(install_id: int, repo_id: int) -> None:
     _enforcement_confirmed_at.pop((install_id, repo_id), None)
+
+
+def _invalidate_shared_enforcement_cache(install_id: int, repo_id: int) -> None:
+    """Best-effort invalidation of the shared grug_kv enforcement cache on
+    repository_ruleset webhooks; store hiccups never break webhook handling."""
+    try:
+        delete_install_enforcement_cache(install_id, repo_id)
+    except DatabaseUrlMissingError:
+        log.debug(
+            "enforcement_cache_store_unavailable",
+            extra={"op": "delete", "install_id": install_id, "repo_id": repo_id},
+        )
+    except psycopg.Error as e:
+        log.warning(
+            "enforcement_cache_store_error",
+            extra={
+                "op": "delete",
+                "install_id": install_id,
+                "repo_id": repo_id,
+                "kind": type(e).__name__,
+            },
+        )
 
 
 def _ensure_enforcement_on_pr(

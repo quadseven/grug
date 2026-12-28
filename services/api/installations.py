@@ -32,6 +32,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Annotated, Any
 
@@ -40,7 +42,9 @@ import psycopg
 from adapters.install_store import (
     INSTALL_REPO_INDEX_TTL_SECONDS,
     default_repo_config,
+    delete_install_enforcement_cache,
     delete_install_repo_index,
+    get_install_enforcement_cache,
     get_install_repo_index,
     get_installation,
     get_repo_config,
@@ -49,6 +53,7 @@ from adapters.install_store import (
     list_check_verdicts,
     list_ledger_rows,
     list_user_installations,
+    put_install_enforcement_cache,
     put_install_repo_index,
     set_repo_config,
 )
@@ -58,7 +63,7 @@ from auth.dependencies import require_allowlisted, require_authenticated
 from fastapi import APIRouter, Depends, HTTPException, status
 from github_app_auth import TokenPurpose, with_install_token_retry
 from github_rest import _GH_API, GitHubMalformedPayload, paginate_all
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from rerun_personas import requestable_pattern
 from review_types import verdict as derive_verdict
 
@@ -181,6 +186,78 @@ def _invalidate_install_repo_index(install_id: int) -> None:
 def _invalidate_if_stale_status(install_id: int, exc: httpx.HTTPStatusError) -> None:
     if exc.response is not None and exc.response.status_code in (403, 404):
         _invalidate_install_repo_index(install_id)
+
+
+_ENFORCEMENT_BATCH_MAX_IDS = 100
+_ENFORCEMENT_BATCH_MAX_WORKERS = 8
+
+
+def _log_enforcement_cache_store_error(op: str, install_id: int, exc: Exception) -> None:
+    if isinstance(exc, DatabaseUrlMissingError):
+        log.debug(
+            "enforcement_cache_store_unavailable",
+            extra={"op": op, "install_id": install_id},
+        )
+    else:
+        log.warning(
+            "enforcement_cache_store_error",
+            extra={"op": op, "install_id": install_id, "kind": type(exc).__name__},
+        )
+
+
+def _get_cached_enforcement_states(
+    install_id: int,
+    repo_ids: Sequence[int],
+) -> dict[int, str]:
+    """Fresh states from the shared store only. The api runs more than one pod,
+    and an invalidation cannot reach another pod's memory: a per-process tier
+    would go on showing "not enforced" after a fix."""
+    try:
+        shared = get_install_enforcement_cache(install_id)
+    except (DatabaseUrlMissingError, psycopg.Error) as e:
+        _log_enforcement_cache_store_error("read", install_id, e)
+        return {}
+    if not shared:
+        return {}
+    return {rid: shared[rid] for rid in repo_ids if rid in shared}
+
+
+def _store_enforcement_states(
+    install_id: int,
+    states: Mapping[int, str],
+) -> None:
+    if not states:
+        return
+    try:
+        put_install_enforcement_cache(install_id, states, merge=True)
+    except (DatabaseUrlMissingError, psycopg.Error) as e:
+        _log_enforcement_cache_store_error("write", install_id, e)
+
+
+def _invalidate_enforcement_cache(
+    install_id: int,
+    repo_id: int | None = None,
+) -> None:
+    try:
+        delete_install_enforcement_cache(install_id, repo_id)
+    except (DatabaseUrlMissingError, psycopg.Error) as e:
+        _log_enforcement_cache_store_error("delete", install_id, e)
+
+
+class EnforcementBatchRequest(BaseModel):
+    """SPA -> api POST /installations/{install_id}/enforcement/batch payload."""
+    model_config = ConfigDict(extra="forbid")
+    repo_ids: list[int] = Field(default_factory=list)
+
+    @field_validator("repo_ids")
+    @classmethod
+    def _cap_unique_repo_ids(cls, v: list[int]) -> list[int]:
+        unique = list(dict.fromkeys(v))
+        if len(unique) > _ENFORCEMENT_BATCH_MAX_IDS:
+            raise ValueError(
+                f"at most {_ENFORCEMENT_BATCH_MAX_IDS} unique repo_ids per batch"
+            )
+        return unique
 
 
 class RepoConfigPayload(BaseModel):
@@ -704,8 +781,10 @@ def _sync_enforcement_after_save(
     now_enabled = cfg.get("tpm_enabled", was_enabled)
     if now_enabled and not was_enabled:
         _toggle_enforcement(install_id, repo_id, full_name, default_branch, enable=True)
+        _invalidate_enforcement_cache(install_id, repo_id)
     elif was_enabled and not now_enabled:
         _toggle_enforcement(install_id, repo_id, full_name, default_branch, enable=False)
+        _invalidate_enforcement_cache(install_id, repo_id)
     elif now_enabled and _required_checks_changed(previous_cfg, cfg):
         # grug#1202: a persona mode flip (e.g. Elder WARN -> BLOCK) changes
         # which checks the ruleset must require. Reconcile here, on the save
@@ -713,6 +792,7 @@ def _sync_enforcement_after_save(
         # The two branches above already cover a tpm toggle: enable runs
         # ensure_enforcement (which applies the modes), disable deletes.
         _reconcile_required_checks(install_id, repo_id, full_name, default_branch)
+        _invalidate_enforcement_cache(install_id, repo_id)
 
 
 @router.put("/installations/{install_id}/repos/{repo_id}/config")
@@ -803,6 +883,214 @@ def update_repo_config(
     return {"repo_id": repo_id, "full_name": full_name, "config": cfg}
 
 
+def _degraded_enforcement_result(
+    install_id: int,
+    repo_id: int,
+    cfg: Mapping[str, Any],
+    exc: Exception,
+) -> dict[str, Any]:
+    """Build the degraded enforcement response from stored repo config."""
+    stored_id = cfg.get("enforcement_ruleset_id")
+    fallback_state = "grug_managed" if stored_id is not None else "unknown"
+    log.warning(
+        "enforcement_detect_fallback",
+        extra={
+            "install_id": install_id,
+            "repo_id": repo_id,
+            "kind": type(exc).__name__,
+            "status": getattr(getattr(exc, "response", None), "status_code", None),
+            "fallback_state": fallback_state,
+        },
+    )
+    return {"repo_id": repo_id, "enforcement_state": fallback_state, "degraded": True}
+
+
+def _resolve_batch_repo_index(
+    token: str,
+    install_id: int,
+    needed_ids: Sequence[int],
+) -> tuple[dict[int, tuple[str, str]], bool]:
+    """Resolve repo metadata for a batch of repo_ids using the two-tier
+    installation repo index first, falling back to one paginated scan.
+
+    Raises GitHubMalformedPayload when a page is unusable, so the caller can
+    answer "unknown" instead of leaving the repos out like foreign ones."""
+    index = _repo_index_cache.get(install_id)
+    if index is None:
+        try:
+            shared = get_install_repo_index(install_id)
+        except (DatabaseUrlMissingError, psycopg.Error) as e:
+            _log_repo_index_store_error("read", install_id, e)
+            shared = None
+        if shared is not None:
+            _repo_index_cache.put(install_id, shared, merge=False)
+            index = shared
+    if index is not None and all(rid in index for rid in needed_ids):
+        return index, True
+    repos = paginate_all(
+        token,
+        f"{_GH_API}/installation/repositories",
+        item_key="repositories",
+        max_pages=10,
+    )
+    scanned = _index_from_github_repos(repos)
+    if scanned:
+        _store_install_repo_index(install_id, scanned, merge=False)
+    return scanned, False
+
+
+def _detect_repo_in_batch(
+    install_id: int,
+    repo_id: int,
+    full_name: str,
+    default_branch: str,
+    from_cache: bool,
+    cfg: Mapping[str, Any],
+    detect_state: Callable[[str, str], str],
+) -> tuple[dict[str, Any], bool, bool]:
+    """Run live enforcement detection for one repo inside a batch worker.
+
+    Returns `(result_dict, cacheable, stale_repo_index)`. Re-raises 401 so
+    `with_install_token_retry` can refresh the installation token once.
+    """
+    try:
+        state = detect_state(full_name, default_branch)
+    except httpx.HTTPStatusError as e:
+        if e.response is not None and e.response.status_code == 401:
+            raise
+        stale = from_cache and e.response is not None and e.response.status_code in (403, 404)
+        return _degraded_enforcement_result(install_id, repo_id, cfg, e), False, stale
+    except (httpx.RequestError, ValueError) as e:
+        # Unreachable, or an answer that is no JSON (JSONDecodeError): it costs
+        # this repo's badge, never the whole batch.
+        return _degraded_enforcement_result(install_id, repo_id, cfg, e), False, False
+    stale = from_cache and state == "permission_denied"
+    return {"repo_id": repo_id, "enforcement_state": state}, True, stale
+
+
+def _fan_out_batch_detection(
+    install_id: int,
+    visible_missed: Sequence[int],
+    repo_index: Mapping[int, tuple[str, str]],
+    from_cache: bool,
+    configs: Mapping[int, Mapping[str, Any]],
+    detect_state: Callable[[str, str], str],
+) -> dict[int, dict[str, Any]]:
+    """Fan out live enforcement detection across visible cache-missed repos
+    using a bounded ThreadPoolExecutor and write non-degraded hits to cache."""
+    batch_out: dict[int, dict[str, Any]] = {}
+    fresh_to_cache: dict[int, str] = {}
+    stale_index = False
+    auth_error: httpx.HTTPStatusError | None = None
+    workers = min(_ENFORCEMENT_BATCH_MAX_WORKERS, len(visible_missed))
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(
+                _detect_repo_in_batch,
+                install_id,
+                rid,
+                repo_index[rid][0],
+                repo_index[rid][1],
+                from_cache,
+                configs.get(rid, {}),
+                detect_state,
+            ): rid
+            for rid in visible_missed
+        }
+        for fut in as_completed(futures):
+            rid = futures[fut]
+            try:
+                item, cacheable, stale = fut.result()
+            except httpx.HTTPStatusError as e:
+                if auth_error is None:
+                    auth_error = e
+                continue
+            batch_out[rid] = item
+            if cacheable:
+                fresh_to_cache[rid] = item["enforcement_state"]
+            if stale:
+                stale_index = True
+
+    if auth_error is not None:
+        raise auth_error
+    if stale_index:
+        _invalidate_install_repo_index(install_id)
+    if fresh_to_cache:
+        _store_enforcement_states(install_id, fresh_to_cache)
+    return batch_out
+
+
+@router.post("/installations/{install_id}/enforcement/batch")
+def get_enforcement_batch(
+    install_id: int,
+    body: EnforcementBatchRequest,
+    user: Annotated[UserIdentity, Depends(require_authenticated)],
+) -> dict[str, Any]:
+    """Batch live enforcement detection backed by the shared 60s cache."""
+    install = get_installation(install_id)
+    if not install:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="install not found")
+    _ensure_can_access(install, user)
+
+    repo_ids = list(dict.fromkeys(body.repo_ids))
+    if not repo_ids:
+        return {"results": []}
+
+    cached = _get_cached_enforcement_states(install_id, repo_ids)
+    missed_ids = [rid for rid in repo_ids if rid not in cached]
+    if not missed_ids:
+        return {
+            "results": [
+                {"repo_id": rid, "enforcement_state": cached[rid]}
+                for rid in repo_ids
+            ],
+        }
+
+    from enforcement import GRUG_DOR_CHECK_NAME  # type: ignore
+    from github_rulesets_client import detect_enforcement  # type: ignore
+
+    configs = get_repo_configs(install_id)
+    visible_missed_ref: list[int] | None = None
+
+    def _detect_batch(token: str) -> dict[int, dict[str, Any]]:
+        nonlocal visible_missed_ref
+        repo_index, from_cache = _resolve_batch_repo_index(token, install_id, missed_ids)
+        visible_missed = [rid for rid in missed_ids if rid in repo_index]
+        visible_missed_ref = visible_missed
+        if not visible_missed:
+            return {}
+
+        def _state(full_name: str, default_branch: str) -> str:
+            owner, repo_name = full_name.split("/", 1)
+            return detect_enforcement(
+                token, owner, repo_name, default_branch, GRUG_DOR_CHECK_NAME,
+            ).state
+
+        return _fan_out_batch_detection(
+            install_id, visible_missed, repo_index, from_cache, configs, _state,
+        )
+
+    try:
+        detected = with_install_token_retry(
+            install_id, _detect_batch, purpose=TokenPurpose.RULESET,
+        )
+    except (httpx.HTTPStatusError, httpx.RequestError, GitHubMalformedPayload) as e:
+        fallback_ids = visible_missed_ref if visible_missed_ref is not None else missed_ids
+        detected = {
+            rid: _degraded_enforcement_result(install_id, rid, configs.get(rid, {}), e)
+            for rid in fallback_ids
+        }
+
+    results: list[dict[str, Any]] = []
+    for rid in repo_ids:
+        if rid in cached:
+            results.append({"repo_id": rid, "enforcement_state": cached[rid]})
+        elif rid in detected:
+            results.append(detected[rid])
+    return {"results": results}
+
+
 @router.get("/installations/{install_id}/repos/{repo_id}/enforcement")
 def get_enforcement(
     install_id: int,
@@ -814,6 +1102,10 @@ def get_enforcement(
     if not install:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="install not found")
     _ensure_can_access(install, user)
+
+    cached = _get_cached_enforcement_states(install_id, (repo_id,))
+    if repo_id in cached:
+        return {"repo_id": repo_id, "enforcement_state": cached[repo_id]}
 
     from enforcement import GRUG_DOR_CHECK_NAME  # type: ignore
     from github_rulesets_client import detect_enforcement  # type: ignore
@@ -840,7 +1132,7 @@ def get_enforcement(
         return {"repo_id": repo_id, "enforcement_state": state}
 
     try:
-        return with_install_token_retry(install_id, _detect, purpose=TokenPurpose.RULESET)
+        res = with_install_token_retry(install_id, _detect, purpose=TokenPurpose.RULESET)
     except (httpx.HTTPStatusError, httpx.RequestError) as e:
         # Resilient fallback (dashboard 429 storm). GitHub rate-limited the
         # LIVE detection even after the client's bounded jittered retries.
@@ -850,19 +1142,9 @@ def get_enforcement(
         # we genuinely don't know → "unknown" (the badge shows "checking…",
         # never a false warning). `degraded` flags it for the client + DD.
         cfg = get_repo_config(install_id, repo_id)
-        stored_id = cfg.get("enforcement_ruleset_id")
-        fallback_state = "grug_managed" if stored_id is not None else "unknown"
-        log.warning(
-            "enforcement_detect_fallback",
-            extra={
-                "install_id": install_id,
-                "repo_id": repo_id,
-                "kind": type(e).__name__,
-                "status": getattr(getattr(e, "response", None), "status_code", None),
-                "fallback_state": fallback_state,
-            },
-        )
-        return {"repo_id": repo_id, "enforcement_state": fallback_state, "degraded": True}
+        return _degraded_enforcement_result(install_id, repo_id, cfg, e)
+    _store_enforcement_states(install_id, {repo_id: res["enforcement_state"]})
+    return res
 
 
 @router.post("/installations/{install_id}/repos/{repo_id}/enforcement")
@@ -897,7 +1179,7 @@ def fix_enforcement(
         return {"repo_id": repo_id, "enforcement_state": state}
 
     try:
-        return with_install_token_retry(install_id, _fix, purpose=TokenPurpose.RULESET)
+        res = with_install_token_retry(install_id, _fix, purpose=TokenPurpose.RULESET)
     except httpx.HTTPStatusError as e:
         # GitHub rejected the ruleset create/update (e.g. 422 validation:
         # duplicate name, invalid rule, or the App lacks administration:write).
@@ -933,6 +1215,8 @@ def fix_enforcement(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="GitHub unreachable while applying enforcement; please retry.",
         ) from e
+    _invalidate_enforcement_cache(install_id, repo_id)
+    return res
 
 
 def _resolve_repo_from_github(

@@ -482,6 +482,140 @@ def delete_install_repo_index(install_id: int) -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# Short-lived installation enforcement state cache (grug_kv TTL row)
+# ---------------------------------------------------------------------------
+
+_ENFORCEMENT_CACHE_SK = "ENFORCEMENT_CACHE"
+INSTALL_ENFORCEMENT_CACHE_TTL_SECONDS = 60
+_VALID_ENFORCEMENT_STATES = frozenset({
+    "grug_managed",
+    "external",
+    "none",
+    "unknown",
+    "permission_denied",
+})
+
+
+def put_install_enforcement_cache(
+    install_id: int,
+    states: Mapping[int, str],
+    *,
+    ttl_seconds: int = INSTALL_ENFORCEMENT_CACHE_TTL_SECONDS,
+    merge: bool = True,
+) -> None:
+    """Store short-lived `repo_id -> enforcement_state` entries for an
+    installation under `PK = INST#{install_id}`, `SK = ENFORCEMENT_CACHE`.
+
+    Each entry carries its own `expires_at` timestamp so merging new misses
+    into a live row does not extend older entries past their TTL.
+    """
+    now = datetime.now(timezone.utc).timestamp()
+    expires_at = now + ttl_seconds
+    ttl = int(expires_at)
+    encoded_states = {
+        str(int(repo_id)): {"state": str(state), "expires_at": expires_at}
+        for repo_id, state in states.items()
+        if str(state) in _VALID_ENFORCEMENT_STATES
+    }
+    if not encoded_states:
+        return
+    attrs: dict[str, Any] = {"states": encoded_states, "ttl": ttl}
+    params = {
+        "pk": _inst_pk(install_id),
+        "sk": _ENFORCEMENT_CACHE_SK,
+        "data": encode_attrs(attrs),
+        "ttl": ttl,
+    }
+    with get_pool().connection() as conn:
+        if merge:
+            conn.execute(
+                """
+                INSERT INTO grug_kv (pk, sk, data, ttl)
+                VALUES (%(pk)s, %(sk)s, %(data)s, %(ttl)s)
+                ON CONFLICT (pk, sk) DO UPDATE SET
+                    data = CASE
+                        WHEN (grug_kv.ttl IS NULL OR grug_kv.ttl > EXTRACT(EPOCH FROM now()))
+                        THEN jsonb_set(
+                            %(data)s,
+                            '{states}',
+                            COALESCE(grug_kv.data->'states', '{}'::jsonb)
+                            || COALESCE(%(data)s->'states', '{}'::jsonb)
+                        )
+                        ELSE %(data)s
+                    END,
+                    ttl = %(ttl)s
+                """,
+                params,
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO grug_kv (pk, sk, data, ttl)
+                VALUES (%(pk)s, %(sk)s, %(data)s, %(ttl)s)
+                ON CONFLICT (pk, sk) DO UPDATE
+                    SET data = %(data)s, ttl = %(ttl)s
+                """,
+                params,
+            )
+
+
+def get_install_enforcement_cache(install_id: int) -> dict[int, str] | None:
+    """Return live cached `repo_id -> enforcement_state` entries for an
+    installation, or None if the row is absent/expired."""
+    item = _get_item(_inst_pk(install_id), _ENFORCEMENT_CACHE_SK)
+    if not item:
+        return None
+    raw_states = item.get("states")
+    if not isinstance(raw_states, dict):
+        return None
+    now = datetime.now(timezone.utc).timestamp()
+    out: dict[int, str] = {}
+    for raw_id, entry in raw_states.items():
+        if not isinstance(entry, dict):
+            continue
+        state = entry.get("state")
+        if not isinstance(state, str) or state not in _VALID_ENFORCEMENT_STATES:
+            continue
+        exp = entry.get("expires_at")
+        if isinstance(exp, (int, float)) and exp <= now:
+            continue
+        try:
+            repo_id = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        out[repo_id] = state
+    return out
+
+
+def delete_install_enforcement_cache(
+    install_id: int,
+    repo_id: int | None = None,
+) -> None:
+    """Invalidate the cached enforcement state for an installation or a single
+    repository within it."""
+    pk = _inst_pk(install_id)
+    with get_pool().connection() as conn:
+        if repo_id is None:
+            conn.execute(
+                "DELETE FROM grug_kv WHERE pk = %s AND sk = %s",
+                (pk, _ENFORCEMENT_CACHE_SK),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE grug_kv
+                SET data = jsonb_set(
+                    data,
+                    '{states}',
+                    COALESCE(data->'states', '{}'::jsonb) - %(repo_key)s
+                )
+                WHERE pk = %(pk)s AND sk = %(sk)s
+                """,
+                {"pk": pk, "sk": _ENFORCEMENT_CACHE_SK, "repo_key": str(int(repo_id))},
+            )
+
+
 def _merge_attrs(pk: str, sk: str, attrs: dict[str, Any]) -> None:
     """Sparse jsonb merge-upsert (DDB update_item SET parity: creates the
     row when absent, merges fields when present).
