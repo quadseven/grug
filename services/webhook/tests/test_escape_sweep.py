@@ -167,3 +167,19 @@ def test_adjudication_cannot_override_an_explicit_link(tmp_path, capsys):
         main([str(snapshot)])
     assert exc.value.code == 2
     assert capsys.readouterr().out == ""
+
+
+def test_an_excluded_origin_still_gets_the_row_of_its_correction(tmp_path, capsys):
+    """An excluded candidate has no row of its own, but its corrections do."""
+    data = _snapshot()
+    data["excluded_corrections"] = {"10": "a new feature, not a correction"}
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text(json.dumps(data), encoding="utf-8")
+    assert main([str(snapshot)]) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert (row["pr"], row["evidence"].split()[0]) == (10, "correcting_pr=20")
+
+    data["excluded_corrections"] = {"20": "a planned rollback"}
+    snapshot.write_text(json.dumps(data), encoding="utf-8")
+    assert main([str(snapshot)]) == 0
+    assert capsys.readouterr().out == ""

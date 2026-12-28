@@ -57,8 +57,7 @@ def _plan(snapshot: dict, ledger: list[dict]) -> tuple[list[dict], list[int]]:
             merged=True, files=_strings(entry["files"], "files"),
             commit_messages=_strings(entry.get("commit_messages", []), "commit_messages"),
         )
-        if str(number) not in excluded:
-            corrections.append(CorrectingPull(number, _time(entry["merged_at"])))
+        corrections.append(CorrectingPull(number, _time(entry["merged_at"])))
     if any(
         correction not in pulls or origin not in pulls
         for correction, origin in adjudicated.items()
@@ -83,6 +82,7 @@ def _plan(snapshot: dict, ledger: list[dict]) -> tuple[list[dict], list[int]]:
         repo, corrections, sources, reviews, ledger, now=_time(snapshot["as_of"]),
         defect_paths={int(number): paths for number, paths in defect_paths.items()},
         adjudicated_origins=adjudicated,
+        excluded=frozenset(map(int, excluded)),
     )
 
 

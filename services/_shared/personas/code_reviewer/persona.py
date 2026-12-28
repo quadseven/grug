@@ -250,6 +250,8 @@ class CodeReviewEvaluation:
     reviewability_blocking: bool = False
     # grug#1437: who wrote and who reviewed this pull request, as model families.
     families: ReviewFamilies | None = None
+    # The code-only security pass asked its model a second time (#2350).
+    security_second_look: bool = False
 
     @property
     def passed(self) -> bool:

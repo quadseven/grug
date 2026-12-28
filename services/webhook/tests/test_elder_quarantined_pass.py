@@ -612,6 +612,26 @@ def test_finished_security_pass_still_approves_a_clean_head(monkeypatch):
     assert [result.event for result in harness.posted][-1] == "APPROVE"
 
 
+@pytest.mark.parametrize("looked_twice", [True, False])
+def test_the_check_says_when_the_security_pass_looked_twice(monkeypatch, looked_twice):
+    """The reader sees it in the check's text, and it stops no approval."""
+    monkeypatch.setenv("GRUG_QUARANTINED_SECURITY_PASS", "1")
+    harness = _Harness(monkeypatch)
+    checks = _security_pass_fails(harness, monkeypatch)
+    monkeypatch.setattr(
+        cr_dispatch, "review_diff",
+        lambda evidence, *a, **kw: LlmReviewResponse(
+            kind="reviewed", findings=(), backend_used=Backend.POOLSIDE,
+            second_look=looked_twice and bool((evidence.pr_context or {}).get("code_only")),
+        ),
+    )
+
+    _run(harness)
+
+    assert ("looked twice" in checks[-1].summary) is looked_twice
+    assert [result.event for result in harness.posted][-1] == "APPROVE"
+
+
 # #2357: the code-only pass removes the author's text, so an intent-mismatch
 # finding has no claim to quote. The claim filter still drops that shape
 # (intent_filter.py: fewer than two quoted spans of sentence length).

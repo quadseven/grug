@@ -257,7 +257,7 @@ def test_merge_reports_failed_models_only_for_chunks_that_failed() -> None:
         max_cohort_chars=8000, max_cohort_paths=1, max_cohorts=10,
     )
     responses = [
-        LlmReviewResponse(kind="reviewed", backend_used=Backend.CAVE, model_name="coder"),
+        LlmReviewResponse(kind="reviewed", backend_used=Backend.CAVE, model_name="coder", second_look=True),
         LlmReviewResponse(kind="all_failed", error="x", attempts=("coder (http_503)",)),
     ]
     out = lc._merge_cohort_responses(responses, 1, None, plan)
@@ -265,6 +265,7 @@ def test_merge_reports_failed_models_only_for_chunks_that_failed() -> None:
     assert out.coverage.failed_models == ("coder (http_503)",)
     assert out.coverage.reviewed_paths == ("a.py",)
     assert out.coverage.unwalked_paths == ("b.py",)
+    assert out.second_look  # one part asked twice, so the whole says so
 
 
 def _capped_completion(content: str) -> httpx.Response:

@@ -37,6 +37,12 @@ UNAVAILABLE_NOTE = (
     "normal review covered the sensitive paths. Elder does not approve a head "
     "whose security pass did not finish."
 )
+# One empty answer of a self-hosted model does not count alone, so it is asked
+# about each changed line (#2350). The reader learns it here, not only the log.
+SECOND_LOOK_NOTE = (
+    "The code-only security pass looked twice: the first look named nothing, "
+    "so the model was asked again about each changed line."
+)
 
 # Whole words, so `authors.md` and `tokenizer.py` stay ordinary paths.
 _SENSITIVE_WORDS = frozenset({

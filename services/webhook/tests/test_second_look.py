@@ -87,6 +87,7 @@ def test_two_empty_looks_finish_the_pass() -> None:
     assert (resp.kind, resp.error, resp.findings) == ("reviewed", "", ())
     assert resp.models_used == (_MODEL,)
     assert len(sent) == 2
+    assert resp.second_look
 
 
 def test_the_second_look_asks_another_question_about_the_same_change() -> None:
@@ -116,6 +117,7 @@ def test_a_finding_of_the_first_look_needs_no_second() -> None:
 
     assert len(resp.findings) == 1
     assert len(sent) == 1
+    assert not resp.second_look
 
 
 @pytest.mark.parametrize("second", [
@@ -144,6 +146,7 @@ def test_a_second_look_that_proves_nothing_leaves_the_pass_unfinished(monkeypatc
     assert len(sent) >= 2
     assert resp.error.startswith(lc._LOW_CONFIDENCE_PREFIX)
     assert review_ladder.unfinished_reason(resp) == "untrusted_empty"
+    assert not resp.second_look
 
 
 @pytest.mark.parametrize("first", [
