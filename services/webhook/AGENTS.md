@@ -2,7 +2,7 @@
 
 One image, three programs: the webhook, the queue consumer that runs Elder and the slash commands, and the poller that recovers stuck checks. The tests here also cover `services/_shared`.
 
-Last checked against the code: 2026-12-27.
+Last checked against the code: 2026-12-28.
 
 ## Test
 
@@ -12,7 +12,7 @@ Last checked against the code: 2026-12-27.
 
 ## What a merge does
 
-It builds or promotes both images and rolls every pod. A consumer that is told to stop hands its running reviews back to the queue, and the next pod starts them again.
+It builds or promotes both images and rolls every pod. A consumer that is told to stop takes nothing new and finishes its running reviews, up to `_SHUTDOWN_DRAIN_S`; what still runs then goes back to the queue. So old pods stay for minutes beside the new ones, and a verdict in that time can come from the old code (#2390).
 
 ## What the test setup changes behind your back
 
@@ -27,7 +27,7 @@ It builds or promotes both images and rolls every pod. A consumer that is told t
 - A test that pins how one short empty answer on a large diff is classified gets a clean review instead of `low confidence:`, because the window recheck asks again in pieces (#2164). Set `llm_client._MAX_EMPTY_RECHECK_WINDOWS` to 0 in that test.
 - A time limit on a single request: one garbage collection of the whole suite's objects takes longer than 75 ms and fails an unrelated change (#2308). Keep the collector off while you time it.
 - Elder runs as action `review` from the queue and as `rerun` from `/grug improve`. A gate on `run.action == "review"` misses every command run, which is how merged pull requests got reviewed (#2160).
-- The review limits hang together: the job deadline, the grace and the exit budget in `review_timing.py`, the claim life `_REVIEW_CLAIM_LEASE_SECONDS`, and the pod's termination grace. A claim shorter than the longest review lets a second worker start beside the first (#2317). Run `tests/test_rerun.py` and `tests/test_restart_resilience_manifests.py` after touching one.
+- The review limits hang together: the job deadline, the grace and the exit budget in `review_timing.py`, the claim life `_REVIEW_CLAIM_LEASE_SECONDS`, the drain `_SHUTDOWN_DRAIN_S` in `consumer.py`, and the pod's termination grace. A claim shorter than the longest review lets a second worker start beside the first (#2317). Run `tests/test_rerun.py` and `tests/test_restart_resilience_manifests.py` after touching one.
 - `review_timing.py` exists twice: the limits are here, the elapsed clock is in `personas/code_reviewer/`.
 - A renamed repository answers its old name with 301. The reconciler looks the stored ID up again within the installation and never follows `Location` with credentials. Keep the retry to one repository, so that a stale name cannot stop check recovery for the others (#2248).
 - `opengrep` is pinned in `services/Dockerfile` and in `check.python.yml`. `test_supply_chain_pins.py` fails when the two differ.
