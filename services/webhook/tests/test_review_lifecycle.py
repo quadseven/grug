@@ -97,8 +97,28 @@ def test_entry(source, requested, pr, step, status, close):
 @pytest.mark.parametrize(("source", "claim", "pr", "claimed", "step", "status"), CLAIM,
                          ids=[r[0] for r in CLAIM])
 def test_after_claim(source, claim, pr, claimed, step, status):
-    d = rl.decide({}, pr, claim, claimed_snapshot_id=claimed)
+    d = rl.decide({}, pr, claim, claimed_snapshot_id=claimed, claimed_head_sha="h1")
     assert (d.step, d.status) == (step, status)
+
+
+def test_after_claim_moved_head_closes_the_old_check():
+    """grug#2375: a new commit during the settle wait supersedes the old
+    head's check instead of leaving it open for good."""
+    d = rl.decide(
+        {}, _pr(head="h2", snap="s2"), ClaimState.HELD,
+        claimed_snapshot_id="s1", claimed_head_sha="h1",
+    )
+    assert (d.step, d.status, d.close_head_sha) == (S, "stale_snapshot", "h1")
+
+
+def test_after_claim_same_head_intent_change_leaves_the_check_open():
+    """A title/body edit on the same head is not a new commit; the requeued
+    review completes that head's check."""
+    d = rl.decide(
+        {}, _pr(head="h1", snap="s2"), ClaimState.HELD,
+        claimed_snapshot_id="s1", claimed_head_sha="h1",
+    )
+    assert (d.step, d.status, d.close_head_sha) == (S, "stale_snapshot", "")
 
 
 @pytest.mark.parametrize(("source", "review", "pr", "step", "status", "close"), REVIEW,

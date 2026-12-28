@@ -219,6 +219,7 @@ def lane_work_findings(
     failed: list[tuple[str, str]] | None = None,
     repo: str = "",
     stacked: bool = False,
+    removal_boxes: Iterable[str] = (),
 ) -> tuple[Finding, ...]:
     """Every deterministic lane-work finding for one PR.
 
@@ -235,7 +236,8 @@ def lane_work_findings(
     (`owner/name`) gates the HA bar check to `ha_bar.HA_OWNERS`. `stacked`:
     the PR targets a branch other than the default branch, whose own open
     work may deliver criteria this diff never shows, so partial delivery
-    is not judged from it (#2142); the base PR is judged on its own."""
+    is not judged from it (#2142); the base PR is judged on its own.
+    `removal_boxes`: see `scan_weakened_verification`."""
     if changes is None:
         changes = file_changes(diff_text)
     boxes = tuple(boxes() if callable(boxes) else boxes)
@@ -264,7 +266,7 @@ def lane_work_findings(
         changes, hunks,
         criteria=criteria_in_scope(boxes, pr_body, claimed_states=_SAID_STATES),
         pr_title=pr_title, diff_text=diff_text,
-        file_contents=file_contents,
+        file_contents=file_contents, removal_boxes=removal_boxes,
     ))
     run("sanitizers", lambda: scan_sanitizers(changes, hunks))
     run("fabricated-results", lambda: scan_fabricated_results(changes, hunks))

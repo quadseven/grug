@@ -12,6 +12,7 @@ from unittest.mock import patch
 import check_run_reconciler as reconciler
 import pytest
 from personas.registry import PersonaSpec
+from review_timing import ELDER_STUCK_MINUTES, MAX_REVIEW_LIFE_S
 
 
 def _spec(key: str, check_run_name: str) -> PersonaSpec:
@@ -1171,20 +1172,39 @@ def test_elder_keeps_review_budget(age_s):
     assert not stuck
 
 
+@pytest.mark.parametrize("wait_min", [27, 36, 52])
+def test_a_review_still_waiting_in_the_queue_is_not_lost(wait_min):
+    """The check is posted when the review is queued, so its age holds the
+    wait for a free worker. These are the shortest, median and longest waits
+    of the checks that were called lost on 2026-12-27 while their review was
+    still in line; each then ran for up to the full review life."""
+    age_s = wait_min * 60 + MAX_REVIEW_LIFE_S
+    with patch("check_run_reconciler.patch_check_run") as publish:
+        _, _, stuck = reconciler._split_missing_present_stuck(
+            [_pending_check(_ELDER, age_s)], [_ELDER],
+        )
+    assert not stuck
+    publish.assert_not_called()
+
+
 def test_overdue_elder_recovery():
-    # A missed cutoff must cost at most one more 15-minute poll.
-    run = _pending_check(_ELDER, 1200)
+    # Past the queue wait and the review life nothing can still finish it.
+    run = _pending_check(_ELDER, (ELDER_STUCK_MINUTES + 1) * 60)
     _, _, stuck = reconciler._split_missing_present_stuck([run], [_ELDER])
     assert stuck == [run]
     with patch("check_run_reconciler.patch_check_run") as publish:
         reconciler._close_stuck_run("tok", "o", "r", run)
     result = publish.call_args.args[4]
     assert result.conclusion == "failure"
-    # #2232: the limit is 19 minutes, so a check 20 minutes old is past it.
-    assert "19 minutes" in result.summary
+    assert f"{ELDER_STUCK_MINUTES} minutes" in result.summary
 
 
 def test_sweep_preserves_other_personas():
-    runs = [_pending_check(_CHIEF, 901), _pending_check(_ELDER, 1799)]
-    _, _, stuck = reconciler._split_missing_present_stuck(runs, [_CHIEF, _ELDER])
-    assert stuck == [runs[1]]
+    """Each check has its own limit: at 61 minutes Chief is past its hour and
+    Elder may still be waiting; at 59 minutes neither is touched."""
+    late = [_pending_check(_CHIEF, 61 * 60), _pending_check(_ELDER, 61 * 60)]
+    _, _, stuck = reconciler._split_missing_present_stuck(late, [_CHIEF, _ELDER])
+    assert stuck == [late[0]]
+    early = [_pending_check(_CHIEF, 59 * 60), _pending_check(_ELDER, 59 * 60)]
+    _, _, stuck = reconciler._split_missing_present_stuck(early, [_CHIEF, _ELDER])
+    assert stuck == []

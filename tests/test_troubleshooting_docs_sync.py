@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import re
+import runpy
 import sys
 from pathlib import Path
 
@@ -40,7 +41,7 @@ _AUTOFIX_PY = _REPO / "services" / "webhook" / "autofix.py"
 _ASK_JOB_PY = _REPO / "services" / "webhook" / "ask_job.py"
 _INTERACTIVE_PY = _REPO / "services" / "webhook" / "interactive.py"
 _RERUN_PY = _REPO / "services" / "webhook" / "rerun.py"
-_RECONCILER_PY = _REPO / "services" / "webhook" / "check_run_reconciler.py"
+_REVIEW_TIMING_PY = _REPO / "services" / "webhook" / "review_timing.py"
 _AUTOPAUSE_PY = _SHARED_DIR / "personas" / "code_reviewer" / "autopause.py"
 _ELDER_DISPATCH_PY = _SHARED_DIR / "personas" / "code_reviewer" / "dispatch.py"
 
@@ -101,15 +102,6 @@ def _called_names_in_func(path: Path, func_name: str) -> set[str]:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             names.add(node.func.id)
     return names
-
-
-def _env_int_default(path: Path, const_name: str) -> int:
-    expr = _module_assign_value(_parse_ast(path), const_name)
-    if isinstance(expr, ast.Call) and expr.args:
-        inner = expr.args[0]
-        if isinstance(inner, ast.Call) and len(inner.args) >= 2:
-            return int(ast.literal_eval(inner.args[1]))
-    raise ValueError(f"Could not extract int(os.getenv(..., default)) for {const_name}")
 
 
 def _extract_section(markdown: str, heading: str) -> str:
@@ -183,7 +175,8 @@ def _check_budget_hold_and_autopause_doc(doc_text: str) -> list[str]:
     low_pct = int(round(_literal_const(_DISPATCHER_PY, "_LOW_BUDGET_FRACTION") * 100))
     if f"{low_pct}%" not in doc_text:
         errors.append(f"missing {low_pct}% rate-limit deferral threshold")
-    hold_minutes = _env_int_default(_RECONCILER_PY, "_STUCK_IN_PROGRESS_MAX_AGE_MINUTES")
+    # A held command waits by Elder's limit, not by the sweep's general one.
+    hold_minutes: int = runpy.run_path(str(_REVIEW_TIMING_PY))["ELDER_STUCK_MINUTES"]
     poll_seconds: int = _literal_const(_RERUN_PY, "_COMMAND_HOLD_POLL_SECONDS")
     if f"{hold_minutes}-minute" not in doc_text or f"{poll_seconds} seconds" not in doc_text:
         errors.append(f"missing hold cap ({hold_minutes}m) or poll interval ({poll_seconds}s)")

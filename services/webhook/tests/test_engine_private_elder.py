@@ -24,6 +24,7 @@ from personas.code_reviewer.criteria_coverage import LinkedCriterion
 from personas.code_reviewer.diff_parser import DiffHunk
 from personas.code_reviewer.judge import _judge_evidence_packet
 from personas.tpm.dor_checks import IssueFacts
+from personas.tpm.issue_fetcher import issue_facts
 from review_evidence import assemble_evidence
 
 GATEWAY_URL = "http://gateway.test/private/v1/chat/completions"
@@ -311,10 +312,13 @@ def test_deep_append_stays_off_the_cloud_chain_for_a_marked_pr(monkeypatch) -> N
 # --- the marker read --------------------------------------------------------
 
 
-def _facts(number: int, labels=(), parent: int | None = None) -> IssueFacts:
+def _facts(
+    number: int, labels=(), parent: int | None = None, parent_repo: str = "quadseven/infra",
+) -> IssueFacts:
     return IssueFacts(
         number=number, title="t", body="b", labels=tuple(labels),
         sub_issue_count=0, parent_number=parent, is_pull_request=False,
+        parent_repo=parent_repo if parent else "",
     )
 
 
@@ -546,6 +550,80 @@ def test_unreadable_parent_fails_closed() -> None:
 
     assert ep.pr_is_engine_private(
         f"Refs {_TICKET}", fetch_facts=fetch, owner="quadseven", repo="grug",
+    )
+
+
+def _child_with_parent_elsewhere(monkeypatch, *, epic_labels=(), same_number_here=None):
+    """GitHub with issue 5 of example/child, whose native parent is
+    issue 70 of example/tracker. `same_number_here` is issue 70 of the child, if
+    anything. Returns the paths that were read."""
+    api = "https://api.github.com/repos"
+    answers = {
+        "example/child/issues/5": {"number": 5, "title": "t", "labels": []},
+        "example/child/issues/5/parent": {
+            "number": 70, "repository_url": f"{api}/example/tracker",
+        },
+        "example/tracker/issues/70": {
+            "number": 70, "title": "Epic: t",
+            "labels": [{"name": name} for name in epic_labels],
+        },
+    }
+    if same_number_here is not None:
+        answers["example/child/issues/70"] = same_number_here
+    read: list[str] = []
+
+    def get(url, **_kwargs):
+        path = str(url).removeprefix(f"{api}/")
+        read.append(path)
+        found = answers.get(path)
+        return httpx.Response(
+            200 if found else 404, json=found or {}, request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(httpx, "get", get)
+    return read
+
+
+def _read_live(owner, repo, number):
+    return issue_facts("token", owner, repo, number)
+
+
+def test_an_unmarked_parent_in_another_repository_does_not_mark_the_pr(monkeypatch) -> None:
+    read = _child_with_parent_elsewhere(monkeypatch)
+
+    assert not ep.pr_is_engine_private(
+        "Refs #5", fetch_facts=_read_live, owner="example", repo="child",
+    )
+    assert "example/tracker/issues/70" in read
+    assert "example/child/issues/70" not in read
+
+
+def test_the_label_counts_on_the_real_parent_not_on_its_number_here(monkeypatch) -> None:
+    _child_with_parent_elsewhere(
+        monkeypatch, epic_labels=("engine:private",),
+        same_number_here={"number": 70, "title": "other work", "labels": []},
+    )
+
+    assert ep.pr_is_engine_private(
+        "Refs #5", fetch_facts=_read_live, owner="example", repo="child",
+    )
+
+
+@pytest.mark.parametrize("repository_url", [
+    None, "", "https://api.github.com/repos/example", "https://api.github.com/repos/a/b/c",
+])
+def test_a_parent_whose_repository_is_unknown_fails_closed(monkeypatch, repository_url) -> None:
+    def get(url, **_kwargs):
+        body = {"number": 70, "title": "t", "labels": [], "repository_url": repository_url}
+        if str(url).endswith("/issues/70/parent"):
+            return httpx.Response(404, request=httpx.Request("GET", url))
+        return httpx.Response(200, json=body, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", get)
+    # Chief still learns that there is a parent; only the mark stays unproven.
+    assert _read_live("example", "child", 5).parent_number == 70
+    assert ep.pr_is_engine_private(
+        "Refs #5", fetch_facts=_read_live, owner="example", repo="child",
     )
 
 
