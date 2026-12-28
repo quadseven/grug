@@ -1924,6 +1924,29 @@ def test_mutating_persona_repo_config_cannot_corrupt_later_personas(monkeypatch)
     assert source_cfg["tpm_in_scope_blocking"] is True
 
 
+@pytest.mark.parametrize(("stored", "advisory"), [({"tpm_in_scope_blocking": True}, False), ({}, True)])
+def test_chief_reads_in_scope_blocking_from_a_stored_config(stored, advisory):
+    """The config comes through the store's own decoder: a key it drops leaves
+    `in-scope` advisory however the repository was set up."""
+    from adapters.pg_install_store import _decode_repo_config
+    from personas.registry import PullRequestContext
+    from personas.tpm.webhook_dispatch import dispatch_pull_request
+
+    ctx = PullRequestContext(
+        installation_id=999, owner="quadseven", repo_name="infra", head_sha="abc123def456",
+        pr_number=42, pr_body="body", payload=_full_pr_payload(), delivery_id="",
+        blocking=False, repo_config=_decode_repo_config(stored),
+    )
+    with patch("personas.tpm.persona.evaluate_pull_request") as mock_eval, \
+         patch("personas.tpm.persona.publish_tpm_evaluation",
+               return_value={"persona": "tpm", "result": "pass"}), \
+         patch("personas.tpm.ticket_compliance_run.run_ticket_compliance", return_value={}):
+        mock_eval.return_value = type("R", (), {"passed": True})()
+        dispatch_pull_request(ctx)
+
+    assert ("in-scope" in mock_eval.call_args.kwargs["advisory_checks"]) is advisory
+
+
 def test_tpm_dispatch_falls_back_to_get_repo_config_when_ctx_repo_config_none():
     """Direct callers that construct PullRequestContext without repo_config
     still read tpm_in_scope_blocking via get_repo_config."""

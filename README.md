@@ -248,7 +248,7 @@ Grug reviews its own repo, so fill in the Hunt Plan from the
 | `operator-hold` | Every step under `## Operator steps before merge` is checked and no unchecked box says to hold the merge | yes |
 | `issue-link` | The body links a ticket, e.g. `Refs #N` or `Part of #N` | advisory |
 | `loom-footer` | A PR naming a Loom ticket carries the Loom audit footer | advisory |
-| `in-scope` | Every changed file traces to the linked ticket's scope | advisory |
+| `in-scope` | Every changed file traces to the linked ticket's scope | advisory; blocks where `tpm_in_scope_blocking` is set for the repository |
 | `plan` | Optional `## Plan` section; absent or empty is a skipped pass and never fails a PR | advisory |
 | `hard-wrapped-body` | PR body prose paragraphs and list items are written one paragraph per line rather than hard-wrapped (included only when wrapped prose is found) | advisory |
 

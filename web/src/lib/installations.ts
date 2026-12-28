@@ -65,6 +65,7 @@ export interface RepoConfig {
   pulse_comment_nudge_enabled: boolean;
   issue_dor_enabled: boolean;
   check_run_reconcile_enabled: boolean;
+  tpm_in_scope_blocking: boolean;
 }
 
 export interface Repo {

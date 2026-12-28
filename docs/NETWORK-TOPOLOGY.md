@@ -302,7 +302,7 @@ flowchart LR
     WH --> KLOGS
     CON --> KLOGS
     POLL --> KLOGS
-    WH --> GH
+    API --> GH
     CON --> GH
     POLL --> GH
     CON --> STATE

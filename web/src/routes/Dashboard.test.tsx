@@ -34,6 +34,7 @@ function baseConfig(over: Cfg = {}): Cfg {
     pulse_comment_nudge_enabled: false,
     issue_dor_enabled: false,
     check_run_reconcile_enabled: false,
+    tpm_in_scope_blocking: false,
     ...over,
   };
 }

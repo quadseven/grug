@@ -1948,32 +1948,39 @@ def run_chief_recheck(
     the `publish_failed` sentinel in the map, never a raise (since #550).
     Unexpected errors propagate; each caller owns its containment."""
     from personas.tpm.issue_fetcher import (  # type: ignore
-        build_changed_files_fetcher, build_issue_facts_fetcher,
-        build_issue_fetcher, build_merged_siblings_fetcher,
+        build_changed_files_fetcher, build_chief_fetch_context,
+        build_issue_facts_fetcher, build_issue_fetcher,
+        build_merged_siblings_fetcher,
     )
     from personas.tpm.persona import (  # type: ignore
         _ADVISORY_CHECKS, evaluate_pull_request, publish_tpm_evaluation,
     )
 
-    # Same fetcher builder as the pull_request webhook path (#782).
-    # Pre-#782 this call was bare `evaluate_pull_request(pr_body)`, so
-    # `linked-issue-completeness` always hit its no-fetcher fail-open
-    # branch: a comment could turn a stale red row green without the check
-    # ever running, on a required_status_checks context. The builder is
-    # shared on purpose - a fetcher copied here would be the same
+    # Same fetcher builder and request-scoped fetch context as the pull_request
+    # webhook path (#782). Pre-#782 this call was bare
+    # `evaluate_pull_request(pr_body)`, so `linked-issue-completeness` always
+    # hit its no-fetcher fail-open branch: a comment could turn a stale red row
+    # green without the check ever running, on a required_status_checks context.
+    # The builder is shared on purpose - a fetcher copied here would be the same
     # divergence one refactor later.
+    fetch_ctx = build_chief_fetch_context(
+        installation_id=installation_id, owner=owner, repo=repo,
+        pr_number=pr_number,
+    )
     fetcher = build_issue_fetcher(
         installation_id=installation_id, owner=owner, repo=repo,
+        fetch_context=fetch_ctx,
     )
     # Same shared builder for the `which epic` facts (grug#1034).
     facts_fetcher = build_issue_facts_fetcher(
         installation_id=installation_id, owner=owner, repo=repo,
+        fetch_context=fetch_ctx,
     )
     # Same shared builder for the PR's changed files, so the in-scope check
     # evaluates identically on the webhook and `/grug recheck` paths.
     fetch_changed_files = build_changed_files_fetcher(
         installation_id=installation_id, owner=owner, repo=repo,
-        pr_number=pr_number,
+        pr_number=pr_number, fetch_context=fetch_ctx,
     )
     # in-scope is advisory by default here (no repo config read at this
     # surface); the pull_request webhook path may promote it to blocking.
@@ -1984,7 +1991,7 @@ def run_chief_recheck(
         fetch_changed_files=fetch_changed_files,
         fetch_siblings=build_merged_siblings_fetcher(
             installation_id=installation_id, owner=owner, repo=repo,
-            pr_number=pr_number,
+            pr_number=pr_number, fetch_context=fetch_ctx,
         ),
         author_trusted=author_trusted,
         advisory_checks=advisory_checks,

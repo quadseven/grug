@@ -212,6 +212,9 @@ _EXTRA_REPO_FLAGS = frozenset(
         # same store-driven targeting as dep_watch/pulse, not a blanket
         # every-repo scan. Default OFF.
         "check_run_reconcile_enabled",
+        # Chief's `in-scope` row: advisory unless this is set, then it blocks.
+        # Default OFF.
+        "tpm_in_scope_blocking",
     }
 )
 
