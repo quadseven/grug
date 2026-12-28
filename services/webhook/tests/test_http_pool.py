@@ -64,17 +64,17 @@ def test_github_and_llm_clients_are_thread_safe_singletons():
 
 def test_pool_limits_and_no_default_authorization_header():
     """Requirements 2 & 3: explicit httpx.Limits match the spec
-    (GitHub 100/20/30s, LLM 50/10/30s) and neither client carries a default
+    (GitHub 100/20/20s, LLM 50/10/3s) and neither client carries a default
     Authorization header."""
     assert http_pool.GITHUB_POOL_LIMITS == httpx.Limits(
         max_connections=100,
         max_keepalive_connections=20,
-        keepalive_expiry=30.0,
+        keepalive_expiry=20.0,
     )
     assert http_pool.LLM_POOL_LIMITS == httpx.Limits(
         max_connections=50,
         max_keepalive_connections=10,
-        keepalive_expiry=30.0,
+        keepalive_expiry=3.0,
     )
 
     gh = http_pool.get_github_client()
@@ -83,15 +83,47 @@ def test_pool_limits_and_no_default_authorization_header():
     gh_pool = gh._transport._pool  # noqa: SLF001
     assert gh_pool._max_connections == 100  # noqa: SLF001
     assert gh_pool._max_keepalive_connections == 20  # noqa: SLF001
-    assert gh_pool._keepalive_expiry == 30.0  # noqa: SLF001
+    assert gh_pool._keepalive_expiry == 20.0  # noqa: SLF001
 
     llm_pool = llm._transport._pool  # noqa: SLF001
     assert llm_pool._max_connections == 50  # noqa: SLF001
     assert llm_pool._max_keepalive_connections == 10  # noqa: SLF001
-    assert llm_pool._keepalive_expiry == 30.0  # noqa: SLF001
+    assert llm_pool._keepalive_expiry == 3.0  # noqa: SLF001
 
     assert "authorization" not in {k.lower() for k in gh.headers}
     assert "authorization" not in {k.lower() for k in llm.headers}
+
+
+@pytest.mark.parametrize(
+    ("send", "client"),
+    [(http_pool.github_post, http_pool.get_github_client), (http_pool.llm_post, http_pool.get_llm_client)],
+    ids=["github", "llm"],
+)
+def test_a_cookie_never_goes_along_with_the_next_call(send, client):
+    """One client serves every installation and provider, so what one answer
+    sets must not reach the next caller."""
+    seen: list[str | None] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("cookie"))
+        return httpx.Response(200, headers={"set-cookie": "who=a; Path=/"})
+
+    client()._transport = httpx.MockTransport(answer)
+    for _ in range(2):
+        send("https://api.example.com/x", json={})
+    assert seen == [None, None]
+    assert len(client().cookies.jar) == 0
+
+
+@pytest.mark.parametrize(
+    ("limits", "closed_by_the_other_side_after"),
+    [(http_pool.GITHUB_POOL_LIMITS, 30.0), (http_pool.LLM_POOL_LIMITS, 5.0)],
+    ids=["github", "own-gateway"],
+)
+def test_an_idle_connection_goes_before_the_other_side_closes_it(limits, closed_by_the_other_side_after):
+    """A call sent at the moment of that closing fails, and most callers do not
+    ask twice. Both times were measured live on 2026-12-28."""
+    assert limits.keepalive_expiry <= closed_by_the_other_side_after - 2
 
 
 def test_close_all_clients_closes_and_recreates_lazily():

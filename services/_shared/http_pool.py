@@ -6,7 +6,8 @@ reuse warm TCP/TLS connections instead of opening a fresh socket per call.
 
 Neither shared client carries a default `Authorization` header: callers pass
 per-request auth headers (installation token, App JWT, or provider key) so
-credentials never leak across installations or providers.
+credentials never leak across installations or providers. Neither keeps cookies
+either, for the same reason: one client serves every caller.
 
 Test-seam compatibility: existing tests monkeypatch top-level `httpx.{get,post,
 put,patch,delete,request}` or `httpx.Client`. The dispatch helpers here compare
@@ -21,6 +22,7 @@ from __future__ import annotations
 import atexit
 import logging
 import threading
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, Literal
 
 import httpx
@@ -29,16 +31,19 @@ log = logging.getLogger("grug.http_pool")
 
 PoolName = Literal["github", "llm"]
 
+# A call sent at the moment the other side closes its idle connection fails, and
+# most callers do not ask twice. So each pool lets go first. Measured live on
+# 2026-12-28: GitHub closes after 30 seconds, our own model gateway after 5.
 GITHUB_POOL_LIMITS = httpx.Limits(
     max_connections=100,
     max_keepalive_connections=20,
-    keepalive_expiry=30.0,
+    keepalive_expiry=20.0,
 )
 
 LLM_POOL_LIMITS = httpx.Limits(
     max_connections=50,
     max_keepalive_connections=10,
-    keepalive_expiry=30.0,
+    keepalive_expiry=3.0,
 )
 
 _ORIG_HTTPX_REQUEST = httpx.request
@@ -55,8 +60,10 @@ _llm_client: httpx.Client | None = None
 
 
 def _build_client(limits: httpx.Limits) -> httpx.Client:
-    """Create one pooled httpx.Client with no default Authorization header."""
-    return httpx.Client(limits=limits)
+    """Create one pooled httpx.Client with no default Authorization header and a
+    cookie jar that keeps nothing."""
+    keeps_nothing = CookieJar(DefaultCookiePolicy(allowed_domains=[]))
+    return httpx.Client(limits=limits, cookies=keeps_nothing)
 
 
 def get_github_client() -> httpx.Client:
