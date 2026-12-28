@@ -89,7 +89,7 @@ from personas.code_reviewer.elder_review import (
     stop_staleness_watch,
 )
 from personas.code_reviewer.markings import review_run_started
-from personas.code_reviewer.engine_private import engine_private_labels
+from personas.code_reviewer.engine_private import engine_private_labels, pull_request_is_private
 from personas.guard.dispatch import dispatch_guard_review
 from personas.smasher.dispatch import dispatch_smasher_review
 from personas.walkthrough.dispatch import dispatch_walkthrough_review
@@ -1080,6 +1080,28 @@ def read_repo_private(install_id: int, repo_full: str) -> bool | None:
                     extra={"repo": repo_full, "kind": type(e).__name__})
         return None
     return private if isinstance(private, bool) else None
+
+
+def read_code_privacy(install_id: int, repo_full: str, pr_number: int) -> dict[str, bool | None]:
+    """What `private_code.private_or_unknown` asks about a pull request, for a
+    job whose message carries only coordinates: the repo's visibility, and in
+    a public repo the `engine:private` mark. A pull request that cannot be
+    read counts as marked."""
+    repo_private = read_repo_private(install_id, repo_full)
+    if repo_private is not False:
+        return {"repo_private": repo_private}
+    owner, _, name = repo_full.partition("/")
+    url = f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(name, safe='')}/pulls/{pr_number}"
+    try:
+        marked = pull_request_is_private(
+            with_install_token_retry(install_id, lambda token: _gh_get(token, url)),
+            installation_id=install_id, owner=owner, repo=name,
+        )
+    except Exception as e:  # noqa: BLE001 - unknown is the safe answer
+        log.warning("engine_private_unreadable",
+                    extra={"repo": repo_full, "pr": pr_number, "kind": type(e).__name__})
+        marked = True
+    return {"repo_private": repo_private, "engine_private": marked}
 
 
 def _gh_get(token: str, url: str) -> dict[str, Any]:

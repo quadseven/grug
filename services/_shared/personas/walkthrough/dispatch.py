@@ -23,6 +23,7 @@ from github_app_auth import with_install_token_retry
 from github_checks_client import CheckRunResult, patch_check_run, post_check_run
 
 from personas import hunt_recorder
+from personas.code_reviewer.engine_private import pull_request_is_private
 from personas.review_publish import is_diff_too_large
 from personas.tribe import CHECK_TELLER
 from personas.walkthrough.effort import estimate_effort
@@ -429,20 +430,22 @@ def dispatch_walkthrough_review(
     if diff_text is not None:
         try:
             from llm_client import (
-                summarize_pr,  # lazy: heavy import, webhook+api both use this module
+                PrContext, summarize_pr,  # lazy: heavy import, webhook+api both use this module
             )
 
+            pr_context: PrContext = {
+                "installation_id": installation_id,
+                "repo": f"{owner}/{repo_name}",
+                "pr_number": pull_number,
+                "head_sha": head_sha,
+                "repo_private": private_code.repo_private(payload),
+            }
+            if not private_code.private_or_unknown(pr_context):
+                pr_context["engine_private"] = pull_request_is_private(
+                    pr, installation_id=installation_id, owner=owner, repo=repo_name,
+                )
             llm_summary = summarize_pr(
-                diff_text,
-                [f.path for f in files],
-                installation_id,
-                pr_context={
-                    "installation_id": installation_id,
-                    "repo": f"{owner}/{repo_name}",
-                    "pr_number": pull_number,
-                    "head_sha": head_sha,
-                    "repo_private": private_code.repo_private(payload),
-                },
+                diff_text, [f.path for f in files], installation_id, pr_context=pr_context,
             )
         except Exception as e:  # noqa: BLE001 - a summary hiccup must not drop the walkthrough
             log.warning(
