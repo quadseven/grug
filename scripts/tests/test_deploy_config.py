@@ -259,6 +259,11 @@ _HOSTED_FLEET_ENV_VARS = frozenset(
         "GRUG_REVIEW_BACKEND_PRIORITY",
         "GRUG_DISABLED_BACKENDS",
         "GRUG_CAVE_GATEWAY_URL",
+        "GRUG_CAVE_JUDGE_MODEL",
+        "GRUG_CAVE_TRUSTED_EMPTY_MODELS",
+        "GRUG_CAVE_SECOND_LOOK_MODELS",
+        "GRUG_CAVE_REVIEW_MODEL",
+        "GRUG_CAVE_REASONER_MODEL",
         "GRUG_SUBSCRIPTION_URL",
         "GRUG_APP_AUTHOR_FAMILIES",
         "GRUG_APP_FOOTER_AUTHORS",
@@ -373,6 +378,13 @@ _EXPECTED_HOSTED_FLEET_IDENTIFIERS = frozenset(
         "openrouter,poolside,free-pool",
         "GRUG_CAVE_GATEWAY_URL",
         "http://spark-gateway.spark-gateway.svc:8080",
+        "GRUG_CAVE_JUDGE_MODEL",
+        "GRUG_CAVE_TRUSTED_EMPTY_MODELS",
+        "GRUG_CAVE_SECOND_LOOK_MODELS",
+        "GRUG_CAVE_REVIEW_MODEL",
+        "GRUG_CAVE_REASONER_MODEL",
+        "nemotron-3.5-super-vl",
+        "nvidia/GLM-5.3-Flash-FP4-Local",
         "GRUG_SUBSCRIPTION_URL",
         "http://forward.subscription-lane.svc:8080/v1/chat/completions",
         "GRUG_APP_AUTHOR_FAMILIES",
@@ -417,3 +429,34 @@ def test_self_host_doc_covers_all_hosted_fleet_identifiers():
     missing = sorted({f"{src}: {token}" for src, token in all_items if token not in self_host})
     assert not missing, "undocumented hosted-fleet identifier(s) in docs/SELF_HOST.md: " + "; ".join(missing)
 
+
+def test_self_host_doc_documents_private_gateway_route():
+    """ADR-0030 and services/_shared/private_code.py route private repository
+    calls to {GRUG_CAVE_GATEWAY_URL}/private/v1/chat/completions; docs/SELF_HOST.md
+    must document that path so self-hosters configure their gateway for it (#2335)."""
+    self_host = (_ROOT / "docs" / "SELF_HOST.md").read_text(encoding="utf-8")
+    assert "/private/v1/chat/completions" in self_host, (
+        "docs/SELF_HOST.md must document the ADR-0030 /private/v1/chat/completions gateway route"
+    )
+
+
+
+
+def test_self_host_doc_names_each_cave_model_in_its_own_row():
+    """Two variables can hold two documented models the wrong way round, and a
+    search of the whole page would not see it. So each value is looked for in
+    the hosted-value column of its own variable's row (#2335)."""
+    self_host = (_ROOT / "docs" / "SELF_HOST.md").read_text(encoding="utf-8")
+    hosted = {
+        cells[2]: cells[3]
+        for line in self_host.splitlines()
+        if len(cells := [cell.strip() for cell in line.split("|")]) > 4
+    }
+    live = [
+        (src, name, value)
+        for src, value in _collect_k8s_workload_identifiers()
+        if (name := src.split()[-1]).startswith("GRUG_CAVE_") and name.endswith(("_MODEL", "_MODELS"))
+    ]
+    assert len(live) == 10, "five Cave model variables in two manifests; update this test"
+    wrong = [f"{src} is {value}" for src, name, value in live if hosted.get(f"`{name}`") != f"`{value}`"]
+    assert not wrong, "docs/SELF_HOST.md names another value in the row of: " + "; ".join(wrong)
