@@ -3798,6 +3798,31 @@ def test_a_redelivered_command_waits_behind_a_scheduled_rerun_older_than_itself(
     dispatch.assert_not_called()
 
 
+@pytest.mark.parametrize(("receive_count", "check_age", "status"), [
+    (2, 75, "rerun_held_behind_review"),
+    (2, 5, "rerun_held_behind_review"),
+    (3, 75, "rerun_held_behind_review"),
+    (3, 5, "dispatched"),
+], ids=[
+    "posted while the copy waited", "posted after it was due", "older than its first run", "its own",
+])
+def test_a_held_copy_takes_only_its_own_scheduled_rerun(monkeypatch, receive_count, check_age, status):
+    """A held copy is received once before it is due and runs nothing then. The
+    pending check of the review ahead read as its own, so both reviewed one
+    head at the same time. First received 80 seconds ago, due 20 seconds ago."""
+    own = _scheduled_rerun_check(check_age)
+    dispatch, _, _ = _command_fixture(monkeypatch, run=own)
+    monkeypatch.setattr(rerun, "list_check_runs_for_ref", lambda *a: [own])
+
+    got = rerun._run_one(
+        _command_job(hold_started_at=900.0, not_before=1_080.0), message_id="m-24",
+        receive_count=receive_count, first_received_at=1_020.0,
+    )
+
+    assert got == status
+    assert dispatch.call_count == (status == "dispatched")
+
+
 def test_a_redelivered_command_waits_behind_a_first_pass_in_flight(monkeypatch):
     """A first pass in flight carries no re-run marker, so a redelivered
     command still waits for it."""

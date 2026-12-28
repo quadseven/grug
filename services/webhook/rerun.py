@@ -1901,9 +1901,13 @@ def _command_queue_status(
     run = _elder_run_in_flight(install_id, owner, repo_name, head_sha) if head_sha else None
     if run is None:
         return None
-    if receive_count >= 2 and first_received_at > 0 and _rerun_scheduled_elder_check(
+    # A held copy that came before it was due spent that receive on waiting. It
+    # ran nothing then, so a pending check from that time is another job's.
+    due = float(job.get("not_before", 0) or 0)
+    waited = 0 < first_received_at < due
+    if receive_count >= (3 if waited else 2) and first_received_at > 0 and _rerun_scheduled_elder_check(
         [run], owner=owner, repo_name=repo_name, pr_number=pr_number,
-        head_sha=head_sha, since=first_received_at,
+        head_sha=head_sha, since=max(first_received_at, due),
     ):
         # grug#2254: only this job concludes that check, so holding behind
         # it waited until the hold cap dropped the command.
