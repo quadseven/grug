@@ -30,7 +30,7 @@ import provider_wire
 import rerun
 import review_ladder
 from llm_client import Backend, Hunk, judge_findings, review_diff
-from personas.code_reviewer import canary, criteria_judge, sast
+from personas.code_reviewer import canary, criteria_judge, engine_private, sast
 from personas.code_reviewer import dispatch as cr_dispatch
 from personas.code_reviewer.criteria_coverage import LinkedCriterion
 from personas.code_reviewer.diff_parser import DiffHunk
@@ -852,6 +852,19 @@ def _payload(private, **pr) -> dict:
 VISIBILITY = pytest.mark.parametrize("private", [False, True, None], ids=["public", "private", "unknown"])
 
 
+# The calls with cloud backends only ask for the mark on the pull request too.
+# `marked` is None for a pull request that cannot be read.
+VISIBILITY_AND_MARK = pytest.mark.parametrize(
+    ("private", "marked"),
+    [(False, False), (True, False), (None, False), (False, True), (False, None)],
+    ids=["public", "private", "unknown", "marked", "mark-unreadable"],
+)
+
+
+def _labels(marked) -> list[dict]:
+    return [{"name": "engine:private"}] if marked else []
+
+
 def _assert_side(net: Network, private, cloud_url: str = lc._POOLSIDE_URL) -> None:
     if private is False:
         assert net.urls[:1] == [cloud_url]
@@ -913,8 +926,8 @@ def test_guard_from_the_payload_to_the_wire(monkeypatch, network, private) -> No
     _assert_side(net, private)
 
 
-@VISIBILITY
-def test_the_walkthrough_from_the_payload_to_the_wire(monkeypatch, network, private) -> None:
+@VISIBILITY_AND_MARK
+def test_the_walkthrough_from_the_payload_to_the_wire(monkeypatch, network, private, marked) -> None:
     def get(url, **_kwargs):
         body = [{"filename": "x.py", "additions": 3, "deletions": 1}] if url.endswith("/files") else []
         response = MagicMock(status_code=200, text="diff --git a/x.py b/x.py\n")
@@ -923,29 +936,44 @@ def test_the_walkthrough_from_the_payload_to_the_wire(monkeypatch, network, priv
 
     monkeypatch.setattr(httpx, "get", get)
     monkeypatch.setattr(wt_dispatch, "with_install_token_retry", lambda _i, fn: fn("tok"))
-    monkeypatch.setattr(wt_dispatch, "record_check_verdict", lambda **_kw: None)
+    for name in ("post_check_run", "patch_check_run"):
+        monkeypatch.setattr(wt_dispatch, name, lambda *_a, **_kw: {"id": 1})
+    verdicts: list[str] = []
+    monkeypatch.setattr(wt_dispatch, "record_check_verdict", lambda **kw: verdicts.append(kw["summary"]))
     net = network(cloud=lambda: _chat('{"summary": "s"}'))
-    wt_dispatch.dispatch_walkthrough_review(_payload(private), blocking=False)
+    # The payload carries the mark; what cannot be read is the linked ticket.
+    monkeypatch.setattr(engine_private, "read_facts", lambda *_a: None)
+    wt_dispatch.dispatch_walkthrough_review(
+        _payload(private, labels=_labels(marked), body="Refs #9" if marked is None else ""),
+        blocking=False,
+    )
     models = [url for url in net.urls if "api.github.com" not in url]
-    assert models == ([lc._POOLSIDE_URL] if private is False else [])
+    public = (private, marked) == (False, False)
+    assert models == ([lc._POOLSIDE_URL] if public else [])
+    # docs/TROUBLESHOOTING.md quotes this text.
+    assert [text.endswith("(LLM summary degraded to fallback)") for text in verdicts] == [not public]
 
 
-def _repo_says(monkeypatch, module, private) -> None:
-    """GitHub's answer about the repo; None is a repo that cannot be read."""
+def _github_says(monkeypatch, module, private, marked) -> None:
+    """GitHub's answers about the repo and its pull request; None is one that
+    cannot be read."""
     def get(_token, url):
-        if private is None:
+        answer, found = {
+            "https://api.github.com/repos/o/r": (private, {"private": private}),
+            "https://api.github.com/repos/o/r/pulls/7": (marked, {"body": "", "labels": _labels(marked)}),
+        }[url]
+        if answer is None:
             raise httpx.ConnectError("down")
-        assert url == "https://api.github.com/repos/o/r"
-        return {"private": private}
+        return found
 
     monkeypatch.setattr(rerun, "_gh_get", get)
     for target in (rerun, module):
         monkeypatch.setattr(target, "with_install_token_retry", lambda _i, fn: fn("tok"))
 
 
-@VISIBILITY
-def test_ask_from_the_job_to_the_wire(monkeypatch, network, private) -> None:
-    _repo_says(monkeypatch, ask_job, private)
+@VISIBILITY_AND_MARK
+def test_ask_from_the_job_to_the_wire(monkeypatch, network, private, marked) -> None:
+    _github_says(monkeypatch, ask_job, private, marked)
     posted: list[str] = []
     monkeypatch.setattr(ask_job, "_gh_get_text", lambda *_a, **_kw: "diff")
     monkeypatch.setattr(ask_job, "_gh_post", lambda *_a: {"id": 5})
@@ -954,16 +982,16 @@ def test_ask_from_the_job_to_the_wire(monkeypatch, network, private) -> None:
     monkeypatch.setattr(ask_job, "_comment_unreact", lambda *_a: None)
     net = network(cloud=lambda: _chat('{"answer": "because"}'))
     result = ask_job.run_ask(2, "o/r", 7, "why?")
-    if private is False:
+    if (private, marked) == (False, False):
         assert result == "answered" and net.urls == [lc._POOLSIDE_URL]
     else:
         assert result == "ask_no_answer" and net.urls == []
         assert ask_job._ASK_TIRED in posted[0]
 
 
-@VISIBILITY
-def test_a_reply_from_the_job_to_the_wire(monkeypatch, network, private) -> None:
-    _repo_says(monkeypatch, learn_job, private)
+@VISIBILITY_AND_MARK
+def test_a_reply_from_the_job_to_the_wire(monkeypatch, network, private, marked) -> None:
+    _github_says(monkeypatch, learn_job, private, marked)
     store = "adapters.install_store."
     monkeypatch.setattr(store + "get_learning_by_source_comment", lambda *_a: None)
     monkeypatch.setattr(store + "get_comment_record", lambda *_a: {"finding_text": "f", "finding_tags": {}})
@@ -972,7 +1000,7 @@ def test_a_reply_from_the_job_to_the_wire(monkeypatch, network, private) -> None
     monkeypatch.setattr(learn_job, "_gh_post", lambda _t, _u, body: reactions.append(body))
     net = network(cloud=lambda: _chat('{"durable": false, "learning": "", "scope_path": ""}'))
     result = learn_job._run_learn(2, "o/r", 7, 5001, 4000, "it is fine here", "someone")
-    if private is False:
+    if (private, marked) == (False, False):
         assert result == "learn_one_off" and net.urls == [lc._POOLSIDE_URL]
     else:
         assert net.urls == []
