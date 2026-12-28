@@ -6,7 +6,6 @@ review with them kept no cohort of the one without."""
 from __future__ import annotations
 
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
@@ -116,23 +115,24 @@ def test_a_limit_that_stays_leaves_the_removed_file_check_incomplete(monkeypatch
     assert github.slept == [21.0]
 
 
-def _limited_until_waited(monkeypatch, limited_from: int):
+def _limited_until_waited(monkeypatch, limited_from: int, *, workers: int = 4):
     """GitHub refuses from search number `limited_from` on until somebody has slept."""
     lock, seen, slept = threading.Lock(), [], []
+    all_entered = threading.Event()
 
     def get(url, **kwargs):
         with lock:
             seen.append(kwargs["params"]["q"])
             limited = not slept and len(seen) >= limited_from
+            if len(seen) >= workers:
+                all_entered.set()
         request = httpx.Request("GET", url)
         if limited:
             return httpx.Response(429, headers={"retry-after": "5"}, request=request)
         return httpx.Response(200, json={"items": []}, request=request)
 
-    real_sleep = time.sleep
-
     def sleep(seconds):
-        real_sleep(0.1)  # long enough for every search of the round to be refused
+        all_entered.wait(timeout=5.0)
         slept.append(seconds)
 
     monkeypatch.setattr(code_search.httpx, "get", get)

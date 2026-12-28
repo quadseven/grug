@@ -1191,8 +1191,20 @@ def test_rate_limit_cancels_queued_searches_and_keeps_collected_paths(
     collected paths."""
     monkeypatch.setattr(cross_file, "_SEARCH_MAX_WORKERS", 2)
     barrier = threading.Barrier(2)
+    s1_stopped = threading.Event()
     searched: list[str] = []
     lock = threading.Lock()
+
+    real_search_symbol_paths = cross_file._search_symbol_paths
+
+    def wrapped_search_symbol_paths(cs, sym, deadline, stop_event):
+        try:
+            return real_search_symbol_paths(cs, sym, deadline, stop_event)
+        finally:
+            if sym == "s1":
+                s1_stopped.set()
+
+    monkeypatch.setattr(cross_file, "_search_symbol_paths", wrapped_search_symbol_paths)
 
     post_graphql, _ = _fake_graphql_server({
         "src/caller.py": _graphql_blob("def run():\n    s0(1)\n"),
@@ -1204,13 +1216,15 @@ def test_rate_limit_cancels_queued_searches_and_keeps_collected_paths(
         with lock:
             searched.append(sym)
         if sym in ("s0", "s1"):
-            barrier.wait(timeout=2.0)
+            barrier.wait(timeout=5.0)
         if sym == "s1":
             return httpx.Response(
                 status_code,
                 headers=headers,
                 request=httpx.Request("GET", url),
             )
+        if sym == "s0":
+            s1_stopped.wait(timeout=5.0)
         return _search_response(["src/caller.py"])
 
     with caplog.at_level(logging.INFO), _patch_client_get(fake_get):
