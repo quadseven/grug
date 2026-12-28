@@ -33,6 +33,8 @@ on:
       # Markdown is in no image (services/.dockerignore). The last match decides.
       - '!services/**/*.md'
       - '.github/workflows/check.image-build.yml'
+      - '.github/actions/image-layers/**'
+      - 'scripts/build_service_image.sh'
 
 # A superseded run finishing LATE must never overwrite pr-<n> with an
 # older commit's image (audit stage-5): cancel it. A cancelled mid-push
@@ -63,6 +65,8 @@ jobs:
           # ADR-0016 rule 2 (head tree == merge tree) is only sound when
           # the artifact IS the head (audit stage-6).
           ref: ${{ github.event.pull_request.head.sha }}
+      - name: Layers that did not change
+        uses: ./.github/actions/image-layers
       - name: Build image (services/ context)
         # DD_GIT_COMMIT_SHA = the PR HEAD sha: if this digest is promoted,
         # ADR-0016 rule 3b guarantees the merge tree is identical, so the
@@ -71,19 +75,14 @@ jobs:
         # Every value reaches the script through env:, never `${{ }}` inline.
         # An interpolation is pasted into the script TEXT before the shell
         # sees it, so quoting cannot contain it (canonical hygiene Rule 9,
-        # infra #1852). These three are platform- or repo-controlled today,
+        # infra #1852). These two are platform- or repo-controlled today,
         # so this is shape, not an exploit -- and shape is the point: the
         # next value added here does not have to be re-reasoned about.
         env:
           SVC: ${{ matrix.svc }}
-          REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          docker build services -f services/Dockerfile \
-            --build-arg SERVICE="$SVC" \
-            --build-arg DD_GIT_REPOSITORY_URL="github.com/$REPO" \
-            --build-arg DD_GIT_COMMIT_SHA="$HEAD_SHA" \
-            -t "grug-$SVC:pr-smoke"
+          bash scripts/build_service_image.sh "$SVC" "grug-$SVC:pr-smoke" "$HEAD_SHA"
       - name: Import smoke (inside the image)
         run: |
           set -euo pipefail
