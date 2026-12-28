@@ -26,27 +26,36 @@ cp grugthink_config.yaml.example grugthink_config.yaml
 # edit grugthink_config.yaml: Discord bot token(s), an LLM API key, and the
 # Discord OAuth settings for the dashboard.
 pip install -r requirements.txt
-python -m grugthink            # or use the docker/ image
+
+# Single-bot mode (default; reads DISCORD_TOKEN and env vars)
+python grugthink.py
+
+# Multi-bot mode with web dashboard (GRUGTHINK_CONFIG_PATH defaults to /data/grugthink_config.yaml)
+GRUGTHINK_CONFIG_PATH=./grugthink_config.yaml python grugthink.py multi-bot
 ```
 
-Secrets (Discord tokens, LLM/API keys, Sentry DSN) are supplied at runtime via
-config/env or the dashboard - never hardcode them in source. If you fork a
-personality, keep it in `personalities/`.
+Use `grugthink.py` (which adds `src/` to `sys.path`) or the `docker/` image to run the platform. In multi-bot mode, set `GRUGTHINK_CONFIG_PATH` to point at your local config file instead of the container default `/data/grugthink_config.yaml`.
+
+Secrets (Discord tokens, LLM/API keys, Sentry DSN) are supplied at runtime via config/env or the dashboard - never hardcode them in source. If you fork a personality, keep it in `personalities/`.
 
 ## LLM engine (v2: spark-gateway native)
 
-Chat and embeddings run against the owned, in-cluster **spark-gateway**
-(OpenAI-compatible) via `src/grugthink/llm.py` - no SaaS keys, no `torch`/
-`sentence-transformers`. Configure with:
+Chat and embeddings run against the owned, in-cluster **spark-gateway** (OpenAI-compatible) via `src/grugthink/llm.py` - no `torch`/`sentence-transformers`. Configure with:
 
-- `SPARK_GATEWAY_URL` (or `OLLAMA_URLS`) - the gateway base URL, e.g.
-  `http://spark-gateway.spark-gateway.svc:8080`.
-- `GRUGTHINK_LLM_MODEL` - chat model (default `nemotron-3-nano:30b-a3b-q4_K_M`).
-- `GRUGTHINK_EMBED_MODEL` - embedding model (default `nomic-embed-text`).
+- `SPARK_GATEWAY_URL` (or `GRUGTHINK_LLM_URL` / `OLLAMA_URLS`) - the gateway base URL, e.g. `http://spark-gateway.spark-gateway.svc:8080`.
+- `GRUGTHINK_LLM_MODEL` - chat model (default `poolside/Laguna-S-2.1-NVFP4`).
+- `GRUGTHINK_EMBED_MODEL` - embedding model (default `nomic-embed-text:v1.5`).
 
-Leaving Gemini unset (`GEMINI_API_KEY` empty) keeps the bot fully on the
-gateway. If the gateway is unreachable a chat degrades to a canned in-character
-line and memory falls back to keyword search - it never crashes the bot.
+### Chat reply fallback ladder
+
+Discord chat replies walk `backend_ladder()` in `src/grugthink/bot/llm_clients.py` in order, engaging later tiers only when earlier tiers return no usable reply:
+
+1. **Ollama** (`OLLAMA_URLS`) - always-tried-first primary via `spark-gateway` or local Ollama.
+2. **Poolside** (`POOLSIDE_API_KEY`) - single-shot fallback tier 1.
+3. **OpenRouter** (`OPENROUTER_API_KEY`) - single-shot fallback tier 2.
+4. **Gemini** (`GEMINI_API_KEY` / `USE_GEMINI`) - final fallback tier when `GEMINI_API_KEY` is configured (`USE_GEMINI` is derived from it).
+
+Leaving the fallback keys unset keeps the bot fully on the primary gateway. If all configured backends are unreachable, chat degrades to a canned in-character line and memory falls back to keyword search - it never crashes the bot.
 
 ## Status
 
