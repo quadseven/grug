@@ -266,4 +266,58 @@ describe("static landing page (web/public/index.html)", () => {
     const tabletBlock = css.match(/@media\s*\(max-width:\s*760px\)\{([\s\S]*?)\n\s*\}/)?.[1] ?? "";
     expect(tabletBlock).toMatch(/\.cta-grid\{[^}]*grid-template-columns:\s*1fr/);
   });
+
+  it("loads WebP assets with async decoding, eager high-priority hero, and lazy below-the-fold portraits", async () => {
+    // Source: static page image optimization contract — index.html, Privacy.html,
+    // and Terms.html reference existing .webp files under web/public/ with
+    // decoding="async"; above-the-fold brand mark and hero stay eager with
+    // fetchpriority="high" on .grug-img; all 8 below-the-fold .persona-portrait
+    // images set loading="lazy"; Admin.tsx matches Dashboard.tsx and PageShell.tsx
+    // by using /assets/thumb/grug-angry.webp with decoding="async".
+    const { existsSync, readFileSync } = await import(/* @vite-ignore */ fsModule);
+    const { dirname, resolve } = await import(/* @vite-ignore */ pathModule);
+    const { fileURLToPath } = await import(/* @vite-ignore */ urlModule);
+    const here = dirname(fileURLToPath(import.meta.url));
+    const publicDir = resolve(here, "..", "..", "public");
+
+    for (const page of ["index.html", "Privacy.html", "Terms.html"]) {
+      const html = readFileSync(resolve(publicDir, page), "utf8");
+      const doc = parseLandingDocument(html);
+      const imgs = Array.from(doc.querySelectorAll("img"));
+      expect(imgs.length, `${page} should contain at least one img`).toBeGreaterThan(0);
+
+      for (const img of imgs) {
+        const src = img.getAttribute("src") ?? "";
+        expect(src, `${page} img src should be a .webp asset`).toMatch(/\.webp$/);
+        const assetPath = resolve(publicDir, src.replace(/^\/+/, ""));
+        expect(existsSync(assetPath), `${page} references missing asset ${src}`).toBe(true);
+        expect(img.getAttribute("decoding"), `${page} img ${src} should set decoding="async"`).toBe("async");
+      }
+
+      const brandImg = doc.querySelector(".brand-mark img");
+      expect(brandImg, `${page} should include .brand-mark img`).not.toBeNull();
+      expect(brandImg?.getAttribute("src")).toBe("assets/thumb/grug-angry.webp");
+      expect(brandImg?.getAttribute("loading")).toBeNull();
+    }
+
+    const landingDoc = parseLandingDocument(await loadLandingHtml());
+    const heroImg = landingDoc.querySelector("img.grug-img");
+    expect(heroImg).not.toBeNull();
+    expect(heroImg?.getAttribute("src")).toBe("assets/grug-clean.webp");
+    expect(heroImg?.getAttribute("fetchpriority")).toBe("high");
+    expect(heroImg?.getAttribute("loading")).toBeNull();
+
+    const portraits = Array.from(landingDoc.querySelectorAll("img.persona-portrait"));
+    expect(portraits).toHaveLength(8);
+    for (const portrait of portraits) {
+      expect(portrait.getAttribute("src")).toMatch(/^assets\/thumb\/[^/]+\.webp$/);
+      expect(portrait.getAttribute("loading")).toBe("lazy");
+      expect(portrait.getAttribute("decoding")).toBe("async");
+    }
+
+    const adminSource = readFileSync(resolve(here, "..", "routes", "Admin.tsx"), "utf8");
+    expect(adminSource).toContain('src="/assets/thumb/grug-angry.webp"');
+    expect(adminSource).toMatch(/<img[^>]*src="\/assets\/thumb\/grug-angry\.webp"[^>]*decoding="async"/);
+    expect(adminSource).not.toContain("/assets/grug-angry.png");
+  });
 });

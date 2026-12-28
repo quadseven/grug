@@ -64,7 +64,7 @@ export function Admin() {
       userChip={
         <div className="userchip">
           <div className="who"><b>@{me.data.login}</b><span>admin</span></div>
-          <span className="av"><img src="/assets/grug-angry.png" alt="" /></span>
+          <span className="av"><img src="/assets/thumb/grug-angry.webp" alt="" decoding="async" /></span>
           <SignOutButton />
         </div>
       }
