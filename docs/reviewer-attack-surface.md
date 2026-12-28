@@ -5,7 +5,8 @@ part of what an attacker can reach. This page lists every place Grug executes
 or obeys content a pull request controls. It is the result of the #1574 audit
 (2026-11-01) and describes classes of issue, not exploits.
 
-`test_reviewer_hardening.py` holds the analyzer and base-commit rows below.
+`services/webhook/tests/test_reviewer_hardening.py` holds the analyzer,
+base-commit, and doc-drift claims below.
 
 ## Rule
 
@@ -47,7 +48,7 @@ Opengrep is unpacked at image build time so scans share immutable engine code.
 | `/grug` commands | Reruns, `/grug fix`, `/grug docstrings`, `/grug tests`, removal acceptance | Comment | Gated by the commenter's access |
 | Diff, changed files, PR title and body, linked issues | Prompt, labeled as untrusted data | Head | Data, and #1569 quarantines metadata on sensitive paths |
 | CI check-run names | Prompt, labeled as data | Head | Data |
-| Inline suppression comments | Which analyzer findings exist | Head | Open, #1579 |
+| Inline suppression comments | Which analyzer findings exist | Head; `lint.py` (`--ignore-noqa`), `analyzers.py` (`--disable-nosem`), and `sast.py` (`--disable-nosem`) disable in-file suppressions and `suppression_scope.py` re-applies base-commit directives only | Base only; PR-added suppressions stay advisory, #1579 |
 
 "Base commit" is the PR's own base on every pass when the PR targets the
 default branch, kept apart from a Living Hunt's diff start, which is a PR
@@ -72,13 +73,26 @@ Read from the App's public record on 2026-11-01.
 | `checks` | `write` | `write` | None |
 | `issues` | `write` | `write` for comments and labels | None |
 | `pull_requests` | `write` | `write` | None |
-| `contents` | `write` | `read` for review, `write` only for `/grug fix`, `/grug docstrings`, `/grug tests`, and thread resolution | Shared with every review token |
-| `administration` | `write` | `read` for detection, `write` only for ruleset enforcement | Shared with every review token, undocumented until this audit |
+| `contents` | `write` | `read` for review, `write` only for `/grug fix`, `/grug docstrings`, `/grug tests`, and thread resolution | Down-scoped in code (#1577): `read` on `review` and `ruleset` tokens, `write` only on `commit` tokens; App-level grant remains shared until #1500 |
+| `administration` | `write` | `read` for detection, `write` only for ruleset enforcement | Down-scoped in code (#1577): omitted (`none`) on `review` and `commit` tokens, `write` only on `ruleset` tokens; optional grant documented in `docs/app-permissions.md` |
 
-Every installation token carries the whole grant, so a token used to post a
-comment can also push and change rulesets. #1577 narrows tokens by purpose in
-code. Separating the commenting identity from the pushing identity needs a
-second App, which a person registers, and #1500 depends on that decision.
+Installation tokens are down-scoped by purpose in
+`services/_shared/github_app_auth/__init__.py` (`TokenPurpose`,
+`_PURPOSE_CEILINGS`, `purpose_permissions()`, and `get_install_token()`,
+shipped in #1577, aligned with `docs/app-permissions.md`). `get_install_token()`
+defaults to `review`, caps unlisted granted permissions at `read`, drops
+`secrets` and `workflows`, and never requests a permission the installation
+lacks:
+
+| Purpose | `contents` | `administration` | Shared writes |
+| --- | --- | --- | --- |
+| `review` | `read` | `none` | `checks`, `issues`, `pull_requests`, `statuses` |
+| `ruleset` | `read` | `write` | `checks`, `issues`, `pull_requests`, `statuses` |
+| `commit` | `write` | `none` | `checks`, `issues`, `pull_requests`, `statuses` |
+
+Separating the commenting identity from the pushing identity at the GitHub App
+level still needs a second App, which a person registers, and #1500 remains
+open pending that decision.
 
 ## Verification
 

@@ -1,7 +1,8 @@
 """grug#1574: a pull request's own files cannot steer or escape the analyzers.
 
 The inventory is docs/reviewer-attack-surface.md. These tests hold its claims
-for the two engines grug runs on PR files.
+for the two engines grug runs on PR files and check the doc for drift against
+shipped hardening controls (#1577, #1579) and docs/app-permissions.md.
 
 The stand-in engine below is deliberately the worst case: it obeys every config
 file it can see and acts on every secret in its environment by connecting to a
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import stat
@@ -428,3 +430,112 @@ def test_repo_docs_are_read_from_the_base_commit(monkeypatch):
 
     assert context and "glossary" in context
     assert set(refs) == {_BASE}
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _read_repo_doc(rel_path: str) -> str:
+    return (_REPO_ROOT / rel_path).read_text(encoding="utf-8")
+
+
+def _section_lines(doc_text: str, heading: str) -> list[str]:
+    """Return lines under an exact `## <heading>` section until the next `## `."""
+    lines = doc_text.splitlines()
+    target = f"## {heading}"
+    start = next((i + 1 for i, line in enumerate(lines) if line.strip() == target), None)
+    if start is None:
+        return []
+    out: list[str] = []
+    for line in lines[start:]:
+        if line.startswith("## "):
+            break
+        out.append(line)
+    return out
+
+
+def _parse_markdown_table(lines: list[str], header_prefix: str) -> list[list[str]]:
+    """Parse data rows from the first markdown table whose header starts with `header_prefix`."""
+    rows: list[list[str]] = []
+    in_table = False
+    for line in lines:
+        if not in_table:
+            if line.startswith(header_prefix):
+                in_table = True
+            continue
+        if not line.startswith("|"):
+            break
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        if all(set(cell) <= {"-", ":", " "} for cell in cells):
+            continue
+        rows.append(cells)
+    return rows
+
+
+def test_attack_surface_doc_matches_token_purpose_ceilings():
+    """Doc-drift guard (#1577): docs/reviewer-attack-surface.md must match
+    TokenPurpose and _PURPOSE_CEILINGS in github_app_auth and must not claim
+    write permissions are shared with every review token."""
+    import github_app_auth as gh
+
+    doc_text = _read_repo_doc("docs/reviewer-attack-surface.md")
+    assert "Shared with every review token" not in doc_text
+
+    section = _section_lines(doc_text, "GitHub App permissions")
+    rows = _parse_markdown_table(section, "| Purpose |")
+    documented = {
+        cells[0].strip("`"): (
+            cells[1].strip("`"),
+            cells[2].strip("`"),
+            set(re.findall(r"`([a-z_]+)`", cells[3])),
+        )
+        for cells in rows
+    }
+
+    expected = {
+        purpose.value: (
+            gh._PURPOSE_CEILINGS[purpose]["contents"],
+            gh._PURPOSE_CEILINGS[purpose]["administration"],
+            {
+                name
+                for name, level in gh._PURPOSE_CEILINGS[purpose].items()
+                if level == "write" and name not in {"contents", "administration"}
+            },
+        )
+        for purpose in gh.TokenPurpose
+    }
+    assert documented == expected
+
+
+def test_attack_surface_doc_records_inline_suppression_hardening_as_shipped():
+    """Doc-drift guard (#1579): docs/reviewer-attack-surface.md must document
+    shipped base-only inline suppression scoping from suppression_scope.py
+    rather than marking #1579 as open."""
+    doc_text = _read_repo_doc("docs/reviewer-attack-surface.md")
+    assert "Open, #1579" not in doc_text
+
+    section = _section_lines(doc_text, "Instructions")
+    rows = _parse_markdown_table(section, "| Source |")
+    matching = [cells for cells in rows if cells[0] == "Inline suppression comments"]
+    assert len(matching) == 1
+    _source, _reaches, read_from, state = matching[0]
+    assert "--ignore-noqa" in read_from
+    assert "--disable-nosem" in read_from
+    assert "suppression_scope.py" in read_from
+    assert "#1579" in state
+    assert "base only" in state.lower()
+    assert "advisory" in state.lower()
+
+
+def test_attack_surface_doc_preserves_app_permissions_anchor_and_open_items():
+    """Doc-drift guard: docs/app-permissions.md links to
+    reviewer-attack-surface.md#github-app-permissions, and #1500 / #1587
+    remain open items until implemented."""
+    app_perms_doc = _read_repo_doc("docs/app-permissions.md")
+    attack_surface_doc = _read_repo_doc("docs/reviewer-attack-surface.md")
+
+    assert "reviewer-attack-surface.md#github-app-permissions" in app_perms_doc
+    assert "## GitHub App permissions" in attack_surface_doc.splitlines()
+    assert "#1500" in attack_surface_doc
+    assert "#1587" in attack_surface_doc
+
