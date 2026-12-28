@@ -86,7 +86,9 @@ Path instructions come first because they name specific files. `.grug.yaml` and 
 
 ## Feature flag defaults
 
-All three deployment switches (`GRUG_QUARANTINED_SECURITY_PASS`, `GRUG_SECOND_LINEAGE_REVIEW`, and `GRUG_COMMENT_BUDGET`) default to **off** in code. In the default Kubernetes manifests (`k8s/webhook-deployment.yaml` and `k8s/consumer-deployment.yaml`), only `GRUG_QUARANTINED_SECURITY_PASS` is enabled (`"1"`), while `GRUG_SECOND_LINEAGE_REVIEW` and `GRUG_COMMENT_BUDGET` remain unset.
+`GRUG_ELDER_FAST_LANE` defaults to **on** in code (`services/_shared/personas/code_reviewer/review_lane.py`): Elder's fast lane is enabled unless the env var is set to `0`, `false`, `off`, or `no`, which puts every review in the full lane.
+
+The other three deployment switches (`GRUG_QUARANTINED_SECURITY_PASS`, `GRUG_SECOND_LINEAGE_REVIEW`, and `GRUG_COMMENT_BUDGET`) default to **off** in code. In the default Kubernetes manifests (`k8s/webhook-deployment.yaml` and `k8s/consumer-deployment.yaml`), only `GRUG_QUARANTINED_SECURITY_PASS` is enabled (`"1"`), while `GRUG_SECOND_LINEAGE_REVIEW` and `GRUG_COMMENT_BUDGET` remain unset.
 
 ## Code-only security pass
 
@@ -111,7 +113,7 @@ Elder puts each pull request in a review lane, decided from the whole base-to-he
 
 On the fast lane Elder runs one shallow pass, with no deep pass and no call to the capped subscription lane, and its check is advisory: a review that read the code passes, and its findings post as review comments to answer. A fast-lane review that could not read the code is neutral and approves nothing. Chief, Guard and every other check are unchanged.
 
-Every Elder summary names the lane and the rule that decided it. `elder_fast_lane: false` puts every PR in the full lane.
+Every Elder summary names the lane and the rule that decided it. `GRUG_ELDER_FAST_LANE` controls the fast lane at the deployment level (default **on**; set to `0`, `false`, `off`, or `no` to force the full lane everywhere), and `elder_fast_lane: false` in `.grug.yaml` puts every PR in that repository in the full lane.
 
 ## Comment budget
 

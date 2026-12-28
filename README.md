@@ -31,7 +31,8 @@ Also on by default:
   finding.
 
 Opt-in per repo: **Smasher** (mutation testing), **Totem** (release notes
-and semver after merge) and **Drum** (scheduled project-health nudges).
+and semver after merge), **Drum** (scheduled project-health nudges) and
+**Drum Nudge** (scheduled suggested-fix nudges on unanswered review threads).
 
 Talk to Grug by commenting on the PR with a slash command. Use no at-sign:
 the bot is `grug-tribe[bot]`, and the at-sign handle belongs to someone else.
@@ -87,9 +88,9 @@ flowchart TB
     end
 
     subgraph k8s["Kubernetes"]
-        webhook["grug-webhook<br/>HMAC verify, then persona dispatch:<br/>Chief, Elder, Guard"]
+        webhook["grug-webhook<br/>HMAC verify, Chief inline,<br/>SQS enqueue for async personas"]
         api["grug-api<br/>OAuth, /me, /installations"]
-        consumer["grug-consumer<br/>Elder reviews from SQS"]
+        consumer["grug-consumer<br/>Elder, Guard, Teller, Smasher<br/>from SQS"]
         poller["grug-poller<br/>CronJob, every 15 min"]
     end
 
@@ -106,7 +107,7 @@ flowchart TB
     pages -- "API calls" --> tunnel
     tunnel --> webhook
     tunnel --> api
-    webhook -- "Elder jobs" --> sqs
+    webhook -- "Elder, Guard, Teller, Smasher jobs" --> sqs
     sqs --> consumer
     consumer --> llm
     k8s -- "state" --> pg
@@ -117,9 +118,9 @@ flowchart TB
 | Part | What it does | Code |
 |---|---|---|
 | web | Landing page and dashboard (React + Vite) on Cloudflare Pages | [`web/`](web/) |
-| grug-webhook | Checks GitHub's signature, runs Chief, starts Guard and Teller, and queues Elder | [`services/webhook/`](services/webhook/) |
-| grug-consumer | Waits for a PR to settle, then runs Elder reviews, reruns and `/grug ask`. When Elder schedules another pass after a degraded review, asks the queue to deliver it again after 30 seconds. A private review keeps each finished cohort for a day, so the next pass reviews only what is left or changed (ADR-0021) | [`services/webhook/consumer.py`](services/webhook/consumer.py) |
-| grug-poller | Recovers missing Chief and Elder checks and polls reactions on Grug's comments | [`services/webhook/poller_handler.py`](services/webhook/poller_handler.py) |
+| grug-webhook | Checks GitHub's signature, runs Chief inline, and queues Elder, Guard, Teller, and Smasher onto SQS | [`services/webhook/`](services/webhook/) |
+| grug-consumer | Waits for a PR to settle, then runs Elder, Guard, Teller, and Smasher jobs from SQS, plus reruns and `/grug ask`. When Elder schedules another pass after a degraded review, asks the queue to deliver it again after 30 seconds. A private review keeps each finished cohort for a day, so the next pass reviews only what is left or changed (ADR-0021) | [`services/webhook/consumer.py`](services/webhook/consumer.py) |
+| grug-poller | Reconciles missing and stuck checks across Chief, Elder, Guard, Teller, and Smasher, and polls reactions on Grug's comments | [`services/webhook/poller_handler.py`](services/webhook/poller_handler.py) |
 | grug-api | GitHub sign-in, the dashboard's reads and writes, admin | [`services/api/`](services/api/) |
 | Personas | Chief, Elder, Guard and the rest, shared by both services | [`services/_shared/personas/`](services/_shared/personas/) |
 | Deploy | Kubernetes manifests, and Pulumi for the AWS side | [`k8s/`](k8s/), [`infra/pulumi/`](infra/pulumi/) |
@@ -148,7 +149,10 @@ make pg-test
 
 Without `GRUG_TEST_DATABASE_URL` the store tests skip, and without
 `opengrep` or `semgrep` on your PATH the SAST rule tests skip; CI has both.
-`make test` runs the first three targets in one go. `scripts-test` ends with
+`make test` runs the first three targets in one go. All three targets are
+hermetic with respect to AWS configuration (they pin fake AWS test defaults
+automatically and clear ambient AWS profiles, so no `AWS_DEFAULT_REGION` or
+AWS credentials are needed locally). `scripts-test` ends with
 `make review-lint`, Elder's own lint rules on the lines you added.
 
 The web app, as `check.web.yml` runs it:
@@ -245,6 +249,8 @@ Grug reviews its own repo, so fill in the Hunt Plan from the
 | `issue-link` | The body links a ticket, e.g. `Refs #N` or `Part of #N` | advisory |
 | `loom-footer` | A PR naming a Loom ticket carries the Loom audit footer | advisory |
 | `in-scope` | Every changed file traces to the linked ticket's scope | advisory |
+| `plan` | Optional `## Plan` section; absent or empty is a skipped pass and never fails a PR | advisory |
+| `hard-wrapped-body` | PR body prose paragraphs and list items are written one paragraph per line rather than hard-wrapped (included only when wrapped prose is found) | advisory |
 
 Text inside HTML comments does not count, so an unfilled template fails.
 Write `Refs #N` rather than a closing keyword: a ticket closes once its
