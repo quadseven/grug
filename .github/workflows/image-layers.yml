@@ -1,0 +1,55 @@
+name: Image layers · the part of the service images that rarely changes
+
+# Stores the layers of services/Dockerfile's `runtime` stage for the image
+# builds of pull requests and deploys (.github/actions/image-layers). A run on
+# main starts from this week's layers and stores nothing when they are still
+# right, so a new Python base is taken up within a day. The first run of a week
+# finds none and installs the packages afresh, so security updates arrive.
+# A pull request that changes this mechanism stores layers only for itself.
+
+on:
+  schedule:
+    - cron: '7 0 * * *'
+  push:
+    branches: [main]
+    paths: &paths
+      - 'services/Dockerfile'
+      - 'services/*/requirements.txt'
+      - 'services/_shared/personas/code_reviewer/analyzer_isolation.c'
+      - 'scripts/build_service_image.sh'
+      - '.github/actions/image-layers/**'
+      - '.github/workflows/image-layers.yml'
+  pull_request:
+    paths: *paths
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-layers-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  store:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/image-layers
+      - name: Build the layers
+        id: build
+        run: |
+          set -euo pipefail
+          for svc in webhook api; do
+            bash scripts/build_service_image.sh "$svc" --store
+          done
+          du -sh .image-layers
+          # The same layers give the same key, and the save is then skipped.
+          echo "key=$(date -u +%G-%V)-$(cat .image-layers/*/index.json | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .image-layers
+          key: image-layers-${{ runner.arch }}-${{ steps.build.outputs.key }}
