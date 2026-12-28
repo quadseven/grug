@@ -26,6 +26,7 @@ def _no_ambient_ra_config(monkeypatch):
     # The Chief self-heal pass has its own tests (test_chief_self_heal.py);
     # here it must not reach GitHub through the real token wrapper.
     monkeypatch.setattr("chief_self_heal.self_heal_installs", lambda installs: (0, 0))
+    monkeypatch.setattr("silent_repos.report_silent_repos", lambda installs: (0, 0))
     # The deep publish retry pass reads the store; its own tests live in
     # test_deep_publish_retry.py.
     monkeypatch.setattr(poller_handler, "_deep_publish_retry_pass", lambda: (0, 0))
@@ -183,6 +184,8 @@ def test_poller_polls_each_allowlisted_install(monkeypatch):
         "enforcement_emitted": 0,
         "enforcement_skipped": 0,
         "enforcement_failed_installs": 0,
+        "silent_repos": 0,
+        "silent_repo_failed_installs": 0,
     }
 
 
@@ -332,6 +335,8 @@ def test_poller_skips_installs_with_no_records(monkeypatch):
         "enforcement_emitted": 0,
         "enforcement_skipped": 0,
         "enforcement_failed_installs": 0,
+        "silent_repos": 0,
+        "silent_repo_failed_installs": 0,
     }
 
 
@@ -584,6 +589,8 @@ def test_poller_all_installs_fail_logs_error(monkeypatch, caplog):
         "deep_publish_retry_failed": 0,
         "install_reconciliation_repaired": 0,
         "install_reconciliation_stale": 0,
+        "silent_repos": 0,
+        "silent_repo_failed_installs": 0,
         "install_reconciliation_failed": 0,
         "enforcement_emitted": 0,
         "enforcement_skipped": 0,
@@ -634,6 +641,8 @@ def test_poller_no_installs_is_a_clean_noop(monkeypatch):
         "enforcement_emitted": 0,
         "enforcement_skipped": 0,
         "enforcement_failed_installs": 0,
+        "silent_repos": 0,
+        "silent_repo_failed_installs": 0,
     }
 
 

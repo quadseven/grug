@@ -39,6 +39,10 @@ The same streak, issue and close serve one more alert, `UNLISTED_MODEL`
 answers then never count, so a clean private pull request on a sensitive path
 is never approved. A reply from a listed model closes it.
 
+`UNSEEN_REPOS` (#2362) shares the issue and the close, but not the day:
+the poller finds repos that left the App's list, which can wait days for a
+person, so one outage keeps one issue however long it lasts.
+
 - Unset `GRUG_OPERATOR_ALERT_REPO` turns the alert off; the log line stays.
 - Later events that day refresh the same issue, at most once per
   `_REFRESH_SECONDS` per process.
@@ -67,6 +71,7 @@ ALERT_REPO_ENV = "GRUG_OPERATOR_ALERT_REPO"
 ALERT_LABEL = "loom:factory"
 # Stands where a backend name does; no backend has this name.
 UNLISTED_MODEL = "self-hosted-model-not-listed"
+UNSEEN_REPOS = "repos-the-app-cannot-see"
 _GH_API = "https://api.github.com"
 _TIMEOUT = 10
 _REFRESH_SECONDS = 3600
@@ -98,16 +103,34 @@ def _claim_key(backend: str, day: str) -> str:
 def _title(backend: str, day: str) -> str:
     if backend == UNLISTED_MODEL:
         return f"[grug] The self-hosted review model is on no list ({day})"
+    if backend == UNSEEN_REPOS:
+        return f"[grug] The App can no longer see some repos (since {day})"
     return f"[grug] LLM backend unusable: {backend} ({day})"
 
 
+def _utc(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+
+
 def _body(backend: str, status: int, day: str, last_seen: str, streak: dict[str, Any]) -> str:
-    since = datetime.fromtimestamp(streak["since"], timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+    since = _utc(streak["since"])
     if backend == UNLISTED_MODEL:
         return "\n".join([
             f"Every self-hosted review answer since {since} ({streak['count']} in a row, last seen {last_seen}) names a model that is on neither `GRUG_CAVE_TRUSTED_EMPTY_MODELS` nor `GRUG_CAVE_SECOND_LOOK_MODELS`. Its empty answers never count, so a clean private pull request on a sensitive path cannot be approved.",
             "",
             "Measure how often the model answers empty on a real fault before its name goes on a list (#2350). The name is in the consumer log under `llm_cave_model_not_listed`; it is not copied here. Grug closes this issue when a listed model answers again.",
+            "",
+            _marker(backend, day),
+        ])
+    if backend == UNSEEN_REPOS:
+        return "\n".join([
+            f"The App's own repository list has not named these repos for a day or longer (last checked {last_seen}). Grug gets no event from them, so their pull requests get no check and no review (#2362).",
+            "",
+            "| Repo id | Missing since (UTC) |",
+            "|---|---|",
+            *(f"| {r['id']} | {_utc(r['since'])} |" for r in streak["repos"]),
+            "",
+            "Put each repo back under the App's repository access, or add its id to `GRUG_REPOS_OFF_ON_PURPOSE` when it was taken off on purpose. The ids stand here without names because a repo may be private. Grug closes this issue when none is left.",
             "",
             _marker(backend, day),
         ])
@@ -291,6 +314,32 @@ def raise_backend_unusable(backend: str, status: int, *, now: datetime | None = 
     return outcome
 
 
+def raise_repos_unseen(repos: list[dict[str, Any]], *, now: datetime) -> str:
+    """Open or refresh the one issue that lists `repos` (`{"id", "since"}`),
+    each already missing long enough. Synchronous and never raises; returns
+    `disabled`, `opened`, `refreshed`, `skipped`, `recovered` or `failed`."""
+    target = _alert_repo()
+    if target is None:
+        return "disabled"
+    try:
+        from adapters.install_store import note_backend_failure_streak
+
+        def note() -> dict[str, Any]:
+            return note_backend_failure_streak(
+                UNSEEN_REPOS, now=now.timestamp(), min_answers=2, min_seconds=0,
+            )
+
+        # The store marks a streak as alerted from its second answer on at the
+        # earliest, and only a marked one gets its issue closed.
+        streak = note()
+        if not streak["alerted"]:
+            streak = note()
+        return _write_issue(target, UNSEEN_REPOS, 0, now, {**streak, "repos": repos})
+    except Exception as e:  # noqa: BLE001 - an alert must never fail the work
+        _log_failed(UNSEEN_REPOS, e, step="write")
+        return "failed"
+
+
 def _write_issue(
     target: tuple[str, str], backend: str, status: int, now: datetime, streak: dict[str, Any],
 ) -> str:
@@ -300,7 +349,8 @@ def _write_issue(
     from github_app_auth import with_install_token_retry
 
     owner, repo = target
-    day = now.strftime("%Y-%m-%d")
+    # Repos wait for a person: one issue per outage, not one per day.
+    day = _utc(streak["since"])[:10] if backend == UNSEEN_REPOS else now.strftime("%Y-%m-%d")
     claim_key = _claim_key(backend, day)
     body = _body(backend, status, day, now.strftime("%H:%M:%SZ"), streak)
     claimed = False
