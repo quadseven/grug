@@ -1442,6 +1442,20 @@ def test_check_run_reconcile_flag_and_targeting(pg):
     assert store.list_check_run_reconcile_repos(5) == [{"id": 301, "full_name": "o/on"}]
 
 
+def test_in_scope_blocking_round_trip(pg):
+    """Chief reads `tpm_in_scope_blocking`; a store that does not keep it
+    leaves the `in-scope` row advisory whatever the operator saved."""
+    from adapters import pg_install_store as store
+
+    assert store.get_repo_config(5, 401)["tpm_in_scope_blocking"] is False
+    store.set_repo_config(install_id=5, repo_id=401, repo_full_name="o/r",
+                          updated_by_user_id="9", tpm_in_scope_blocking=True)
+    assert store.get_repo_config(5, 401)["tpm_in_scope_blocking"] is True
+    store.set_repo_config(install_id=5, repo_id=401, repo_full_name="o/r",
+                          updated_by_user_id="9", dep_watch_enabled=True)
+    assert store.get_repo_config(5, 401)["tpm_in_scope_blocking"] is True
+
+
 def test_complexity_caps_round_trip(pg):
     """grug#1041: per-repo complexity caps are ints. An absent row and an
     absent field both read back as None (the scanner then applies its env

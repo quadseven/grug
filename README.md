@@ -244,7 +244,7 @@ Grug reviews its own repo, so fill in the Hunt Plan from the
 | `operator-hold` | Every step under `## Operator steps before merge` is checked and no unchecked box says to hold the merge | yes |
 | `issue-link` | The body links a ticket, e.g. `Refs #N` or `Part of #N` | advisory |
 | `loom-footer` | A PR naming a Loom ticket carries the Loom audit footer | advisory |
-| `in-scope` | Every changed file traces to the linked ticket's scope | advisory |
+| `in-scope` | Every changed file traces to the linked ticket's scope | advisory; blocks where `tpm_in_scope_blocking` is set for the repository |
 
 Text inside HTML comments does not count, so an unfilled template fails.
 Write `Refs #N` rather than a closing keyword: a ticket closes once its

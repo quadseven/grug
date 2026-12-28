@@ -473,6 +473,24 @@ def test_update_repo_config_uses_cache_and_keeps_uncapped_miss_pagination(monkey
         assert calls["count"] == 12
 
 
+def test_update_repo_config_saves_in_scope_blocking(monkeypatch):
+    """The payload field reaches the store; unset stays None, "leave it"."""
+    import installations as inst
+
+    saved = []
+    monkeypatch.setattr(inst, "get_installation", lambda iid: {"installed_by_user_id": "100"})
+    monkeypatch.setattr(inst, "_resolve_repo_from_github", lambda *a, **k: ("myorg/r1", "main"))
+    monkeypatch.setattr(inst, "_lookup_cached_repo", lambda *a: ("myorg/r1", "main"))
+    monkeypatch.setattr(inst, "get_repo_config", lambda iid, rid: {})
+    monkeypatch.setattr(inst, "set_repo_config", lambda **kw: saved.append(kw) or {})
+    monkeypatch.setattr(inst, "_sync_enforcement_after_save", lambda *args: None)
+
+    for body in (inst.RepoConfigPayload(tpm_in_scope_blocking=True), inst.RepoConfigPayload()):
+        inst.update_repo_config(install_id=55, repo_id=1, body=body, user=_user("100"))
+
+    assert [kw["tpm_in_scope_blocking"] for kw in saved] == [True, None]
+
+
 def test_shared_store_index_reused_when_in_process_cache_cold(monkeypatch):
     """Cross-replica reuse: when in-process cache is cold, _lookup_cached_repo
     reads from grug_kv (get_install_repo_index) and skips GitHub pagination."""
