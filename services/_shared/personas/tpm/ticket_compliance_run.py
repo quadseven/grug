@@ -15,11 +15,14 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Callable
+from typing import Any
 from urllib.parse import quote
 
 import httpx  # type: ignore
 
 from github_app_auth import get_app_id
+from personas.tpm.dor_checks import IssueFetcher
 from personas.tpm.ticket_compliance import (
     acceptance_criteria,
     advisory_markdown,
@@ -27,7 +30,7 @@ from personas.tpm.ticket_compliance import (
     diff_signals,
     unaddressed_criteria,
 )
-from personas.tpm.sibling_evidence import delivered_criteria
+from personas.tpm.sibling_evidence import SiblingFetcher, delivered_criteria
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.persona.tpm.ticket_compliance")
 
@@ -38,6 +41,7 @@ _MARKER = "<!-- grug-chief:ticket-compliance -->"
 # into dozens of API calls / a giant comment.
 _MAX_ISSUES = 5
 _MAX_FILES = 300
+_UNSET: Any = object()
 
 
 def _headers(token: str) -> dict[str, str]:
@@ -127,6 +131,77 @@ def _find_marker_comment(token: str, owner: str, repo: str, pr_number: int) -> i
     return None
 
 
+def _is_own_app_comment(comment: dict[str, Any], own_app_id: str) -> bool:
+    app = comment.get("performed_via_github_app")
+    return bool(app and str(app.get("id")) == own_app_id)
+
+
+def _scan_advisory_page(
+    batch: list[dict[str, Any]],
+    own_app_id: str,
+    board_match: tuple[int, str] | None,
+    chief_marker_id: int | None,
+) -> tuple[tuple[int, str] | None, int | None, bool]:
+    """Inspect one page of comments; returns `(board_match, chief_marker_id, done)`."""
+    from personas import board, board_client
+
+    for c in batch:
+        if not _is_own_app_comment(c, own_app_id):
+            continue
+        body = c.get("body") or ""
+        cid = int(c["id"])
+        if board_match is None and (
+            board.is_board(body) or any(m in body for m in board_client.LEGACY_MARKERS)
+        ):
+            board_match = (cid, body)
+            if board.extract_section(body, "chief"):
+                return board_match, chief_marker_id, True
+        if chief_marker_id is None and _MARKER in body:
+            chief_marker_id = cid
+        if board_match is not None and chief_marker_id is not None:
+            return board_match, chief_marker_id, True
+    return board_match, chief_marker_id, False
+
+
+def _scan_advisory_comments(
+    token: str, owner: str, repo: str, pr_number: int,
+) -> tuple[tuple[int, str] | None, int | None, bool]:
+    """Single paginated pass over PR comments locating the board and any Chief advisory.
+
+    Returns `(board_match, chief_marker_id, has_advisory)`:
+      - `board_match` is the first App-authored board or legacy-marker comment,
+        matching `board_client.find_board(..., app_id=own_app_id)` semantics.
+      - `chief_marker_id` is the first App-authored comment containing `_MARKER`.
+      - `has_advisory` is True when `board_match` carries a `chief` section OR
+        a legacy `_MARKER` comment exists (even if an Elder legacy comment
+        appears earlier in the thread).
+    """
+    own_app_id = get_app_id()
+    board_match: tuple[int, str] | None = None
+    chief_marker_id: int | None = None
+    for page in range(1, 21):
+        resp = httpx.get(
+            f"{_API}/repos/{_repo_path(owner, repo)}/issues/{pr_number}/comments",
+            params={"per_page": 100, "page": page},
+            headers=_headers(token),
+            timeout=_TIMEOUT,
+        )
+        resp.raise_for_status()
+        batch = resp.json() or []
+        board_match, chief_marker_id, done = _scan_advisory_page(
+            batch, own_app_id, board_match, chief_marker_id,
+        )
+        if done:
+            return board_match, chief_marker_id, True
+        if len(batch) < 100:
+            return board_match, chief_marker_id, chief_marker_id is not None
+    log.warning(
+        "ticket_compliance_marker_scan_capped",
+        extra={"repo": f"{owner}/{repo}", "pr": pr_number},
+    )
+    return board_match, chief_marker_id, chief_marker_id is not None
+
+
 def _has_existing_advisory(
     token: str, owner: str, repo: str, pr_number: int,
 ) -> bool:
@@ -137,22 +212,8 @@ def _has_existing_advisory(
     section inside the board. Checking only one of them leaves the other
     permanently stale.
     """
-    try:
-        from personas import board, board_client
-        found = board_client.find_board(
-            token, owner, repo, pr_number, app_id=get_app_id(),
-        )
-        if found is not None and board.extract_section(found[1], "chief"):
-            return True
-    except (httpx.HTTPStatusError, httpx.RequestError) as e:
-        # Unknown, not absent. Falling through to the legacy check is the
-        # conservative read: worst case we skip one clear-up, versus posting a
-        # duplicate advisory on a PR that already has one.
-        log.warning(
-            "chief_board_lookup_failed",
-            extra={"pr": f"{owner}/{repo}#{pr_number}", "kind": type(e).__name__},
-        )
-    return _find_marker_comment(token, owner, repo, pr_number) is not None
+    _, _, has_advisory = _scan_advisory_comments(token, owner, repo, pr_number)
+    return has_advisory
 
 
 # Chief's verdict, used ONLY when Chief is the persona that creates the board.
@@ -163,7 +224,10 @@ _CHIEF_CREATE_HEADER = "### Grug say **HOLD**. Ticket not ready for hunt."
 
 def _upsert_comment(
     token: str, owner: str, repo: str, pr_number: int, body: str,
-    *, create_if_absent: bool = True,
+    *,
+    create_if_absent: bool = True,
+    existing_board: tuple[int, str] | None = _UNSET,
+    existing_marker_id: int | None = _UNSET,
 ) -> None:
     """Write Chief's advisory as a SECTION of the shared board (#791).
 
@@ -182,18 +246,22 @@ def _upsert_comment(
     """
     try:
         from personas import board_client
-        board_client.upsert_board_section(
-            token, owner, repo, pr_number,
-            key="chief",
-            section=body.replace(_MARKER, "").strip(),
-            header_on_create=_CHIEF_CREATE_HEADER,
-            create_if_absent=create_if_absent,
+        upsert_kwargs: dict[str, Any] = {
+            "key": "chief",
+            "section": body.replace(_MARKER, "").strip(),
+            "header_on_create": _CHIEF_CREATE_HEADER,
+            "create_if_absent": create_if_absent,
             # WITHOUT this, `_MARKER` is a legacy board marker, so a human who
             # quotes it in a PR discussion looks exactly like the board and
             # gets their comment overwritten. `_find_marker_comment` has always
             # checked app identity (#560); moving to the board in #797 dropped
             # the check on the way past.
-            app_id=get_app_id(),
+            "app_id": get_app_id(),
+        }
+        if existing_board is not _UNSET:
+            upsert_kwargs["existing_board"] = existing_board
+        board_client.upsert_board_section(
+            token, owner, repo, pr_number, **upsert_kwargs,
         )
         return
     except (httpx.HTTPStatusError, httpx.RequestError) as e:
@@ -202,7 +270,11 @@ def _upsert_comment(
             extra={"pr": f"{owner}/{repo}#{pr_number}", "kind": type(e).__name__},
         )
 
-    existing = _find_marker_comment(token, owner, repo, pr_number)
+    existing = (
+        _find_marker_comment(token, owner, repo, pr_number)
+        if existing_marker_id is _UNSET
+        else existing_marker_id
+    )
     if existing is not None:
         httpx.patch(
             f"{_API}/repos/{_repo_path(owner, repo)}/issues/comments/{existing}",
@@ -227,13 +299,18 @@ def _upsert_comment(
 def _less_delivered(
     token: str, owner: str, repo: str, number: int, pr_number: int,
     gaps: list[str], ticket_body: str,
+    *, fetch_siblings: SiblingFetcher | None = None,
 ) -> list[str]:
     """`gaps` less those a merged PR on the ticket delivered (grug#1530). A
     failed read leaves them: the advisory says more, never less."""
     from personas.tpm.issue_fetcher import merged_siblings
 
     try:
-        siblings = merged_siblings(token, owner, repo, number, pr_number=pr_number)
+        siblings = (
+            fetch_siblings(number)
+            if fetch_siblings is not None
+            else merged_siblings(token, owner, repo, number, pr_number=pr_number)
+        )
     except (httpx.HTTPStatusError, httpx.RequestError, RuntimeError) as e:
         log.warning("ticket_compliance_siblings_failed",
                     extra={"issue": number, "err": type(e).__name__})
@@ -242,9 +319,26 @@ def _less_delivered(
     return [g for g in gaps if g not in met]
 
 
+def _read_issue_body(
+    token: str, owner: str, repo: str, number: int,
+    *, fetch_issue: IssueFetcher | None = None,
+) -> str | None:
+    if fetch_issue is None:
+        return _issue_body(token, owner, repo, number)
+    try:
+        return fetch_issue(number)
+    except httpx.HTTPStatusError as e:
+        if e.response is not None and e.response.status_code == 404:
+            return None
+        raise
+
+
 def _collect_unaddressed(
     token: str, owner: str, repo: str, refs: list[int], signals: set[str],
     pr_number: int = 0,
+    *,
+    fetch_issue: IssueFetcher | None = None,
+    fetch_siblings: SiblingFetcher | None = None,
 ) -> dict[int, list[str]]:
     """`{issue number: criteria that look unaddressed}` for each linked issue.
 
@@ -255,7 +349,7 @@ def _collect_unaddressed(
     out: dict[int, list[str]] = {}
     for n in refs:
         try:
-            body = _issue_body(token, owner, repo, n)
+            body = _read_issue_body(token, owner, repo, n, fetch_issue=fetch_issue)
         except (httpx.HTTPStatusError, httpx.RequestError) as e:
             log.warning("ticket_compliance_issue_failed",
                         extra={"issue": n, "err": type(e).__name__})
@@ -264,7 +358,10 @@ def _collect_unaddressed(
             continue
         gaps = unaddressed_criteria(acceptance_criteria(body), signals)
         if gaps:
-            gaps = _less_delivered(token, owner, repo, n, pr_number, gaps, body)
+            gaps = _less_delivered(
+                token, owner, repo, n, pr_number, gaps, body,
+                fetch_siblings=fetch_siblings,
+            )
         if gaps:
             out[n] = gaps
     return out
@@ -281,7 +378,10 @@ def _withdraw_advisory(
     other one has been the bug: the board-vs-marker miss (#800) and the
     `if not refs: return` skip (#802).
     """
-    if not _has_existing_advisory(token, owner, repo, pr_number):
+    board_match, chief_marker_id, has_advisory = _scan_advisory_comments(
+        token, owner, repo, pr_number,
+    )
+    if not has_advisory:
         return False
     _upsert_comment(
         token, owner, repo, pr_number, _cleared_body(refs),
@@ -289,6 +389,8 @@ def _withdraw_advisory(
         # board created just to announce "nothing wrong" is an email with no
         # news in it.
         create_if_absent=False,
+        existing_board=board_match,
+        existing_marker_id=chief_marker_id,
     )
     return True
 
@@ -326,7 +428,15 @@ def _emit_metric(flagged: int) -> None:
 
 
 def run_ticket_compliance(
-    token: str, *, owner: str, repo: str, pr_number: int, pr_body: str,
+    token: str,
+    *,
+    owner: str,
+    repo: str,
+    pr_number: int,
+    pr_body: str,
+    fetch_issue: IssueFetcher | None = None,
+    fetch_changed_files: Callable[[], list[str]] | None = None,
+    fetch_siblings: SiblingFetcher | None = None,
 ) -> dict[str, object]:
     """Cross-check the PR diff against the acceptance criteria of each issue
     it claims to close; upsert one advisory comment. Returns a small result
@@ -353,7 +463,11 @@ def run_ticket_compliance(
         return out
 
     try:
-        changed = _changed_files(token, owner, repo, pr_number)
+        changed = (
+            fetch_changed_files()
+            if fetch_changed_files is not None
+            else _changed_files(token, owner, repo, pr_number)
+        )
     except (httpx.HTTPStatusError, httpx.RequestError) as e:
         log.warning("ticket_compliance_files_failed", extra={"err": type(e).__name__})
         return {"checked": 0, "reason": "files fetch failed"}
@@ -361,6 +475,8 @@ def run_ticket_compliance(
 
     all_unaddressed = _collect_unaddressed(
         token, owner, repo, refs, signals, pr_number,
+        fetch_issue=fetch_issue,
+        fetch_siblings=fetch_siblings,
     )
 
     # One comment for the whole PR: concatenate per-issue advisories, or a

@@ -83,20 +83,15 @@ def _install(monkeypatch, routes):
 def test_no_closing_refs_makes_no_writes(monkeypatch):
     """No closing keyword -> nothing checked and nothing written.
 
-    Was `fake.calls == []`. It now costs TWO reads of the comment list: a PR
-    that dropped its closing keyword may still carry a stale advisory, and it
-    can live in either home (a board section, or a pre-#797 marker comment),
-    so `_has_existing_advisory` checks both. Collapsing them into one fetch is
-    possible but would misread a PR carrying an Elder legacy comment ahead of
-    a Chief one - not worth trading correctness for a GET.
-
-    Pinned at 2 so an accidental per-issue N+1 shows up as a failure.
+    A PR that dropped its closing keyword may still carry a stale advisory in
+    either home (a board section, or a pre-#797 marker comment), so
+    `_scan_advisory_comments` checks both in a single paginated pass (1 GET).
     """
     fake = _install(monkeypatch, {})
     res = run.run_ticket_compliance("t", owner="o", repo="r", pr_number=1, pr_body="refs #9 only")
     assert res["checked"] == 0
     assert not any(c[0] in ("post", "patch") for c in fake.calls)
-    assert [c[0] for c in fake.calls] == ["get", "get"]
+    assert [c[0] for c in fake.calls] == ["get"]
     assert all("/issues/1/comments" in c[1] for c in fake.calls)
     assert not any("/issues/9" in str(c[1]) for c in fake.calls)  # no issue fetch
 
@@ -336,3 +331,129 @@ def test_clearing_never_creates_a_board(monkeypatch):
     fake = _install(monkeypatch, routes)
     run.run_ticket_compliance("t", owner="o", repo="r", pr_number=1, pr_body="closes #5")
     assert not any(c[0] == "post" for c in fake.calls)
+
+
+def test_withdraw_advisory_multipage_board_scans_comments_once(monkeypatch):
+    """Clearing a board-hosted Chief advisory on a 3-page PR thread executes
+    at most 1 paginated pass over GET /issues/{pr}/comments before PATCHing."""
+    board_body = run_board.upsert_section(
+        run_board.set_header(run_board.new_board(), "### h"),
+        "chief", "old advisory",
+    )
+    page1 = [{"id": i, "body": "chatter", "performed_via_github_app": None} for i in range(100)]
+    page2 = [{"id": 100 + i, "body": "more", "performed_via_github_app": None} for i in range(100)]
+    page3 = [{
+        "id": 301, "body": board_body,
+        "performed_via_github_app": {"id": 1, "slug": "grug"},
+    }]
+    pages = {1: page1, 2: page2, 3: page3}
+    comment_pages_fetched: list[int] = []
+    patches: list[tuple[str, dict]] = []
+
+    class _PagedHttp:
+        HTTPStatusError = run.httpx.HTTPStatusError
+        RequestError = run.httpx.RequestError
+
+        def get(self, url, **kw):
+            if "/issues/1/comments" in url:
+                p = kw["params"]["page"]
+                comment_pages_fetched.append(p)
+                return _Resp(200, pages.get(p, []))
+            if "/pulls/1/files" in url:
+                return _Resp(200, [{"filename": "nist_ghsa_merged_feed.py"},
+                                   {"filename": "dogstatsd_gauge.py"}])
+            if "/issues/5" in url:
+                return _Resp(200, {"body": _ISSUE})
+            return _Resp(200, [])
+
+        def patch(self, url, **kw):
+            patches.append((url, kw["json"]))
+            return _Resp(200, {})
+
+        def post(self, url, **kw):
+            raise AssertionError("withdraw should not POST")
+
+    fake = _PagedHttp()
+    monkeypatch.setattr(run, "httpx", fake)
+    from personas import board_client
+    monkeypatch.setattr(board_client, "httpx", fake)
+
+    res = run.run_ticket_compliance("t", owner="o", repo="r", pr_number=1, pr_body="closes #5")
+    assert res.get("cleared") is True
+    assert comment_pages_fetched == [1, 2, 3]
+    assert len(patches) == 1 and "/comments/301" in patches[0][0]
+
+
+def test_withdraw_advisory_multipage_elder_before_chief_marker_single_pass(monkeypatch):
+    """When an Elder legacy comment precedes a Chief legacy marker on a later
+    page, a single paginated pass still detects the Chief advisory and patches
+    without re-scanning PR comments."""
+    page1 = [
+        {"id": 10, "body": "<!-- grug-elder-stack -->\nelder", "performed_via_github_app": {"id": 1}},
+        *[{"id": 11 + i, "body": "chatter", "performed_via_github_app": None} for i in range(99)],
+    ]
+    page2 = [
+        {"id": 205, "body": f"{run._MARKER}\nold chief note", "performed_via_github_app": {"id": 1}},
+    ]
+    pages = {1: page1, 2: page2}
+    comment_pages_fetched: list[int] = []
+    patches: list[tuple[str, dict]] = []
+
+    class _PagedHttp:
+        HTTPStatusError = run.httpx.HTTPStatusError
+        RequestError = run.httpx.RequestError
+
+        def get(self, url, **kw):
+            if "/issues/1/comments" in url:
+                p = kw["params"]["page"]
+                comment_pages_fetched.append(p)
+                return _Resp(200, pages.get(p, []))
+            return _Resp(200, [])
+
+        def patch(self, url, **kw):
+            patches.append((url, kw["json"]))
+            return _Resp(200, {})
+
+        def post(self, url, **kw):
+            raise AssertionError("withdraw should not POST")
+
+    fake = _PagedHttp()
+    monkeypatch.setattr(run, "httpx", fake)
+    from personas import board_client
+    monkeypatch.setattr(board_client, "httpx", fake)
+
+    res = run.run_ticket_compliance("t", owner="o", repo="r", pr_number=1, pr_body="refs #9 only")
+    assert res.get("cleared") is True
+    assert comment_pages_fetched == [1, 2]
+    assert len(patches) == 1 and "/comments/10" in patches[0][0]
+
+
+def test_run_ticket_compliance_uses_pre_built_fetchers_without_http_refetch(monkeypatch):
+    """Passing shared fetch_issue, fetch_changed_files, and fetch_siblings skips
+    redundant GET /pulls/{pr}/files, GET /issues/{N}, and merged_siblings calls."""
+    fake = _install(monkeypatch, {("get", "/issues/1/comments"): _Resp(200, [])})
+    calls = {"issue": 0, "files": 0, "siblings": 0}
+
+    def _fetch_issue(n: int) -> str:
+        calls["issue"] += 1
+        return _ISSUE
+
+    def _fetch_files() -> list[str]:
+        calls["files"] += 1
+        return ["services/webhook/consumer.py"]
+
+    def _fetch_siblings(n: int):
+        calls["siblings"] += 1
+        return ()
+
+    res = run.run_ticket_compliance(
+        "t", owner="o", repo="r", pr_number=1, pr_body="closes #5",
+        fetch_issue=_fetch_issue,
+        fetch_changed_files=_fetch_files,
+        fetch_siblings=_fetch_siblings,
+    )
+    assert res["flagged"] == {5: 2}
+    assert calls == {"issue": 1, "files": 1, "siblings": 1}
+    assert not any("/pulls/1/files" in c[1] for c in fake.calls)
+    assert not any("/issues/5" in c[1] for c in fake.calls)
+

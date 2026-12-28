@@ -45,6 +45,7 @@ log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.personas.board_clien
 
 _TIMEOUT = 10
 _MAX_PAGES = 20
+_UNSET: Any = object()
 
 # PRs reviewed before the board existed carry an Elder-private comment. Finding
 # it means we REWRITE it in place; not finding it would post a board beside it,
@@ -216,6 +217,7 @@ def upsert_board_section(
     *, key: str, section: str, header: str | None = None,
     header_on_create: str | None = None,
     app_id: str | None = None, create_if_absent: bool = True,
+    existing_board: tuple[int, str] | None = _UNSET,
 ) -> dict[str, Any]:
     """Merge one persona's section into the board, creating it if absent.
 
@@ -237,10 +239,17 @@ def upsert_board_section(
     saying "3 findings" after they were fixed is stale and wrong, and correcting
     it is free.
 
+    `existing_board`, when supplied (including `None`), reuses a caller's prior
+    PR comment scan instead of paginating `GET /issues/{pr}/comments` again.
+
     Returns an audit dict; never raises past the caller's own error handling.
     """
     base = f"https://api.github.com/repos/{_repo(owner, repo)}"
-    found = find_board(token, owner, repo, pr_number, app_id=app_id)
+    found = (
+        find_board(token, owner, repo, pr_number, app_id=app_id)
+        if existing_board is _UNSET
+        else existing_board
+    )
 
     if found is None and not create_if_absent:
         log.info(

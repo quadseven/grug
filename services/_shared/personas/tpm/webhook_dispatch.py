@@ -72,8 +72,9 @@ def dispatch_pull_request(ctx: PullRequestContext) -> dict[str, str]:
     try:
         from personas.publish_check import PUBLISH_FAILED  # type: ignore
         from personas.tpm.issue_fetcher import (  # type: ignore
-            build_changed_files_fetcher, build_issue_facts_fetcher,
-            build_issue_fetcher, build_merged_siblings_fetcher,
+            build_changed_files_fetcher, build_chief_fetch_context,
+            build_issue_facts_fetcher, build_issue_fetcher,
+            build_merged_siblings_fetcher,
         )
         from personas.tpm.persona import (  # type: ignore
             _ADVISORY_CHECKS, evaluate_pull_request, is_trusted_operator,
@@ -83,14 +84,21 @@ def dispatch_pull_request(ctx: PullRequestContext) -> dict[str, str]:
         # evaluate_pull_request itself stays pure (spec 0002) -- the
         # fetcher is a parameter, not a call inside the pure function.
         # Built by the SAME builder the `/grug recheck` path uses (#782),
-        # so the two paths cannot drift back into different verdicts.
+        # sharing one request-scoped fetch context across DoR checks and
+        # ticket compliance so the two paths cannot drift or repeat reads.
+        fetch_ctx = build_chief_fetch_context(
+            installation_id=ctx.installation_id,
+            owner=ctx.owner, repo=ctx.repo_name, pr_number=ctx.pr_number,
+        )
         fetcher = build_issue_fetcher(
             installation_id=ctx.installation_id,
             owner=ctx.owner, repo=ctx.repo_name,
+            fetch_context=fetch_ctx,
         )
         facts_fetcher = build_issue_facts_fetcher(
             installation_id=ctx.installation_id,
             owner=ctx.owner, repo=ctx.repo_name,
+            fetch_context=fetch_ctx,
         )
 
         # The PR's changed files: the in-scope check compares them against
@@ -100,6 +108,12 @@ def dispatch_pull_request(ctx: PullRequestContext) -> dict[str, str]:
         fetch_changed_files = build_changed_files_fetcher(
             installation_id=ctx.installation_id,
             owner=ctx.owner, repo=ctx.repo_name, pr_number=ctx.pr_number,
+            fetch_context=fetch_ctx,
+        )
+        fetch_siblings = build_merged_siblings_fetcher(
+            installation_id=ctx.installation_id,
+            owner=ctx.owner, repo=ctx.repo_name, pr_number=ctx.pr_number,
+            fetch_context=fetch_ctx,
         )
 
         # Advisory vs blocking: `in-scope` is advisory by default; org/repo
@@ -134,10 +148,7 @@ def dispatch_pull_request(ctx: PullRequestContext) -> dict[str, str]:
             fetch_issue=fetcher,
             fetch_issue_facts=facts_fetcher,
             fetch_changed_files=fetch_changed_files,
-            fetch_siblings=build_merged_siblings_fetcher(
-                installation_id=ctx.installation_id,
-                owner=ctx.owner, repo=ctx.repo_name, pr_number=ctx.pr_number,
-            ),
+            fetch_siblings=fetch_siblings,
             author_trusted=is_trusted_operator(
                 (ctx.payload or {}).get("pull_request"),
             ),
@@ -170,6 +181,9 @@ def dispatch_pull_request(ctx: PullRequestContext) -> dict[str, str]:
                 lambda token: run_ticket_compliance(
                     token, owner=ctx.owner, repo=ctx.repo_name,
                     pr_number=ctx.pr_number, pr_body=ctx.pr_body,
+                    fetch_issue=fetcher,
+                    fetch_changed_files=fetch_changed_files,
+                    fetch_siblings=fetch_siblings,
                 ),
             )
             log.info("tpm_ticket_compliance", extra={"pr_number": ctx.pr_number, "result": result})
