@@ -48,6 +48,7 @@ OPERATOR_ONLY: dict[str, str] = {
     "issue_dor_enabled": "Chief issue-time advisory; operator manages via API",
     "check_run_reconcile_enabled": "periodic sweep opt-in; operator manages via API",
     "tpm_in_scope_blocking": "makes Chief's advisory in-scope row block; operator manages via API",
+    "tpm_open_box_blocking": "makes Chief's advisory open-box row block; operator manages via API",
 }
 
 

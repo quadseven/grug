@@ -254,7 +254,7 @@ def test_evaluate_pull_request_passes_on_good_body():
 
     assert evaluation.passed is True
     assert evaluation.conclusion == "success"
-    assert len(evaluation.results) == 12  # 12 dor checks (plus the optional plan check)
+    assert len(evaluation.results) == 13  # 13 dor checks (plus the optional plan check)
     assert all(r.passed for r in evaluation.results)
 
 
@@ -283,7 +283,7 @@ def test_evaluate_pull_request_without_fetcher_marks_linked_issue_skipped():
     assert "all 9 checks" not in title
     # All three IO checks name the ticket and have no fetcher here (grug#1034,
     # plus the new in-scope check).
-    assert "7/12 checks (plan first, ticket done, which epic, box proof, in scope skipped)" in title
+    assert "8/13 checks (plan first, ticket done, which epic, box proof, in scope skipped)" in title
 
 
 def test_evaluate_pull_request_fails_on_empty_body():
@@ -328,7 +328,7 @@ def test_evaluate_mixed_advisory_and_blocking_failure():
     assert scope.passed is False
     assert link.passed is False
     title, summary = persona._summary(list(evaluation.results))
-    assert title == "Hunt Plan hold - 1/12 plan checks fail (where stop; see Details) (plan first skipped)"
+    assert title == "Hunt Plan hold - 1/13 plan checks fail (where stop; see Details) (plan first skipped)"
 
 
 def test_evaluate_in_scope_fail_is_advisory_by_default():
@@ -1001,7 +1001,7 @@ def test_operator_hold_blocks_otherwise_compliant_prs_with_agent_attribution(foo
     evaluation = persona.evaluate_pull_request(body + "\n" + hold, author_trusted=trusted)
     assert evaluation.conclusion == "failure"
     failed = [r for r in evaluation.results if not r.passed]
-    assert [r.name for r in failed] == ["operator-hold"]
+    assert [r.name for r in failed] == ["operator-hold", "open-box"]
     assert "maintenance window" in failed[0].detail
 
     ticked = hold.replace("- [ ]", "- [x]")

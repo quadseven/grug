@@ -246,6 +246,7 @@ Grug reviews its own repo, so fill in the Hunt Plan from the
 | `linked-issue-completeness` | Every box of each closing-keyword ticket is ticked, met by a merged PR on that ticket, or quoted `- [x]` with an `Evidence:` line under `## Ticket evidence` | yes |
 | `linked-issue-epic` | Every ticket the body names is an epic or belongs to one | yes |
 | `ticket-evidence` | Every unticked box of each `Refs` or closing-keyword ticket is named under `## Ticket evidence`: ticked with an `Evidence:` line, or in a plain `After the merge:` or `Deferred:` line; behind a closing keyword, only `Evidence:` counts | yes |
+| `open-box` | The body holds no unticked checkbox. What only a later reading can prove is a plain `After the merge:` line, and stays an unticked box on the ticket | advisory; blocks where `tpm_open_box_blocking` is set for the repository, or `GRUG_OPEN_BOX_BLOCKING_OWNERS` names its owner |
 | `operator-hold` | Every step under `## Operator steps before merge` is checked and no unchecked box says to hold the merge | yes |
 | `issue-link` | The body links a ticket, e.g. `Refs #N` or `Part of #N` | advisory |
 | `loom-footer` | A PR naming a Loom ticket carries the Loom audit footer | advisory |

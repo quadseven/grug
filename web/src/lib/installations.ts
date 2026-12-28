@@ -66,6 +66,7 @@ export interface RepoConfig {
   issue_dor_enabled: boolean;
   check_run_reconcile_enabled: boolean;
   tpm_in_scope_blocking: boolean;
+  tpm_open_box_blocking: boolean;
 }
 
 export interface Repo {

@@ -77,7 +77,7 @@ def dispatch_pull_request(ctx: PullRequestContext) -> dict[str, str]:
             build_merged_siblings_fetcher,
         )
         from personas.tpm.persona import (  # type: ignore
-            _ADVISORY_CHECKS, advisory_checks_for, evaluate_pull_request, is_trusted_operator,
+            advisory_checks_for, evaluate_pull_request, is_trusted_operator,
             publish_tpm_evaluation,
         )
         # The fetcher is the only impure boundary of the evaluation:
@@ -116,10 +116,10 @@ def dispatch_pull_request(ctx: PullRequestContext) -> dict[str, str]:
             fetch_context=fetch_ctx,
         )
 
-        # Advisory vs blocking: `in-scope` is advisory by default; org/repo
-        # config (`tpm_in_scope_blocking`) promotes it to blocking. Repo id
-        # lives on the webhook payload's repository object.
-        advisory_checks = _ADVISORY_CHECKS
+        # Advisory vs blocking: `in-scope` and `open-box` are advisory by default;
+        # the repository's config or the deployment promotes them to blocking.
+        # Repo id lives on the webhook payload's repository object.
+        advisory_checks = advisory_checks_for({}, ctx.owner)
         cfg: dict = {}
         try:
             if ctx.repo_config is not None:
@@ -129,7 +129,7 @@ def dispatch_pull_request(ctx: PullRequestContext) -> dict[str, str]:
                 repo_id = ((ctx.payload or {}).get("repository") or {}).get("id")
                 if isinstance(repo_id, int):
                     cfg = get_repo_config(ctx.installation_id, repo_id) or {}
-            advisory_checks = advisory_checks_for(cfg)
+            advisory_checks = advisory_checks_for(cfg, ctx.owner)
         except Exception as exc:  # noqa: BLE001 - config read must not freeze Chief
             log.warning(
                 "tpm_in_scope_config_read_failed",

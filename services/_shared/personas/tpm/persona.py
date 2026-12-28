@@ -27,6 +27,7 @@ from github_checks_client import CheckConclusion
 from personas.publish_check import PUBLISH_FAILED, publish_persona_check
 from personas.tpm.dor_checks import (
     HARD_WRAPPED_BODY,
+    OPEN_BOX,
     CheckResult,
     IssueFactsFetcher,
     IssueFetcher,
@@ -111,25 +112,32 @@ def is_trusted_operator(pr: Mapping[str, Any] | None) -> bool:
     return pr.get("author_association") in _OPERATOR_ASSOCIATIONS
 
 
-_ADVISORY_CHECKS: frozenset[str] = frozenset({"issue-link", "loom-footer", "in-scope"})
+_ADVISORY_CHECKS: frozenset[str] = frozenset({"issue-link", "loom-footer", "in-scope", "open-box"})
 
 
-def advisory_checks_for(repo_config: Mapping[str, Any]) -> frozenset[str]:
+def advisory_checks_for(repo_config: Mapping[str, Any], owner: str) -> frozenset[str]:
     """The advisory rows under one repository's settings. Every path that
-    publishes Chief's check asks this, so they cannot disagree."""
+    publishes Chief's check asks this, so they cannot disagree.
+
+    `open-box` blocks where the repository asks for it, and in every repository
+    of an owner this deployment names in `GRUG_OPEN_BOX_BLOCKING_OWNERS`."""
+    blocking = set()
     if repo_config.get("tpm_in_scope_blocking"):
-        return _ADVISORY_CHECKS - {"in-scope"}
-    return _ADVISORY_CHECKS
+        blocking.add("in-scope")
+    owners = os.getenv("GRUG_OPEN_BOX_BLOCKING_OWNERS", "").lower().replace(",", " ").split()
+    if repo_config.get("tpm_open_box_blocking") or owner.lower() in owners:
+        blocking.add(OPEN_BOX)
+    return _ADVISORY_CHECKS - blocking
 
 
 def _blocking_failures(
     results: Sequence[CheckResult], advisory_checks: frozenset[str] = _ADVISORY_CHECKS,
 ) -> list[CheckResult]:
     """Failed BLOCKING checks — the one predicate behind title, rollup,
-    and `findings_count`. Advisory checks (issue-link, in-scope) don't gate,
+    and `findings_count`. Advisory checks (issue-link, in-scope, open-box) don't gate,
     so they never count; keeping the predicate in one place stops the
     three call sites from drifting (#550 stage-1 audit). `advisory_checks`
-    lets org/repo config promote an advisory check (in-scope) to blocking.
+    lets org/repo config promote an advisory check (in-scope, open-box) to blocking.
     """
     return [
         r for r in results
@@ -154,6 +162,7 @@ _CHECK_DISPLAY: dict[str, str] = {
     "linked-issue-epic": "which epic",
     "ticket-evidence": "box proof",
     "operator-hold": "wait for person",
+    "open-box": "open box",
     "plan": "plan first",
     HARD_WRAPPED_BODY: "body wrapping",
 }

@@ -221,14 +221,18 @@ def main(argv: list[str] | None = None, *, run: Runner = _subprocess_runner) -> 
     fetch_issue, fetch_issue_facts, fetch_changed_files = build_fetchers(
         run, args.repo, args.pr, args.base,
     )
+    # A repository's stored settings are not readable here; the deployment's
+    # switch for an owner is, when it is set in this environment too.
+    advisory = persona.advisory_checks_for({}, args.repo.split("/")[0])
     evaluation = persona.evaluate_pull_request(
         body,
         author_trusted=True,
         fetch_issue=fetch_issue,
         fetch_issue_facts=fetch_issue_facts,
         fetch_changed_files=fetch_changed_files,
+        advisory_checks=advisory,
     )
-    title, summary = persona._summary(list(evaluation.results))
+    title, summary = persona._summary(list(evaluation.results), advisory)
     print(title)
     print()
     print(summary)

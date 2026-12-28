@@ -485,10 +485,11 @@ def test_update_repo_config_saves_in_scope_blocking(monkeypatch):
     monkeypatch.setattr(inst, "set_repo_config", lambda **kw: saved.append(kw) or {})
     monkeypatch.setattr(inst, "_sync_enforcement_after_save", lambda *args: None)
 
-    for body in (inst.RepoConfigPayload(tpm_in_scope_blocking=True), inst.RepoConfigPayload()):
+    for body in (inst.RepoConfigPayload(tpm_in_scope_blocking=True, tpm_open_box_blocking=True), inst.RepoConfigPayload()):
         inst.update_repo_config(install_id=55, repo_id=1, body=body, user=_user("100"))
 
     assert [kw["tpm_in_scope_blocking"] for kw in saved] == [True, None]
+    assert [kw["tpm_open_box_blocking"] for kw in saved] == [True, None]
 
 
 def test_shared_store_index_reused_when_in_process_cache_cold(monkeypatch):

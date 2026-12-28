@@ -148,6 +148,9 @@ spec:
             - {name: DD_SERVICE, value: grug-consumer}
             # grug#818: open one alert issue per dead LLM backend per day here.
             - {name: GRUG_OPERATOR_ALERT_REPO, value: quadseven/grug}
+            # Chief's `open-box` row blocks in every repository of these owners,
+            # besides those whose own settings ask for it. The same in all three.
+            - {name: GRUG_OPEN_BOX_BLOCKING_OWNERS, value: quadseven}
             - {name: DD_ENV, value: prod}
             - name: DD_VERSION
               value: TAG_PLACEHOLDER

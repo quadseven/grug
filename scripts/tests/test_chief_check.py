@@ -249,8 +249,7 @@ def test_create_refuses_missing_epic_and_skipped_read_without_post(tmp_path, cap
 #12
 - [x] The parser keeps  two spaces and `code` verbatim.
   Evidence: test_parser passed, 1 passed
-- [ ] After deploy, the live check passes.
-  Proof: run the read-only live check
+- After the merge: After deploy, the live check passes. Read the live check, good is a pass
 """
     for gh in (TicketGh(parent=None), TicketGh(parent_error=True)):
         code, _ = _create(tmp_path, body, gh, capsys)
@@ -264,8 +263,7 @@ def test_create_posts_once_when_real_chief_passes(tmp_path, capsys):
 #12
 - [x] The parser keeps  two spaces and `code` verbatim.
   Evidence: test_parser passed, 1 passed
-- [ ] After deploy, the live check passes.
-  Proof: run the read-only live check
+- After the merge: After deploy, the live check passes. Read the live check, good is a pass
 """
     code, out = _create(tmp_path, body, gh, capsys)
     assert code == 0 and len(_posts(gh)) == 1 and "https://example.com/pr/99" in out
@@ -286,8 +284,7 @@ def test_create_with_an_empty_success_reply_fails(tmp_path, capsys, reply):
 #12
 - [x] The parser keeps  two spaces and `code` verbatim.
   Evidence: test_parser passed, 1 passed
-- [ ] After deploy, the live check passes.
-  Proof: run the read-only live check
+- After the merge: After deploy, the live check passes. Read the live check, good is a pass
 """
     f = tmp_path / "body.md"; f.write_text(body)
     code = chief_check.main(["--repo", REPO, "--body-file", str(f), "--create-pr",

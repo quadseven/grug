@@ -24,8 +24,9 @@ PERSONA_PATHS = (
 )
 
 # `loom-footer` is the advisory Loom audit-footer check (grug#1201),
-# `in-scope` is the advisory diff-vs-issue-scope check (grug#1195).
-CANONICAL_NAMES = frozenset({"why", "acceptance", "estimate", "scope-fence", "issue-link", "loom-footer", "in-scope"})
+# `in-scope` is the advisory diff-vs-issue-scope check (#1195), `open-box`
+# the unticked-box check that a repository or the deployment makes blocking.
+CANONICAL_NAMES = frozenset({"why", "acceptance", "estimate", "scope-fence", "issue-link", "loom-footer", "in-scope", "open-box"})
 
 
 def _find_advisory_set(tree: ast.Module) -> frozenset[str] | None:

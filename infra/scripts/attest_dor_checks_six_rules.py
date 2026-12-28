@@ -9,7 +9,7 @@ Proves four bools against the real source files:
   - `check_result_is_frozen_dataclass_per_process_gate_concepts`
 
 Asserts that the single shared `services/_shared/personas/tpm/dor_checks.py`
-defines exactly the 11 canonical `check_*` functions (the file name predates the seventh, grug#1034, the eighth, the Loom footer check, the ninth, the operator hold, the tenth, the optional plan check, and the eleventh, the ticket evidence check) matching the rule
+defines exactly the 12 canonical `check_*` functions (the file name predates the seventh, #1034, the eighth, the Loom footer check, the ninth, the operator hold, the tenth, the optional plan check, the eleventh, the ticket evidence check, and the twelfth, the open box check) matching the rule
 names in CONTEXT.md section "Process-gate concepts" AND that the
 `CheckResult` dataclass is declared with `frozen=True` (peer-review HIGH
 found a frozen=False regression that the DorCheck attester falsely passed).
@@ -31,6 +31,7 @@ CANONICAL_RULES: frozenset[str] = frozenset(
      "check_linked_issue_in_epic",
      # A PR that leaves a step to a person before merge fails Chief until ticked.
      "check_operator_hold",
+     "check_open_box",
      # Optional ## Plan acceptance: absent is a skipped pass, never a failure.
      "check_plan",
      # Each unticked box of a delivered ticket is quoted with its proof.

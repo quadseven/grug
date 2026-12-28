@@ -68,6 +68,9 @@ spec:
                 - {name: GRUG_OPERATOR_ALERT_REPO, value: quadseven/grug}
                 # #2362: ids of repos taken off the App on purpose, comma separated.
                 - {name: GRUG_REPOS_OFF_ON_PURPOSE, value: ""}
+                # Chief's `open-box` row blocks in every repository of these owners,
+                # besides those whose own settings ask for it. The same in all three.
+                - {name: GRUG_OPEN_BOX_BLOCKING_OWNERS, value: quadseven}
                 - {name: DD_ENV, value: prod}
                 - name: DD_VERSION
                   value: TAG_PLACEHOLDER
