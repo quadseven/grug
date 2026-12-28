@@ -806,3 +806,57 @@ describe("Conditional panel mounting and WebP thumbnails", () => {
     }
   });
 });
+
+describe("Canonical persona labels, badge count, and Teller copy", () => {
+  it("derives the Personas badge from PERSONAS.length (9), renders canonical persona names, and shows accurate Teller copy", async () => {
+    mount();
+    const personasLabel = await screen.findByText("Personas", { selector: ".lbl" });
+    const personasBtn = personasLabel.closest("button")!;
+    expect(within(personasBtn).getByText("9")).toBeTruthy();
+
+    fireEvent.click(personasBtn);
+
+    for (const canonical of ["Smasher", "Guard", "Elder", "Chief", "Teller", "Totem", "Drum", "Haunt", "Drum Nudge"]) {
+      expect(await personaCard(canonical)).toBeTruthy();
+    }
+    for (const stale of ["Warder", "Pulse", "Sentinel", "Pulse Nudge"]) {
+      expect(screen.queryByRole("heading", { name: stale })).toBeNull();
+    }
+
+    const teller = await personaCard("Teller");
+    expect(teller.textContent).toContain("Hunt Board");
+    expect(teller.textContent).toContain("Check-run summary");
+    expect(teller.textContent).not.toMatch(/mermaid/i);
+    expect(teller.textContent).not.toMatch(/comment-only/i);
+  });
+
+  it("maps both canonical and legacy persona keys in Activity rows to canonical display labels", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+        if (path === "/api/v1/installations/1/activity") {
+          return Promise.resolve(json({
+            activity: [
+              { repo: "acme/app", pr_number: 1, head_sha: "abc1234", persona: "warder", verdict: "pass", summary: "ok", created_at: "2026-01-01T00:00:00Z" },
+              { repo: "acme/app", pr_number: 2, head_sha: "def5678", persona: "pulse", verdict: "pass", summary: "ok", created_at: "2026-01-01T00:00:00Z" },
+              { repo: "acme/app", pr_number: 3, head_sha: "9876543", persona: "sentinel", verdict: "warn", summary: "ok", created_at: "2026-01-01T00:00:00Z" },
+              { repo: "acme/app", pr_number: 4, head_sha: "fedcba9", persona: "pulse_comment_nudge", verdict: "pass", summary: "ok", created_at: "2026-01-01T00:00:00Z" },
+            ],
+          }));
+        }
+        return mockApi(input, init);
+      }),
+    );
+
+    mount();
+    const actRail = await screen.findByText("Activity", { selector: ".lbl" });
+    fireEvent.click(actRail.closest("button")!);
+
+    expect(await screen.findByText("Totem")).toBeTruthy();
+    expect(screen.getByText("Drum")).toBeTruthy();
+    expect(screen.getByText("Haunt")).toBeTruthy();
+    expect(screen.getByText("Drum Nudge")).toBeTruthy();
+  });
+});
+

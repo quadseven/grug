@@ -54,16 +54,6 @@ const DASHBOARD_TAPE_ITEMS = [
 type Panel =
   | "repos" | "personas" | "appearance" | "usage" | "notifications" | "account" | "activity";
 
-const PANELS: { id: Panel; idx: string; label: string; badge?: string }[] = [
-  { id: "repos", idx: "01", label: "Repositories" },
-  { id: "personas", idx: "02", label: "Personas", badge: "8" },
-  { id: "appearance", idx: "03", label: "Appearance" },
-  { id: "usage", idx: "04", label: "Usage & billing" },
-  { id: "notifications", idx: "05", label: "Notifications" },
-  { id: "account", idx: "06", label: "Account & org" },
-  { id: "activity", idx: "07", label: "Activity" },
-];
-
 type PMode = "block" | "warn" | "off";
 
 // The repo-config booleans that carry one persona's mode. OFF = enabled
@@ -92,11 +82,21 @@ const PERSONAS: readonly PersonaDef[] = [
   { id: "guard", code: "F-02", name: "Guard", img: "/assets/thumb/grug_guard.webp", desc: "Watch the cave mouth. Secrets, sick deps, weak IaC, SAST. Evil shall not pass.", meta: ["SCA + secrets", "SAST on diff"], modes: ["block", "warn", "off"], flags: { enabled: "guard_enabled", blocking: "guard_blocking" } },
   { id: "elder", code: "F-03", name: "Elder", img: "/assets/thumb/grug_elder.webp", desc: "Read markings one line at a time. Name the bad omen before it bite. Lore + Omen fused.", meta: ["Cave review", "Markings Board"], modes: ["block", "warn", "off"], flags: { enabled: "code_reviewer_enabled", blocking: "code_reviewer_blocking" } },
   { id: "chief", code: "F-04", name: "Chief", img: "/assets/thumb/grug_chief.webp", desc: "Before the hunt, Chief ask: plan have name? meat counted? path home known?", meta: ["plan checks", "strict mode"], modes: ["block", "warn", "off"], unwired: "Mode not configurable yet. Chief runs while the repo is GUARDED (Repositories panel)." },
-  { id: "teller", code: "F-05", name: "Teller", img: "/assets/thumb/grug_smile.webp", desc: "Tell the tale of the hunt before Elder judge. Walkthrough, map, effort chip.", meta: ["walkthrough", "mermaid"], modes: [], info: "comment-only" },
-  { id: "warder", code: "F-06", name: "Warder", img: "/assets/thumb/grug_mystic.webp", desc: "Shaman at the gate. Changelog scroll, semver hint, ward bad release from tribe.", meta: ["release scroll", "SLO gate"], modes: ["block", "warn", "off"], flags: { enabled: "warder_enabled", blocking: "warder_gate_blocking" } },
-  { id: "pulse", code: "F-07", name: "Pulse", img: "/assets/thumb/grug_mullet.webp", desc: "Walk the camp at night. Poke sleeping hunts Chief already blessed.", meta: ["stale nudge", "scheduled"], modes: [], info: "scheduled" },
-  { id: "sentinel", code: "F-08", name: "Sentinel", img: "/assets/thumb/grug_guard.webp", desc: "Watch hunts that end wrong. Name markings left unanswered when PR close or merge.", meta: ["abandoned findings", "safety net"], modes: [], info: "comment-only" },
-  { id: "pulse_comment_nudge", code: "F-09", name: "Pulse Nudge", img: "/assets/thumb/grug_mullet.webp", desc: "Whisper fixes into stale threads. One suggested-fix reply per unanswered review thread.", meta: ["thread nudge", "scheduled"], modes: [], info: "scheduled" },
+  { id: "teller", code: "F-05", name: "Teller", img: "/assets/thumb/grug_smile.webp", desc: "Tell the tale of the hunt before Elder judge. Check-run summary, Hunt Board walkthrough, effort chip.", meta: ["walkthrough", "Hunt Board"], modes: [], info: "check-run + board" },
+  { id: "warder", code: "F-06", name: "Totem", img: "/assets/thumb/grug_mystic.webp", desc: "Shaman at the gate. Changelog scroll, semver hint, ward bad release from tribe.", meta: ["release scroll", "SLO gate"], modes: ["block", "warn", "off"], flags: { enabled: "warder_enabled", blocking: "warder_gate_blocking" } },
+  { id: "pulse", code: "F-07", name: "Drum", img: "/assets/thumb/grug_mullet.webp", desc: "Walk the camp at night. Poke sleeping hunts Chief already blessed.", meta: ["stale nudge", "scheduled"], modes: [], info: "scheduled" },
+  { id: "sentinel", code: "F-08", name: "Haunt", img: "/assets/thumb/grug_guard.webp", desc: "Watch hunts that end wrong. Name markings left unanswered when PR close or merge.", meta: ["abandoned findings", "safety net"], modes: [], info: "comment-only" },
+  { id: "pulse_comment_nudge", code: "F-09", name: "Drum Nudge", img: "/assets/thumb/grug_mullet.webp", desc: "Whisper fixes into stale threads. One suggested-fix reply per unanswered review thread.", meta: ["thread nudge", "scheduled"], modes: [], info: "scheduled" },
+];
+
+const PANELS: { id: Panel; idx: string; label: string; badge?: string }[] = [
+  { id: "repos", idx: "01", label: "Repositories" },
+  { id: "personas", idx: "02", label: "Personas", badge: String(PERSONAS.length) },
+  { id: "appearance", idx: "03", label: "Appearance" },
+  { id: "usage", idx: "04", label: "Usage & billing" },
+  { id: "notifications", idx: "05", label: "Notifications" },
+  { id: "account", idx: "06", label: "Account & org" },
+  { id: "activity", idx: "07", label: "Activity" },
 ];
 
 // A persona's current mode, read from the repo's stored config.
@@ -727,10 +727,15 @@ const _PERSONA_LABEL: Record<string, string> = {
   elder: "Elder",
   guard: "Guard",
   teller: "Teller",
-  warder: "Warder",
+  totem: "Totem",
+  warder: "Totem",
   smasher: "Smasher",
-  pulse: "Pulse",
-  sentinel: "Sentinel",
+  drum: "Drum",
+  pulse: "Drum",
+  "drum-nudge": "Drum Nudge",
+  pulse_comment_nudge: "Drum Nudge",
+  haunt: "Haunt",
+  sentinel: "Haunt",
 };
 const _VERDICT_SYM: Record<string, string> = { block: "×", warn: "!", pass: "✓", errored: "‼" };
 
