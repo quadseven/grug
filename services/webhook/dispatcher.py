@@ -28,6 +28,13 @@ import logging
 import os
 import re
 import time
+from concurrent.futures import (
+    ALL_COMPLETED,
+    FIRST_COMPLETED,
+    Future,
+    ThreadPoolExecutor,
+    wait,
+)
 from datetime import datetime
 from typing import Any
 
@@ -395,11 +402,44 @@ def _ensure_enforcement_on_pr(
         )
 
 
-def _enforce_on_repos(install_id: int, repositories: list[dict]) -> None:
-    """Best-effort enforcement creation for repos in an install payload."""
-    from github_app_auth import TokenPurpose, with_install_token_retry  # type: ignore
-    from enforcement import ensure_enforcement  # type: ignore
+_DEFAULT_ENFORCE_MAX_WORKERS = 4
+_MAX_ENFORCE_WORKERS = 6
+_DEFAULT_ENFORCE_BUDGET_SECONDS = 6.5
+_MAX_ENFORCE_BUDGET_SECONDS = 7.5
+_ENFORCE_DRAIN_GRACE_SECONDS = 0.25
 
+
+def _enforce_max_workers() -> int:
+    """Resolve bounded worker count for inline installation enforcement."""
+    raw = os.environ.get("GRUG_ENFORCE_MAX_WORKERS", "").strip()
+    if not raw:
+        return _DEFAULT_ENFORCE_MAX_WORKERS
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return _DEFAULT_ENFORCE_MAX_WORKERS
+    return max(1, min(parsed, _MAX_ENFORCE_WORKERS))
+
+
+def _enforce_budget_seconds() -> float:
+    """Resolve wall-clock budget for inline installation enforcement, strictly
+    below GitHub's 10-second webhook ACK timeout."""
+    raw = os.environ.get("GRUG_ENFORCE_INLINE_BUDGET_SECONDS", "").strip()
+    if not raw:
+        return _DEFAULT_ENFORCE_BUDGET_SECONDS
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return _DEFAULT_ENFORCE_BUDGET_SECONDS
+    if parsed <= 0:
+        return _DEFAULT_ENFORCE_BUDGET_SECONDS
+    return min(parsed, _MAX_ENFORCE_BUDGET_SECONDS)
+
+
+def _valid_enforce_targets(
+    repositories: list[dict],
+) -> list[tuple[int, str, str, str, str]]:
+    targets: list[tuple[int, str, str, str, str]] = []
     for repo in repositories:
         repo_id = repo.get("id")
         full_name = repo.get("full_name", "")
@@ -408,35 +448,105 @@ def _enforce_on_repos(install_id: int, repositories: list[dict]) -> None:
         if len(parts) != 2 or not repo_id:
             continue
         owner, repo_name = parts
-        try:
-            with_install_token_retry(
-                install_id,
-                lambda token, o=owner, r=repo_name, db=default_branch, iid=install_id, rid=int(repo_id): (
-                    ensure_enforcement(token, o, r, db, iid, rid)
-                ),
-                purpose=TokenPurpose.RULESET,
-            )
-        except Exception:
-            log.warning(
-                "enforcement_create_failed",
-                extra={"install_id": install_id, "repo": full_name},
-                exc_info=True,
-            )
-        try:
-            from grug_command_labels import ensure_command_labels  # type: ignore
-            import httpx  # type: ignore
-            from botocore.exceptions import BotoCoreError, ClientError  # type: ignore
+        targets.append((int(repo_id), full_name, owner, repo_name, default_branch))
+    return targets
 
-            with_install_token_retry(
-                install_id,
-                lambda token, o=owner, r=repo_name: ensure_command_labels(token, o, r),
+
+def _enforce_single_repo(
+    install_id: int,
+    target: tuple[int, str, str, str, str],
+) -> None:
+    """Best-effort ruleset enforcement + command label setup for one repo."""
+    from botocore.exceptions import BotoCoreError, ClientError  # type: ignore
+    from enforcement import ensure_enforcement  # type: ignore
+    from github_app_auth import TokenPurpose, with_install_token_retry  # type: ignore
+    from grug_command_labels import ensure_command_labels  # type: ignore
+    import httpx  # type: ignore
+
+    repo_id, full_name, owner, repo_name, default_branch = target
+    try:
+        with_install_token_retry(
+            install_id,
+            lambda token, o=owner, r=repo_name, db=default_branch, iid=install_id, rid=repo_id: (
+                ensure_enforcement(token, o, r, db, iid, rid)
+            ),
+            purpose=TokenPurpose.RULESET,
+        )
+    except Exception:
+        log.warning(
+            "enforcement_create_failed",
+            extra={"install_id": install_id, "repo": full_name},
+            exc_info=True,
+        )
+    try:
+        with_install_token_retry(
+            install_id,
+            lambda token, o=owner, r=repo_name: ensure_command_labels(token, o, r),
+        )
+    except (httpx.HTTPError, BotoCoreError, ClientError, RuntimeError) as e:
+        log.warning(
+            "grug_command_labels_ensure_failed",
+            extra={"install_id": install_id, "repo": full_name,
+                   "kind": type(e).__name__},
+        )
+
+
+def _enforce_on_repos(install_id: int, repositories: list[dict]) -> None:
+    """Best-effort parallel enforcement creation for repos in an install
+    payload within a strict monotonic wall-clock budget."""
+    targets = _valid_enforce_targets(repositories)
+    if not targets:
+        return
+
+    workers = min(_enforce_max_workers(), len(targets))
+    budget_s = _enforce_budget_seconds()
+    drain_grace = min(_ENFORCE_DRAIN_GRACE_SECONDS, budget_s * 0.2)
+    hard_deadline = time.monotonic() + budget_s
+    schedule_deadline = hard_deadline - drain_grace
+
+    next_idx = 0
+    total = len(targets)
+    completed_count = 0
+    in_flight: set[Future[None]] = set()
+    executor = ThreadPoolExecutor(max_workers=workers)
+    try:
+        while next_idx < total or in_flight:
+            while len(in_flight) < workers and next_idx < total:
+                if time.monotonic() >= schedule_deadline:
+                    break
+                in_flight.add(
+                    executor.submit(_enforce_single_repo, install_id, targets[next_idx]),
+                )
+                next_idx += 1
+            if not in_flight:
+                break
+            remaining = schedule_deadline - time.monotonic()
+            if remaining <= 0:
+                drain_timeout = max(0.0, hard_deadline - time.monotonic())
+                done, not_done = wait(
+                    in_flight, timeout=drain_timeout, return_when=ALL_COMPLETED,
+                )
+                completed_count += len(done)
+                in_flight = set(not_done)
+                break
+            done, pending = wait(
+                in_flight, timeout=remaining, return_when=FIRST_COMPLETED,
             )
-        except (httpx.HTTPError, BotoCoreError, ClientError, RuntimeError) as e:
-            log.warning(
-                "grug_command_labels_ensure_failed",
-                extra={"install_id": install_id, "repo": full_name,
-                       "kind": type(e).__name__},
-            )
+            completed_count += len(done)
+            in_flight = set(pending)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    deferred_count = total - completed_count
+    if deferred_count > 0:
+        log.warning(
+            "enforcement_inline_budget_exceeded",
+            extra={
+                "install_id": install_id,
+                "completed_count": completed_count,
+                "deferred_count": deferred_count,
+            },
+        )
 
 
 def _persona_enabled_for_pr(
