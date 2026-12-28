@@ -571,7 +571,7 @@ def test_rollout_mid_review_still_concludes_elder_with_no_manual_command(world, 
     orphaned = gh.check_runs[-1]
     orphaned["started_at"] = _iso(
         datetime.now(timezone.utc)
-        - timedelta(minutes=reconciler._STUCK_IN_PROGRESS_MAX_AGE_MINUTES + 5),
+        - timedelta(minutes=reconciler.ELDER_STUCK_MINUTES + 5),
     )
     dispatch, calls = _publishing_dispatch(gh)
     monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
