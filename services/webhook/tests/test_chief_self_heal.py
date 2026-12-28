@@ -73,7 +73,7 @@ def test_missing_chief_is_republished_via_recheck_path(world, caplog):
         published, failed = heal.self_heal_installs([99])
     assert (published, failed) == (1, 0)
     assert world.rechecks == [{
-        "installation_id": 99, "owner": "o", "repo": "r",
+        "installation_id": 99, "repo_id": 7, "owner": "o", "repo": "r",
         "head_sha": "sha001xxxx", "pr_number": 1, "pr_body": "body 1",
         "author_trusted": False,
     }]

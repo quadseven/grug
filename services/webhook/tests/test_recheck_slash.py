@@ -59,6 +59,7 @@ def _no_install_lookups(monkeypatch):
     """Skip allowlist + persona toggle DDB calls."""
     monkeypatch.setattr(d, "is_install_allowlisted", lambda _id: True)
     monkeypatch.setattr(d, "is_persona_enabled", lambda *_: True)
+    monkeypatch.setattr(d, "get_repo_config", lambda *_: {})
 
 
 def _is_recheck(body: str) -> bool:
@@ -635,6 +636,45 @@ def test_recheck_and_webhook_check_an_outside_human_with_a_marker(_tpm_only):
     assert webhook_eval.rule == recheck_eval.rule == tpm_persona.RULE_CHECKED
 
 
+def test_recheck_reads_the_repository_settings_like_the_webhook(_tpm_only, monkeypatch):
+    """A row the repository made blocking is red on both paths."""
+    from personas.tpm.dor_checks import CheckResult
+
+    stored = d.get_repo_config()
+    seen = []
+    monkeypatch.setattr(
+        tpm_persona, "evaluate_pull_request",
+        lambda *_a, advisory_checks, **_kw: seen.append(advisory_checks) or tpm_persona.TpmEvaluation(
+            passed="in-scope" in advisory_checks,
+            conclusion="success" if "in-scope" in advisory_checks else "failure",
+            results=(CheckResult(name="in-scope", passed=False, detail="other files"),),
+            rule=tpm_persona.RULE_CHECKED,
+        ),
+    )
+    github = _fake_github(issue_7="## Acceptance criteria\n- [x] done\n")
+    for blocking in (True, False):
+        monkeypatch.setattr(d, "get_repo_config", lambda *_a, on=blocking: {**stored, "tpm_in_scope_blocking": on})
+        _, webhook_eval, recheck_out, recheck_eval = _run_both_paths(github)
+        assert webhook_eval.conclusion == recheck_eval.conclusion == ("failure" if blocking else "success")
+        assert recheck_out["result"] == ("fail" if blocking else "pass")
+    assert ["in-scope" in checks for checks in seen] == [False, False, True, True]
+
+
+def test_recheck_publishes_nothing_when_the_settings_cannot_be_read(monkeypatch):
+    """The check it would replace may be red for a row the repository made blocking."""
+    def _down(*_a):
+        raise ConnectionError("store down")
+
+    published = MagicMock()
+    monkeypatch.setattr(d, "get_repo_config", _down)
+    monkeypatch.setattr(tpm_persona, "publish_tpm_evaluation", published)
+    with pytest.raises(ConnectionError):
+        d.run_chief_recheck(
+            installation_id=5, repo_id=7, owner="o", repo="r", head_sha="abc", pr_number=9, pr_body="B",
+        )
+    published.assert_not_called()
+
+
 def test_run_chief_recheck_evaluates_then_publishes(monkeypatch):
     """The shared function behind `/grug recheck` and the poller's Chief
     self-heal: evaluate with the PR body, publish at the given head."""
@@ -659,8 +699,9 @@ def test_run_chief_recheck_evaluates_then_publishes(monkeypatch):
 
     monkeypatch.setattr(tpm_persona, "evaluate_pull_request", _eval)
     monkeypatch.setattr(tpm_persona, "publish_tpm_evaluation", _publish)
+    monkeypatch.setattr(d, "get_repo_config", lambda *_a: {})
     evaluation, result_map = d.run_chief_recheck(
-        installation_id=5, owner="o", repo="r", head_sha="abc", pr_number=9, pr_body="B",
+        installation_id=5, repo_id=7, owner="o", repo="r", head_sha="abc", pr_number=9, pr_body="B",
     )
     assert evaluation == "EVAL" and result_map["result"] == "pass"
     body, fi, ff, fcf, ac = seen["eval"]
