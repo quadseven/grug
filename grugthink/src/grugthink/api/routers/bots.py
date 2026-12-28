@@ -5,6 +5,7 @@ from dataclasses import fields as dataclass_fields
 from typing import Any, Dict, List, Union
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from starlette.concurrency import run_in_threadpool
 
 from ...bot_manager import BotConfig, BotManager
 from ...config.manager import ConfigManager
@@ -291,7 +292,7 @@ async def set_bot_chat_frequency(
 
     # Save to persistent storage if available
     if hasattr(cog, "_save_chat_frequencies"):
-        cog._save_chat_frequencies()
+        await run_in_threadpool(cog._save_chat_frequencies, dict(cog.chat_frequencies))
 
     log.info("Chat frequency updated via API", extra={"bot_id": bot_id, "server_id": server_id, "frequency": frequency})
 

@@ -286,10 +286,10 @@ class PgVectorServerManager:
         self.load_embedder = load_embedder
         self.server_dbs = {}
         self.lock = threading.Lock()
-        # Separate lock for the embedder: get_server_db() holds self.lock and
-        # calls _get_embedder(), so the two critical sections MUST NOT be the
-        # same non-reentrant lock or the thread self-deadlocks (froze the event
-        # loop -> liveness SIGKILL -> crash loop).
+        # Separate lock for the embedder: get_server_db() releases self.lock
+        # before calling _get_embedder() so in-memory lookups do not wait on
+        # network I/O, while concurrent first-time embedder callers serialize
+        # on _embedder_lock until test_connection() finishes.
         self._embedder_lock = threading.Lock()
         self._embedder = None
         self._embedder_loaded = False
@@ -305,38 +305,55 @@ class PgVectorServerManager:
         with self._embedder_lock:
             if self._embedder_loaded:
                 return self._embedder
-            self._embedder_loaded = True
-            if not self.load_embedder:
-                log.info("Embedder loading explicitly disabled.")
-                return None
-            ollama_urls = _bot_getenv("OLLAMA_URLS")
-            use_ollama = _bot_getenv("USE_OLLAMA_EMBEDDINGS", "true").lower() == "true"
-            if not (ollama_urls and use_ollama):
-                log.warning("No Ollama embeddings configured; semantic search disabled")
-                return None
+            embedder = None
             try:
-                from .embedders import OllamaEmbedder
-
-                url = ollama_urls.split(",")[0].strip()
-                model = _bot_getenv("GRUGTHINK_EMBED_MODEL", "nomic-embed-text:v1.5")
-                self._embedder = OllamaEmbedder(ollama_url=url, model=model, dimension=EMBED_DIM)
-                if self._embedder.test_connection():
-                    log.info("Ollama embedder ready for pgvector store", extra={"url": url, "model": model})
+                if not self.load_embedder:
+                    log.info("Embedder loading explicitly disabled.")
                 else:
-                    log.warning("Ollama embedder self-test failed; semantic search disabled", extra={"url": url})
-                    self._embedder = None
+                    ollama_urls = _bot_getenv("OLLAMA_URLS")
+                    use_ollama = _bot_getenv("USE_OLLAMA_EMBEDDINGS", "true").lower() == "true"
+                    if not (ollama_urls and use_ollama):
+                        log.warning("No Ollama embeddings configured; semantic search disabled")
+                    else:
+                        from .embedders import OllamaEmbedder
+
+                        url = ollama_urls.split(",")[0].strip()
+                        model = _bot_getenv("GRUGTHINK_EMBED_MODEL", "nomic-embed-text:v1.5")
+                        candidate = OllamaEmbedder(ollama_url=url, model=model, dimension=EMBED_DIM)
+                        if candidate.test_connection():
+                            log.info("Ollama embedder ready for pgvector store", extra={"url": url, "model": model})
+                            embedder = candidate
+                        else:
+                            log.warning(
+                                "Ollama embedder self-test failed; semantic search disabled",
+                                extra={"url": url},
+                            )
             except Exception as e:
                 log.error("Failed to init Ollama embedder for pgvector store", extra={"error": str(e)})
-                self._embedder = None
+                embedder = None
+            self._embedder = embedder
+            self._embedder_loaded = True
             return self._embedder
 
     def get_server_db(self, server_id) -> PgVectorGrugDB:
         server_id = str(server_id) if server_id else "dm"
         with self.lock:
-            if server_id not in self.server_dbs:
-                log.info("Creating pgvector brain for server", extra={"server_id": server_id})
-                self.server_dbs[server_id] = PgVectorGrugDB(self.namespace, server_id, self._get_embedder())
-            return self.server_dbs[server_id]
+            existing = self.server_dbs.get(server_id)
+            if existing is not None:
+                return existing
+
+        # Build the shared embedder outside self.lock so concurrent lookups of
+        # already-initialized servers do not block on network health checks.
+        embedder = self._get_embedder()
+
+        with self.lock:
+            existing = self.server_dbs.get(server_id)
+            if existing is not None:
+                return existing
+            log.info("Creating pgvector brain for server", extra={"server_id": server_id})
+            db = PgVectorGrugDB(self.namespace, server_id, embedder)
+            self.server_dbs[server_id] = db
+            return db
 
     def close_all(self):
         with self.lock:

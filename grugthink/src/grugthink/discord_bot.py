@@ -198,8 +198,9 @@ class GrugThinkBot(commands.Cog):
             self.chat_frequencies = {}
             self.log.error("Failed to load chat frequencies", extra={"bot_id": self.get_bot_id(), "error": str(e)})
 
-    def _save_chat_frequencies(self):
+    def _save_chat_frequencies(self, frequencies: dict | None = None):
         """Save chat frequencies to the state database, or to disk without one."""
+        snapshot = dict(self.chat_frequencies) if frequencies is None else dict(frequencies)
         try:
             import json
 
@@ -208,18 +209,18 @@ class GrugThinkBot(commands.Cog):
                 extra={
                     "bot_id": self.get_bot_id(),
                     "file_path": self.chat_freq_file,
-                    "frequencies": self.chat_frequencies,
+                    "frequencies": snapshot,
                 },
             )
             state_db = default_state_db()
             if state_db is not None:
-                state_db.write_chat_frequencies(self.get_bot_id(), self.chat_frequencies)
+                state_db.write_chat_frequencies(self.get_bot_id(), snapshot)
             else:
                 with open(self.chat_freq_file, "w") as f:
-                    json.dump(self.chat_frequencies, f)
+                    json.dump(snapshot, f)
             self.log.info(
                 "Chat frequencies saved",
-                extra={"bot_id": self.get_bot_id(), "frequency_count": len(self.chat_frequencies)},
+                extra={"bot_id": self.get_bot_id(), "frequency_count": len(snapshot)},
             )
         except Exception as e:
             self.log.error(
@@ -757,7 +758,7 @@ class GrugThinkBot(commands.Cog):
         return f"{bot_name} thinking..."
 
     async def _query_auto_verification(self, message, server_id: str, clean_content: str):
-        server_db = self.get_server_db(message.guild.id if message.guild else "dm")
+        server_db = await asyncio.to_thread(self.get_server_db, message.guild.id if message.guild else "dm")
         self.log.debug(
             "About to call query_model",
             extra={
@@ -1387,7 +1388,7 @@ Keep it short (1-2 sentences) and in character. Don't force it if there's nothin
 Response:"""
 
             # Get response using existing infrastructure
-            server_db = self.get_server_db(message.guild.id if message.guild else "dm")
+            server_db = await asyncio.to_thread(self.get_server_db, message.guild.id if message.guild else "dm")
             raw_response = await asyncio.to_thread(
                 query_model, prompt, server_db, server_id, self.personality_engine, self.get_bot_id()
             )

@@ -13,6 +13,7 @@ All commands follow these conventions:
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from typing import TYPE_CHECKING
@@ -130,6 +131,8 @@ async def diagnose(interaction, bot: "GrugThinkBot") -> None:
         await interaction.response.send_message("❌ You don't have permission to use debug commands.", ephemeral=True)
         return
 
+    await interaction.response.defer(ephemeral=True)
+
     server_id = str(interaction.guild.id) if interaction.guild else "dm"
 
     # Check various configurations
@@ -159,9 +162,9 @@ async def diagnose(interaction, bot: "GrugThinkBot") -> None:
 
     # Check database
     try:
-        server_db = bot.get_server_db(interaction.guild.id if interaction.guild else "dm")
+        server_db = await asyncio.to_thread(bot.get_server_db, interaction.guild.id if interaction.guild else "dm")
         # Test database with a simple query
-        facts_count = len(server_db.search_facts("test", k=1))
+        facts_count = len(await asyncio.to_thread(server_db.search_facts, "test", k=1))
         db_path = getattr(server_db, "db_path", "unknown")
         diagnostics.append(f"✅ Database: Connected ({db_path})")
         diagnostics.append(f"✅ Database Facts: {facts_count} searchable")
@@ -170,8 +173,8 @@ async def diagnose(interaction, bot: "GrugThinkBot") -> None:
         # Try to get more details about the database issue
         try:
             db_path = config.DB_PATH
-            if os.path.exists(db_path):
-                file_size = os.path.getsize(db_path)
+            if await asyncio.to_thread(os.path.exists, db_path):
+                file_size = await asyncio.to_thread(os.path.getsize, db_path)
                 diagnostics.append(f"📁 Database file exists: {file_size} bytes")
             else:
                 diagnostics.append("📁 Database file missing")
@@ -179,7 +182,7 @@ async def diagnose(interaction, bot: "GrugThinkBot") -> None:
             diagnostics.append(f"📁 Cannot check database file: {str(db_detail_error)}")
 
     diagnostic_text = "\n".join(diagnostics)
-    await interaction.response.send_message(f"🔍 **Bot Diagnostics**\n```\n{diagnostic_text}\n```", ephemeral=True)
+    await interaction.followup.send(f"🔍 **Bot Diagnostics**\n```\n{diagnostic_text}\n```", ephemeral=True)
 
 
 async def test_response(interaction, bot: "GrugThinkBot") -> None:
@@ -215,6 +218,23 @@ async def test_response(interaction, bot: "GrugThinkBot") -> None:
     await interaction.response.send_message(f"✅ **Test Response**\n{test_response}", ephemeral=True)
 
 
+def _backup_or_remove_db_file(db_path: str, backup_path: str) -> list[str]:
+    """Synchronously back up or remove a corrupted database file (run off the event loop)."""
+    repair_log: list[str] = []
+    if os.path.exists(db_path):
+        try:
+            os.rename(db_path, backup_path)
+            repair_log.append(f"✅ Backed up corrupted database to {backup_path}")
+        except OSError as e:
+            repair_log.append(f"⚠️ Could not backup database: {e}")
+            try:
+                os.remove(db_path)
+                repair_log.append("✅ Removed corrupted database file")
+            except OSError:
+                repair_log.append("❌ Could not remove corrupted database file")
+    return repair_log
+
+
 async def repair_database(interaction, bot: "GrugThinkBot") -> None:
     """Repair corrupted database by recreating it.
 
@@ -242,7 +262,7 @@ async def repair_database(interaction, bot: "GrugThinkBot") -> None:
 
         # Get the database path
         if bot.server_manager:
-            server_db = bot.server_manager.get_server_db(server_id)
+            server_db = await asyncio.to_thread(bot.server_manager.get_server_db, server_id)
             db_path = server_db.db_path
         else:
             db_path = config.DB_PATH
@@ -253,31 +273,19 @@ async def repair_database(interaction, bot: "GrugThinkBot") -> None:
                 try:
                     old_db = bot.server_manager.server_dbs[server_id]
                     if hasattr(old_db, "conn") and old_db.conn:
-                        old_db.conn.close()
+                        await asyncio.to_thread(old_db.conn.close)
                 except Exception:
                     pass
                 del bot.server_manager.server_dbs[server_id]
 
         # Backup and remove corrupted database
         backup_path = f"{db_path}.backup_{int(time.time())}"
-        repair_log = []
-
-        if os.path.exists(db_path):
-            try:
-                os.rename(db_path, backup_path)
-                repair_log.append(f"✅ Backed up corrupted database to {backup_path}")
-            except OSError as e:
-                repair_log.append(f"⚠️ Could not backup database: {e}")
-                try:
-                    os.remove(db_path)
-                    repair_log.append("✅ Removed corrupted database file")
-                except OSError:
-                    repair_log.append("❌ Could not remove corrupted database file")
+        repair_log = await asyncio.to_thread(_backup_or_remove_db_file, db_path, backup_path)
 
         # Recreate database
         try:
             if bot.server_manager:
-                new_db = bot.server_manager.get_server_db(server_id)
+                new_db = await asyncio.to_thread(bot.server_manager.get_server_db, server_id)
                 repair_log.append("✅ Created new database")
                 repair_log.append(f"✅ Database path: {new_db.db_path}")
             else:

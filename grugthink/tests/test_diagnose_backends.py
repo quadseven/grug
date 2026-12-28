@@ -85,7 +85,9 @@ def _make_interaction():
     interaction.guild = MagicMock(id=123)
     interaction.user = MagicMock()
     interaction.user.id = TRUSTED_ID
+    interaction.response.defer = AsyncMock()
     interaction.response.send_message = AsyncMock()
+    interaction.followup.send = AsyncMock()
     return interaction
 
 
@@ -96,8 +98,9 @@ async def _run_diagnose(cfg):
         patch("src.grugthink.bot.llm_clients.config", cfg),
     ):
         await bot_commands.diagnose(interaction, _make_bot())
-    assert interaction.response.send_message.call_count == 1
-    return interaction.response.send_message.call_args[0][0]
+    interaction.response.defer.assert_awaited_once_with(ephemeral=True)
+    assert interaction.followup.send.call_count == 1
+    return interaction.followup.send.call_args[0][0]
 
 
 class _FakeResponse:
