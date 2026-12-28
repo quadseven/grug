@@ -109,6 +109,11 @@ _REVIEW_TIMEOUT_PUBLISH_BUDGET_S = 20.0
 _REVIEW_PUBLISH_RESERVE_S = 40.0
 _REVIEW_CLEANUP_TIMEOUT_S = 5.0
 _SIBLING_DRAIN_TIMEOUT_S = 60.0
+# How long a process that was told to stop lets its workers finish what they
+# hold. It must end inside terminationGracePeriodSeconds (900s), with time left
+# for the hand-back. A dead thread or a crash gets the short wait.
+_SHUTDOWN_DRAIN_S = 860.0
+_SHUTDOWN_JOIN_S = 15.0
 _STUCK_JOB_REDELIVERY_BACKOFF_S = 60
 _REVIEW_VISIBILITY_LOCK_TIMEOUT_S = 1.0
 _DEFAULT_RERUN_WORKERS = 4
@@ -402,6 +407,22 @@ def _drain_healthy_workers(
     deadline = time.monotonic() + _SIBLING_DRAIN_TIMEOUT_S
     for thread in healthy:
         thread.join(timeout=max(0.0, deadline - time.monotonic()))
+
+
+def _finish_held_work(threads: list[threading.Thread], limit_s: float) -> None:
+    """Wait up to `limit_s` for the workers to finish what they hold.
+
+    The workers take nothing new once `_stop` is set. The watchdog loop has
+    ended by then, so the review deadline is enforced here; a review that is
+    stuck ends the wait."""
+    end = time.monotonic() + limit_s
+    while any(thread.is_alive() for thread in threads):
+        left = end - time.monotonic()
+        if left <= 0 or _cancel_overdue_reviews():
+            return
+        tick = time.monotonic() + min(5.0, left)
+        for thread in threads:
+            thread.join(timeout=max(0.0, tick - time.monotonic()))
 
 
 def _hard_exit(code: int) -> None:
@@ -811,6 +832,18 @@ def _label_sweep_loop() -> None:
         _stop.wait(_LABEL_SWEEP_INTERVAL_S)
 
 
+def _hand_back_unstarted(queue_url: str, receipt: str) -> None:
+    """Make a message visible at once that this process will not work on."""
+    try:
+        _sqs_cleanup.change_message_visibility(
+            QueueUrl=queue_url, ReceiptHandle=receipt, VisibilityTimeout=0,
+        )
+    except Exception as e:  # noqa: BLE001 - the queue's base visibility returns it later
+        log.warning(
+            "consumer_unstarted_hand_back_failed", extra={"kind": type(e).__name__},
+        )
+
+
 def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
     """One receive → dispatch → delete cycle. Returns the number of
     messages handled (0 or 1). Never raises: receive errors back off,
@@ -835,6 +868,10 @@ def _poll_once(spec: QueueSpec, queue_url: str, arn: str) -> int:
         return 0
     message = messages[0]
     receipt = message.get("ReceiptHandle", "")
+    if _stop.is_set() and receipt:
+        # The long poll outlived the order to stop. Another consumer takes it.
+        _hand_back_unstarted(queue_url, receipt)
+        return 0
     heartbeat = None
     active_review = None
     review = _durable_review(spec, message) if receipt else None
@@ -1355,15 +1392,15 @@ def main() -> None:
     # branch above. Never let a dead thread exit 0.
     if not terminated_by_signal.is_set() and not all(t.is_alive() for t in threads):
         died = True
-    # SHARED join deadline (not per-thread): five threads x a per-thread 30s
-    # join could eat 150s while the pod is SIGKILLed at its grace period,
-    # which would skip the claim sweep below (review findings on PR #607). 15s
-    # total gives quick handlers a chance to finish and still leaves most of
-    # the grace window for the sweep. Long-poll wait is 20s, so idle threads
-    # notice _stop almost immediately.
-    join_deadline = time.monotonic() + 15.0
-    for t in threads:
-        t.join(timeout=max(0.0, join_deadline - time.monotonic()))
+    # One SHARED limit, not one per thread: SIGKILL at the end of the pod's
+    # grace period would skip the claim sweep below (review findings on PR
+    # #607). A rollout or a node drain lets the running reviews finish; handing
+    # them back after 15s threw away up to 13 minutes of each on every deploy.
+    _finish_held_work(
+        threads,
+        _SHUTDOWN_DRAIN_S if terminated_by_signal.is_set() and not died
+        else _SHUTDOWN_JOIN_S,
+    )
     # Release every snapshot claim BEFORE returning its SQS receipt, so the
     # replacement worker that receives the message finds the claim free.
     try:
