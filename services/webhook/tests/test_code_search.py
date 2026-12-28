@@ -5,6 +5,8 @@ its reset. Without the wait a review lost its neighbour files, and the same
 review with them kept no cohort of the one without."""
 from __future__ import annotations
 
+import threading
+
 import httpx
 import pytest
 
@@ -19,20 +21,24 @@ class GitHub:
 
     def __init__(self, monkeypatch, *answers: httpx.Response) -> None:
         self.answers, self.searched, self.slept, self.mono = list(answers), [], [], 0.0
+        self._lock = threading.Lock()
         monkeypatch.setattr(httpx, "get", self.get)
+        monkeypatch.setattr(httpx.Client, "get", lambda _self, url, **kw: self.get(url, **kw))
         monkeypatch.setattr(code_search.time, "sleep", self.sleep)
         monkeypatch.setattr(code_search.time, "time", lambda: NOW + sum(self.slept))
         monkeypatch.setattr(code_search.time, "monotonic", lambda: self.mono)
 
     def sleep(self, seconds: float) -> None:
-        self.slept.append(seconds)
-        self.mono += seconds
+        with self._lock:
+            self.slept.append(seconds)
+            self.mono += seconds
 
     def get(self, url, *, params=None, **_kw) -> httpx.Response:
         if "/search/code" not in url:
             return _answer(200, text="def caller():\n    fetch_user(1)\n")
-        self.searched.append(params["q"])
-        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        with self._lock:
+            self.searched.append(params["q"])
+            return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
 
 
 def _answer(status: int, **kw) -> httpx.Response:
@@ -65,6 +71,7 @@ def test_a_review_that_meets_the_limit_still_gets_its_neighbour_files(monkeypatc
 
 
 def test_the_limit_is_waited_out_once_for_one_review(monkeypatch):
+    monkeypatch.setattr(cross_file, "_SEARCH_MAX_WORKERS", 1)
     github = GitHub(monkeypatch, _limited(5), _hits("src/caller.py"), _limited(50))
 
     assert list(_context("fetch_user", "other", "third")) == ["src/caller.py"]

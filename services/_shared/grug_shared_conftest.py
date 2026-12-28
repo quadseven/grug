@@ -74,7 +74,7 @@ def _file_reads_offline(monkeypatch):
     except ModuleNotFoundError:
         return
 
-    def _offline(token, query, variables):
+    def _offline(token, query, variables, **_kwargs):
         raise review_publish.GraphQLBlobsError(("OFFLINE_IN_TESTS",))
 
     monkeypatch.setattr(review_publish, "_post_graphql", _offline)

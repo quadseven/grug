@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 
 import httpx
@@ -41,13 +42,29 @@ class CodeSearch:
     is waited out and asked again; a second one is raised like any error.
     `waited` is the time spent, so a caller can keep it out of its budget."""
 
-    def __init__(self, install_token: str, owner: str, repo: str, *, per_page: int) -> None:
+    def __init__(
+        self,
+        install_token: str,
+        owner: str,
+        repo: str,
+        *,
+        per_page: int,
+        client: httpx.Client | None = None,
+    ) -> None:
         self._token, self._repo, self._per_page = install_token, f"{owner}/{repo}", per_page
-        self.waited = 0.0
+        self._client = client
+        self._lock = threading.Lock()
+        self._waited = 0.0
         self._may_wait = True
 
+    @property
+    def waited(self) -> float:
+        with self._lock:
+            return self._waited
+
     def _get(self, term: str, timeout: float) -> httpx.Response:
-        return httpx.get(
+        getter = self._client.get if self._client is not None else httpx.get
+        return getter(
             "https://api.github.com/search/code",
             params={"q": f'"{term}" repo:{self._repo}', "per_page": self._per_page},
             headers={
@@ -61,14 +78,19 @@ class CodeSearch:
     def search(self, term: str, *, timeout: float) -> httpx.Response:
         """The answer for the quoted `term`. Raises what httpx raises."""
         resp = self._get(term, timeout)
-        named = _named_wait(resp) if self._may_wait else None
+        named = _named_wait(resp)
         if named is not None and named <= MAX_WAIT_SECONDS:
-            self._may_wait = False
-            # One second more: the stamp has whole seconds.
-            wait = min(named + 1.0, MAX_WAIT_SECONDS)
-            log.info("code_search_limit_waited", extra={"repo": self._repo, "seconds": round(wait, 1)})
-            time.sleep(wait)
-            self.waited += wait
-            resp = self._get(term, timeout)
+            with self._lock:
+                should_wait = self._may_wait
+                if should_wait:
+                    self._may_wait = False
+            if should_wait:
+                # One second more: the stamp has whole seconds.
+                wait = min(named + 1.0, MAX_WAIT_SECONDS)
+                log.info("code_search_limit_waited", extra={"repo": self._repo, "seconds": round(wait, 1)})
+                time.sleep(wait)
+                with self._lock:
+                    self._waited += wait
+                resp = self._get(term, timeout)
         resp.raise_for_status()
         return resp

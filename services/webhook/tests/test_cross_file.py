@@ -6,10 +6,15 @@ any error path degrades to {} (today's diff-only review), never raises.
 """
 from __future__ import annotations
 
+import gc
+import logging
+import threading
+import time
 from unittest.mock import patch
 
 import httpx
 import pytest
+from personas import review_publish
 from personas.code_reviewer import cross_file
 from personas.code_reviewer.diff_parser import parse_diff
 from review_evidence import assemble_evidence
@@ -174,6 +179,14 @@ def _raw_response(text):
     )
 
 
+def _patch_client_get(fake_get):
+    return patch.object(
+        httpx.Client,
+        "get",
+        lambda _self, url, **kw: fake_get(url, **kw),
+    )
+
+
 def test_fetch_cross_file_context_returns_unchanged_files():
     """Search discovers paths (default-branch index); content fetches at
     head_sha; changed paths are excluded (already in #336 context)."""
@@ -182,7 +195,7 @@ def test_fetch_cross_file_context_returns_unchanged_files():
             return _search_response(["src/caller.py", "src/api.py"])
         return _raw_response("def caller():\n    fetch_user(1)\n")
 
-    with patch.object(cross_file.httpx, "get", side_effect=fake_get):
+    with _patch_client_get(fake_get):
         out = cross_file.fetch_cross_file_context(
             "tok", "o", "r", ("fetch_user",),
             head_sha="abc123", exclude_paths=frozenset({"src/api.py"}),
@@ -195,7 +208,7 @@ def test_fetch_cross_file_context_fail_safe_on_search_error():
     def fake_get(url, **kw):
         raise httpx.ConnectTimeout("search down", request=None)
 
-    with patch.object(cross_file.httpx, "get", side_effect=fake_get):
+    with _patch_client_get(fake_get):
         out = cross_file.fetch_cross_file_context(
             "tok", "o", "r", ("fetch_user",),
             head_sha="abc123", exclude_paths=frozenset(),
@@ -206,17 +219,14 @@ def test_fetch_cross_file_context_fail_safe_on_search_error():
 def test_fetch_cross_file_context_partial_on_content_error():
     """A per-file content failure skips THAT file only (same degrade
     contract as #336's fetch_file_contents)."""
-    calls = {"n": 0}
-
     def fake_get(url, **kw):
         if "/search/code" in url:
             return _search_response(["src/a.py", "src/b.py"])
-        calls["n"] += 1
-        if calls["n"] == 1:
+        if url.endswith("/src/a.py"):
             raise httpx.ConnectTimeout("blip", request=None)
         return _raw_response("value = sym(1)  # mentions the symbol")
 
-    with patch.object(cross_file.httpx, "get", side_effect=fake_get):
+    with _patch_client_get(fake_get):
         out = cross_file.fetch_cross_file_context(
             "tok", "o", "r", ("sym",),
             head_sha="abc123", exclude_paths=frozenset(),
@@ -227,16 +237,19 @@ def test_fetch_cross_file_context_partial_on_content_error():
 def test_fetch_cross_file_context_respects_budgets():
     """At most _MAX_SYMBOLS search calls and _MAX_FILES content files;
     oversized files are dropped."""
+    lock = threading.Lock()
     search_calls = {"n": 0}
 
     def fake_get(url, **kw):
         if "/search/code" in url:
-            search_calls["n"] += 1
-            return _search_response([f"src/f{search_calls['n']}_{i}.py" for i in range(10)])
+            with lock:
+                search_calls["n"] += 1
+                idx = search_calls["n"]
+            return _search_response([f"src/f{idx}_{i}.py" for i in range(10)])
         return _raw_response("x" * (cross_file._MAX_FILE_BYTES + 1))
 
     many_symbols = tuple(f"sym{i}" for i in range(20))
-    with patch.object(cross_file.httpx, "get", side_effect=fake_get):
+    with _patch_client_get(fake_get):
         out = cross_file.fetch_cross_file_context(
             "tok", "o", "r", many_symbols,
             head_sha="abc123", exclude_paths=frozenset(),
@@ -246,7 +259,7 @@ def test_fetch_cross_file_context_respects_budgets():
 
 
 def test_fetch_no_symbols_no_calls():
-    with patch.object(cross_file.httpx, "get", side_effect=AssertionError("no call expected")):
+    with patch.object(cross_file.httpx, "Client", side_effect=AssertionError("no call expected")):
         assert cross_file.fetch_cross_file_context(
             "tok", "o", "r", (), head_sha="a", exclude_paths=frozenset(),
         ) == {}
@@ -398,32 +411,37 @@ def test_dispatch_cross_file_failure_degrades_to_diff_only(monkeypatch):
 def test_fetch_stops_at_global_wall_clock_budget(monkeypatch):
     """Codex peer-review HIGH (PR #480): per-call timeouts alone allow
     ~100s of slow-but-not-failing responses. Simulate a clock advancing
-    5s per HTTP call: the 8s global budget must stop the phase after ~2
-    calls and degrade to what was collected - never run all 10."""
+    5s per HTTP call: the 8s global budget must stop further search and
+    content phases once the deadline trips."""
+    lock = threading.Lock()
     clock = {"t": 100.0}
 
     def fake_monotonic():
-        return clock["t"]
+        with lock:
+            return clock["t"]
 
-    http_calls = {"n": 0}
+    http_calls = {"search": 0, "content": 0}
 
     def fake_get(url, **kw):
-        http_calls["n"] += 1
-        clock["t"] += 5.0  # each call is slow but under the per-call timeout
-        if "/search/code" in url:
-            return _search_response([f"src/hit_{http_calls['n']}_{i}.py" for i in range(5)])
+        with lock:
+            clock["t"] += 5.0  # each call is slow but under the per-call timeout
+            if "/search/code" in url:
+                http_calls["search"] += 1
+                idx = http_calls["search"]
+                return _search_response([f"src/hit_{idx}_{i}.py" for i in range(5)])
+            http_calls["content"] += 1
         return _raw_response("content")
 
     monkeypatch.setattr(cross_file.time, "monotonic", fake_monotonic)
-    with patch.object(cross_file.httpx, "get", side_effect=fake_get):
+    with _patch_client_get(fake_get):
         out = cross_file.fetch_cross_file_context(
             "tok", "o", "r", tuple(f"sym{i}" for i in range(5)),
             head_sha="abc", exclude_paths=frozenset(),
         )
-    # Budget 8s / 5s per call -> at most 2 calls started before the
-    # deadline tripped, and the function returned (partial or empty)
-    # instead of burning the full 10-call worst case.
-    assert http_calls["n"] <= 2
+    # At most one parallel wave starts before the deadline trips; no
+    # subsequent search or content fetch runs after the 8s budget expires.
+    assert http_calls["search"] <= cross_file._SEARCH_MAX_WORKERS
+    assert http_calls["content"] == 0
     assert isinstance(out, dict)
 
 
@@ -431,27 +449,41 @@ def test_per_call_timeout_clamped_to_remaining_budget(monkeypatch):
     """Codex round 2 (PR #480): a request started near the deadline must
     receive only the REMAINING budget as its timeout, never the full
     per-call default."""
+    lock = threading.Lock()
     clock = {"t": 100.0}
-    monkeypatch.setattr(cross_file.time, "monotonic", lambda: clock["t"])
 
-    seen_timeouts: list[float] = []
+    def fake_monotonic():
+        with lock:
+            return clock["t"]
+
+    monkeypatch.setattr(cross_file.time, "monotonic", fake_monotonic)
+
+    seen_timeouts: dict[str, list[float]] = {"search": [], "graphql": [], "rest": []}
 
     def fake_get(url, **kw):
-        seen_timeouts.append(kw["timeout"])
-        clock["t"] += 6.0  # slow call: 6s of the 8s budget gone
-        if "/search/code" in url:
-            return _search_response(["src/a.py"])
-        return _raw_response("content")
+        with lock:
+            if "/search/code" in url:
+                seen_timeouts["search"].append(kw["timeout"])
+                clock["t"] += 6.0  # slow call: 6s of the 8s budget gone
+                return _search_response(["src/a.py"])
+            seen_timeouts["rest"].append(kw["timeout"])
+        return _raw_response("s1()")
 
-    with patch.object(cross_file.httpx, "get", side_effect=fake_get):
+    def fake_graphql(token, query, variables, *, timeout=None):
+        seen_timeouts["graphql"].append(timeout)
+        raise review_publish.GraphQLBlobsError(("OFFLINE",))
+
+    monkeypatch.setattr(review_publish, "_post_graphql", fake_graphql)
+    with _patch_client_get(fake_get):
         cross_file.fetch_cross_file_context(
-            "tok", "o", "r", ("s1", "s2"),
+            "tok", "o", "r", ("s1",),
             head_sha="abc", exclude_paths=frozenset(),
         )
-    # First call gets min(10, 8) = 8; every later call gets the remaining
-    # ~2s, never the full 10s default.
-    assert seen_timeouts[0] <= cross_file._TOTAL_BUDGET_SECONDS
-    assert all(t < cross_file._SEARCH_TIMEOUT for t in seen_timeouts[1:])
+    # First call gets min(10, 8) = 8; GraphQL and REST fallback get the
+    # remaining ~2s, never the full 10s default.
+    assert seen_timeouts["search"] == [cross_file._TOTAL_BUDGET_SECONDS]
+    assert seen_timeouts["graphql"] == [2.0]
+    assert seen_timeouts["rest"] == [2.0]
 
 
 def test_extract_symbols_finds_enclosing_def_of_body_only_change():
@@ -533,7 +565,7 @@ def test_search_hits_filtered_to_python_paths():
             return _search_response(["README.md", "docs/guide.rst", "src/caller.py"])
         return _raw_response("fetch_user(1)")
 
-    with patch.object(cross_file.httpx, "get", side_effect=fake_get):
+    with _patch_client_get(fake_get):
         out = cross_file.fetch_cross_file_context(
             "tok", "o", "r", ("fetch_user",),
             head_sha="abc", exclude_paths=frozenset(),
@@ -566,7 +598,7 @@ def test_code_search_fetches_unchanged_js_definitions_for_js_or_ts_changes(
         }
         return _raw_response(files[url.split("/contents/", 1)[1]])
 
-    with patch.object(cross_file.httpx, "get", side_effect=fake_get):
+    with _patch_client_get(fake_get):
         context = cross_file.fetch_cross_file_context(
             "tok", "o", "r", ("toMillis",),
             head_sha="abc", exclude_paths=frozenset({changed_path}),
@@ -579,6 +611,7 @@ def test_code_search_fetches_unchanged_js_definitions_for_js_or_ts_changes(
 
 def test_javascript_snippet_ranks_only_the_search_symbols_it_defines():
     fetched = []
+    lock = threading.Lock()
 
     def fake_get(url, *, params, **_kwargs):
         if "/search/code" in url:
@@ -587,11 +620,12 @@ def test_javascript_snippet_ranks_only_the_search_symbols_it_defines():
             assert params["q"] == '"toMillis" repo:o/r'
             return _search_response(["src/z_clock.js", "src/a_clock.js"])
         path = url.split("/contents/", 1)[1]
-        fetched.append(path)
+        with lock:
+            fetched.append(path)
         value = "formatValue(seconds)" if path == "src/z_clock.js" else "seconds"
         return _raw_response(f"export function toMillis(seconds) {{\n  return {value} * 1000;\n}}\n")
 
-    with patch.object(cross_file.httpx, "get", side_effect=fake_get):
+    with _patch_client_get(fake_get):
         context = cross_file.fetch_cross_file_context(
             "tok", "o", "r", ("toMillis", "formatValue"),
             head_sha="abc", exclude_paths=frozenset({"src/summary.js"}),
@@ -690,7 +724,7 @@ def test_fetched_context_is_snippets_not_whole_files():
             return _raw_response("no relevant symbol here\n" * 50)
         return _raw_response(big)
 
-    with patch.object(cross_file.httpx, "get", side_effect=fake_get):
+    with _patch_client_get(fake_get):
         out = cross_file.fetch_cross_file_context(
             "tok", "o", "r", ("fetch_user",),
             head_sha="abc", exclude_paths=frozenset(),
@@ -758,15 +792,17 @@ def test_removed_literal_survives_the_symbol_cap():
         '    assert greeting() == "Welcome back, friend"\n'
     )
     queried: list[str] = []
+    lock = threading.Lock()
 
     def fake_get(url, **kw):
         if "/search/code" in url:
-            queried.append(kw["params"]["q"])
+            with lock:
+                queried.append(kw["params"]["q"])
             hit = "Welcome back, friend" in kw["params"]["q"]
             return _search_response(["tests/test_messages.py"] if hit else [])
         return _raw_response(test_src)
 
-    with patch.object(cross_file.httpx, "get", side_effect=fake_get):
+    with _patch_client_get(fake_get):
         out = cross_file.fetch_cross_file_context(
             "tok", "o", "r", symbols,
             head_sha="abc", exclude_paths=frozenset({"src/messages.py"}),
@@ -811,15 +847,18 @@ def test_stale_assertion_in_untouched_test_reaches_the_model():
         '    assert greeting() == "Welcome back, friend"\n'
     )
 
+    queried: list[str] = []
+    lock = threading.Lock()
+    symbols = cross_file.extract_symbols(parse_diff(_DIFF_CHANGED_LITERAL))
+
     def fake_get(url, **kw):
         if "/search/code" in url:
-            queried.append(kw["params"]["q"])
+            with lock:
+                queried.append(kw["params"]["q"])
             return _search_response(["tests/test_messages.py"])
         return _raw_response(test_src)
 
-    queried: list[str] = []
-    symbols = cross_file.extract_symbols(parse_diff(_DIFF_CHANGED_LITERAL))
-    with patch.object(cross_file.httpx, "get", side_effect=fake_get):
+    with _patch_client_get(fake_get):
         out = cross_file.fetch_cross_file_context(
             "tok", "o", "r", symbols,
             head_sha="abc", exclude_paths=frozenset({"src/messages.py"}),
@@ -980,3 +1019,304 @@ def test_tag_candidate_classifies_caller_test_definition():
         tag=FileTag.CALLER,
     )
     assert tag_candidate(caller_cand).tag == FileTag.CALLER
+
+
+# ── parallel search, GraphQL batching, and connection pooling ──────────
+
+
+def _graphql_blob(text: str | None, *, binary: bool = False, truncated: bool = False) -> dict:
+    return {"__typename": "Blob", "text": text, "isBinary": binary, "isTruncated": truncated}
+
+
+def _fake_graphql_server(blobs: dict[str, dict | None], *, delay: float = 0.0):
+    calls: list[dict] = []
+
+    def post_graphql(token: str, query: str, variables: dict, *, timeout: float | None = None) -> dict:
+        if delay:
+            time.sleep(delay)
+        calls.append({"variables": dict(variables), "timeout": timeout})
+        repo = {}
+        for key, expr in variables.items():
+            if not key.startswith("e"):
+                continue
+            _, _, path = expr.partition(":")
+            repo["f" + key[1:]] = blobs.get(path)
+        return {"repository": repo}
+
+    return post_graphql, calls
+
+
+def test_parallel_search_pools_client_runs_concurrently_and_merges_deterministically(monkeypatch):
+    """Per task spec: one shared httpx.Client, bounded parallel /search/code,
+    and deterministic merge order even when later symbols finish first."""
+    delays = {"sym0": 0.08, "sym1": 0.06, "sym2": 0.04, "sym3": 0.01}
+    seen_clients: set[int] = set()
+    lock = threading.Lock()
+    gql_paths: list[str] = []
+
+    def fake_client_get(client_self, url, *, params=None, **_kw):
+        with lock:
+            seen_clients.add(id(client_self))
+        q = params["q"]
+        sym = q.split('"')[1]
+        time.sleep(delays[sym])
+        return _search_response([f"src/{sym}.py", f"src/{sym}.js"])
+
+    def fake_post_graphql(token, query, variables, *, timeout=None):
+        exprs = [v.partition(":")[2] for k, v in sorted(variables.items()) if k.startswith("e")]
+        gql_paths.extend(exprs)
+        repo = {}
+        for key, expr in variables.items():
+            if key.startswith("e"):
+                path = expr.partition(":")[2]
+                sym = path.split("/")[1].split(".")[0]
+                text = (
+                    f"export function {sym}() {{ return 1; }}\n"
+                    if path.endswith(".js")
+                    else f"{sym}(1)\n"
+                )
+                repo["f" + key[1:]] = _graphql_blob(text)
+        return {"repository": repo}
+
+    monkeypatch.setattr(review_publish, "_post_graphql", fake_post_graphql)
+    monkeypatch.setattr(httpx.Client, "get", fake_client_get)
+
+    gc.disable()
+    try:
+        start = time.monotonic()
+        out = cross_file.fetch_cross_file_context(
+            "tok", "o", "r", ("sym0", "sym1", "sym2", "sym3"),
+            head_sha="abc", exclude_paths=frozenset({"src/changed.ts"}),
+        )
+        elapsed = time.monotonic() - start
+    finally:
+        gc.enable()
+
+    # Single shared httpx.Client reused across all 4 symbol searches.
+    assert len(seen_clients) == 1
+    # Serial sum is 0.19s; parallel 4-worker wave completes near max(delays) ~0.08s.
+    assert elapsed < 0.17
+    # Paths merged in original symbols order: Python first, then JS.
+    assert gql_paths == [
+        "src/sym0.py", "src/sym1.py", "src/sym2.py", "src/sym3.py",
+        "src/sym0.js", "src/sym1.js", "src/sym2.js", "src/sym3.js",
+    ]
+    assert set(out) == set(gql_paths)
+
+
+def test_batched_graphql_enforces_utf8_size_cap_and_skips_absent_paths(monkeypatch, caplog):
+    """Per task spec: GraphQL batches all candidate reads, drops blobs over
+    _MAX_FILE_BYTES in UTF-8 bytes with stage='size', and skips absent paths
+    without REST retries."""
+    rest_calls: list[str] = []
+    # Multi-byte UTF-8 text: fewer than 60_000 chars, more than 60_000 UTF-8 bytes.
+    oversized_utf8 = "é" * (cross_file._MAX_FILE_BYTES // 2 + 10) + "\nfetch_user(1)\n"
+    assert len(oversized_utf8) < cross_file._MAX_FILE_BYTES
+    assert len(oversized_utf8.encode("utf-8")) > cross_file._MAX_FILE_BYTES
+
+    post_graphql, gql_calls = _fake_graphql_server({
+        "src/caller.py": _graphql_blob("def run():\n    fetch_user(1)\n"),
+        "src/big_utf8.py": _graphql_blob(oversized_utf8),
+        "src/gone.py": None,
+    })
+    monkeypatch.setattr(review_publish, "_post_graphql", post_graphql)
+
+    def fake_get(url, **kw):
+        if "/search/code" in url:
+            return _search_response(["src/caller.py", "src/big_utf8.py", "src/gone.py"])
+        rest_calls.append(url)
+        return _raw_response("should not be fetched")
+
+    with caplog.at_level(logging.INFO), _patch_client_get(fake_get):
+        out = cross_file.fetch_cross_file_context(
+            "tok", "o", "r", ("fetch_user",),
+            head_sha="abc", exclude_paths=frozenset(),
+        )
+
+    assert len(gql_calls) == 1
+    assert 0 < gql_calls[0]["timeout"] <= cross_file._TOTAL_BUDGET_SECONDS
+    assert rest_calls == []
+    assert list(out) == ["src/caller.py"]
+    assert any(
+        r.message == "cross_file_context_degraded"
+        and getattr(r, "stage", None) == "size"
+        and getattr(r, "path", None) == "src/big_utf8.py"
+        for r in caplog.records
+    )
+
+
+def test_graphql_partial_fallback_to_parallel_rest_for_truncated_and_binary(monkeypatch):
+    """Per task spec: absent paths are skipped, normal blobs stay from GraphQL,
+    and truncated/binary blobs fall back to bounded parallel REST over the
+    shared httpx.Client."""
+    seen_clients: set[int] = set()
+    rest_paths: list[str] = []
+    lock = threading.Lock()
+
+    post_graphql, gql_calls = _fake_graphql_server({
+        "src/ok.py": _graphql_blob("fetch_user(1)\n"),
+        "src/trunc.py": _graphql_blob("partial", truncated=True),
+        "src/bin.py": _graphql_blob(None, binary=True),
+        "src/absent.py": None,
+    })
+    monkeypatch.setattr(review_publish, "_post_graphql", post_graphql)
+
+    def fake_client_get(client_self, url, **kw):
+        with lock:
+            seen_clients.add(id(client_self))
+        if "/search/code" in url:
+            return _search_response(["src/ok.py", "src/trunc.py", "src/bin.py", "src/absent.py"])
+        path = url.split("/contents/", 1)[1]
+        with lock:
+            rest_paths.append(path)
+        return _raw_response(f"# from rest: {path}\nfetch_user(2)\n")
+
+    monkeypatch.setattr(httpx.Client, "get", fake_client_get)
+    out = cross_file.fetch_cross_file_context(
+        "tok", "o", "r", ("fetch_user",),
+        head_sha="abc", exclude_paths=frozenset(),
+    )
+
+    assert len(gql_calls) == 1
+    assert len(seen_clients) == 1
+    assert sorted(rest_paths) == ["src/bin.py", "src/trunc.py"]
+    assert set(out) == {"src/ok.py", "src/trunc.py", "src/bin.py"}
+
+
+@pytest.mark.parametrize(
+    ("status_code", "headers"),
+    [
+        (403, {}),
+        (429, {"Retry-After": "3600"}),
+    ],
+    ids=("http-403", "http-429"),
+)
+def test_rate_limit_cancels_queued_searches_and_keeps_collected_paths(
+    monkeypatch, caplog, status_code, headers,
+):
+    """Per task spec: HTTP 403/429 sets the shared stop event to stop new
+    search requests, logs cross_file_context_degraded, and continues with
+    collected paths."""
+    monkeypatch.setattr(cross_file, "_SEARCH_MAX_WORKERS", 2)
+    barrier = threading.Barrier(2)
+    searched: list[str] = []
+    lock = threading.Lock()
+
+    post_graphql, _ = _fake_graphql_server({
+        "src/caller.py": _graphql_blob("def run():\n    s0(1)\n"),
+    })
+    monkeypatch.setattr(review_publish, "_post_graphql", post_graphql)
+
+    def fake_get(url, *, params=None, **_kw):
+        sym = params["q"].split('"')[1]
+        with lock:
+            searched.append(sym)
+        if sym in ("s0", "s1"):
+            barrier.wait(timeout=2.0)
+        if sym == "s1":
+            return httpx.Response(
+                status_code,
+                headers=headers,
+                request=httpx.Request("GET", url),
+            )
+        return _search_response(["src/caller.py"])
+
+    with caplog.at_level(logging.INFO), _patch_client_get(fake_get):
+        out = cross_file.fetch_cross_file_context(
+            "tok", "o", "r", ("s0", "s1", "s2", "s3", "s4"),
+            head_sha="abc", exclude_paths=frozenset(),
+        )
+
+    assert list(out) == ["src/caller.py"]
+    assert len(searched) == 2
+    assert any(
+        r.message == "cross_file_context_degraded"
+        and getattr(r, "stage", None) == "search"
+        and getattr(r, "symbol", None) == "s1"
+        for r in caplog.records
+    )
+
+
+def test_graphql_skipped_when_budget_expired_after_search(monkeypatch, caplog):
+    """Per task spec: skip GraphQL when remaining <= 0 and log
+    cross_file_context_degraded."""
+    clock = {"t": 100.0}
+    monkeypatch.setattr(cross_file.time, "monotonic", lambda: clock["t"])
+    gql_called = {"n": 0}
+
+    def fake_post_graphql(*_a, **_kw):
+        gql_called["n"] += 1
+        return {"repository": {}}
+
+    def fake_get(url, **_kw):
+        clock["t"] += cross_file._TOTAL_BUDGET_SECONDS + 1.0
+        return _search_response(["src/caller.py"])
+
+    monkeypatch.setattr(review_publish, "_post_graphql", fake_post_graphql)
+    with caplog.at_level(logging.INFO), _patch_client_get(fake_get):
+        out = cross_file.fetch_cross_file_context(
+            "tok", "o", "r", ("fetch_user",),
+            head_sha="abc", exclude_paths=frozenset(),
+        )
+
+    assert out == {}
+    assert gql_called["n"] == 0
+    assert any(
+        r.message == "cross_file_context_degraded"
+        and getattr(r, "stage", None) == "budget"
+        and getattr(r, "phase", None) == "content"
+        for r in caplog.records
+    )
+
+
+def test_simulated_multi_symbol_latency_and_request_count_improvement(monkeypatch):
+    """Verify 5-symbol, 10-file cross-file fetch cuts HTTP requests from 15
+    (5 searches + 10 serial REST GETs) to 6 (5 parallel searches + 1 GraphQL
+    batch) and cuts simulated wall-clock latency by >2x."""
+    per_request_delay = 0.025
+    symbols = tuple(f"sym_{i}" for i in range(5))
+    blobs = {
+        f"src/caller_{i}_{j}.py": _graphql_blob(f"def call_{i}_{j}():\n    sym_{i}(1)\n")
+        for i in range(5)
+        for j in range(2)
+    }
+    search_requests = {"n": 0}
+    rest_requests = {"n": 0}
+    lock = threading.Lock()
+
+    def fake_get(url, *, params=None, **_kw):
+        time.sleep(per_request_delay)
+        if "/search/code" in url:
+            sym = params["q"].split('"')[1]
+            idx = sym.split("_")[1]
+            with lock:
+                search_requests["n"] += 1
+            return _search_response([f"src/caller_{idx}_0.py", f"src/caller_{idx}_1.py"])
+        with lock:
+            rest_requests["n"] += 1
+        return _raw_response("unused")
+
+    post_graphql, gql_calls = _fake_graphql_server(blobs, delay=per_request_delay)
+    monkeypatch.setattr(review_publish, "_post_graphql", post_graphql)
+
+    gc.disable()
+    try:
+        start = time.monotonic()
+        with _patch_client_get(fake_get):
+            out = cross_file.fetch_cross_file_context(
+                "tok", "o", "r", symbols,
+                head_sha="abc", exclude_paths=frozenset(),
+            )
+        elapsed = time.monotonic() - start
+    finally:
+        gc.enable()
+
+    assert len(out) == 10
+    assert search_requests["n"] == 5
+    assert len(gql_calls) == 1
+    assert rest_requests["n"] == 0
+    total_requests = search_requests["n"] + len(gql_calls) + rest_requests["n"]
+    serial_requests = 5 + 10
+    serial_min_elapsed = serial_requests * per_request_delay
+    assert total_requests == 6
+    assert elapsed < serial_min_elapsed * 0.5
