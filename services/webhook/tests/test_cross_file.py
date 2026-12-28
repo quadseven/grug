@@ -6,7 +6,6 @@ any error path degrades to {} (today's diff-only review), never raises.
 """
 from __future__ import annotations
 
-import gc
 import logging
 import threading
 import time
@@ -1028,12 +1027,10 @@ def _graphql_blob(text: str | None, *, binary: bool = False, truncated: bool = F
     return {"__typename": "Blob", "text": text, "isBinary": binary, "isTruncated": truncated}
 
 
-def _fake_graphql_server(blobs: dict[str, dict | None], *, delay: float = 0.0):
+def _fake_graphql_server(blobs: dict[str, dict | None]):
     calls: list[dict] = []
 
     def post_graphql(token: str, query: str, variables: dict, *, timeout: float | None = None) -> dict:
-        if delay:
-            time.sleep(delay)
         calls.append({"variables": dict(variables), "timeout": timeout})
         repo = {}
         for key, expr in variables.items():
@@ -1052,6 +1049,8 @@ def test_parallel_search_pools_client_runs_concurrently_and_merges_deterministic
     delays = {"sym0": 0.08, "sym1": 0.06, "sym2": 0.04, "sym3": 0.01}
     seen_clients: set[int] = set()
     lock = threading.Lock()
+    # Passes only when all four searches are under way at the same moment.
+    all_under_way = threading.Barrier(4, timeout=10)
     gql_paths: list[str] = []
 
     def fake_client_get(client_self, url, *, params=None, **_kw):
@@ -1059,6 +1058,7 @@ def test_parallel_search_pools_client_runs_concurrently_and_merges_deterministic
             seen_clients.add(id(client_self))
         q = params["q"]
         sym = q.split('"')[1]
+        all_under_way.wait()
         time.sleep(delays[sym])
         return _search_response([f"src/{sym}.py", f"src/{sym}.js"])
 
@@ -1081,21 +1081,13 @@ def test_parallel_search_pools_client_runs_concurrently_and_merges_deterministic
     monkeypatch.setattr(review_publish, "_post_graphql", fake_post_graphql)
     monkeypatch.setattr(httpx.Client, "get", fake_client_get)
 
-    gc.disable()
-    try:
-        start = time.monotonic()
-        out = cross_file.fetch_cross_file_context(
-            "tok", "o", "r", ("sym0", "sym1", "sym2", "sym3"),
-            head_sha="abc", exclude_paths=frozenset({"src/changed.ts"}),
-        )
-        elapsed = time.monotonic() - start
-    finally:
-        gc.enable()
+    out = cross_file.fetch_cross_file_context(
+        "tok", "o", "r", ("sym0", "sym1", "sym2", "sym3"),
+        head_sha="abc", exclude_paths=frozenset({"src/changed.ts"}),
+    )
 
     # Single shared httpx.Client reused across all 4 symbol searches.
     assert len(seen_clients) == 1
-    # Serial sum is 0.19s; parallel 4-worker wave completes near max(delays) ~0.08s.
-    assert elapsed < 0.17
     # Paths merged in original symbols order: Python first, then JS.
     assert gql_paths == [
         "src/sym0.py", "src/sym1.py", "src/sym2.py", "src/sym3.py",
@@ -1269,11 +1261,9 @@ def test_graphql_skipped_when_budget_expired_after_search(monkeypatch, caplog):
     )
 
 
-def test_simulated_multi_symbol_latency_and_request_count_improvement(monkeypatch):
-    """Verify 5-symbol, 10-file cross-file fetch cuts HTTP requests from 15
-    (5 searches + 10 serial REST GETs) to 6 (5 parallel searches + 1 GraphQL
-    batch) and cuts simulated wall-clock latency by >2x."""
-    per_request_delay = 0.025
+def test_five_symbols_and_ten_files_take_six_requests(monkeypatch):
+    """Five searches and one GraphQL batch, where one by one it took 15:
+    five searches and ten REST reads."""
     symbols = tuple(f"sym_{i}" for i in range(5))
     blobs = {
         f"src/caller_{i}_{j}.py": _graphql_blob(f"def call_{i}_{j}():\n    sym_{i}(1)\n")
@@ -1285,7 +1275,6 @@ def test_simulated_multi_symbol_latency_and_request_count_improvement(monkeypatc
     lock = threading.Lock()
 
     def fake_get(url, *, params=None, **_kw):
-        time.sleep(per_request_delay)
         if "/search/code" in url:
             sym = params["q"].split('"')[1]
             idx = sym.split("_")[1]
@@ -1296,27 +1285,16 @@ def test_simulated_multi_symbol_latency_and_request_count_improvement(monkeypatc
             rest_requests["n"] += 1
         return _raw_response("unused")
 
-    post_graphql, gql_calls = _fake_graphql_server(blobs, delay=per_request_delay)
+    post_graphql, gql_calls = _fake_graphql_server(blobs)
     monkeypatch.setattr(review_publish, "_post_graphql", post_graphql)
 
-    gc.disable()
-    try:
-        start = time.monotonic()
-        with _patch_client_get(fake_get):
-            out = cross_file.fetch_cross_file_context(
-                "tok", "o", "r", symbols,
-                head_sha="abc", exclude_paths=frozenset(),
-            )
-        elapsed = time.monotonic() - start
-    finally:
-        gc.enable()
+    with _patch_client_get(fake_get):
+        out = cross_file.fetch_cross_file_context(
+            "tok", "o", "r", symbols,
+            head_sha="abc", exclude_paths=frozenset(),
+        )
 
     assert len(out) == 10
     assert search_requests["n"] == 5
     assert len(gql_calls) == 1
     assert rest_requests["n"] == 0
-    total_requests = search_requests["n"] + len(gql_calls) + rest_requests["n"]
-    serial_requests = 5 + 10
-    serial_min_elapsed = serial_requests * per_request_delay
-    assert total_requests == 6
-    assert elapsed < serial_min_elapsed * 0.5
