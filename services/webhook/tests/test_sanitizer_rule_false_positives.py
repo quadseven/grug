@@ -10,6 +10,8 @@ where at least one (raw, want) pair has raw == want.
 
 from __future__ import annotations
 
+import pytest
+
 from personas.code_reviewer.diff_parser import file_changes, parse_diff
 from personas.code_reviewer.sanitizer_review import (
     RULE_EATS_TEXT,
@@ -275,3 +277,35 @@ def test_unittest_assert_equal_positive_only_still_flagged():
         '        self.assertEqual(report.escape("a & b < c"), "a &amp; b &lt; c")',
     ]
     assert _names(_scan(_lane_diff(tests))) == {RULE_MISSING_TEST}
+
+
+_ROWS_ABOUT_ESCAPES = [
+    "def sweep_escape_rows(repo, pulls: list[dict]) -> list[dict]:",
+    '    """Rows for the escapes of a repository, a tag for each."""',
+    "    return [plan(pull) for pull in pulls if pull['merged']]",
+]
+
+
+def _missing_test_names(source: list[str]) -> list[str]:
+    findings = scan_sanitizers(
+        file_changes(_added_file("services/webhook/rows.py", source)),
+        parse_diff(_added_file("services/webhook/rows.py", source)),
+    )
+    return [f.rule_name for f in findings if f.rule_name == RULE_MISSING_TEST]
+
+
+def test_escape_as_a_noun_inside_a_name_is_not_a_sanitizer():
+    assert _missing_test_names(_ROWS_ABOUT_ESCAPES) == []
+
+
+@pytest.mark.parametrize("source", [
+    ["def slack_escape_cell(value):", '    return value.replace("|", "/")'],
+    ["def md_escape_cell(value):", '    return re.sub(r"[|]", "", value)'],
+    ["def render_escape_cell(value: list[str]):", "    return html.escape(value[0])"],
+    ["def to_escape_html(value):", "    return convert(value)"],
+    ["def strip_escape_codes(value: list[str]):", "    return convert(value)"],
+    ["def escape_cell(value: list[str]):", "    return convert(value)"],
+    ["def cell_escape(value: list[str]):", "    return convert(value)"],
+])
+def test_escape_as_a_verb_still_wants_the_negative_test(source):
+    assert _missing_test_names(source) == [RULE_MISSING_TEST]

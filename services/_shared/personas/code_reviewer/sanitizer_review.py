@@ -63,6 +63,16 @@ _TEXT_HINT_RE = re.compile(
     r"|[|<>\[\]])",
     re.IGNORECASE,
 )
+# "escape" is also a noun: `sweep_escape_rows` sweeps rows about escapes.  In
+# the middle of a name it counts as a verb only beside a text operation.
+_ESCAPE_INSIDE_RE = re.compile(r"[a-z0-9]_escape_[a-z0-9]", re.IGNORECASE)
+_OTHER_VERB_RE = re.compile(
+    r"(?:saniti[sz]|strip|scrub|clean|redact|neutrali[sz]|unescape|deescape)",
+    re.IGNORECASE,
+)
+_TEXT_OPERATION_RE = re.compile(
+    r"\bre\.\w+\s*\(|\.(?:sub|subn|replace|translate|strip|join|encode)\s*\(|escape\w*\s*\(",
+)
 _DEF_RE = re.compile(r"^(\s*)(?:async\s+)?def\s+(\w+)\s*\(")
 _HEADER_DEF_RE = re.compile(
     r"^@@[^@]*@@\s*(?:async\s+)?def\s+(\w+)\s*\(",
@@ -226,10 +236,26 @@ def _read_functions(
     return functions, constants
 
 
+def _names_escape_as_noun(function: _Function) -> bool:
+    """`escape` stands inside the name, no other scrubbing verb or text word
+    is in it, and no visible body line works on text."""
+    name = function.name
+    if not _ESCAPE_INSIDE_RE.search(name):
+        return False
+    if _OTHER_VERB_RE.search(name) or _TEXT_HINT_RE.search(name):
+        return False
+    body = "\n".join(
+        line for line in function.lines if not _DEF_RE.match(line)
+    )
+    return not _TEXT_OPERATION_RE.search(body)
+
+
 def _is_sanitizer(function: _Function, constants: dict[str, str]) -> bool:
     """A scrubbing verb plus a text/markup signal in its name, body or
     patterns."""
     if not _SANITIZER_VERB_RE.search(function.name):
+        return False
+    if _names_escape_as_noun(function):
         return False
     patterns = [pattern for pattern, _line in _patterns_in(
         function.body, function.def_line,
