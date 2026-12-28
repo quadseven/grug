@@ -133,7 +133,7 @@ the request flows and trust boundaries.
 ## Run and test locally
 
 You need Python 3.13 and [uv](https://docs.astral.sh/uv/); the web app also
-needs Node 20. CI (`check.python.yml`) runs these four targets against a
+needs Node 24. CI (`check.python.yml`) runs these four targets against a
 Postgres service container:
 
 ```bash
