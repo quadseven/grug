@@ -440,3 +440,23 @@ def test_self_host_doc_documents_private_gateway_route():
     )
 
 
+
+
+def test_self_host_doc_names_each_cave_model_in_its_own_row():
+    """Two variables can hold two documented models the wrong way round, and a
+    search of the whole page would not see it. So each value is looked for in
+    the hosted-value column of its own variable's row (#2335)."""
+    self_host = (_ROOT / "docs" / "SELF_HOST.md").read_text(encoding="utf-8")
+    hosted = {
+        cells[2]: cells[3]
+        for line in self_host.splitlines()
+        if len(cells := [cell.strip() for cell in line.split("|")]) > 4
+    }
+    live = [
+        (src, name, value)
+        for src, value in _collect_k8s_workload_identifiers()
+        if (name := src.split()[-1]).startswith("GRUG_CAVE_") and name.endswith(("_MODEL", "_MODELS"))
+    ]
+    assert len(live) == 10, "five Cave model variables in two manifests; update this test"
+    wrong = [f"{src} is {value}" for src, name, value in live if hosted.get(f"`{name}`") != f"`{value}`"]
+    assert not wrong, "docs/SELF_HOST.md names another value in the row of: " + "; ".join(wrong)
