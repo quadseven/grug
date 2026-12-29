@@ -51,11 +51,12 @@ log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.persona.code_reviewe
 
 # Hard budgets. GitHub code search allows 10 requests/min per installation -
 # one search per symbol means _MAX_SYMBOLS bounds the rate-limit exposure per
-# review (`code_search` waits the limit out once); _MAX_FILES/_MAX_FILE_BYTES
-# bound the prompt-size cost.
+# review (`code_search` waits the limit out once). _MAX_FILE_BYTES bounds what
+# one file may cost to scan, not the prompt: only an excerpt is sent, and
+# _MAX_CROSS_FILE_TOTAL_CHARS bounds that.
 _MAX_SYMBOLS = 5
 _MAX_FILES = 5
-_MAX_FILE_BYTES = 60_000
+_MAX_FILE_BYTES = 512 * 1024
 _SEARCH_TIMEOUT = 10  # seconds, per call
 _SEARCH_MAX_WORKERS = 4
 _CONTENT_MAX_WORKERS = 5
@@ -735,6 +736,14 @@ def _build_candidates(
             )
             continue
         snippet, matched = evidence
+        if len(snippet) > _MAX_CROSS_FILE_TOTAL_CHARS:
+            # Very long lines: it can never fit, and the ranking stops at the
+            # first excerpt that does not, so it would hide every one after it.
+            log.info(
+                "cross_file_context_degraded",
+                extra={"stage": "excerpt_size", "path": path, "chars": len(snippet)},
+            )
+            continue
         candidates.append(
             CrossFileCandidate(
                 path=path,
@@ -788,4 +797,12 @@ def fetch_cross_file_context(
 
     candidates = _build_candidates(ordered_paths, texts, symbols, javascript_paths)
     ranked = rank_cross_file_candidates(candidates)
+    log.info(
+        "cross_file_context_built",
+        extra={
+            "candidates": len(candidates),
+            "source_chars": {c.path: len(texts[c.path]) for c in ranked},
+            "excerpt_chars": sum(len(c.content) for c in ranked),
+        },
+    )
     return {c.path: c.content for c in ranked}
