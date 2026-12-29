@@ -220,6 +220,7 @@ def lane_work_findings(
     repo: str = "",
     stacked: bool = False,
     removal_boxes: Iterable[str] = (),
+    all_boxes: Iterable[LinkedBox] = (),
 ) -> tuple[Finding, ...]:
     """Every deterministic lane-work finding for one PR.
 
@@ -237,7 +238,10 @@ def lane_work_findings(
     the PR targets a branch other than the default branch, whose own open
     work may deliver criteria this diff never shows, so partial delivery
     is not judged from it (#2142); the base PR is judged on its own.
-    `removal_boxes`: see `scan_weakened_verification`."""
+    `removal_boxes`: see `scan_weakened_verification`.
+    `all_boxes`: every linked box, whole. `boxes` holds only those that fit
+    the model's block, so a claimed box past it named a rewritten file and
+    the destructive-edit check still said that no box did (#1143)."""
     if changes is None:
         changes = file_changes(diff_text)
     boxes = tuple(boxes() if callable(boxes) else boxes)
@@ -259,7 +263,8 @@ def lane_work_findings(
         ),
     ))
     run("destructive-edit", lambda: scan_destructive_edits(
-        changes, base_line_counts, criteria=criteria,
+        changes, base_line_counts,
+        criteria=(*criteria, *criteria_in_scope(all_boxes, pr_body)),
         pr_title=pr_title, hunks=hunks,
     ))
     run("weakened-verification", lambda: scan_weakened_verification(

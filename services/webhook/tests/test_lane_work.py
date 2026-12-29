@@ -12,6 +12,8 @@ The PR linked its ticket with `Refs owner/name#N`. Elder passed it with
 
 from __future__ import annotations
 
+import pytest
+from personas.code_reviewer import dispatch
 from personas.code_reviewer.criteria_coverage import LinkedCriterion
 from personas.code_reviewer.destructive_edit import scan_destructive_edits
 from personas.code_reviewer.diff_parser import FileChange, file_changes, parse_diff
@@ -20,6 +22,7 @@ from personas.code_reviewer.lane_work import (
     is_lane_pr,
     lane_work_findings,
 )
+from personas.code_reviewer.persona import CodeReviewEvaluation
 
 _FOOTER = (
     "\n---\nLoom ticket example.iac-83-r3, lane codex, model gpt-6-luna.\n"
@@ -216,6 +219,43 @@ def test_a_file_the_title_or_a_criterion_names_is_fine():
     assert _scan(change, base, title="Rewrite the deploy doc", hunks=hunks) == ()
     criteria = (LinkedCriterion(1, 1, "docs/deploy.md describes the new flow"),)
     assert _scan(change, base, criteria=criteria, hunks=hunks) == ()
+
+
+_LATE_BOX = "`docs/deploy.md` holds only the summary"
+
+
+@pytest.mark.parametrize(("late_box", "claims", "blocked"), [
+    (_LATE_BOX, True, False),
+    (_LATE_BOX, False, True),
+    ("`docs/release.md` holds only the summary", True, True),
+])
+def test_a_claimed_box_past_the_block_still_names_the_file(
+    monkeypatch, late_box, claims, blocked,
+):
+    # #1143: 28 of 256 merged pull requests linked tickets whose later boxes
+    # the model's block cut, and one was blocked over a file its box named.
+    filler = "".join(f"- [ ] The page shows part {n}. {'x' * 200}\n" for n in range(20))
+    ticket = f"## Acceptance criteria\n{filler}- [ ] {late_box}\n"
+    monkeypatch.setattr(
+        dispatch, "build_issue_details_fetcher",
+        lambda **_kw: lambda _number: {"title": "", "body": ticket},
+    )
+    monkeypatch.setattr(dispatch, "build_merged_siblings_fetcher", lambda **_kw: None)
+    diff = _replaced_file("docs/deploy.md", _OLD_DOC, _NEW_DOC)
+    context = {
+        "title": "Tidy the notes", "pr_number": 9, "repo": "acme/widgets",
+        "body": "Refs #7\n" + (f"- [x] {late_box}\n" if claims else ""),
+    }
+    dispatch._attach_linked_issue_context(
+        context, installation_id=7, owner="acme", repo_name="widgets",
+    )
+    assert late_box not in context["linked_issue_context"]
+    merged = dispatch._merge_lane_work(
+        CodeReviewEvaluation(conclusion="success", findings=(), dropped_hallucinations=0),
+        parse_diff(diff), diff, {}, {"docs/deploy.md": "\n".join(_OLD_DOC)}, context,
+        correctness_only=False,
+    )
+    assert ("destructive-edit" in [f.rule_name for f in merged.findings]) is blocked
 
 
 def test_moved_content_lock_files_tests_and_small_trims_are_fine():
