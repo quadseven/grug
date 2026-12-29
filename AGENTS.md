@@ -270,7 +270,7 @@ Read the live list with `gh api repos/quadseven/grug/rules/branches/main`. Rules
 
 - This repo's leak scan also reads the private deny-list, which catches names no shape rule can. A fork PR fails it for lack of credentials; reopen the change from a branch here.
 - `attest_no_vendor_names.py` fails on a competitor's product name. Use the codeword.
-- `scripts/shared_leak_guard.py` is a copy of the scanner on `quadseven/infra-public` main, and CI compares the two. When the scanner changes there, `test_hook_scanner_matches_ci` turns red on every pull request here; copy the new file and set its digest and commit in that test, in one pull request of its own.
+- `services/_shared/shared_leak_guard.py` is a copy of the scanner on `quadseven/infra-public` main, and CI compares the two. `scripts/shared_leak_guard.py` is a link to it: the pre-commit hook and the review bot's answers use one file. When the scanner changes there, `test_hook_scanner_matches_ci` turns red on every pull request here; copy the new file and set its digest and commit in that test, in one pull request of its own.
 - `check.python.yml` must keep no path filter on `pull_request`: a required check that never starts blocks docs PRs.
 - `make pulumi-preview` and `make pulumi-up` target stack `dev`; CI deploys `prod`. `make tear-down` and `make rebuild` destroy infrastructure and are for people only.
 - A new issue needs an epic link and the shape in `docs/agents/issue-tracker.md`.

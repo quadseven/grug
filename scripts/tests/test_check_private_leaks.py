@@ -361,6 +361,8 @@ def test_hook_scanner_matches_ci():
     assert job["uses"].endswith("@2c9a73b6d5e4af8f4c0fb9e0e9b8bbebc257daaf")
     ref = job["with"].get("scanner-ref", "main")
     assert ref == "main", "Update the offline scanner and its digest for the new ref"
+    # One copy: the hook's path is a link to the file the review bot's image carries.
+    assert (REPO_ROOT / "scripts/shared_leak_guard.py").samefile(REPO_ROOT / "services/_shared/shared_leak_guard.py")
     scanner = (REPO_ROOT / "scripts" / "shared_leak_guard.py").read_bytes()
     # Offline snapshot of the public scanner on infra-public main, with its token index for the deny list.
     assert hashlib.sha256(scanner).hexdigest() == "64c8624775e2f102f4dfc89aead2e635aa4aa8ca57619dba87e1344dfaa1591a"

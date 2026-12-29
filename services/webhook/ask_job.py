@@ -14,10 +14,11 @@ from urllib.parse import quote
 
 import httpx
 
+import public_text
 from github_app_auth import with_install_token_retry
 from rerun import (
     _FETCH_TIMEOUT, _GH_API, _comment_react, _comment_unreact, _gh_get, _gh_post,
-    read_code_privacy,
+    read_code_privacy, read_repo_private,
 )
 
 # The rerun logger, kept so the ask lines land where they always have.
@@ -109,6 +110,18 @@ def run_ask(
     from observability import emit_gauge  # type: ignore
     owner, _, repo_name = repo_full.partition("/")
     q = _redact_secrets(question)
+    # Only a repo GitHub calls private may read private names; one whose
+    # visibility cannot be read counts as public.
+    in_private = read_repo_private(install_id, repo_full) is True
+
+    def _sayable(text: str) -> str:
+        """`text` as it may stand in this repo. An error here ends the answer,
+        it never lets it out unchecked."""
+        if in_private:
+            return text
+        return public_text.mask(
+            text, repo=repo_full, private=lambda name: read_repo_private(install_id, name))
+
     base = f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo_name, safe='')}"
     in_thread = bool(reply_to_comment_id)
     if in_thread:
@@ -123,7 +136,8 @@ def run_ask(
         # A top-level answer names the question it answers (#822 criterion
         # 1). The quote is neutralized like the answer: it is echoed user
         # text posted under Grug's authority.
-        lead = f"> {neutralize_mentions(q[:280])}\n\n"
+        # Names go before the cut, or half of one would be left standing.
+        lead = f"> {neutralize_mentions(_sayable(q)[:280])}\n\n"
 
     eyes_id = _comment_react(install_id, base, comment_id, in_thread, "eyes")
     placeholder = with_install_token_retry(
@@ -164,7 +178,7 @@ def run_ask(
         # pinged them (#561, same class as Teller's #554 round-4 fix).
         if not answer:
             return lead + _ASK_TIRED, "ask_no_answer"
-        safe_answer = neutralize_mentions(answer)
+        safe_answer = neutralize_mentions(_sayable(answer))
         return f"{lead}{safe_answer}\n\n{footer}{thread_note}", "answered"
 
     try:
