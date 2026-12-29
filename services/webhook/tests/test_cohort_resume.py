@@ -95,9 +95,9 @@ def run(monkeypatch):
     """One pass: `run(store, model, **context)` -> (response, resume).
     `bodies` gives a file its own hunk, `evidence` the whole-file, cross-file,
     CI and docs sections."""
-    def _run(store, model, *, body="+value = call()", scope="", bodies=None, evidence=None, **context):
+    def _run(store, model, *, body="+value = call()", scope="", job="", bodies=None, evidence=None, **context):
         monkeypatch.setattr(httpx, "post", model)
-        resume = CohortResume(load=store.load, save=store.save, scope=scope)
+        resume = CohortResume(load=store.load, save=store.save, scope=scope, job=job)
         hunks = [Hunk(path=path, body=f"@@ -1 +1 @@\n{(bodies or {}).get(path, body)}") for path in FILES]
         with cohort_resume_scope(resume):
             out = review_diff(
@@ -170,6 +170,15 @@ def test_any_difference_that_can_decide_the_answer_is_a_miss(run, change) -> Non
     assert sorted(model.asked) == sorted(FILES) and out.coverage.reused_cohorts == 0
 
 
+def test_an_unchanged_ticket_counts_no_part_as_read_with_an_earlier_text(run, caplog) -> None:
+    store, same = Store(), {"job": "m1", "linked_issue_context": _TICKET}
+    run(store, Model(), **same)
+    with caplog.at_level("INFO"):
+        run(store, Model(), **same)
+    resumed = [r for r in caplog.records if r.message == "elder_cohorts_resumed"]
+    assert [(r.reused, r.reused_by_job) for r in resumed] == [(3, 0)]
+
+
 def test_the_shas_alone_do_not_cost_a_part(run) -> None:
     """A sha names the content; the content itself is in the key (#2344)."""
     store = Store()
@@ -177,6 +186,66 @@ def test_the_shas_alone_do_not_cost_a_part(run) -> None:
     model = Model()
     out, _ = run(store, model, head_sha="c" * 40, base_sha="d" * 40, pr_base_sha="d" * 40)
     assert model.asked == [] and out.coverage.reused_cohorts == len(FILES)
+
+
+_TICKET = "### LINKED ISSUE\n#5 criterion 1 [open]: It adds."
+_NEIGHBOUR = {"cross_file_contents": {"lib/caller.py": "1: call()"}}
+
+
+@pytest.mark.parametrize("later", [
+    {"linked_issue_context": f"{_TICKET}\n#5 criterion 2 [open]: It runs live."},
+    {"linked_issue_context": _TICKET.replace("[open]", "[ticked]")},
+    {"linked_issue_context": ""},
+    {"evidence": {}},
+], ids=["a new box", "a ticked box", "the ticket was not read", "the neighbour was not read"])
+def test_the_next_pass_of_a_job_keeps_what_the_first_one_finished(run, later, caplog) -> None:
+    """A review that ends in one pass reads the ticket and the neighbour files
+    once, so a review of several passes does as well."""
+    store, first = Store(), {"job": "m1", "linked_issue_context": _TICKET, "evidence": _NEIGHBOUR}
+    run(store, Model(down={"beta/b.py"}), **first)
+    model = Model()
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        out, _ = run(store, model, **{**first, **later})
+    assert model.asked == ["beta/b.py"]
+    resumed = [r for r in caplog.records if r.message == "elder_cohorts_resumed"]
+    assert [(r.reused, r.reused_by_job) for r in resumed] == [(2, 2)]
+    assert out.coverage.complete and out.coverage.reused_cohorts == 2
+
+
+@pytest.mark.parametrize("change", [
+    {"head_sha": "c" * 40}, {"body": "another description"}, {"title": "another title"},
+    {"scope": "forced:1.0"}, {"head_sha": ""}, {"job": "m2"}, {"job": ""},
+], ids=["push", "description", "title", "forced", "no head", "a command", "no job"])
+def test_a_new_box_is_read_by_every_new_review(run, change) -> None:
+    store = Store()
+    run(store, Model(), job="m1", linked_issue_context=_TICKET)
+    model = Model()
+    ticket = f"{_TICKET}\n#5 criterion 2 [open]: It runs live."
+    run(store, model, **{"job": "m1", "linked_issue_context": ticket, **change})
+    assert sorted(model.asked) == sorted(FILES)
+
+
+@pytest.mark.parametrize("later", [
+    {"linked_issue_context": f"{_TICKET}\n#6 criterion 1 [open]: Another ticket."},
+    {"evidence": {"cross_file_contents": {"lib/caller.py": "1: call()", "lib/other.py": "1: call()"}}},
+], ids=["another ticket", "another neighbour"])
+def test_a_part_that_was_shown_less_is_reviewed_again(run, later) -> None:
+    store, first = Store(), {"job": "m1", "linked_issue_context": _TICKET, "evidence": _NEIGHBOUR}
+    run(store, Model(), **first)
+    model = Model()
+    run(store, model, **{**first, **later})
+    assert sorted(model.asked) == sorted(FILES)
+
+
+def test_a_part_kept_before_it_said_what_it_was_shown_is_reviewed_again(run) -> None:
+    store = Store()
+    run(store, Model(), job="m1", linked_issue_context=_TICKET)
+    for row in store.rows.values():
+        row.pop("shown", None)
+    model = Model()
+    run(store, model, job="m1", linked_issue_context=_TICKET.replace("[open]", "[ticked]"))
+    assert sorted(model.asked) == sorted(FILES)
 
 
 def test_a_push_costs_only_the_part_it_touches(run) -> None:
@@ -620,6 +689,24 @@ def test_a_forced_review_resumes_only_its_own_passes(review) -> None:
     second = Model(clean=FILES)
     review(store, second, delivery=2, **forced)
     assert second.asked == ["beta/b.py"]
+
+
+def test_a_box_added_between_two_deliveries_costs_no_part_and_a_command_reads_it(review, monkeypatch) -> None:
+    ticket = [_TICKET]
+    monkeypatch.setattr(
+        cr_dispatch, "_attach_linked_issue_context",
+        lambda pr_context, **_kw: bool(pr_context.update(linked_issue_context=ticket[-1])) or True,
+    )
+    store = Store()
+    review(store, Model(down={"beta/b.py"}, clean=FILES), queue_message_id="m1")
+    ticket.append(f"{_TICKET}\n#5 criterion 2 [open]: It runs live.")
+    second = Model(clean=FILES)
+    review(store, second, delivery=2, queue_message_id="m1")
+    assert second.asked == ["beta/b.py"]
+    command = Model(clean=FILES)
+    review(store, command, queue_message_id="m2")
+    # The second pass read beta/b.py with the new box already.
+    assert sorted(command.asked) == ["alpha/a.py", "gamma/c.py"]
 
 
 def test_a_public_review_keeps_nothing(review) -> None:
