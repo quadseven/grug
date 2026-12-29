@@ -203,7 +203,7 @@ def _run_review_job(monkeypatch, *, receive_count: int) -> MagicMock:
     _patch_claims(monkeypatch)
     monkeypatch.setattr(rerun, "dispatch_code_review", dispatch)
     with pytest.raises(RuntimeError, match="all_failed"):
-        rerun._run_one(_job(), receive_count=receive_count)
+        rerun._run_one(_job(), receive_count=receive_count, message_id="m-r")
     return dispatch
 
 

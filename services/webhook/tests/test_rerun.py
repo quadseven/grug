@@ -4593,6 +4593,7 @@ def test_only_a_job_that_carries_the_mark_is_dispatched_as_forced(monkeypatch):
     # #2342: the command's own queued time names the cohorts its re-runs share.
     queued_at = json.loads(_forced_job())["queued_at"]
     assert dispatch.call_args_list[0].args[0]["forced_at"] == queued_at > 0
+    assert dispatch.call_args_list[0].args[0]["queue_message_id"] == "m-f"
     assert [r["forced"] for r in recorded] == [True, False, False]
 
 
