@@ -72,11 +72,6 @@ def mask(text: str, *, repo: str, private: Callable[[str], bool | None]) -> str:
         lambda m: m[0] if public(m[0]) else REPO, text, flags=re.IGNORECASE)
 
 
-def forget() -> None:
-    """Drop what is known about repos."""
-    _known.clear()
-
-
 def _private(token: str, repo: str) -> bool | None:
     """Whether GitHub calls `repo` private; None when it cannot be read."""
     key, now = repo.lower(), time.monotonic()

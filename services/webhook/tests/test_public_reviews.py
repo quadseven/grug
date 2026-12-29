@@ -51,11 +51,11 @@ def github(monkeypatch):
         client = httpx.Client(transport=httpx.MockTransport(said))
         for verb in ("get", "post", "put", "patch"):
             monkeypatch.setattr(httpx, verb, getattr(client, verb))
-        public_text.forget()
+        public_text._known.clear()
         return said
     yield build
     http_pool.reset_clients_for_tests()
-    public_text.forget()
+    public_text._known.clear()
 
 
 def _review(text):
