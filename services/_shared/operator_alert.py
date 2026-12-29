@@ -64,6 +64,7 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+import public_text
 
 log = logging.getLogger("grug.operator_alert")
 
@@ -357,11 +358,12 @@ def _write_issue(
 
     def write(token: str) -> str:
         nonlocal claimed
+        said = public_text.for_post(body, token=token, owner=owner, repo=repo)
         existing = _find_issue(token, owner, repo, backend, day)
         if existing:
             resp = httpx.patch(
                 f"{_issues_url(owner, repo)}/{int(existing['number'])}",
-                json={"body": body}, headers=_headers(token), timeout=_TIMEOUT,
+                json={"body": said}, headers=_headers(token), timeout=_TIMEOUT,
             )
             resp.raise_for_status()
             return "refreshed"
@@ -373,7 +375,7 @@ def _write_issue(
             claimed = True
         resp = httpx.post(
             _issues_url(owner, repo),
-            json={"title": _title(backend, day), "body": body, "labels": [ALERT_LABEL]},
+            json={"title": _title(backend, day), "body": said, "labels": [ALERT_LABEL]},
             headers=_headers(token), timeout=_TIMEOUT,
         )
         if 400 <= resp.status_code < 500:

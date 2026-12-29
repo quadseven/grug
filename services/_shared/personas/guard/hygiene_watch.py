@@ -58,6 +58,7 @@ from urllib.parse import quote
 
 import httpx
 
+import public_text
 from adapters.install_store import (
     claim_hygiene_watch_report, get_repo_config, release_hygiene_watch_report,
 )
@@ -454,7 +455,9 @@ def _write_report(
         marker-based refresh makes a later pass safe either way.
     """
     base = f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(name, safe='')}/issues"
-    body = _report_body(violations, dead_ref_configured=dead_ref_configured)
+    body = public_text.for_post(
+        _report_body(violations, dead_ref_configured=dead_ref_configured),
+        token=token, owner=owner, repo=name)
     try:
         if existing:
             resp = httpx.patch(

@@ -37,6 +37,7 @@ from urllib.parse import quote as _q
 
 import httpx  # type: ignore
 
+import public_text
 from adapters.pg_install_store import _learning_digest  # type: ignore
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.interactive")
@@ -48,7 +49,7 @@ _TIMEOUT = 15.0
 def _post_reply(token: str, owner: str, repo: str, pr_number: int, body: str) -> None:
     httpx.post(
         f"{_API}/repos/{_q(owner, safe='')}/{_q(repo, safe='')}/issues/{pr_number}/comments",
-        json={"body": body},
+        json={"body": public_text.for_post(body, token=token, owner=owner, repo=repo)},
         headers={"Authorization": f"token {token}", "Accept": "application/vnd.github+json"},
         timeout=_TIMEOUT,
     ).raise_for_status()

@@ -23,6 +23,7 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+import public_text
 
 log = logging.getLogger(
     f"{os.getenv('DD_SERVICE', 'grug')}.persona.pulse.comment_nudge"
@@ -317,7 +318,7 @@ def _post_nudge(
     base = (
         f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
     )
-    body = _nudge_body(thread)
+    body = public_text.for_post(_nudge_body(thread), token=token, owner=owner, repo=repo)
     pr_number = thread["pr_number"]
     try:
         if thread["kind"] == "inline":
