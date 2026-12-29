@@ -1,6 +1,8 @@
 """Merge holds the change ignores (grug#1766)."""
 from __future__ import annotations
 
+import pytest
+
 from personas.code_reviewer.diff_parser import parse_diff
 from personas.code_reviewer.merge_hold import RULE, Hold, find_holds, hold_findings
 
@@ -84,6 +86,19 @@ def test_an_issue_that_holds_the_merge_is_the_wait():
 def test_a_blocked_by_heading_holds_each_line_under_it():
     body = f"## Blocked by\n- #31\n- {_SAME}32\n## Summary\n- see #33\n"
     assert [h.refs for h in _holds(body)] == [(31,), (32,)]
+
+
+@pytest.mark.parametrize("line", ["Part of #30", "Part of #30.", f"- part of {_SAME}30", "**Part of #30**"])
+def test_a_line_that_only_names_the_parent_is_no_hold(line):
+    assert [h.refs for h in _holds(f"## Blocked on\n{line}\n- #22\n")] == [(22,)]
+
+
+@pytest.mark.parametrize("line", [
+    "Part of #30, and waits for #31", "Part of the work in #30", "Part of #30 is blocked by #31",
+    "- #30", "Parts of #30",
+])
+def test_a_parent_line_that_says_more_still_holds(line):
+    assert _holds(f"## Blocked on\n{line}\n")
 
 
 def test_an_open_cited_issue_gives_one_blocking_finding_quoting_the_hold():

@@ -489,6 +489,8 @@ def test_the_delivery_count_reaches_dispatch_as_earlier_passes(
     dispatch = _run_review_job(monkeypatch, receive_count=receive_count)
 
     assert dispatch.call_args.args[0]["prior_degraded_passes"] == earlier
+    # Every delivery of one job names the same finished parts.
+    assert dispatch.call_args.args[0]["queue_message_id"] == "m-r"
 
 
 @pytest.mark.parametrize(

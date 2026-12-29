@@ -483,11 +483,11 @@ def list_installation_repos(install_token: str) -> list[dict]:
             # deadlock the first push. An empty repo has no PRs to merge,
             # so there is no enforcement to be missing - same logic as the
             # archived exclusion above. The exclusion is self-correcting:
-            # the moment the repo gains a commit, `size` goes nonzero and
-            # it rejoins the denominator, so a repo that somehow never
-            # gets its enforcement still alerts once it has content.
-            # `size` absent defaults to included (never wrongly exclude).
-            if r.get("size", 1) == 0:
+            # `size` only picks the candidates and `_has_no_commit` decides,
+            # so a repo rejoins the denominator with its first commit.
+            # `size` absent, or an answer that cannot be read, defaults to
+            # included (never wrongly exclude).
+            if r.get("size", 1) == 0 and _listed_repo_is_empty(install_token, r):
                 log.info(
                     "installation_repo_empty_skipped",
                     extra={"repo": r.get("full_name", "")},
@@ -505,12 +505,39 @@ def list_installation_repos(install_token: str) -> list[dict]:
     return out
 
 
+def _has_no_commit(install_token: str, owner: str, repo: str) -> bool:
+    """Whether GitHub finds no commit in the repo; it answers 409 for one that
+    has none. Raises on any other failure."""
+    resp = _get_with_retry(
+        f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/commits?per_page=1",
+        install_token=install_token,
+        op="repo_has_no_commit",
+    )
+    if resp.status_code == 409:
+        return True
+    resp.raise_for_status()
+    return resp.json() == []
+
+
+def _listed_repo_is_empty(install_token: str, listed: dict) -> bool:
+    owner, _, name = str(listed.get("full_name") or "").partition("/")
+    try:
+        return _has_no_commit(install_token, owner, name)
+    except Exception as error:  # noqa: BLE001 - one repo must not stop the listing
+        log.warning(
+            "installation_repo_empty_check_failed",
+            extra={"repo": f"{owner}/{name}", "kind": type(error).__name__},
+        )
+        return False
+
+
 def repo_is_empty(install_token: str, owner: str, repo: str) -> bool:
     """True when the repo has no commits at all.
 
-    `size == 0` on the repo object is the signal: GitHub reports size in KB
-    and a repo with zero commits has nothing to measure. Used by enforcement
-    to avoid deadlocking brand-new repos (see ensure_enforcement).
+    A `size` above 0 on the repo object says that it has some. Size 0 proves
+    nothing: GitHub counts in KB, so a repo of a few small files has it too,
+    and such a repo never got its required check. Used by enforcement to
+    avoid deadlocking brand-new repos (see ensure_enforcement).
     """
     resp = _get_with_retry(
         f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}",
@@ -518,7 +545,9 @@ def repo_is_empty(install_token: str, owner: str, repo: str) -> bool:
         op="repo_is_empty",
     )
     resp.raise_for_status()
-    return (resp.json() or {}).get("size", 0) == 0
+    if (resp.json() or {}).get("size", 0) != 0:
+        return False
+    return _has_no_commit(install_token, owner, repo)
 
 
 def _match_enforcing_ruleset(

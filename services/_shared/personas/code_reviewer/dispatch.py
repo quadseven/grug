@@ -3401,6 +3401,7 @@ def _cohort_resume(run: _ReviewRun, payload: dict[str, Any]) -> CohortResume | N
     return CohortResume(
         load=pg_cohort_store.load_cohorts, save=pg_cohort_store.save_cohort,
         scope=f"forced:{payload.get('forced_at')}" if run.forced else "",
+        job=str(payload.get("queue_message_id") or ""),
     )
 
 

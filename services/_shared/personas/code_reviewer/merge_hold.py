@@ -53,6 +53,9 @@ _RELEASED_RE = re.compile(r"\b(?:no\s+longer|not|un)[- ]?blocked\b", re.IGNORECA
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.*)$")
 _DONE_BOX_RE = re.compile(r"^\s*[-*]\s+\[[xX]\]")
 _OUT_OF_SCOPE_RE = re.compile(r"\bout\s+of\s+scope\b|\bnon-goals?\b", re.IGNORECASE)
+# A line that says nothing but "Part of #N" names the parent epic, wherever the
+# ticket's template put it.
+_PARENT_LINE_RE = re.compile(r"^[\s*_-]*part\s+of\s+[\w./-]*#\d{1,9}[\s.*_]*$", re.IGNORECASE)
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.;!?])\s+")
 
 
@@ -90,7 +93,7 @@ def find_holds(markdown: str, *, source: str, owner: str, repo: str) -> tuple[Ho
 
     Skipped: sentences under an out-of-scope heading (they hold other work),
     checked boxes (the condition is met), sentences that say the work is no
-    longer blocked, and code fences. A heading that holds the merge ("Blocked
+    longer blocked, a line that only names the parent epic, and code fences. A heading that holds the merge ("Blocked
     by") makes each line under it a hold until the next heading.
     """
     holds: list[Hold] = []
@@ -110,7 +113,7 @@ def find_holds(markdown: str, *, source: str, owner: str, repo: str) -> tuple[Ho
             out_of_scope = bool(_OUT_OF_SCOPE_RE.search(title))
             heading_holds = bool(_HOLD_RE.search(title)) and not _RELEASED_RE.search(title)
             continue
-        if out_of_scope or _DONE_BOX_RE.match(line):
+        if out_of_scope or _DONE_BOX_RE.match(line) or _PARENT_LINE_RE.match(line):
             continue
         for sentence in _SENTENCE_SPLIT_RE.split(line):
             if _RELEASED_RE.search(sentence):
