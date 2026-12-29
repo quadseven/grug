@@ -46,6 +46,7 @@ from typing import Any, Mapping, Optional
 from urllib.parse import quote
 
 import httpx
+import public_text
 from adapters.install_store import (  # type: ignore
     CommentRecord,
     list_comment_records_for_pr,
@@ -272,7 +273,7 @@ def _patch_comment(token: str, owner: str, repo: str, comment_id: int, body: str
     resp = httpx.patch(
         f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
         f"/pulls/comments/{comment_id}",
-        json={"body": body},
+        json={"body": public_text.for_post(body, token=token, owner=owner, repo=repo)},
         headers={
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",

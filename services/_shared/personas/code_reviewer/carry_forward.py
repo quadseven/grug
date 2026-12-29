@@ -47,6 +47,7 @@ from dataclasses import dataclass, replace
 from urllib.parse import quote
 
 import httpx
+import public_text
 from github_app_auth import with_install_token_retry
 from personas.code_reviewer import deferred_ruff, living_review
 from personas.code_reviewer.lane_work import CRITERIA_COVERAGE, remeasured_by
@@ -270,7 +271,7 @@ def _post_thread_reply(
     resp = httpx.post(
         f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
         f"/pulls/{pull_number}/comments/{comment_id}/replies",
-        json={"body": body},
+        json={"body": public_text.for_post(body, token=token, owner=owner, repo=repo)},
         headers={
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",

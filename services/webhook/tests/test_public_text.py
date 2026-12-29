@@ -40,6 +40,11 @@ def test_what_is_public_stays(fine):
         r.replace("quadseven/", "o/"))) == text
 
 
+def test_a_private_repo_named_alone_goes():
+    said = _mask("from o/hidden, o/unread and o/open-one to o/r. The path o/r/a.py and web/hidden stay.")
+    assert said == f"from {public_text.REPO}, {public_text.REPO} and o/open-one to o/r. The path o/r/a.py and web/hidden stay."
+
+
 def test_a_link_into_a_private_repo_goes():
     link = "https://github.com/quadseven/" + "hidden/blob/main/a.py"
     said = public_text.mask(f"see [it]({link}) now", repo="quadseven/r", private=lambda r: r != "quadseven/r")

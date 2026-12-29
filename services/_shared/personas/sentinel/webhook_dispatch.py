@@ -41,6 +41,7 @@ import os
 from urllib.parse import quote
 
 import httpx
+import public_text
 
 from activity_log import record_check_verdict
 from adapters.install_store import (
@@ -163,7 +164,8 @@ def _flag_once(token: str, owner: str, repo: str, pr_number: int, body: str) -> 
         return False
     httpx.post(
         f"{_API}/repos/{_repo_path(owner, repo)}/issues/{pr_number}/comments",
-        json={"body": body}, headers=_headers(token), timeout=_TIMEOUT,
+        json={"body": public_text.for_post(body, token=token, owner=owner, repo=repo)},
+        headers=_headers(token), timeout=_TIMEOUT,
     ).raise_for_status()
     return True
 

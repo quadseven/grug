@@ -48,6 +48,7 @@ from urllib.parse import quote
 import httpx
 
 import private_code
+import public_text
 from cohort_resume import CohortResume
 from activity_log import record_check_verdict
 from model_family import app_author_family, app_uses_author_footer, model_family
@@ -1442,6 +1443,7 @@ def _upsert_review_stack_comment(
     or races, re-find and PATCH the winner. with_install_token_retry only
     retries 401 (not generic 5xx), so successful POSTs are not re-fired.
     """
+    body = public_text.for_post(body, token=token, owner=owner, repo=repo)
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",

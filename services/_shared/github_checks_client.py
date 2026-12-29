@@ -7,13 +7,14 @@ fetched per-installation via github_app_auth.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 from urllib.parse import quote
 
 import httpx
 
 import http_pool
+import public_text
 
 log = logging.getLogger("grug.checks_client")
 
@@ -99,6 +100,12 @@ def post_check_run(
     callers that need to avoid a duplicate must check for an existing
     run themselves (list check-runs for the head SHA, match by name)
     before calling this, never assume the API dedupes for them."""
+    # The words are made fit for a public repo here, where every check-run passes.
+    def _said(text: str) -> str:
+        return public_text.for_post(text, token=install_token, owner=owner, repo=repo)
+
+    result = replace(result, title=_said(result.title), summary=_said(result.summary),
+                     text=_said(result.text) if result.text else result.text)
     # GitHub 422s output.summary over 65535 chars, and a 422 here vanishes
     # the ENTIRE check-run from the PR (#553 audit). The findings table is
     # message-count-bounded but not finding-count-bounded, so enforce the
@@ -252,7 +259,13 @@ def patch_check_run(
     sense that matters here: it updates the SAME object rather than
     creating a new one, so grug#947's sweeper can safely re-patch a run
     it already closed out without multiplying check-runs."""
-    footer = f"\n\n{summary_footer}" if summary_footer else ""
+    # The words are made fit for a public repo here, where every check-run passes.
+    def _said(text: str) -> str:
+        return public_text.for_post(text, token=install_token, owner=owner, repo=repo)
+
+    result = replace(result, title=_said(result.title), summary=_said(result.summary),
+                     text=_said(result.text) if result.text else result.text)
+    footer = f"\n\n{_said(summary_footer)}" if summary_footer else ""
     summary = result.summary
     limit = _MAX_SUMMARY_CHARS - len(footer)
     if len(summary) > limit:
