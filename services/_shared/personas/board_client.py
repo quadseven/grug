@@ -39,6 +39,7 @@ from urllib.parse import quote
 
 import httpx
 
+import public_text
 from personas import board
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.personas.board_client")
@@ -258,6 +259,9 @@ def upsert_board_section(
         )
         return {"board": "skipped", "section": key, "reason": "nothing_to_say"}
 
+    # The words are made fit for a public repo before they join the board.
+    section = public_text.for_post(section, token=token, owner=owner, repo=repo)
+    header = header and public_text.for_post(header, token=token, owner=owner, repo=repo)
     if found is None:
         # Creating: a board with no header would email a bare section, so a
         # creator without one gets its create-only line, then a placeholder.

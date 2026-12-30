@@ -25,13 +25,14 @@ not here.
 from __future__ import annotations
 
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Literal, get_args
 from urllib.parse import quote
 
 import httpx
 
 import http_pool
+import public_text
 
 _GH_API = "https://api.github.com"
 _log = logging.getLogger(__name__)
@@ -201,6 +202,12 @@ def post_review(
     divergence (the only one) that prevents the
     `post_review("tok", "o", "r", 42)` foot-gun.
     """
+    # The words are made fit for a public repo here, where every review passes.
+    def _said(text: str) -> str:
+        return public_text.for_post(text, token=install_token, owner=owner, repo=repo, limit=_MAX_BODY_CHARS)
+
+    result = replace(result, body=_said(result.body), comments=tuple(
+        replace(c, body=_said(c.body)) for c in result.comments))
     # `asdict` recursively converts ReviewResult + nested InlineComments
     # into the exact dict shape GitHub expects (commit_id/event/body
     # /comments with path/line/body). Manual marshalling would have to
@@ -232,7 +239,8 @@ def update_review_body(
     """Update a submitted review's body while preserving its verdict and comments."""
     resp = http_pool.github_put(
         f"{_GH_API}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/pulls/{pull_number}/reviews/{review_id}",
-        json={"body": body},
+        json={"body": public_text.for_post(
+            body, token=install_token, owner=owner, repo=repo, limit=_MAX_BODY_CHARS)},
         headers={
             "Authorization": f"Bearer {install_token}",
             "Accept": "application/vnd.github+json",

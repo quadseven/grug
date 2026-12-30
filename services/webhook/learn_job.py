@@ -16,6 +16,7 @@ from urllib.parse import quote
 
 import httpx
 
+import public_text
 from github_app_auth import with_install_token_retry
 from personas.code_reviewer.living_review import sync_pr as _sync_living_review
 from rerun import _GH_API, _gh_post, enqueue_learn, read_code_privacy
@@ -396,7 +397,7 @@ def _post_learn_reply(
             token,
             f"{_GH_API}/repos/{_q(owner, safe='')}/{_q(repo_name, safe='')}"
             f"/pulls/comments/{int(comment_id)}/replies",
-            {"body": body},
+            {"body": public_text.for_post(body, token=token, owner=owner, repo=repo_name)},
         )
     with_install_token_retry(install_id, _post)
 

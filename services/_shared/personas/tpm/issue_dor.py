@@ -47,6 +47,7 @@ from urllib.parse import quote
 
 import httpx
 
+import public_text
 from personas.tpm.dor_checks import (
     CheckResult, IssueFactsFetcher, belongs_to_epic, check_acceptance,
     check_estimate, check_scope_fence, check_why, is_epic,
@@ -253,6 +254,7 @@ def run_issue_dor(
         )
         return {"status": "ok", "reason": "advisory cleared - issue now ready"}
 
+    advisory = public_text.for_post(advisory, token=token, owner=owner, repo=repo)
     gaps = [r.name for r in results if not r.passed]
     if existing is None:
         resp = httpx.post(

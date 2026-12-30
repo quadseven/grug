@@ -23,6 +23,7 @@ from urllib.parse import quote
 
 import httpx
 
+import public_text
 from adapters.install_store import (
     claim_dep_watch_report, get_repo_config, release_dep_watch_report,
 )
@@ -203,6 +204,7 @@ def run_dep_watch_for_install(
             # window - before the claim exists there is nothing to
             # release).
             existing = _existing_report(token, owner, name)
+            body = public_text.for_post(_report_body(rows), token=token, owner=owner, repo=name)
             if not claim_dep_watch_report(install_id, full):
                 continue
             api_headers = {
@@ -214,7 +216,7 @@ def run_dep_watch_for_install(
                 if existing:
                     resp = httpx.patch(
                         f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(name, safe='')}/issues/{existing}",
-                        json={"body": _report_body(rows)},
+                        json={"body": body},
                         headers=api_headers, timeout=_FETCH_TIMEOUT,
                     )
                 else:
@@ -222,7 +224,7 @@ def run_dep_watch_for_install(
                         f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(name, safe='')}/issues",
                         json={
                             "title": f"{_REPORT_TITLE} ({len(rows)} dependency(ies))",
-                            "body": _report_body(rows),
+                            "body": body,
                         },
                         headers=api_headers, timeout=_FETCH_TIMEOUT,
                     )

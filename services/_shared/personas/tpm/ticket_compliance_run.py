@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx  # type: ignore
+import public_text
 
 from github_app_auth import get_app_id
 from personas.tpm.dor_checks import IssueFetcher
@@ -244,6 +245,7 @@ def _upsert_comment(
     Falls back to its own comment if the board write fails - an advisory that
     silently vanishes is worse than one in the wrong place.
     """
+    body = public_text.for_post(body, token=token, owner=owner, repo=repo)
     try:
         from personas import board_client
         upsert_kwargs: dict[str, Any] = {

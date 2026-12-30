@@ -20,6 +20,7 @@ import os
 from typing import Any
 from urllib.parse import quote as _q
 
+import public_text
 import review_session as rs
 from bot_identity import commit_identity
 from personas.code_reviewer.suggestion import checked_suggestion
@@ -79,7 +80,7 @@ def _default_post_reply(
         token_fn(lambda t: httpx.post(
             f"{_API}/repos/{_q(owner, safe='')}/{_q(repo, safe='')}"
             f"/issues/{int(pr_number)}/comments",
-            json={"body": body},
+            json={"body": public_text.for_post(body, token=t, owner=owner, repo=repo)},
             headers={
                 "Authorization": f"token {t}",
                 "Accept": "application/vnd.github+json",
