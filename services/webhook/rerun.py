@@ -48,6 +48,7 @@ from github_app_auth import (
 )
 from github_budget import count_review_calls
 from review_timing import ABANDONED_CHECK_TITLE, ELDER_STUCK_MINUTES, UNFINISHED_CHECK_TITLES
+from observability import emit_count
 from github_checks_client import (
     CheckRunResult,
     list_check_runs_for_ref,
@@ -108,6 +109,7 @@ from review_lifecycle import (
     PrSnapshot,
     ReviewResult,
     decide as decide_review,
+    pass_signals,
     rerun_pending,
 )
 from rerun_queue import (
@@ -3120,6 +3122,9 @@ def _run_hot_review(
                         cancel_event=watch.cancel,
                         rerun_pending=rerun_pending(receive_count),
                     )
+            except Exception:
+                emit_count("grug.review.outcome", tags={"outcome": "failed"})
+                raise
             finally:
                 stop_staleness_watch(watch)
             review = ReviewResult.from_dispatch(
@@ -3137,6 +3142,11 @@ def _run_hot_review(
                 job, latest_snapshot, ClaimState.HELD, review,
                 claimed_head_sha=head_sha,
             )
+            if signals := pass_signals(review, done):
+                outcome, signal_reason = signals
+                emit_count("grug.review.outcome", tags={"outcome": outcome})
+                if signal_reason:
+                    emit_count("grug.review.degraded", tags={"reason": signal_reason})
             if degraded_reason == "stale_snapshot":
                 # Same-SHA staleness (title/body intent change): leave the check
                 # in_progress - the requeued review on this same head completes

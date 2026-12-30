@@ -563,3 +563,40 @@ def test_earlier_passes_reach_the_review_context(monkeypatch, earlier, carried) 
 
     assert contexts
     assert contexts[0].get("prior_degraded_passes") == carried
+
+
+def _counted(monkeypatch) -> list:
+    import observability
+
+    counted: list = []
+
+    class Backend(observability.MetricsBackend):
+        def count(self, metric, value=1, tags=None):
+            if metric.startswith("grug.review."):
+                counted.append((metric, tags))
+
+    monkeypatch.setattr(observability, "_override", Backend())
+    return counted
+
+
+def test_a_degraded_pass_is_counted_with_its_reason(monkeypatch) -> None:
+    """grug#1699: the error rate is the share of passes that were no review."""
+    counted = _counted(monkeypatch)
+    _run_review_job(monkeypatch, receive_count=1)
+    assert counted == [
+        ("grug.review.outcome", {"outcome": "degraded"}),
+        ("grug.review.degraded", {"reason": "all_failed"}),
+    ]
+
+
+def test_a_pass_that_raises_is_counted_as_failed(monkeypatch) -> None:
+    import rerun
+
+    counted = _counted(monkeypatch)
+
+    def crash(*a, **kw):
+        raise RuntimeError("all_failed")
+
+    monkeypatch.setattr(rerun, "count_review_calls", crash)
+    _run_review_job(monkeypatch, receive_count=1)
+    assert counted == [("grug.review.outcome", {"outcome": "failed"})]

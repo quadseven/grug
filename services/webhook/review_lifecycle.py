@@ -21,6 +21,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from personas.code_reviewer.autopause import _PAUSED_REASON
 from personas.code_reviewer.dispatch import (
     DIFF_TOO_LARGE,
     RETRIED_DEGRADATIONS,
@@ -183,6 +184,29 @@ class ReviewResult:
                 and not (reason == "partial_review" and result.get("resume_stalled"))
             ),
         )
+
+
+# Skips that are no review and no failure either: nothing was asked of Elder.
+_NOT_A_REVIEW = frozenset({"no_diff", _PAUSED_REASON, SUPERSEDED_BY_LATER_RUN})
+
+# The reasons `grug.review.degraded` may carry; any other one is `other`.
+_SIGNAL_REASONS = RETRIED_DEGRADATIONS | RETRIED_FAIL_OPEN_REASONS | {
+    LOW_CONFIDENCE, DIFF_TOO_LARGE, REMOVED_REFERENCE_CHECK_FAILED,
+}
+
+
+def pass_signals(review: ReviewResult, done: Decision) -> tuple[str, str] | None:
+    """What one finished pass counts as (#1699): the outcome (`posted`,
+    `degraded` or `failed`) and the degraded reason. None when the pass was no
+    review: superseded, a draft, or nothing to read."""
+    if done.step in (NextStep.SUPERSEDE, NextStep.HOLD_PENDING):
+        return None
+    if review.result != "skipped":
+        return ("posted" if done.step is NextStep.COMPLETE else "failed"), ""
+    reason = review.degraded_reason
+    if reason in _NOT_A_REVIEW:
+        return None
+    return "degraded", reason if reason in _SIGNAL_REASONS else "other"
 
 
 def rerun_pending(delivery_count: int) -> bool:

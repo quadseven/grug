@@ -354,18 +354,19 @@ replacement backend is chosen or wired yet.
 
 | Name | Type | Allowed tags | Why kept | Emitted today |
 |---|---|---|---|---|
-| `grug.review.outcome` | count | `outcome` | Review outcomes (posted, degraded, failed): the error rate | no |
-| `grug.review.latency_ms` | gauge | `backend` | Review latency per backend | no |
+| `grug.review.outcome` | count | `outcome` | Review outcomes (posted, degraded, failed): the error rate | yes |
+| `grug.review.latency_ms` | gauge | `backend` | Review latency per backend | yes |
 | `grug.elder.tier_served` | count | `tier`, `backend`, `model` | Which backend tier answered a review | yes |
 | `grug.github_api.error` | gauge | none | Backend (GitHub) call outcome: 1 on error | yes |
 | `grug.sqs.messages_visible` | gauge | `queue` | Queue depth | yes |
 | `grug.sqs.stalled` | gauge | `queue` | Queue age proxy: work waiting and nothing claimed | yes |
 | `grug.elder.degenerate_empty_review` | count | `backend`, `model` | A degraded review: empty model output | yes |
-| `grug.review.degraded` | count | `reason` | Degraded-review reasons, one closed set | no |
+| `grug.review.degraded` | count | `reason` | Degraded-review reasons, one closed set | yes |
 
 `model` is the configured model list (small and fixed), not free text.
-Still open: webhook uptime check and the backend that receives these
-(operator decisions).
+Webhook up is kept too, as an outside check of `/livez` and not as a metric:
+it is the one signal that shows GitHub's deliveries arrive. Still open: that
+check and the backend that receives these (operator decisions).
 
 ## Service tags
 
