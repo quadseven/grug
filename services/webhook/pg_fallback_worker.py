@@ -142,6 +142,21 @@ class FallbackPgWorker:
         finally:
             stop_hb.set()
             hb_thread.join(timeout=max(1.0, self.heartbeat_interval_seconds * 2))
+            if hb_thread.is_alive():
+                lease_lost.set()
+                log.warning(
+                    "elder_fallback_pg_heartbeat_join_timeout",
+                    extra={
+                        "owner": self.owner,
+                        "request_id": job.request_id,
+                        "lease_epoch": job.lease_epoch,
+                    },
+                )
+                self._handle_disconnect(
+                    "heartbeat_join",
+                    TimeoutError("heartbeat thread still alive after join timeout"),
+                    job.request_id,
+                )
         return result, handler_exc, lease_lost.is_set()
 
     def step(self) -> bool:

@@ -325,3 +325,39 @@ def test_refused_fail_returns_false():
         heartbeat_interval_seconds=60,
     )
     assert worker.step() is False
+
+
+def test_hung_heartbeat_join_timeout_resets_pool_and_discards_result():
+    store = _SwitchoverStore()
+    store.add("req-hung-hb", {"repo": "a/b", "pr_number": 15})
+    hb_started = threading.Event()
+    release_hb = threading.Event()
+
+    def _hung_heartbeat(
+        request_id: str, *, lease_epoch: int, lease_seconds: float = 120,
+    ) -> bool:
+        hb_started.set()
+        release_hb.wait(timeout=5.0)
+        return True
+
+    store.heartbeat_fallback_job = _hung_heartbeat  # type: ignore[method-assign]
+
+    def _handler(_job: ClaimedJob) -> dict[str, Any]:
+        assert hb_started.wait(timeout=2.0)
+        return {"must": "be-discarded"}
+
+    worker = FallbackPgWorker(
+        owner="worker-1",
+        handler=_handler,
+        store=store,
+        reset_pool=store.reset_pool,
+        lease_seconds=5,
+        heartbeat_interval_seconds=0.02,
+    )
+    try:
+        assert worker.step() is False
+        assert store.resets == 1
+        assert store.complete_calls == 0
+        assert store.rows["req-hung-hb"].state != "done"
+    finally:
+        release_hb.set()
