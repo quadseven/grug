@@ -131,6 +131,7 @@ it must read it the same way:
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import os
 import re
 import subprocess
@@ -151,7 +152,9 @@ PATTERNS: list[tuple[str, str, str]] = [
     ),
     (
         "tailnet-host",
-        r"\b[a-z0-9-]+\.ts\.[a-z0-9-]+\.[a-z]{2,}\b",
+        # RFC 2606 keeps `.invalid` for names that never exist, so a host that
+        # ends there is an example. It has to be the end: `.invalid.com` is not.
+        r"\b[a-z0-9-]+\.ts\.[a-z0-9-]+\.(?!invalid(?![\w-]|\.\w))[a-z]{2,}\b",
         "a tailnet hostname (private overlay network address)",
     ),
     (
@@ -195,7 +198,12 @@ PATTERNS: list[tuple[str, str, str]] = [
     ),
     (
         "mac-address",
-        r"\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b",
+        # A run of exactly 32 bytes is a SHA-256 certificate fingerprint, which
+        # is public. The lookbehind starts at the head of a run, so its later
+        # bytes are not read as an address of their own. Runs of 8 and 20 bytes
+        # stay hits: they can be hardware addresses as well.
+        r"(?<!\b[0-9a-f]{2}:)\b(?!(?:[0-9a-f]{2}:){31}[0-9a-f]{2}\b(?!:[0-9a-f]{2}\b))"
+        r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b",
         "a MAC address (a real device identifier)",
     ),
     (
@@ -384,11 +392,74 @@ ALLOW_MARKERS = (
 )
 
 
+# The rules an example address can be listed for: shapes a made-up value shares
+# with a real one. No list opens any other rule.
+ADDRESS_RULES = ("tailscale-ip", "rfc1918-ip", "mac-address")
+
+
+def parse_example_addresses(raw: str) -> list[str]:
+    """The made-up addresses a repo lists, one a line, each named in full.
+
+    `#` starts a comment. An entry with a mask allows that text and
+    no address inside it. Anything that is not one private address, a range
+    or a pattern above all, is refused with its line number and never echoed:
+    a list that could hold a range would let a real network through.
+    """
+    shapes = [re.compile(shape, re.I) for name, shape, _ in PATTERNS if name in ADDRESS_RULES]
+    entries: list[str] = []
+    for number, line in enumerate(raw.splitlines(), 1):
+        entry = line.split("#", 1)[0].strip().lower()
+        if not entry:
+            continue
+        address, slash, mask = entry.partition("/")
+        known = any(shape.fullmatch(address) for shape in shapes)
+        if known and ":" not in address:
+            try:
+                ipaddress.ip_interface(entry)
+            except ValueError:
+                known = False
+            known = known and (not slash or mask.isdecimal())
+        elif slash:
+            known = False
+        if not known:
+            raise ValueError(f"line {number}")
+        if entry not in entries:
+            entries.append(entry)
+    return entries
+
+
+def without_examples(pattern: str, examples: list[str]) -> str:
+    """`pattern`, except where it would match one of `examples` as a whole.
+
+    The exemption sits inside the pattern, so a second address on the same line
+    is still found. A longer number, one more byte or a mask the entry does not
+    have makes it another address.
+    """
+    if not examples:
+        return pattern
+    listed = "|".join(
+        re.escape(entry) + (r"(?!:[0-9a-f]{2}\b)" if ":" in entry else r"(?!\.\d|/\d)")
+        for entry in examples
+    )
+    return rf"(?!(?:{listed})(?!\w)){pattern}"
+
+
 def build_patterns(
     allow_repo_refs: list[str] | None = None,
+    examples: list[str] | None = None,
 ) -> list[tuple[str, re.Pattern[str], str]]:
     """Compile the generic-shape rules for one run."""
-    rules = [(name, re.compile(pattern, re.I), why) for name, pattern, why in PATTERNS]
+    rules = [
+        (
+            name,
+            re.compile(
+                without_examples(pattern, examples or []) if name in ADDRESS_RULES else pattern,
+                re.I,
+            ),
+            why,
+        )
+        for name, pattern, why in PATTERNS
+    ]
     rules.append(
         (
             "private-issue-ref",
@@ -969,6 +1040,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "GITHUB_REPOSITORY is added as `<owner>/<name>`",
     )
     ap.add_argument(
+        "--example-addresses",
+        metavar="FILE",
+        help="made-up private addresses this repo uses in tests and examples, "
+        "one a line, each named in full; a range or a pattern is refused",
+    )
+    ap.add_argument(
         "--require-changes",
         action="store_true",
         help="with --diff/--staged/--pre-push: exit 2 if nothing is there, so a "
@@ -988,12 +1065,26 @@ def _load_rules(
     """Assemble active scan rules and the coverage summary string.
 
     Returns None (after printing a fatal error to stderr) when --personal-data
-    is combined with a deny-list containing no household terms.
+    is combined with a deny-list containing no household terms, or when the
+    list of example addresses cannot be read.
     """
+    examples: list[str] = []
+    if args.example_addresses:
+        try:
+            with open(args.example_addresses, encoding="utf-8") as fh:
+                examples = parse_example_addresses(fh.read())
+        except (OSError, ValueError) as exc:
+            reason = exc.strerror if isinstance(exc, OSError) else str(exc)
+            print(
+                f"FATAL: the list of example addresses is not usable ({reason}); "
+                "each line has to hold one private address, named in full",
+                file=sys.stderr,
+            )
+            return None
     rules = (
         list(PERSONAL_RULES)
         if args.personal_data
-        else build_patterns(args.allow_repo_ref + actions_repository())
+        else build_patterns(args.allow_repo_ref + actions_repository(), examples)
     )
     n_shapes = len(rules)
     n_deny = 0
@@ -1024,6 +1115,8 @@ def _load_rules(
         else f"{n_shapes} shape patterns, deny-list not configured "
         "(names and products are not being checked)"
     )
+    if examples:
+        coverage += f", {len(examples)} example addresses allowed"
     return rules, coverage
 
 

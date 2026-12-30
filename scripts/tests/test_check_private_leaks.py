@@ -365,7 +365,7 @@ def test_hook_scanner_matches_ci():
     assert (REPO_ROOT / "scripts/shared_leak_guard.py").samefile(REPO_ROOT / "services/_shared/shared_leak_guard.py")
     scanner = (REPO_ROOT / "scripts" / "shared_leak_guard.py").read_bytes()
     # Offline snapshot of the public scanner on infra-public main, with its token index for the deny list.
-    assert hashlib.sha256(scanner).hexdigest() == "e59e5da370d3b4b72b35d7fe96262d3d1edce80d1029098919534906d351be8b"
+    assert hashlib.sha256(scanner).hexdigest() == "7d7f889d5e43b982c712532b70649fae17ff472ba48a293e78bb8af552f3cab7"
     if os.environ.get("GITHUB_ACTIONS") == "true":
         url = f"https://raw.githubusercontent.com/quadseven/infra-public/{ref}/.github/scripts/check_private_leaks.py"
         with urlopen(url, timeout=15) as response:
