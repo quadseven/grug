@@ -362,7 +362,10 @@ def test_get_fallback_postgres_enabled_fails_closed(monkeypatch):
         assert secrets_loader.get_fallback_postgres_enabled() is True
 
 
-def test_enqueue_routes_to_postgres_when_pg_flag_enabled(monkeypatch):
+def test_enqueue_routes_to_postgres_when_pg_flag_enabled(monkeypatch, caplog):
+    import logging
+
+    caplog.set_level(logging.INFO)
     monkeypatch.setattr(cf, "_JOBS_QUEUE_URL", "")
     with patch("secrets_loader.get_fallback_enabled", return_value=True), \
          patch("secrets_loader.get_fallback_postgres_enabled", return_value=True), \

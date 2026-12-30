@@ -243,7 +243,7 @@ def enqueue_fallback(
                 "head_sha": head_sha[:8],
                 "hunks": len(hunks),
                 "diff_kind": diff_ref["kind"],
-                "created": created,
+                "job_created": created,
             },
         )
         return True
