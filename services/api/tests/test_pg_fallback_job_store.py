@@ -529,3 +529,39 @@ def test_a_role_with_only_this_table_can_run_the_lane(store, monkeypatch):
     finally:
         _sql(f"DROP OWNED BY {role}")
         _sql(f"DROP ROLE {role}")
+
+
+def test_worker_heartbeat_keeps_slow_job_alive_past_short_lease(store, monkeypatch):
+    """#2260: FallbackPgWorker renews a 1s lease against real Postgres while a
+    handler takes 1.6s, finishing in one run with one done row."""
+    import time
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "webhook"))
+    from pg_fallback_worker import FallbackPgWorker
+
+    request_id, created = _enqueue(store, pr=99, head="hb99")
+    assert created
+    runs = 0
+
+    def _slow_handler(job):
+        nonlocal runs
+        runs += 1
+        time.sleep(1.6)
+        return {"verdict": "approved", "id": job.request_id}
+
+    worker = FallbackPgWorker(
+        owner="hb-real-pg",
+        handler=_slow_handler,
+        store=store,
+        lease_seconds=1,
+        heartbeat_interval_seconds=0.3,
+    )
+    assert worker.step() is True
+    assert runs == 1
+    status = store.get_fallback_job(request_id)
+    assert status is not None
+    assert status.state == "done"
+    assert status.attempts == 1
+    assert status.result == {"verdict": "approved", "id": request_id}
+

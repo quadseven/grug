@@ -186,11 +186,12 @@ def enqueue_fallback(
     """
     # Lazy import keeps the SSM read off this module's import path (and lets
     # tests patch `secrets_loader.get_fallback_enabled` at the lookup site).
-    from secrets_loader import get_fallback_enabled
+    from secrets_loader import get_fallback_enabled, get_fallback_postgres_enabled
 
     if not get_fallback_enabled():
         return False
-    if not _JOBS_QUEUE_URL:
+    use_postgres = get_fallback_postgres_enabled()
+    if not use_postgres and not _JOBS_QUEUE_URL:
         log.warning(
             "elder_fallback_no_queue_url",
             extra={"repo": repo, "pr": pr_number},
@@ -217,6 +218,35 @@ def enqueue_fallback(
         "head_sha": head_sha,
         "diff_ref": diff_ref,
     }
+    if use_postgres:
+        from adapters import pg_fallback_job_store
+
+        try:
+            created = pg_fallback_job_store.enqueue_fallback_job(
+                install_id=installation_id,
+                repo=repo,
+                pr_number=pr_number,
+                head_sha=head_sha,
+                payload=payload,
+            )
+        except Exception as e:  # noqa: BLE001 — best-effort: a lost fallback re-triggers next push
+            log.warning(
+                "elder_fallback_pg_enqueue_failed",
+                extra={"repo": repo, "pr": pr_number, "kind": type(e).__name__},
+            )
+            return False
+        log.info(
+            "elder_fallback_pg_enqueued",
+            extra={
+                "repo": repo,
+                "pr": pr_number,
+                "head_sha": head_sha[:8],
+                "hunks": len(hunks),
+                "diff_kind": diff_ref["kind"],
+                "job_created": created,
+            },
+        )
+        return bool(created)
     try:
         _sc_enqueue(
             sqs=_sqs,
