@@ -330,13 +330,16 @@ def build_linked_issue_context(
     live_criteria_count: list[int] | None = None,
     failed_fetches: list[int] | None = None,
     removal_boxes: list[str] | None = None,
+    all_boxes: list[tuple[int, int, str, str]] | None = None,
 ) -> str | None:
     """The block for this PR's linked issues, or None. Never raises.
     `failed_fetches` collects each linked issue that could not be read, so
     a caller can tell a partial block from a complete one (#2156).
     `removal_boxes` collects the full text of each box that asks for a
     removal: the block holds only the first boxes of a long ticket, and a
-    ticket names its retired tests last (#707)."""
+    ticket names its retired tests last (#707).
+    `all_boxes` collects every box whole, numbered as in the block, in the
+    shape `rendered_criteria_with_state` returns (#1143)."""
     criteria_by_issue: dict[int, list[Criterion]] = {}
     health_by_issue: dict[int, str] = {}
     for number in linked_issue_numbers(pr_body, owner=owner, repo=repo):
@@ -374,6 +377,11 @@ def build_linked_issue_context(
             criteria_by_issue[number] = _with_delivered(
                 number, criteria, issue_body, fetch_siblings,
             )
+            if all_boxes is not None:
+                all_boxes.extend(
+                    (number, i, state.split()[0], text)
+                    for i, (state, text) in enumerate(criteria_by_issue[number], start=1)
+                )
         evidence = _health_evidence(issue_title, issue_body)
         if evidence:
             health_by_issue[number] = evidence

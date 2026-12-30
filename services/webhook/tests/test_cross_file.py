@@ -737,6 +737,54 @@ def test_fetched_context_is_snippets_not_whole_files():
     assert "filler_0 = 0" not in snippet
 
 
+def _context_of(files: dict[str, str]) -> dict[str, str]:
+    """The context a search hit on every path of `files` yields for `fetch_user`."""
+    def fake_get(url, **kw):
+        if "/search/code" in url:
+            return _search_response(list(files))
+        return _raw_response(next(text for path, text in files.items() if url.endswith(path)))
+
+    with _patch_client_get(fake_get):
+        return cross_file.fetch_cross_file_context(
+            "tok", "o", "r", ("fetch_user",),
+            head_sha="abc", exclude_paths=frozenset(),
+        )
+
+
+def test_a_large_file_gives_its_excerpt(caplog):
+    """Only an excerpt is sent, so the size of the file around it does not
+    decide. A 300 KB test file used to be dropped before the excerpt was cut."""
+    filler = "".join(f"filler_{i} = {i}\n" for i in range(9_000))
+    large = filler + "def caller():\n    fetch_user(1)\n" + filler
+    assert len(large) > 300_000
+
+    with caplog.at_level(logging.INFO):
+        out = _context_of({"tests/test_large.py": large})
+
+    excerpt = out["tests/test_large.py"]
+    assert "9002:     fetch_user(1)" in excerpt.splitlines()
+    assert len(excerpt.splitlines()) == 2 * cross_file._SNIPPET_RADIUS + 1
+    assert len(excerpt) < 1_000
+    built = next(r for r in caplog.records if r.message == "cross_file_context_built")
+    assert built.source_chars == {"tests/test_large.py": len(large)}
+    assert (built.candidates, built.excerpt_chars) == (1, len(excerpt))
+
+
+def test_an_excerpt_of_very_long_lines_hides_no_other_file(caplog):
+    """The ranking stops at the first excerpt over the budget. A caller ranks
+    first, so its one long line would take the test file's place too."""
+    long_line = "fetch_user(1)  # " + "x" * cross_file._MAX_CROSS_FILE_TOTAL_CHARS
+    with caplog.at_level(logging.INFO):
+        out = _context_of({
+            "src/long_line.py": long_line,
+            "tests/test_user.py": "def test_user():\n    fetch_user(1)\n",
+        })
+    assert list(out) == ["tests/test_user.py"]
+    assert [r.path for r in caplog.records if getattr(r, "stage", None) == "excerpt_size"] == [
+        "src/long_line.py",
+    ]
+
+
 _DIFF_CHANGED_LITERAL = """diff --git a/src/messages.py b/src/messages.py
 --- a/src/messages.py
 +++ b/src/messages.py
@@ -1101,7 +1149,7 @@ def test_batched_graphql_enforces_utf8_size_cap_and_skips_absent_paths(monkeypat
     _MAX_FILE_BYTES in UTF-8 bytes with stage='size', and skips absent paths
     without REST retries."""
     rest_calls: list[str] = []
-    # Multi-byte UTF-8 text: fewer than 60_000 chars, more than 60_000 UTF-8 bytes.
+    # Multi-byte UTF-8 text: fewer than _MAX_FILE_BYTES chars, more in UTF-8 bytes.
     oversized_utf8 = "é" * (cross_file._MAX_FILE_BYTES // 2 + 10) + "\nfetch_user(1)\n"
     assert len(oversized_utf8) < cross_file._MAX_FILE_BYTES
     assert len(oversized_utf8.encode("utf-8")) > cross_file._MAX_FILE_BYTES

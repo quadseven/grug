@@ -289,6 +289,8 @@ class PrContext(TypedDict, total=False):
     # The full text of every linked box that asks for a removal (#707): the
     # block above holds only the first boxes of a long ticket.
     linked_issue_removal_boxes: tuple[str, ...]
+    # Every linked box whole: (issue, number, state, text) (#1143).
+    linked_issue_boxes: tuple[tuple[int, int, str, str], ...]
     # `deferred_ruff.DeferredLint` rows of the tickets this PR settles (#1477).
     deferred_lint: tuple[Any, ...]
     # Why that list is incomplete; any entry degrades the review.
