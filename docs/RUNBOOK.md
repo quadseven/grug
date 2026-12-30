@@ -667,6 +667,9 @@ Repeated failures reach the rerun DLQ.
   concluding `failure` in `BLOCK` mode (failing closed so a required check
   cannot pass unreviewed) and `neutral` only in `WARN` mode. Other 4xx on the
   diff fetch still redrive.
+- `consumer_review_deadline_near` names a review, with `repo` and `pr`, that has
+  used 90% of `GRUG_REVIEW_JOB_TIMEOUT_S` and still runs. It comes once per
+  delivery and changes nothing; the next step is the line below.
 - `consumer_review_deadline_exceeded` means an Elder worker exceeded
   `GRUG_REVIEW_JOB_TIMEOUT_S`. The review then has 180 seconds
   (`REVIEW_CANCEL_GRACE_S`) to stop or to finish publishing; a pod restart
