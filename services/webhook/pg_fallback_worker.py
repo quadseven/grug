@@ -152,6 +152,9 @@ class FallbackPgWorker:
                         "lease_epoch": job.lease_epoch,
                     },
                 )
+                # Intentionally no shared lock with _beat(): _beat() is hung
+                # inside heartbeat_fallback_job(), so locking here would
+                # deadlock recovery. pg_base.close_pool() uses _pool_lock.
                 self._handle_disconnect(
                     "heartbeat_join",
                     TimeoutError("heartbeat thread still alive after join timeout"),

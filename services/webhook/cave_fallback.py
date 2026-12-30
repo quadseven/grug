@@ -246,7 +246,7 @@ def enqueue_fallback(
                 "job_created": created,
             },
         )
-        return True
+        return bool(created)
     try:
         _sc_enqueue(
             sqs=_sqs,
