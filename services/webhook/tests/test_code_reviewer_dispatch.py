@@ -335,6 +335,9 @@ def test_dispatch_synchronize_dedup_fetch_failure_posts_all_and_flags(monkeypatc
         lambda *a, **kw: posted_review.append(kw["result"]) or {},
     )
 
+    gauges: list = []
+    monkeypatch.setattr(cr_dispatch, "emit_gauge", lambda m, v, t=None, **kw: gauges.append((m, v, t)))
+
     def staged_get(url, **kw):
         if "/comments" in url:
             raise httpx.ReadTimeout("prior fetch down")
@@ -346,6 +349,10 @@ def test_dispatch_synchronize_dedup_fetch_failure_posts_all_and_flags(monkeypatc
 
     # Fetch failed → posted anyway (post-everything fallback).
     assert len(posted_review) == 1
+    # grug#1699: the pass reports its own duration, by backend.
+    assert [(m, t) for m, _, t in gauges if m == "grug.review.latency_ms"] == [
+        ("grug.review.latency_ms", {"backend": Backend.POOLSIDE.value}),
+    ]
     rec = next(r for r in caplog.records if r.message == "code_reviewer_dispatched")
     assert rec.__dict__["dedup_degraded"] is True
 

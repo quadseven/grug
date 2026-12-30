@@ -194,3 +194,28 @@ def test_a_transient_fail_open_counts_as_rerun_scheduled_while_one_is_ahead(
         {"result": "skipped", "degraded_reason": reason}, rerun_ahead=ahead,
     )
     assert got.rerun_scheduled is scheduled
+
+
+# --- #1699: the signals one finished pass sends ------------------------------
+
+
+@pytest.mark.parametrize("review, latest, signals", [
+    (_res("pass"), None, ("posted", "")),
+    (_res("fail"), None, ("posted", "")),
+    (_res("review_rejected"), None, ("posted", "")),
+    (_res("publish_failed"), None, ("failed", "")),
+    (_res("nonsense"), None, ("failed", "")),
+    (_res("skipped", "all_failed"), None, ("degraded", "all_failed")),
+    (_res("skipped", "partial_review"), None, ("degraded", "partial_review")),
+    (_res("skipped", "freshness_check_failed"), None, ("degraded", "freshness_check_failed")),
+    (_res("skipped", "something new"), None, ("degraded", "other")),
+    (_res("skipped"), None, ("degraded", "other")),
+    (_res("skipped", "no_diff"), None, None),
+    (_res("skipped", "superseded_by_later_run"), None, None),
+    (_res("skipped", "auto_paused"), None, None),
+    (_res("skipped", "stale_snapshot"), _pr(head="h2"), None),
+    (_res("skipped", "pr_ineligible"), None, None),
+])
+def test_a_pass_counts_once_and_only_when_it_was_a_review(review, latest, signals):
+    done = rl.decide({}, latest, ClaimState.HELD, review, claimed_head_sha="h1")
+    assert rl.pass_signals(review, done) == signals

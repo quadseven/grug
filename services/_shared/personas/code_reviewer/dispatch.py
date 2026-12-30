@@ -122,6 +122,7 @@ from personas.code_reviewer.claim_check import (
     filter_novel_claim_findings,
     scan_claim_checks,
 )
+from observability import emit_gauge
 from personas.code_reviewer.model_metrics import emit_finding_posted
 from personas.code_reviewer.review_timing import ReviewTiming
 from personas import board
@@ -5368,6 +5369,12 @@ def _record_dispatch_outcome(
             "result": result,
         },
     )
+    if llm_response.backend_used is not None:
+        emit_gauge(
+            "grug.review.latency_ms",
+            (time.monotonic() - run.timing.started) * 1000,
+            {"backend": llm_response.backend_used.value},
+        )
     # Activity feed (PRD #301): record what Elder did, best-effort. Use the
     # PUBLISHED `conclusion` (the actual PR outcome from plan_publish), NOT
     # the raw eval severity - in advisory mode high/critical findings post

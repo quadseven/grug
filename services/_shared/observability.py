@@ -194,9 +194,9 @@ KEPT_SIGNALS: dict[str, dict[str, object]] = {
     "grug.elder.degenerate_empty_review": {
         "type": "count", "tags": ("backend", "model"), "emitted": True,
     },
-    "grug.review.outcome": {"type": "count", "tags": ("outcome",), "emitted": False},
-    "grug.review.latency_ms": {"type": "gauge", "tags": ("backend",), "emitted": False},
-    "grug.review.degraded": {"type": "count", "tags": ("reason",), "emitted": False},
+    "grug.review.outcome": {"type": "count", "tags": ("outcome",), "emitted": True},
+    "grug.review.latency_ms": {"type": "gauge", "tags": ("backend",), "emitted": True},
+    "grug.review.degraded": {"type": "count", "tags": ("reason",), "emitted": True},
 }
 
 # Tag keys that are unbounded by construction. Never allowed on a kept signal.
