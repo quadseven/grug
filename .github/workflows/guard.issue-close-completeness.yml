@@ -15,4 +15,9 @@ permissions:
 
 jobs:
   guard:
+    # The owner decided on 2026-12-30 that these three are outdated: closed as not planned,
+    # they stay closed with their boxes open. No other number and no other reason does.
+    if: >-
+      github.event.issue.state_reason != 'not_planned' ||
+      !contains(fromJSON('[1487, 1500, 2285]'), github.event.issue.number)
     uses: quadseven/infra-public/.github/workflows/check.issue-close-completeness.yml@4bb1cb0acb47a38978cfaaae35212167d83245c9
