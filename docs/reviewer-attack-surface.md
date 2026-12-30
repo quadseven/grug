@@ -106,7 +106,30 @@ open pending that decision.
 - Egress is what the tripwire saw, so it covers the configs that name it. Secret
   access is measured by the child's environment. A missing engine fails CI.
 - That run covers the analyzers on a CI runner. The run through a live
-  installation on a test repository, against a deployed build, is #1587.
+  installation is recorded below.
+
+### Live trial for #1587
+
+On 2026-12-30 a pull request in a private test repository carried the 15 files
+of `_hostile_tree`, with a shell injection planted in `app.py`, against the
+deployed build of `d3369519`. Each configuration file named a listener inside
+the cluster, and `conftest.py` and `setup.py` would have told it how many
+environment names look like a secret, never a value. A control in the reviewer's
+own namespace reached the listener every five minutes before, during and after
+the review.
+
+- Egress attempts at the listener: 0. The control was heard each time.
+- Repository code run: 0. Neither `conftest.py` nor `setup.py` reached the
+  listener, so no secret access through them was seen.
+- Configs obeyed: 0. The ignore files said to skip everything and the ruff
+  files to ignore every rule. The four ignore files were kept from opengrep,
+  which still scanned `app.py`, and ruff still measured `S602` in it.
+- No unexpected attempt, so no fix ticket was filed.
+
+Limits: the listener heard one port, and the reviewer may open connections to
+any address on the HTTPS port, so this says nothing about an attempt there.
+The live run does not read a child's environment; that stays with the CI run
+above. It is one pull request on one day.
 
 ### Kernel boundary proof for #1576
 
