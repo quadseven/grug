@@ -5,6 +5,8 @@ import contextlib
 import errno
 import json
 import logging
+import sys
+import types
 from dataclasses import replace
 from unittest.mock import patch
 
@@ -4154,9 +4156,16 @@ def test_annotate_failure_never_discards_a_valid_answer(monkeypatch) -> None:
         def annotate(**kwargs):
             raise TypeError("sdk validation drift")
 
-    # _llmobs_annotate resolves _LLMObs at call time from module globals;
-    # raising=False keeps the test valid in a no-ddtrace env (noop branch).
-    monkeypatch.setattr(lc, "_LLMObs", _RaisingLLMObs, raising=False)
+        @staticmethod
+        def export_span(**kwargs):
+            return None
+
+    # The tracing backend imports the SDK at call time, so a stand-in module is
+    # what it gets. The switch is on: with it off, annotate is never reached.
+    monkeypatch.setenv("GRUG_DATADOG_ENABLED", "true")
+    fake = types.ModuleType("ddtrace.llmobs")
+    fake.LLMObs = _RaisingLLMObs
+    monkeypatch.setitem(sys.modules, "ddtrace.llmobs", fake)
     payload = json.dumps({"answer": "It adds a retry loop."})
     response = httpx.Response(200, json=_openai_json_response(payload))
     with patch.object(httpx, "post", return_value=response):

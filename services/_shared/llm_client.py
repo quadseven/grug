@@ -91,7 +91,7 @@ from reviewability import (
 from review_evidence import ElderEvidence, Hunk, seal
 from model_family import ReviewFamilies, model_family, review_families
 import private_code
-from datadog_switch import datadog_enabled
+from observability import get_tracing_backend
 from personas.code_reviewer.diff_parser import split_hunk_text
 import call_report
 import review_ladder
@@ -133,83 +133,34 @@ if TYPE_CHECKING:  # cohort_resume builds this module's responses
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.llm_client")
 
-# DD LLM Observability seams. Imported lazily and wrapped behind module-
-# level indirection so:
-#   1. Tests can monkeypatch `_llmobs_llm` / `_llmobs_annotate` without
-#      touching the real ddtrace.llmobs SDK.
-#   2. Cold-start cost of `ddtrace.llmobs` is paid once on first call,
-#      not at import time.
-#   3. If `DD_LLMOBS_ENABLED` is unset (local dev, tests), the span
-#      becomes a no-op rather than failing loudly.
-#   4. GRUG_DATADOG_ENABLED off (the default, #1208) routes every seam to
-#      the no-op: LLMObs.llm() on a disabled LLMObs logs a warning per
-#      call, and with no agent an enabled one has nowhere to send.
-
-
-class _NoopSpan:
-    def __enter__(self) -> "_NoopSpan":
-        return self
-    def __exit__(self, *a: Any) -> bool:
-        return False
-
-
-_LLMObs: Any = None
-try:  # pragma: no cover - import-time guard
-    from ddtrace.llmobs import LLMObs as _LLMObsSdk
-
-    _LLMObs = _LLMObsSdk
-except ImportError:  # pragma: no cover - local dev without ddtrace
-    # Loud signal so a layer-drift / partial-install in Lambda doesn't
-    # silently turn off DD LLM Obs. AWS_LAMBDA_FUNCTION_NAME is the
-    # canonical Lambda-environment marker; in local dev it's unset.
-    if os.environ.get("AWS_LAMBDA_FUNCTION_NAME") and datadog_enabled():
-        log.warning(
-            "llmobs_import_failed_falling_back_to_noop",
-            extra={"lambda_fn": os.environ["AWS_LAMBDA_FUNCTION_NAME"]},
-        )
-
-
-def _llmobs_live() -> bool:
-    return _LLMObs is not None and datadog_enabled()
+# Model-call spans (#1699). They go through the tracing seam in
+# `observability`, which is a no-op while GRUG_DATADOG_ENABLED is off (the
+# default, #1208). These four names stay module-level so tests can patch them
+# without touching any vendor's SDK.
 
 
 def _llmobs_llm(**kwargs: Any) -> Any:
-    if not _llmobs_live():
-        return _NoopSpan()
-    return _LLMObs.llm(**kwargs)
+    return get_tracing_backend().llm_span(**kwargs)
 
 
 def _llmobs_annotate(**kwargs: Any) -> None:
-    if not _llmobs_live():
-        return None
     # Observability must stay strictly additive: an annotate failure
     # (SDK validation drift, non-serializable value) must never discard
     # an already-computed model result or fail a job.
     try:
-        _LLMObs.annotate(**kwargs)
+        get_tracing_backend().annotate(**kwargs)
     except Exception as e:  # noqa: BLE001 - o11y never outranks the result
         log.warning(
             "llmobs_annotate_failed", extra={"kind": type(e).__name__},
         )
-    return None
 
 
 def _llmobs_export(span: Any) -> Optional[dict]:
-    if not _llmobs_live() or isinstance(span, _NoopSpan):
-        return None
-    return cast(Optional[dict], _LLMObs.export_span(span=span))
+    return get_tracing_backend().export_span(span)
 
 
 def _llmobs_submit_evaluation(**kwargs: Any) -> None:
-    if not _llmobs_live():
-        return None
-    # `submit_evaluation` (NOT the deprecated `submit_evaluation_for`,
-    # removed in ddtrace 4.0). The `span=` param takes the
-    # `{'span_id','trace_id'}` dict returned by `export_span` - the
-    # documented out-of-band attach: it lands the eval on the prior
-    # (closed) review span, no active-context requirement.
-    _LLMObs.submit_evaluation(**kwargs)
-    return None
+    get_tracing_backend().submit_evaluation(**kwargs)
 
 
 _LLMOBS_NAME = "elder_code_review"

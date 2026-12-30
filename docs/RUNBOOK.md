@@ -352,6 +352,13 @@ vendor-neutral `MetricsBackend` seam; the default is a no-op, and DogStatsD
 is one implementation, selected only while the Datadog switch is on. No
 replacement backend is chosen or wired yet.
 
+Traces and model-call spans go through `TracingBackend` in the same module,
+with the same default and the same switch. `observability.py` is the only
+service module that imports the vendor's tracer, and a test holds it there. A
+new backend is installed with `set_metrics_backend` and `set_tracing_backend`;
+the queue-depth sweep and the enforcement gauge then reach it with the Datadog
+switch off.
+
 | Name | Type | Allowed tags | Why kept | Emitted today |
 |---|---|---|---|---|
 | `grug.review.outcome` | count | `outcome` | Review outcomes (posted, degraded, failed): the error rate | yes |

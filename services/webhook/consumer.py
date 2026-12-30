@@ -658,14 +658,16 @@ def _emit_queue_depth_once() -> int:
     sustained nor an INTERMITTENT partial failure can silently re-blind
     that queue's depth monitor (audit stage-2 HIGH + codex peer review,
     PR #516)."""
-    from datadog_switch import datadog_enabled
-    from observability import emit_gauge  # late: patchable, and webhook-image only
+    # late: patchable, and webhook-image only
+    from observability import NoopBackend, emit_gauge, get_metrics_backend
 
-    if not datadog_enabled():
-        # #1208: the sweep exists only to feed Datadog gauges. Off = no SQS
-        # probes and no log line, rather than 12 probes a minute into a no-op.
+    backend = get_metrics_backend()
+    if isinstance(backend, NoopBackend):
+        # #1208: the sweep exists only to feed gauges. Nobody receives them =
+        # no SQS probes and no log line, rather than 12 probes a minute into
+        # a no-op.
         return 0
-    if not os.getenv("DD_AGENT_HOST", ""):
+    if not backend.reachable():
         # Sweep-level guard: without an agent host every emit would
         # skip-warn individually (12 lines/min forever); one line per
         # sweep says the same thing. Total metric silence still reaches
@@ -1165,22 +1167,14 @@ def _warm_trace_writer() -> None:
     don't, the cause is elsewhere and tracked separately, not assumed fixed.)
 
     Fail-safe: telemetry must NEVER break consumer startup, so warmup errors
-    are swallowed - but at the RIGHT level. ddtrace genuinely absent (tests) is
-    expected -> debug; ddtrace present but warmup raised (typically the
+    are swallowed - but at the RIGHT level. ddtrace genuinely absent is a
+    no-op with one warning; ddtrace present but warmup raised (typically the
     writer-service start failure) -> warning (visible at the default level), so
     a regression to zero-spans is not itself silent."""
-    from datadog_switch import datadog_enabled
+    from observability import get_tracing_backend
 
-    if not datadog_enabled():
-        return  # #1208: no tracer to warm while Datadog is switched off
     try:
-        import ddtrace
-    except ImportError:
-        log.debug("trace_writer_warmup_skipped_no_ddtrace")
-        return
-    try:
-        with ddtrace.tracer.trace("grug.consumer.startup"):  # type: ignore
-            pass
+        get_tracing_backend().warmup("grug.consumer.startup")
     except Exception:  # noqa: BLE001 - telemetry is never worth crashing on
         log.warning("trace_writer_warmup_failed", exc_info=True)
 
@@ -1213,7 +1207,7 @@ def _flush_traces() -> None:
     the watchdog's ~5s dead-thread detection cadence - bounded and tolerable.
 
     Fail-safe: telemetry must never break the consumer hot loop. ddtrace absent
-    (tests) is expected -> debug; a real recurring flush failure means we are
+    is a no-op with one warning; a real recurring flush failure means we are
     back in the zero-spans state #412 exists to kill, so surface it at WARNING -
     but rate-limited (this runs every ~5s) so a sustained agent outage logs
     ~once/min, not 12x/min and not never."""
@@ -1230,23 +1224,18 @@ def _flush_traces() -> None:
 def _flush_tracer() -> None:
     """Flush the global APM tracer once (the testable seam for #412).
 
-    ddtrace absent (tests run without it) is a no-op. Isolated from
+    ddtrace absent is a no-op. Isolated from
     `_flush_traces` so a test can force a flush FAILURE deterministically by
     patching THIS function. Patching `ddtrace.tracer` (or its `.flush`)
     directly is order/version dependent and silently no-ops on some hosted
     runners - it passed locally and flaked red on CI, which is what this seam
     retires. grug-local: this is a webhook-service test seam, NOT a reusable /
     CI-workflow concern."""
-    from datadog_switch import datadog_enabled
+    from observability import get_tracing_backend
 
-    if not datadog_enabled():
-        return  # #1208: a flush with no agent blocks ~2s per watchdog tick
-    try:
-        import ddtrace
-    except ImportError:
-        log.debug("trace_flush_skipped_no_ddtrace")
-        return
-    ddtrace.tracer.flush()  # type: ignore
+    # #1208: with the switch off this is the no-op; a real flush with no agent
+    # blocks ~2s per watchdog tick.
+    get_tracing_backend().flush()
 
 
 def _startup_check() -> None:

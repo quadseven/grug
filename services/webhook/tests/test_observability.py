@@ -16,6 +16,7 @@ import io
 import json
 import logging
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -322,3 +323,122 @@ def test_emitters_route_through_installed_backend():
         ("g", "grug.sqs.stalled", 1.0, {"queue": "q"}),
         ("c", "grug.elder.tier_served", 1, {"tier": "t"}),
     ]
+
+
+# ── everything Datadog sits behind the two seams (#1699) ─────────────
+
+
+def test_enforcement_gauge_reaches_an_installed_backend_with_the_switch_off(monkeypatch):
+    import observability as o
+
+    monkeypatch.delenv("GRUG_DATADOG_ENABLED", raising=False)
+    monkeypatch.delenv("DD_AGENT_HOST", raising=False)
+    seen = []
+
+    class Rec(o.MetricsBackend):
+        def gauge(self, metric, value, tags=None):
+            seen.append((metric, value, tags))
+
+    o.set_metrics_backend(Rec())
+    try:
+        emit_enforcement_metric("o/r", "external", persona="elder")
+    finally:
+        o.set_metrics_backend(None)
+    assert seen == [(
+        "grug.enforcement.state", 0.5,
+        {"repo": "o/r", "persona": "elder", "enforcement_type": "external"},
+    )]
+
+
+def test_default_tracing_is_a_noop_when_switch_off(monkeypatch):
+    import observability as o
+
+    monkeypatch.delenv("GRUG_DATADOG_ENABLED", raising=False)
+    tracing = o.get_tracing_backend()
+    assert type(tracing) is o.TracingBackend
+    tracing.warmup("x")
+    tracing.flush()
+    with tracing.llm_span(name="x") as span:
+        tracing.annotate(span=span, metrics={"n": 1})
+        assert tracing.export_span(span) is None
+    tracing.submit_evaluation(label="l")
+
+
+def test_tracing_is_datadog_when_switch_on(monkeypatch):
+    import observability as o
+
+    monkeypatch.setenv("GRUG_DATADOG_ENABLED", "true")
+    assert isinstance(o.get_tracing_backend(), o.DatadogTracing)
+
+
+def test_model_call_spans_reach_an_installed_tracing_backend(monkeypatch):
+    import llm_client as lc
+    import observability as o
+
+    monkeypatch.delenv("GRUG_DATADOG_ENABLED", raising=False)
+    seen = []
+
+    class Rec(o.TracingBackend):
+        def llm_span(self, **kw):
+            seen.append(("llm_span", kw["name"]))
+            return super().llm_span(**kw)
+
+        def annotate(self, **kw):
+            seen.append(("annotate", kw["metrics"]))
+
+        def export_span(self, span):
+            return {"span_id": "1", "trace_id": "2"}
+
+        def submit_evaluation(self, **kw):
+            seen.append(("submit_evaluation", kw["label"]))
+
+    o.set_tracing_backend(Rec())
+    try:
+        with lc._llmobs_llm(name="n") as span:
+            lc._llmobs_annotate(span=span, metrics={"t": 1})
+        assert lc._llmobs_export(span) == {"span_id": "1", "trace_id": "2"}
+        lc._llmobs_submit_evaluation(label="l")
+    finally:
+        o.set_tracing_backend(None)
+    assert seen == [("llm_span", "n"), ("annotate", {"t": 1}), ("submit_evaluation", "l")]
+
+
+def test_missing_tracer_is_a_noop_with_one_warning(monkeypatch, caplog):
+    """Switched on without the package: spans do nothing, and the log says so
+    once instead of on every model call."""
+    import observability as o
+
+    monkeypatch.setitem(sys.modules, "ddtrace", None)
+    monkeypatch.setitem(sys.modules, "ddtrace.llmobs", None)
+    tracing = o.DatadogTracing()
+    with caplog.at_level("WARNING", logger="grug.observability"):
+        for _ in range(2):
+            with tracing.llm_span(name="x") as span:
+                tracing.annotate(span=span)
+            assert tracing.export_span(span) is None
+            tracing.submit_evaluation(label="l")
+            tracing.warmup("x")
+            tracing.flush()
+    assert [r.getMessage() for r in caplog.records] == [
+        "llmobs_import_failed_falling_back_to_noop",
+    ]
+
+
+def test_only_observability_imports_the_vendor_tracer():
+    """The one place that may import it. `datadog_switch` starts the process
+    under its launcher and imports nothing."""
+    import ast
+
+    services = Path(__file__).resolve().parents[2]
+    hits = set()
+    for path in services.rglob("*.py"):
+        if "tests" in path.parts or any(part.startswith(".") for part in path.parts):
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            names = (
+                [a.name for a in node.names] if isinstance(node, ast.Import)
+                else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+            )
+            if any(n.split(".")[0] in {"ddtrace", "datadog"} for n in names):
+                hits.add(path.relative_to(services).as_posix())
+    assert hits == {"_shared/observability.py"}
