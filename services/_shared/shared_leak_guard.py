@@ -935,7 +935,8 @@ def report(hits: list[str], coverage: str, personal_only: bool) -> int:
     return 1
 
 
-def main() -> int:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for the leak scanner."""
     ap = argparse.ArgumentParser()
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--staged", action="store_true", help="scan the staged diff")
@@ -978,8 +979,17 @@ def main() -> int:
         action="store_true",
         help="check personal mail and street addresses only, for a private repo",
     )
-    args = ap.parse_args()
+    return ap.parse_args(argv)
 
+
+def _load_rules(
+    args: argparse.Namespace,
+) -> tuple[list[tuple[str, re.Pattern[str], str]], str] | None:
+    """Assemble active scan rules and the coverage summary string.
+
+    Returns None (after printing a fatal error to stderr) when --personal-data
+    is combined with a deny-list containing no household terms.
+    """
     rules = (
         list(PERSONAL_RULES)
         if args.personal_data
@@ -999,7 +1009,7 @@ def main() -> int:
                     "term; refusing to run with that layer inert",
                     file=sys.stderr,
                 )
-                return 2
+                return None
         n_deny = len(deny)
         # Household rules first: a line a shape would also hit reports the
         # rule no marker can waive.
@@ -1014,56 +1024,71 @@ def main() -> int:
         else f"{n_shapes} shape patterns, deny-list not configured "
         "(names and products are not being checked)"
     )
+    return rules, coverage
 
-    if args.tree:
-        paths = tree_files()
-        hits, n_lines, n_bin = scan_tree(paths, rules)
-        scanned = (
-            f"{len(paths)} tracked files, {n_lines} lines scanned, "
-            f"{n_bin} binary files skipped"
-        )
-        if not hits:
-            print(f"leak guard: clean ({coverage}, {scanned})")
-            return 0
+
+def _run_tree_mode(rules, coverage: str) -> int:
+    """Scan all git-tracked files and paths and report the result."""
+    paths = tree_files()
+    hits, n_lines, n_bin = scan_tree(paths, rules)
+    scanned = (
+        f"{len(paths)} tracked files, {n_lines} lines scanned, "
+        f"{n_bin} binary files skipped"
+    )
+    if not hits:
+        print(f"leak guard: clean ({coverage}, {scanned})")
+        return 0
+    print(
+        f"BLOCKED: {len(hits)} private infrastructure identifier(s) in the "
+        f"tree ({coverage}, {scanned}). Matches are not shown; open each "
+        "path:line below in the repo.\n",
+        file=sys.stderr,
+    )
+    for h in hits:
+        print(h, file=sys.stderr)
+    return 1
+
+
+def _run_pre_push_mode(args: argparse.Namespace, rules, coverage: str) -> int:
+    """Scan commits introduced by a git pre-push hook stdin payload."""
+    shas = pre_push_commits(sys.stdin.read())
+    if args.require_changes and not shas:
         print(
-            f"BLOCKED: {len(hits)} private infrastructure identifier(s) in the "
-            f"tree ({coverage}, {scanned}). Matches are not shown; open each "
-            "path:line below in the repo.\n",
+            "FATAL: --require-changes was set but the push adds nothing",
             file=sys.stderr,
         )
-        for h in hits:
-            print(h, file=sys.stderr)
-        return 1
+        return 2
+    hits = scan_commits(shas, rules)
+    if not hits:
+        print(f"leak guard: clean ({coverage}, {len(shas)} commits scanned)")
+        return 0
+    return report(hits, coverage, args.personal_data)
 
-    if args.pre_push:
-        shas = pre_push_commits(sys.stdin.read())
-        if args.require_changes and not shas:
-            print("FATAL: --require-changes was set but the push adds nothing", file=sys.stderr)
-            return 2
-        hits = scan_commits(shas, rules)
-        if not hits:
-            print(f"leak guard: clean ({coverage}, {len(shas)} commits scanned)")
-            return 0
-        return report(hits, coverage, args.personal_data)
 
+def _load_input_text(args: argparse.Namespace) -> tuple[str, str] | None:
+    """Load the text and label for --staged, --diff, --text-file, or --diff-file."""
     if args.staged:
-        text = git_diff(["--cached"])
-        label = "staged"
-    elif args.diff:
-        text = git_diff([args.diff])
-        label = args.diff
-    else:
-        label = args.text_file or args.diff_file
-        try:
-            # newline="" keeps a saved diff's \r bytes raw: a text read would
-            # translate them into line breaks git never emitted, and diff
-            # mode would scan the prefix-less continuations.
-            with open(label, encoding="utf-8", errors="replace", newline="") as fh:
-                text = fh.read()
-        except OSError as exc:
-            print(f"FATAL: could not read {label}: {exc}", file=sys.stderr)
-            return 2
+        return git_diff(["--cached"]), "staged"
+    if args.diff:
+        return git_diff([args.diff]), args.diff
+    label = args.text_file or args.diff_file
+    try:
+        # newline="" keeps a saved diff's \r bytes raw: a text read would
+        # translate them into line breaks git never emitted, and diff
+        # mode would scan the prefix-less continuations.
+        with open(label, encoding="utf-8", errors="replace", newline="") as fh:
+            return fh.read(), label
+    except OSError as exc:
+        print(f"FATAL: could not read {label}: {exc}", file=sys.stderr)
+        return None
 
+
+def _run_text_or_diff_mode(args: argparse.Namespace, rules, coverage: str) -> int:
+    """Scan a staged diff, git diff range, saved diff, or plain text file."""
+    loaded = _load_input_text(args)
+    if loaded is None:
+        return 2
+    text, label = loaded
     if args.require_changes and not text.strip():
         print(
             "FATAL: --require-changes was set but the diff is empty - the "
@@ -1083,6 +1108,19 @@ def main() -> int:
         return 0
 
     return report(hits, coverage, args.personal_data)
+
+
+def main() -> int:
+    args = _parse_args()
+    loaded = _load_rules(args)
+    if loaded is None:
+        return 2
+    rules, coverage = loaded
+    if args.tree:
+        return _run_tree_mode(rules, coverage)
+    if args.pre_push:
+        return _run_pre_push_mode(args, rules, coverage)
+    return _run_text_or_diff_mode(args, rules, coverage)
 
 
 if __name__ == "__main__":
