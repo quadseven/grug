@@ -715,3 +715,56 @@ def test_a_public_review_keeps_nothing(review) -> None:
         "id": 22, "name": "r", "owner": {"login": "o"}, "private": False,
     })
     assert store.rows == {}
+
+
+PUBLIC = {"id": 22, "name": "r", "owner": {"login": "o"}, "private": False}
+
+
+def test_a_public_review_too_large_for_one_pass_goes_on_in_the_next(review, monkeypatch) -> None:
+    """A public pull request of eleven parts read the same ten on every pass
+    and never got a verdict. Here three parts and a limit of two. The second
+    part fails in the first pass, so the second pass owes that one alone."""
+    monkeypatch.setenv("GRUG_REVIEW_MAX_COHORTS", "2")
+    store = Store()
+    result, _, reviews = review(store, Model(down={"beta/b.py"}, clean=FILES), repository=PUBLIC)
+    assert result["rerun_scheduled"] == "true" and reviews == []
+
+    model = Model(clean=FILES)
+    result, _, reviews = review(store, model, delivery=2, repository=PUBLIC)
+    assert model.asked == ["beta/b.py"] and result["result"] == "pass"
+    assert [posted.event for posted in reviews] == ["APPROVE"]
+
+
+def test_a_public_part_that_never_answers_is_never_approved(review, monkeypatch) -> None:
+    """Going on is no shortcut: the verdict still needs every part."""
+    monkeypatch.setenv("GRUG_REVIEW_MAX_COHORTS", "2")
+    store = Store()
+    for delivery in (1, 2):
+        result, checks, reviews = review(
+            store, Model(down={"beta/b.py"}, clean=FILES), delivery=delivery, repository=PUBLIC,
+        )
+    assert result["degraded_reason"] == "partial_review" and checks[-1].conclusion == "failure"
+    assert "APPROVE" not in [posted.event for posted in reviews]
+
+
+def test_a_public_review_that_fits_one_pass_is_read_anew(review) -> None:
+    """A second look at a normal public change asks for every part again."""
+    store = Store()
+    review(store, Model(clean=FILES), repository=PUBLIC)
+    again = Model(clean=FILES)
+    review(store, again, repository=PUBLIC)
+    assert sorted(again.asked) == sorted(FILES)
+
+
+def test_a_public_part_answers_for_no_other_pull_request(review, monkeypatch) -> None:
+    """Anybody can open a public pull request. The same files with the same
+    lines under another number are read from the start."""
+    monkeypatch.setenv("GRUG_REVIEW_MAX_COHORTS", "2")
+    store = Store()
+    review(store, Model(clean=FILES), repository=PUBLIC)
+    other = Model(clean=FILES)
+    review(store, other, repository=PUBLIC, pull_request={
+        "number": 8, "head": {"sha": HEAD}, "base": {"sha": BASE},
+        "title": "t", "body": "b", "user": {"login": "mallory"},
+    })
+    assert store.rows and sorted(other.asked) == sorted(FILES)

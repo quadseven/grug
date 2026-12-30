@@ -1,5 +1,6 @@
 """Keep each finished cohort of a private review, so the next pass on the pull
-request reviews only what is left or changed (#2342, #2344).
+request reviews only what is left or changed (#2342, #2344). A public review
+does so when it has more cohorts than one pass runs (#1143).
 
 A private review runs on one self-hosted model and a large pull request does
 not fit one pass. Every pass used to start from zero, so it never finished.
@@ -102,7 +103,8 @@ class CohortResume:
 
     `scope` keeps one review's cohorts apart from every other's: a forced
     review (#2268) is asked to look again, so it shares cohorts only with its
-    own re-runs. `job` is the queue message whose redeliveries are the passes."""
+    own re-runs. `job` is the queue message whose redeliveries are the passes.
+    `only_past_one_pass`: unused while one pass reaches every cohort."""
 
     def __init__(
         self,
@@ -111,8 +113,10 @@ class CohortResume:
         save: Callable[[str, dict[str, Any]], None],
         scope: str = "",
         job: str = "",
+        only_past_one_pass: bool = False,
     ) -> None:
         self._load, self._save, self._scope = load, save, scope
+        self.only_past_one_pass = only_past_one_pass
         self.job = job
         # How many cohorts the last `load` found by the job's key alone.
         self.found_by_job = 0

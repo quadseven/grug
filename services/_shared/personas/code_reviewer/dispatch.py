@@ -3398,12 +3398,13 @@ def _start_review_run(
     )
 
 
-def _cohort_resume(run: _ReviewRun, payload: dict[str, Any]) -> CohortResume | None:
-    """The store a private review resumes from (#2342), None for a public
-    one: that has more than one backend to finish a pass on."""
-    if not private_code.private_or_unknown(run.pr_context):
-        return None
+def _cohort_resume(run: _ReviewRun, payload: dict[str, Any]) -> CohortResume:
+    """The store a review resumes from (#2342). A public review has more than
+    one backend to finish a pass on, so it keeps its cohorts only when there
+    are more of them than one pass runs (#1143): it read the same first ones on
+    every pass and never reached the rest."""
     return CohortResume(
+        only_past_one_pass=not private_code.private_or_unknown(run.pr_context),
         load=pg_cohort_store.load_cohorts, save=pg_cohort_store.save_cohort,
         scope=f"forced:{payload.get('forced_at')}" if run.forced else "",
         job=str(payload.get("queue_message_id") or ""),

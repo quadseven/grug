@@ -107,6 +107,11 @@ same rule gives it another pass (#2345). A forced review reuses only its own
 passes. If the store fails, the pass reviews every cohort. A row holds the
 findings and the model names, never the prompt or the diff.
 
+Amendment (#1143, 2026-12-30). A public review keeps its cohorts the same way
+when its plan is longer than `GRUG_REVIEW_MAX_COHORTS`. Before, each pass read
+the same first ten and the review never got a verdict. A public review that
+fits one pass keeps nothing, so a new look reads every cohort again.
+
 The post-publish reasoner append uses the same cohort plan when invoked
 directly. Tiered reviews that already required staging do not start that second
 discovery pass inside the same durable job: their findings still receive the

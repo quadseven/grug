@@ -4568,9 +4568,10 @@ def review_reasoner_diff(
             _review_deadline(time.monotonic() + _staged_review_budget_s()),
             _spark_job_scope(pr_context),
         ):
-            return _review_reasoner_diff_once(
-                evidence, installation_id, voice, cancel_event,
+            ask = partial(
+                _review_reasoner_diff_once, evidence, installation_id, voice, cancel_event,
             )
+            return _cut_off_asked_again([ask()], lambda _index: ask(), pr_context, cancel_event)[0]
 
     review_map = render_review_map(plan)
     ctx = pr_context or {}
@@ -4631,7 +4632,28 @@ def review_reasoner_diff(
             reserve_seconds=_MIN_DEADLINE_COHORT_SECONDS,
             cancel_event=cancel_event,
         )
+        responses = _cut_off_asked_again(responses, run_cohort, pr_context, cancel_event)
     return _merge_cohort_responses(responses, installation_id, pr_context, plan)
+
+
+def _cut_off_asked_again(
+    responses: Sequence[LlmReviewResponse],
+    run_cohort: Callable[[int], LlmReviewResponse],
+    pr_context: Optional[PrContext],
+    cancel_event: threading.Event | None,
+) -> list[LlmReviewResponse]:
+    """Ask each part of a second pass whose answer stopped at the length limit
+    once more (#1143). Only after every part had its first turn: a new try must
+    not take the time of a part nobody has read."""
+    out = list(responses)
+    for index, response in enumerate(responses):
+        if _worth_one_more_try(response, cancel_event):
+            log.info(
+                "elder_second_pass_asked_again",
+                extra={**_review_attempt_log_context(_llmobs_tags(pr_context)), "part": index + 1},
+            )
+            out[index] = _with_cut_off_findings(run_cohort(index), response)
+    return out
 
 
 def _review_reasoner_diff_once(
@@ -4686,6 +4708,34 @@ def _review_reasoner_diff_once(
             lambda: _shadow_deep_vllm(arm, messages, variant, pr_tags, pr_context, response),
         )
     return response
+
+
+def _worth_one_more_try(
+    response: LlmReviewResponse, cancel_event: threading.Event | None,
+) -> bool:
+    """A second pass whose answer stopped at the length limit is asked once
+    more (#1143), when a call still has the time to answer. A blocking finding
+    is a verdict already, so that answer is published as it is."""
+    if not _hit_token_cap(response) or (cancel_event is not None and cancel_event.is_set()):
+        return False
+    if any(finding.severity in ("high", "critical") for finding in response.findings):
+        return False
+    deadline = _REVIEW_DEADLINE.get()
+    return deadline is None or deadline - time.monotonic() >= _MIN_DEADLINE_COHORT_SECONDS
+
+
+def _with_cut_off_findings(
+    again: LlmReviewResponse, cut_off: LlmReviewResponse,
+) -> LlmReviewResponse:
+    """The new answer plus what only the cut-off one found. The cut-off answer
+    stands when the new try failed. `again` says whether the pass is whole."""
+    if again.kind != "reviewed":
+        return cut_off
+    seen = {(finding.path, finding.line, finding.rule) for finding in again.findings}
+    return replace(again, findings=again.findings + tuple(
+        finding for finding in cut_off.findings
+        if (finding.path, finding.line, finding.rule) not in seen
+    ))
 
 
 def _deep_response(
@@ -4843,6 +4893,16 @@ def _file_split_targets(
 
 
 _LARGE_COHORT_CHAR_THRESHOLD = 40_000
+
+
+def _fits_one_pass(hunks: Sequence[Hunk]) -> bool:
+    """Does one pass reach every cohort of this diff?"""
+    return not plan_review(
+        hunks,
+        max_cohort_chars=_review_cohort_chars(),
+        max_cohort_paths=_review_cohort_paths(),
+        max_cohorts=_review_max_cohorts(),
+    ).truncated
 
 
 def _split_large_cohorts(plan: ReviewPlan, hunks: Sequence[Hunk]) -> ReviewPlan:
@@ -5649,11 +5709,14 @@ def review_diff(
     Inside `cohort_resume_scope` (#2342) the cohorts earlier passes completed
     are reused. The plan is then not cut to what one pass can
     run, because the next pass takes the cohorts this one does not reach.
+    A public review does so only when its plan does not fit one pass (#1143).
     """
     if not evidence.hunks:
         return LlmReviewResponse(kind="no_diff")
 
     resume = _COHORT_RESUME.get()
+    if resume is not None and resume.only_past_one_pass and _fits_one_pass(evidence.hunks):
+        resume = None
     max_cohorts = _review_max_cohorts() if resume is None else _MAX_REVIEW_COHORTS
     # Deterministic reviewability assessment produced BEFORE any model
     # review. It never refuses to review - it only surfaces a policy-driven
