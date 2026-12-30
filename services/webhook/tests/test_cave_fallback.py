@@ -343,3 +343,57 @@ def test_enqueue_spills_large_diff_and_sends_s3_ref(monkeypatch):
     diff_ref = body["payload"]["inline"]["diff_ref"]
     assert diff_ref["kind"] == "s3"        # ...but the big diff is an S3 ref
     assert "hunks" not in diff_ref         # the big diff is NOT inline
+
+
+def test_get_fallback_postgres_enabled_fails_closed(monkeypatch):
+    import secrets_loader
+
+    monkeypatch.delenv("GRUG_FALLBACK_POSTGRES_ENABLED_SSM", raising=False)
+    assert secrets_loader.get_fallback_postgres_enabled() is False
+
+    monkeypatch.setenv("GRUG_FALLBACK_POSTGRES_ENABLED_SSM", "/grug/elder-fallback-postgres-enabled")
+    with patch.object(secrets_loader._ssm, "get_parameter", side_effect=RuntimeError("ssm down")):
+        assert secrets_loader.get_fallback_postgres_enabled() is False
+
+    with patch.object(secrets_loader._ssm, "get_parameter", return_value={"Parameter": {"Value": "false"}}):
+        assert secrets_loader.get_fallback_postgres_enabled() is False
+
+    with patch.object(secrets_loader._ssm, "get_parameter", return_value={"Parameter": {"Value": "true"}}):
+        assert secrets_loader.get_fallback_postgres_enabled() is True
+
+
+def test_enqueue_routes_to_postgres_when_pg_flag_enabled(monkeypatch):
+    monkeypatch.setattr(cf, "_JOBS_QUEUE_URL", "")
+    with patch("secrets_loader.get_fallback_enabled", return_value=True), \
+         patch("secrets_loader.get_fallback_postgres_enabled", return_value=True), \
+         patch("adapters.pg_fallback_job_store.enqueue_fallback_job", return_value=True) as pg_enq, \
+         patch.object(cf._sqs, "send_message") as send:
+        out = cf.enqueue_fallback(_HUNKS, installation_id=42, repo="a/b", pr_number=7, head_sha="deadbeef")
+    assert out is True
+    pg_enq.assert_called_once()
+    kw = pg_enq.call_args.kwargs
+    assert kw["install_id"] == 42
+    assert kw["repo"] == "a/b"
+    assert kw["pr_number"] == 7
+    assert kw["head_sha"] == "deadbeef"
+    assert kw["payload"]["payload_version"] == cf.PAYLOAD_VERSION
+    send.assert_not_called()
+
+
+def test_flag_rollback_to_sqs_restores_sqs_without_restart(monkeypatch):
+    monkeypatch.setattr(cf, "_JOBS_QUEUE_URL", "https://sqs/jobs.fifo")
+    flag_state = {"pg": True}
+    with patch("secrets_loader.get_fallback_enabled", return_value=True), \
+         patch("secrets_loader.get_fallback_postgres_enabled", side_effect=lambda: flag_state["pg"]), \
+         patch("adapters.pg_fallback_job_store.enqueue_fallback_job", return_value=True) as pg_enq, \
+         patch.object(cf._sqs, "send_message") as send:
+        assert cf.enqueue_fallback(_HUNKS, installation_id=42, repo="a/b", pr_number=7, head_sha="aaaa1111") is True
+        assert pg_enq.call_count == 1
+        assert send.call_count == 0
+
+        # Roll back the flag: next enqueue returns to SQS immediately, no restart.
+        flag_state["pg"] = False
+        assert cf.enqueue_fallback(_HUNKS, installation_id=42, repo="a/b", pr_number=7, head_sha="bbbb2222") is True
+        assert pg_enq.call_count == 1
+        assert send.call_count == 1
+
