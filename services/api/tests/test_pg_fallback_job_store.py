@@ -540,7 +540,7 @@ def test_worker_heartbeat_keeps_slow_job_alive_past_short_lease(store, monkeypat
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "webhook"))
     from pg_fallback_worker import FallbackPgWorker
 
-    request_id, created = _enqueue(store, pr=99, sha="hb99")
+    request_id, created = _enqueue(store, pr=99, head="hb99")
     assert created
     runs = 0
 
