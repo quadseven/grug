@@ -1,12 +1,16 @@
-"""Tests for pg_fallback_worker (#2260): claim/complete, failure retry, and
-Postgres switchover reconnect with no lost or duplicated completion."""
+"""Tests for pg_fallback_worker (#2260): heartbeat lease renewal, claim/complete,
+failure retry, non-disconnect error propagation, and Postgres switchover
+reconnect with no lost or duplicated completion."""
 
 from __future__ import annotations
 
+import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
 import psycopg
+import pytest
 
 from adapters.pg_fallback_job_store import ClaimedJob
 from pg_fallback_worker import FallbackPgWorker
@@ -19,21 +23,27 @@ class _Row:
     state: str = "pending"
     attempts: int = 0
     lease_epoch: int = 0
+    lease_expires_monotonic: float = 0.0
     result: dict[str, Any] | None = None
     last_error: str = ""
     completions: int = 0
 
 
 class _SwitchoverStore:
-    """In-memory double of pg_fallback_job_store with epoch fencing and
-    injectable psycopg.OperationalError to simulate a Postgres primary
-    switchover mid-poll and mid-lease."""
+    """In-memory double of pg_fallback_job_store with real monotonic lease
+    expiry, epoch fencing, and injectable psycopg.OperationalError to simulate
+    a Postgres primary switchover mid-poll and mid-lease."""
 
     def __init__(self) -> None:
         self.rows: dict[str, _Row] = {}
         self.fail_next_claims = 0
         self.fail_next_completes = 0
+        self.heartbeat_returns_false = False
+        self.heartbeat_calls = 0
+        self.complete_calls = 0
         self.resets = 0
+        self.claim_error: Exception | None = None
+        self.complete_error: Exception | None = None
 
     def add(self, request_id: str, payload: dict[str, Any]) -> None:
         self.rows[request_id] = _Row(request_id=request_id, payload=payload)
@@ -42,19 +52,26 @@ class _SwitchoverStore:
         for row in self.rows.values():
             if row.state == "leased":
                 row.state = "pending"
+                row.lease_expires_monotonic = 0.0
 
     def reset_pool(self) -> None:
         self.resets += 1
 
     def claim_fallback_job(self, *, owner: str, lease_seconds: int = 120) -> ClaimedJob | None:
+        if self.claim_error is not None:
+            raise self.claim_error
         if self.fail_next_claims > 0:
             self.fail_next_claims -= 1
             raise psycopg.OperationalError("terminating connection due to administrator command")
+        now = time.monotonic()
         for row in self.rows.values():
+            if row.state == "leased" and row.lease_expires_monotonic <= now:
+                row.state = "pending"
             if row.state == "pending":
                 row.state = "leased"
                 row.attempts += 1
                 row.lease_epoch += 1
+                row.lease_expires_monotonic = now + lease_seconds
                 return ClaimedJob(
                     request_id=row.request_id,
                     lease_epoch=row.lease_epoch,
@@ -63,17 +80,42 @@ class _SwitchoverStore:
                 )
         return None
 
+    def heartbeat_fallback_job(
+        self, request_id: str, *, lease_epoch: int, lease_seconds: int = 120,
+    ) -> bool:
+        self.heartbeat_calls += 1
+        if self.heartbeat_returns_false:
+            return False
+        now = time.monotonic()
+        row = self.rows.get(request_id)
+        if (
+            not row
+            or row.state != "leased"
+            or row.lease_epoch != lease_epoch
+            or row.lease_expires_monotonic <= now
+        ):
+            return False
+        row.lease_expires_monotonic = now + lease_seconds
+        return True
+
     def complete_fallback_job(
         self, request_id: str, *, lease_epoch: int, result: dict[str, Any],
     ) -> bool:
+        self.complete_calls += 1
+        if self.complete_error is not None:
+            raise self.complete_error
         if self.fail_next_completes > 0:
             self.fail_next_completes -= 1
-            # Simulate primary switchover dropping the connection before commit
-            # and the lease expiring so another claim can take over.
             self.expire_all_leases()
             raise psycopg.OperationalError("server closed the connection unexpectedly")
+        now = time.monotonic()
         row = self.rows.get(request_id)
-        if not row or row.state != "leased" or row.lease_epoch != lease_epoch:
+        if (
+            not row
+            or row.state != "leased"
+            or row.lease_epoch != lease_epoch
+            or row.lease_expires_monotonic <= now
+        ):
             return False
         row.state = "done"
         row.result = result
@@ -88,13 +130,19 @@ class _SwitchoverStore:
         error: str,
         retry_in_seconds: int = 30,
         max_attempts: int = 5,
-    ) -> str | None:
+    ) -> bool:
+        now = time.monotonic()
         row = self.rows.get(request_id)
-        if not row or row.state != "leased" or row.lease_epoch != lease_epoch:
-            return None
+        if (
+            not row
+            or row.state != "leased"
+            or row.lease_epoch != lease_epoch
+            or row.lease_expires_monotonic <= now
+        ):
+            return False
         row.last_error = error
         row.state = "dead" if row.attempts >= max_attempts else "pending"
-        return row.state
+        return True
 
 
 def test_worker_claims_and_completes_job():
@@ -113,11 +161,80 @@ def test_worker_claims_and_completes_job():
     assert worker.step() is False
 
 
+def test_heartbeat_keeps_slow_job_alive_past_short_lease():
+    store = _SwitchoverStore()
+    store.add("req-slow", {"repo": "a/b", "pr_number": 10})
+    runs = 0
+
+    def _slow_handler(job: ClaimedJob) -> dict[str, Any]:
+        nonlocal runs
+        runs += 1
+        time.sleep(0.35)
+        return {"ok": True, "id": job.request_id}
+
+    worker = FallbackPgWorker(
+        owner="worker-1",
+        handler=_slow_handler,
+        store=store,
+        reset_pool=store.reset_pool,
+        lease_seconds=0.2,
+        heartbeat_interval_seconds=0.06,
+    )
+    assert worker.step() is True
+    assert runs == 1
+    assert store.heartbeat_calls >= 2
+    assert store.rows["req-slow"].state == "done"
+    assert store.rows["req-slow"].completions == 1
+
+
+def test_lost_lease_during_heartbeat_discards_result_and_returns_false():
+    store = _SwitchoverStore()
+    store.add("req-lost", {"repo": "a/b", "pr_number": 11})
+    store.heartbeat_returns_false = True
+
+    def _handler(_job: ClaimedJob) -> dict[str, Any]:
+        time.sleep(0.12)
+        return {"should": "be-discarded"}
+
+    worker = FallbackPgWorker(
+        owner="worker-1",
+        handler=_handler,
+        store=store,
+        reset_pool=store.reset_pool,
+        lease_seconds=5,
+        heartbeat_interval_seconds=0.03,
+    )
+    assert worker.step() is False
+    assert store.heartbeat_calls >= 1
+    assert store.complete_calls == 0
+    assert store.rows["req-lost"].state != "done"
+    assert store.rows["req-lost"].result is None
+
+
+def test_refused_complete_returns_false():
+    store = _SwitchoverStore()
+    store.add("req-stale", {"repo": "a/b", "pr_number": 12})
+
+    def _handler(_job: ClaimedJob) -> dict[str, Any]:
+        # Lease expires right before complete runs.
+        store.expire_all_leases()
+        return {"stale": True}
+
+    worker = FallbackPgWorker(
+        owner="worker-1",
+        handler=_handler,
+        store=store,
+        reset_pool=store.reset_pool,
+        lease_seconds=120,
+        heartbeat_interval_seconds=60,
+    )
+    assert worker.step() is False
+    assert store.rows["req-stale"].completions == 0
+
+
 def test_worker_reconnects_after_postgres_switchover_with_no_lost_or_duplicated_completion():
     store = _SwitchoverStore()
     store.add("req-switch", {"repo": "a/b", "pr_number": 9})
-    # Drop the first claim (primary shutting down) and the first complete
-    # (connection severed mid-lease during failover).
     store.fail_next_claims = 1
     store.fail_next_completes = 1
     worker = FallbackPgWorker(
@@ -127,27 +244,49 @@ def test_worker_reconnects_after_postgres_switchover_with_no_lost_or_duplicated_
         reset_pool=store.reset_pool,
     )
 
-    # Step 1: claim hits OperationalError -> pool reset, returns False, job stays pending.
     assert worker.step() is False
     assert store.resets == 1
     assert store.rows["req-switch"].state == "pending"
 
-    # Step 2: claim succeeds (epoch 1), handler runs, complete hits OperationalError ->
-    # pool reset, lease expires for reclaim, zero completions recorded yet.
     assert worker.step() is False
     assert store.resets == 2
     assert store.rows["req-switch"].completions == 0
 
-    # Step 3: worker reconnects, reclaims (epoch 2), and completes cleanly once.
     assert worker.step() is True
     row = store.rows["req-switch"]
     assert row.state == "done"
     assert row.attempts == 2
     assert row.lease_epoch == 2
     assert row.completions == 1
-    # Stale epoch 1 can no longer complete or duplicate the job.
     assert store.complete_fallback_job("req-switch", lease_epoch=1, result={"stale": True}) is False
     assert row.completions == 1
+
+
+def test_non_disconnect_errors_propagate_from_step_and_run_forever():
+    store = _SwitchoverStore()
+    store.claim_error = psycopg.DataError("invalid input syntax")
+    worker = FallbackPgWorker(
+        owner="worker-1",
+        handler=lambda _job: {"ok": True},
+        store=store,
+        reset_pool=store.reset_pool,
+    )
+    with pytest.raises(psycopg.DataError):
+        worker.run_forever(threading.Event())
+    assert store.resets == 0
+
+    store2 = _SwitchoverStore()
+    store2.add("req-bad-complete", {"repo": "a/b", "pr_number": 13})
+    store2.complete_error = psycopg.DataError("bad json")
+    worker2 = FallbackPgWorker(
+        owner="worker-1",
+        handler=lambda _job: {"ok": True},
+        store=store2,
+        reset_pool=store2.reset_pool,
+    )
+    with pytest.raises(psycopg.DataError):
+        worker2.step()
+    assert store2.resets == 0
 
 
 def test_worker_fails_job_on_handler_exception():
@@ -167,3 +306,22 @@ def test_worker_fails_job_on_handler_exception():
     row = store.rows["req-err"]
     assert row.state == "pending"
     assert "ValueError: model timeout" in row.last_error
+
+
+def test_refused_fail_returns_false():
+    store = _SwitchoverStore()
+    store.add("req-err-stale", {"repo": "a/b", "pr_number": 14})
+
+    def _boom_after_expire(_job: ClaimedJob) -> dict[str, Any]:
+        store.expire_all_leases()
+        raise ValueError("model timeout")
+
+    worker = FallbackPgWorker(
+        owner="worker-1",
+        handler=_boom_after_expire,
+        store=store,
+        reset_pool=store.reset_pool,
+        lease_seconds=120,
+        heartbeat_interval_seconds=60,
+    )
+    assert worker.step() is False

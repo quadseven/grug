@@ -1,8 +1,13 @@
-"""Postgres fallback job worker with switchover reconnect (#2260).
+"""Postgres fallback job worker with lease heartbeat and switchover reconnect (#2260).
 
 Polls `grug_fallback_job` via `adapters.pg_fallback_job_store`, runs the
-caller-supplied handler for each claimed job, and completes or fails the row
-using the store's `lease_epoch` fencing.
+caller-supplied handler for each claimed job while renewing its lease in a
+background heartbeat thread, and completes or fails the row using the store's
+`lease_epoch` fencing.
+
+Nothing starts this worker yet: wiring the entrypoint is a separate slice.
+Switching `GRUG_FALLBACK_POSTGRES_ENABLED_SSM` on before the worker is started
+would park fallback jobs in `grug_fallback_job` without a consumer.
 
 On a Postgres primary switchover or transient connection drop
 (`psycopg.OperationalError` / `psycopg.InterfaceError`), the worker closes the
@@ -11,7 +16,9 @@ to the new primary. Because completion is fenced by `(request_id, lease_epoch)`,
 a severed mid-lease connection never causes a lost or duplicated completion:
 either the row stays `leased` until its lease expires and is reclaimed under a
 higher epoch, or the commit succeeded on the old primary and the row is already
-`done`.
+`done`. Any other database error (e.g. `psycopg.DataError`, schema/query
+errors) is NOT caught and propagates out of `step()` / `run_forever()` so a
+broken worker fails loudly instead of looping forever.
 """
 
 from __future__ import annotations
@@ -42,7 +49,8 @@ class FallbackPgWorker:
         handler: Callable[[ClaimedJob], dict[str, Any]],
         store: Any = pg_fallback_job_store,
         reset_pool: Callable[[], None] = pg_base.close_pool,
-        lease_seconds: int = LEASE_SECONDS,
+        lease_seconds: float = LEASE_SECONDS,
+        heartbeat_interval_seconds: float | None = None,
         poll_interval_seconds: float = DEFAULT_POLL_SECONDS,
     ) -> None:
         self.owner = owner
@@ -50,6 +58,11 @@ class FallbackPgWorker:
         self.store = store
         self.reset_pool = reset_pool
         self.lease_seconds = lease_seconds
+        self.heartbeat_interval_seconds = (
+            heartbeat_interval_seconds
+            if heartbeat_interval_seconds is not None
+            else max(1.0, lease_seconds / 3.0)
+        )
         self.poll_interval_seconds = poll_interval_seconds
 
     def _handle_disconnect(
@@ -72,12 +85,73 @@ class FallbackPgWorker:
                 extra={"owner": self.owner, "kind": type(reset_exc).__name__},
             )
 
+    def _run_with_heartbeat(
+        self, job: ClaimedJob,
+    ) -> tuple[dict[str, Any] | None, Exception | None, bool]:
+        """Run `self.handler(job)` while renewing the lease every
+        `heartbeat_interval_seconds`. Stops and joins the heartbeat thread on
+        every exit path. Returns `(result, handler_exc, lease_lost)`."""
+        stop_hb = threading.Event()
+        lease_lost = threading.Event()
+
+        def _beat() -> None:
+            while not stop_hb.wait(self.heartbeat_interval_seconds):
+                try:
+                    alive = self.store.heartbeat_fallback_job(
+                        job.request_id,
+                        lease_epoch=job.lease_epoch,
+                        lease_seconds=self.lease_seconds,
+                    )
+                except _DB_DISCONNECT_ERRORS as exc:
+                    self._handle_disconnect("heartbeat", exc, job.request_id)
+                    continue
+                except Exception as exc:  # noqa: BLE001 — log and keep retrying
+                    log.warning(
+                        "elder_fallback_pg_heartbeat_error",
+                        extra={
+                            "owner": self.owner,
+                            "request_id": job.request_id,
+                            "kind": type(exc).__name__,
+                        },
+                    )
+                    continue
+                if not alive:
+                    lease_lost.set()
+                    log.warning(
+                        "elder_fallback_pg_lease_lost",
+                        extra={
+                            "owner": self.owner,
+                            "request_id": job.request_id,
+                            "lease_epoch": job.lease_epoch,
+                        },
+                    )
+                    return
+
+        hb_thread = threading.Thread(
+            target=_beat,
+            name=f"pg-fallback-hb-{job.request_id[:16]}",
+            daemon=True,
+        )
+        hb_thread.start()
+        result: dict[str, Any] | None = None
+        handler_exc: Exception | None = None
+        try:
+            result = self.handler(job)
+        except Exception as exc:  # noqa: BLE001 — handler faults retry via fail_fallback_job
+            handler_exc = exc
+        finally:
+            stop_hb.set()
+            hb_thread.join(timeout=max(1.0, self.heartbeat_interval_seconds * 2))
+        return result, handler_exc, lease_lost.is_set()
+
     def step(self) -> bool:
         """Claim and process at most one job.
 
-        Returns `True` if a job was claimed and finished (`complete` or `fail`),
-        or `False` when the queue is empty or a transient DB disconnect forced
-        a pool reset before the step could finish.
+        Returns `True` iff a job was claimed and its outcome (`complete` or
+        `fail`) was accepted by the store under the current `lease_epoch`.
+        Returns `False` when the queue is empty, a transient DB disconnect
+        forced a pool reset, or the lease was lost/refused. Non-disconnect DB
+        errors propagate to the caller.
         """
         try:
             job = self.store.claim_fallback_job(
@@ -91,12 +165,23 @@ class FallbackPgWorker:
         if job is None:
             return False
 
-        try:
-            result = self.handler(job)
-        except Exception as exc:  # noqa: BLE001 — handler faults retry via fail_fallback_job
-            err_msg = f"{type(exc).__name__}: {exc}"
+        result, handler_exc, lease_lost = self._run_with_heartbeat(job)
+
+        if lease_lost:
+            log.warning(
+                "elder_fallback_pg_result_discarded_lease_lost",
+                extra={
+                    "owner": self.owner,
+                    "request_id": job.request_id,
+                    "lease_epoch": job.lease_epoch,
+                },
+            )
+            return False
+
+        if handler_exc is not None:
+            err_msg = f"{type(handler_exc).__name__}: {handler_exc}"
             try:
-                self.store.fail_fallback_job(
+                accepted = self.store.fail_fallback_job(
                     job.request_id,
                     lease_epoch=job.lease_epoch,
                     error=err_msg,
@@ -104,13 +189,23 @@ class FallbackPgWorker:
             except _DB_DISCONNECT_ERRORS as db_exc:
                 self._handle_disconnect("fail", db_exc, job.request_id)
                 return False
+            if not accepted:
+                log.info(
+                    "elder_fallback_pg_fail_stale_epoch_refused",
+                    extra={
+                        "owner": self.owner,
+                        "request_id": job.request_id,
+                        "lease_epoch": job.lease_epoch,
+                    },
+                )
+                return False
             return True
 
         try:
             completed = self.store.complete_fallback_job(
                 job.request_id,
                 lease_epoch=job.lease_epoch,
-                result=result,
+                result=result if result is not None else {},
             )
         except _DB_DISCONNECT_ERRORS as exc:
             self._handle_disconnect("complete", exc, job.request_id)
@@ -125,10 +220,15 @@ class FallbackPgWorker:
                     "lease_epoch": job.lease_epoch,
                 },
             )
+            return False
         return True
 
     def run_forever(self, stop_event: threading.Event) -> None:
-        """Poll until `stop_event` is set, sleeping when idle."""
+        """Poll until `stop_event` is set, sleeping when idle.
+
+        Transient DB disconnects reset the pool and retry; any other DB error
+        propagates out of this loop.
+        """
         while not stop_event.is_set():
             did_work = self.step()
             if not did_work:
