@@ -20,19 +20,22 @@ its place.
   keeps it for RETENTION_DAYS. A plain rerun of the same head carries the
   same key each time, so a second click after `done` would do nothing; the
   producer has to make that key its own.
-- Pending rows coalesce per pull request and `coalesce_key`: a newer pending
-  snapshot marks an older pending row in the same group `superseded` and keeps
-  it until retention. `snapshot_order`, an integer from the caller (the
+- Pending rows coalesce per pull request, lane and `coalesce_key`: a newer
+  pending snapshot marks an older pending row in the same group `superseded`
+  and keeps it until retention. `snapshot_order`, an integer from the caller (the
   snapshot's time or number), gives the order; an older snapshot that arrives
   late is stored as `superseded` at once and never replaces a newer pending
   row. A leased row is never touched by coalescing. A failed or lost lease
   that would return to pending beside a newer pending row becomes `superseded`
   instead; beside an older pending row it returns to pending and supersedes
   the older row.
-- At most one job per PULL REQUEST is leased at a time, so one slow pull
-  request holds back only its own jobs. The claim skips a pull request that
-  has a leased job, and the unique index `grug_rerun_job_one_lease_per_pr`
-  settles the race between two claims that cannot see each other.
+- At most one job per PULL REQUEST AND LANE is leased at a time, so one slow
+  pull request holds back only its own jobs in that lane, and a question does
+  not wait for a whole review. Review and rerun of one persona share a lane;
+  ask, learn and action each have their own. The claim skips a pull request
+  that has a leased job in its lane, and the unique index
+  `grug_rerun_job_one_lease_per_pr_lane` settles the race between two claims
+  that cannot see each other.
 - `priority` orders due work: ask ahead of review ahead of learn. `not_before`
   holds a deferred job until its epoch second, and `available_at` holds a
   failed attempt until its retry time; both comparisons use the database clock.
@@ -103,6 +106,7 @@ WHERE state = 'pending'
   AND install_id = %(install_id)s
   AND repo = %(repo)s
   AND pr_number = %(pr_number)s
+  AND lane = %(lane)s
   AND snapshot_order > %(snapshot_order)s
   AND request_id <> %(request_id)s
 LIMIT 1
@@ -120,17 +124,18 @@ WHERE state = 'pending'
   AND install_id = %(install_id)s
   AND repo = %(repo)s
   AND pr_number = %(pr_number)s
+  AND lane = %(lane)s
   AND snapshot_order <= %(snapshot_order)s
   AND request_id <> %(request_id)s
 """
 
 _ENQUEUE_SQL = """
 INSERT INTO grug_rerun_job
-    (request_id, install_id, repo, pr_number, kind, persona, coalesce_key,
+    (request_id, install_id, repo, pr_number, kind, persona, lane, coalesce_key,
      snapshot_order, priority, payload, not_before)
 VALUES (%(request_id)s, %(install_id)s, %(repo)s, %(pr_number)s, %(kind)s,
-        %(persona)s, %(coalesce_key)s, %(snapshot_order)s, %(priority)s,
-        %(payload)s,
+        %(persona)s, %(lane)s, %(coalesce_key)s, %(snapshot_order)s,
+        %(priority)s, %(payload)s,
         CASE WHEN %(not_before)s > 0 THEN to_timestamp(%(not_before)s)
              ELSE clock_timestamp() END)
 ON CONFLICT (request_id) DO NOTHING
@@ -139,11 +144,11 @@ RETURNING request_id
 
 _ENQUEUE_SUPERSEDED_SQL = """
 INSERT INTO grug_rerun_job
-    (request_id, install_id, repo, pr_number, kind, persona, coalesce_key,
+    (request_id, install_id, repo, pr_number, kind, persona, lane, coalesce_key,
      snapshot_order, priority, payload, not_before, state, last_error)
 VALUES (%(request_id)s, %(install_id)s, %(repo)s, %(pr_number)s, %(kind)s,
-        %(persona)s, %(coalesce_key)s, %(snapshot_order)s, %(priority)s,
-        %(payload)s,
+        %(persona)s, %(lane)s, %(coalesce_key)s, %(snapshot_order)s,
+        %(priority)s, %(payload)s,
         CASE WHEN %(not_before)s > 0 THEN to_timestamp(%(not_before)s)
              ELSE clock_timestamp() END,
         'superseded', 'superseded by a newer pending snapshot')
@@ -162,7 +167,8 @@ WITH next_job AS (
           WHERE sibling.state = 'leased'
             AND sibling.install_id = job.install_id
             AND sibling.repo = job.repo
-            AND sibling.pr_number = job.pr_number)
+            AND sibling.pr_number = job.pr_number
+            AND sibling.lane = job.lane)
     ORDER BY priority, available_at, created_at, request_id
     LIMIT 1
     FOR UPDATE SKIP LOCKED
@@ -199,8 +205,8 @@ RETURNING request_id
 """
 
 _LOCK_LEASE_SQL = """
-SELECT request_id, install_id, repo, pr_number, coalesce_key, snapshot_order,
-       attempts
+SELECT request_id, install_id, repo, pr_number, lane, coalesce_key,
+       snapshot_order, attempts
 FROM grug_rerun_job
 WHERE request_id = %(request_id)s AND state = 'leased'
   AND lease_epoch = %(lease_epoch)s AND lease_expires_at > clock_timestamp()
@@ -208,8 +214,8 @@ FOR UPDATE
 """
 
 _REAP_CANDIDATES_SQL = """
-SELECT request_id, install_id, repo, pr_number, coalesce_key, snapshot_order,
-       attempts
+SELECT request_id, install_id, repo, pr_number, lane, coalesce_key,
+       snapshot_order, attempts
 FROM grug_rerun_job
 WHERE state = 'leased' AND lease_expires_at <= clock_timestamp()
 ORDER BY request_id
@@ -225,6 +231,7 @@ WHERE state = 'pending'
   AND install_id = %(install_id)s
   AND repo = %(repo)s
   AND pr_number = %(pr_number)s
+  AND lane = %(lane)s
   AND request_id <> %(request_id)s
 FOR UPDATE
 """
@@ -299,6 +306,18 @@ def priority_for_kind(kind: str) -> int:
     return _PRIORITY_BY_KIND[kind]
 
 
+def lane_for(kind: str, persona: str = "elder") -> str:
+    """The serialization lane. Review and rerun of one persona share a lane;
+    ask, learn and action each have their own."""
+    if kind not in _PRIORITY_BY_KIND:
+        raise ValueError(f"kind {kind!r} is unknown")
+    if kind in (KIND_REVIEW, KIND_RERUN):
+        if not persona:
+            raise ValueError("persona must be non-empty for a review lane")
+        return f"review:{persona}"
+    return kind
+
+
 def enqueue_rerun_job(
     *,
     dedup_key: str,
@@ -329,6 +348,7 @@ def enqueue_rerun_job(
     if isinstance(snapshot_order, bool) or not isinstance(snapshot_order, int):
         raise ValueError("snapshot_order must be an integer")
     priority = priority_for_kind(kind)
+    lane = lane_for(kind, persona)
     params = {
         "request_id": dedup_key,
         "install_id": install_id,
@@ -336,6 +356,7 @@ def enqueue_rerun_job(
         "pr_number": pr_number,
         "kind": kind,
         "persona": persona,
+        "lane": lane,
         "coalesce_key": coalesce_key,
         "snapshot_order": snapshot_order,
         "priority": priority,
@@ -429,35 +450,37 @@ def _resolve_requeue(
     beside a newer pending snapshot, or pending. Beside an older pending
     snapshot the older row is superseded and this row becomes pending."""
     (
-        request_id, install_id, repo, pr_number, coalesce_key, snapshot_order,
-        attempts,
+        request_id, install_id, repo, pr_number, lane, coalesce_key,
+        snapshot_order, attempts,
     ) = row
+    error = error.replace("\x00", "")
     base = {
         "request_id": request_id,
         "retry_in_seconds": retry_in_seconds,
     }
-    if attempts >= MAX_ATTEMPTS:
-        conn.execute(_RESOLVE_LEASE_SQL, {
-            **base, "state": "dead", "error": error,
-        })
-        return "dead"
+    sibling = None
     if coalesce_key:
         sibling = conn.execute(_PENDING_SIBLING_SQL, {
             "request_id": request_id,
             "install_id": install_id,
             "repo": repo,
             "pr_number": pr_number,
+            "lane": lane,
             "coalesce_key": coalesce_key,
         }).fetchone()
-        if sibling is not None:
-            sibling_id, sibling_order = sibling
-            if sibling_order >= snapshot_order:
-                conn.execute(_RESOLVE_LEASE_SQL, {
-                    **base, "state": "superseded",
-                    "error": "superseded by a newer pending snapshot",
-                })
-                return "superseded"
-            conn.execute(_MARK_SUPERSEDED_SQL, {"request_id": sibling_id})
+    if sibling is not None and sibling[1] >= snapshot_order:
+        conn.execute(_RESOLVE_LEASE_SQL, {
+            **base, "state": "superseded",
+            "error": "superseded by a newer pending snapshot",
+        })
+        return "superseded"
+    if attempts >= MAX_ATTEMPTS:
+        conn.execute(_RESOLVE_LEASE_SQL, {
+            **base, "state": "dead", "error": error,
+        })
+        return "dead"
+    if sibling is not None:
+        conn.execute(_MARK_SUPERSEDED_SQL, {"request_id": sibling[0]})
     resolved = conn.execute(_RESOLVE_LEASE_SQL, {
         **base, "state": "pending", "error": error,
     }).fetchone()
@@ -483,7 +506,7 @@ def fail_rerun_job(
                     return False
                 state = _resolve_requeue(
                     conn, row, retry_in_seconds=retry_in_seconds, error=error)
-            _log_if_dead(row[0], state, row[6])
+            _log_if_dead(row[0], state, row[7])
             return True
         except UniqueViolation:
             # A newer pending snapshot raced the requeue. Look again: the
@@ -512,7 +535,7 @@ def reap_expired_rerun_leases() -> int:
                 for row in rows:
                     state = _resolve_requeue(
                         conn, row, retry_in_seconds=0, error="lease expired")
-                    outcomes.append((row[0], state, row[6]))
+                    outcomes.append((row[0], state, row[7]))
             for outcome in outcomes:
                 _log_if_dead(*outcome)
             return len(outcomes)

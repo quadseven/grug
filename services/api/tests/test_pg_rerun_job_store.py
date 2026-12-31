@@ -429,8 +429,9 @@ def test_result_is_read_by_request_id(store):
 def test_the_result_read_uses_the_primary_key(store):
     _sql(
         "INSERT INTO grug_rerun_job (request_id, install_id, repo, pr_number, "
-        "kind, persona, priority, payload) SELECT 'r' || n, 1, 'a/b', n, "
-        "'review', 'elder', 1, '{}' FROM generate_series(1, 5000) n")
+        "kind, persona, lane, priority, payload) SELECT 'r' || n, 1, 'a/b', n, "
+        "'review', 'elder', 'review:elder', 1, '{}' "
+        "FROM generate_series(1, 5000) n")
     _sql("ANALYZE grug_rerun_job")
     plan = "\n".join(row[0] for row in _sql(
         "EXPLAIN " + store._STATUS_SQL, {"request_id": "r77"}))
@@ -647,12 +648,12 @@ def test_a_slow_pr_holds_back_only_itself(store):
     assert store.claim_rerun_job(owner="w4").request_id == "d-same-pr"
 
 
-def test_two_jobs_of_one_pr_never_run_at_once(store, rival):
-    """The race the lease index closes: a rival's claim of one job is not
-    committed yet, so this claim cannot see it and picks another job of the
-    same PR."""
-    _enqueue(store, dedup="first", pr=1, kind="ask", coalesce_key="")
-    _enqueue(store, dedup="second", pr=1, coalesce_key="review:elder")
+def test_two_reviews_of_one_pr_never_run_at_once(store, rival):
+    """The race the lane's lease index closes: a rival's claim of one review
+    is not committed yet, so this claim cannot see it and picks another
+    review job of the same PR."""
+    _enqueue(store, dedup="first", pr=1, coalesce_key="review:elder")
+    _enqueue(store, dedup="second", pr=1, coalesce_key="review:other")
     _enqueue(store, dedup="other-pr", pr=2, coalesce_key="review:elder")
     taken = rival.execute(
         store._CLAIM_SQL, {"owner": "rival", "lease_seconds": 60}).fetchone()
@@ -670,6 +671,72 @@ def test_two_jobs_of_one_pr_never_run_at_once(store, rival):
     assert _sql(
         "SELECT pr_number, count(*) FROM grug_rerun_job WHERE state = 'leased' "
         "GROUP BY pr_number ORDER BY pr_number") == [(1, 1), (2, 1)]
+
+
+# --- grug-first (4): one lane per kind of work; a question does not wait for
+# a whole review, while reviews and reruns of one persona share a lane ---------
+
+
+def test_an_ask_of_a_leased_pr_runs_at_once_and_another_review_waits(store):
+    _enqueue(store, dedup="review-1", pr=1, coalesce_key="review:elder")
+    first_review = store.claim_rerun_job(owner="w1")
+    assert first_review.request_id == "review-1"
+
+    _enqueue(store, dedup="ask-1", pr=1, kind="ask", coalesce_key="")
+    ask = store.claim_rerun_job(owner="w2")
+    assert ask.request_id == "ask-1"
+    assert store.complete_rerun_job(
+        "ask-1", lease_epoch=ask.lease_epoch, result={"answer": "yes"})
+
+    _enqueue(store, dedup="review-2", pr=1, coalesce_key="review:elder",
+             snapshot_order=2)
+    assert store.claim_rerun_job(owner="w3") is None
+    assert store.get_rerun_job("review-2").state == "pending"
+
+
+def test_reap_returns_expired_leases_of_one_pr_in_two_lanes(store):
+    _enqueue(store, dedup="review-1", pr=1, coalesce_key="review:elder")
+    _enqueue(store, dedup="ask-1", pr=1, kind="ask", coalesce_key="")
+    first = store.claim_rerun_job(owner="w1")
+    second = store.claim_rerun_job(owner="w2")
+    assert {first.request_id, second.request_id} == {"review-1", "ask-1"}
+    _expire_lease("review-1")
+    _expire_lease("ask-1")
+
+    assert store.reap_expired_rerun_leases() == 2
+    assert {store.get_rerun_job("review-1").state,
+            store.get_rerun_job("ask-1").state} == {"pending"}
+
+
+# --- grug-first (6): an error with U+0000, and a last failure beside a newer
+# waiting row ----------------------------------------------------------------
+
+
+def test_fail_strips_a_nul_from_the_error_text(store):
+    _enqueue(store, dedup="head-1")
+    job = store.claim_rerun_job(owner="w")
+    assert store.fail_rerun_job(
+        "head-1", lease_epoch=job.lease_epoch, error="bad\x00error")
+    status = store.get_rerun_job("head-1")
+    assert (status.state, status.last_error) == ("pending", "baderror")
+
+
+def test_a_last_attempt_beside_a_newer_pending_row_is_superseded(store, caplog):
+    _enqueue(store, dedup="old", pr=1, snapshot_order=1)
+    for _ in range(4):
+        job = store.claim_rerun_job(owner="w")
+        assert job.attempts in (1, 2, 3, 4)
+        assert store.fail_rerun_job(
+            "old", lease_epoch=job.lease_epoch, error="GitHub 503")
+    last = store.claim_rerun_job(owner="w")
+    assert last.attempts == 5
+    _enqueue(store, dedup="new", pr=1, snapshot_order=2)
+
+    assert store.fail_rerun_job(
+        "old", lease_epoch=last.lease_epoch, error="GitHub 503")
+    assert store.get_rerun_job("old").state == "superseded"
+    assert [r for r in caplog.records if r.message == "elder_rerun_job_dead"] == []
+    assert store.claim_rerun_job(owner="w2").request_id == "new"
 
 
 # --- What: "not-before, priority with ask ahead of review ahead of learn" ----

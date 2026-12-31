@@ -149,6 +149,7 @@ CREATE TABLE IF NOT EXISTS grug_rerun_job (
     pr_number        integer NOT NULL,
     kind             text NOT NULL,
     persona          text NOT NULL,
+    lane             text NOT NULL,
     coalesce_key     text NOT NULL DEFAULT '',
     snapshot_order   bigint NOT NULL DEFAULT 0,
     priority         integer NOT NULL,
@@ -167,10 +168,10 @@ CREATE TABLE IF NOT EXISTS grug_rerun_job (
     updated_at       timestamptz NOT NULL DEFAULT now(),
     CHECK ((state = 'leased') = (lease_expires_at IS NOT NULL))
 );
-CREATE UNIQUE INDEX IF NOT EXISTS grug_rerun_job_one_lease_per_pr
-    ON grug_rerun_job (install_id, repo, pr_number) WHERE state = 'leased';
+CREATE UNIQUE INDEX IF NOT EXISTS grug_rerun_job_one_lease_per_pr_lane
+    ON grug_rerun_job (install_id, repo, pr_number, lane) WHERE state = 'leased';
 CREATE UNIQUE INDEX IF NOT EXISTS grug_rerun_job_one_pending_coalesce
-    ON grug_rerun_job (install_id, repo, pr_number, coalesce_key)
+    ON grug_rerun_job (install_id, repo, pr_number, lane, coalesce_key)
     WHERE state = 'pending' AND coalesce_key <> '';
 CREATE INDEX IF NOT EXISTS grug_rerun_job_due
     ON grug_rerun_job (priority, available_at) WHERE state = 'pending';
