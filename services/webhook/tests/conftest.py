@@ -39,6 +39,13 @@ def _no_guard_run_on_the_head(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_engine_private_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    from personas.code_reviewer import engine_private
+
+    monkeypatch.setattr(engine_private, "_sleep", lambda _seconds: None)
+
+
+@pytest.fixture(autouse=True)
 def _mock_command_label_setup(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep ordinary pull-request dispatch tests from making label API calls.
 
