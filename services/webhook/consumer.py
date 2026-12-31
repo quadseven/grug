@@ -105,6 +105,10 @@ _REVIEW_VISIBILITY_HEARTBEAT_S = 120.0
 _SCHEDULED_REVIEW_RETRY_S = 30
 _DEFAULT_REVIEW_JOB_TIMEOUT_S = 720.0
 _MIN_REVIEW_JOB_TIMEOUT_S = 60.0
+# Share of the deadline after which the watchdog names a running review in the
+# log (#1939). At the live 800s that is 720s, past the 700s the model calls may
+# use, so a review named here has more than a slow model behind it.
+_REVIEW_DEADLINE_NEAR = 0.9
 _REVIEW_TIMEOUT_PUBLISH_BUDGET_S = 20.0
 _REVIEW_PUBLISH_RESERVE_S = 40.0
 _REVIEW_CLEANUP_TIMEOUT_S = 5.0
@@ -157,6 +161,7 @@ class _ActiveReviewJob:
     cancellation: ReviewJobCancellation = field(default_factory=ReviewJobCancellation)
     cancel_by: float = math.inf
     review: QueueJob | None = None
+    deadline_near: bool = False
     stuck: bool = False
 
 
@@ -219,9 +224,36 @@ def _expired_review_jobs(*, now: float | None = None) -> list[_ActiveReviewJob]:
         ]
 
 
+def _warn_of_near_deadlines(now: float) -> None:
+    """Log each review once when it comes near its deadline, before the cancel
+    (#1939), with the pull request it reviews."""
+    with _ACTIVE_REVIEW_JOBS_LOCK:
+        near = [
+            job for job in _ACTIVE_REVIEW_JOBS.values()
+            if not job.deadline_near and now < job.deadline_at
+            and now - job.started_at
+            >= _REVIEW_DEADLINE_NEAR * (job.deadline_at - job.started_at)
+        ]
+        for job in near:
+            job.deadline_near = True
+    for job in near:
+        log.warning(
+            "consumer_review_deadline_near",
+            extra={
+                "message_id": job.message_id,
+                "worker": job.worker,
+                "repo": job.review.repo if job.review else "",
+                "pr": job.review.pr_number if job.review else 0,
+                "age_s": round(now - job.started_at, 1),
+                "deadline_s": round(job.deadline_at - job.started_at, 1),
+            },
+        )
+
+
 def _cancel_overdue_reviews() -> set[str]:
     """Request cancellation once per job. Return stuck worker thread names."""
     now = time.monotonic()
+    _warn_of_near_deadlines(now)
     overdue = [
         job for job in _expired_review_jobs(now=now)
         if not job.cancellation.deadline.is_set()
