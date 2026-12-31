@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import check_run_reconciler as reconciler
+import httpx
 import pytest
 from personas.registry import PersonaSpec
 from review_timing import ELDER_STUCK_MINUTES, MAX_REVIEW_LIFE_S
@@ -475,6 +476,33 @@ def test_reconcile_installs_sums_dispatched_and_swept_across_repos():
          patch("check_run_reconciler.with_install_token_retry", return_value=(2, 1)):
         total, failed = reconciler.reconcile_installs([1])
     assert (total, failed) == (3, 0)
+
+
+def test_reconcile_installs_leaves_out_repos_taken_off_on_purpose(monkeypatch):
+    """A deleted repo keeps its row in the store. Asking GitHub for it is a 404
+    in every tick, which counted the whole installation as failed (#1462)."""
+    monkeypatch.setenv("GRUG_REPOS_OFF_ON_PURPOSE", "9, 11")
+    rows = [{"id": 9, "full_name": "o/gone"}, {"id": 10, "full_name": "o/r"}]
+    with patch("check_run_reconciler.list_check_run_reconcile_repos", return_value=rows), \
+         patch("check_run_reconciler._call_reconcile_repo", return_value=(2, 1)) as mock_repo, \
+         patch("check_run_reconciler.with_install_token_retry",
+               side_effect=lambda _iid, call: call("tok")):
+        total, failed = reconciler.reconcile_installs([1])
+    assert [c.args[3] for c in mock_repo.call_args_list] == ["r"]
+    assert (total, failed) == (3, 0)
+
+
+def test_reconcile_installs_still_fails_on_a_404_of_a_repo_not_named_there(monkeypatch):
+    """The setting names repos one by one: any other repo that is gone stays loud."""
+    monkeypatch.setenv("GRUG_REPOS_OFF_ON_PURPOSE", "9")
+    gone = httpx.HTTPStatusError(
+        "404", request=httpx.Request("GET", "https://api.github.com"),
+        response=httpx.Response(404),
+    )
+    with patch("check_run_reconciler.list_check_run_reconcile_repos",
+               return_value=[{"id": 10, "full_name": "o/r"}]), \
+         patch("check_run_reconciler.with_install_token_retry", side_effect=gone):
+        assert reconciler.reconcile_installs([1]) == (0, 1)
 
 
 def test_reconcile_installs_one_install_failure_does_not_abort_the_cron():

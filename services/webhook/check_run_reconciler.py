@@ -64,6 +64,7 @@ from urllib.parse import quote
 import github_rest
 import httpx
 from review_timing import ELDER_STUCK_MINUTES, LOST_CHECK_TITLE
+from silent_repos import repos_off_on_purpose
 
 from adapters.install_store import (
     claim_stale_neutral_requeue,
@@ -985,7 +986,10 @@ def _reconcile_install(
 ) -> tuple[int, int, int]:
     """Reconcile one installation's opted-in repos. Returns (total, swept, failed)."""
     try:
-        repos = _from_this_ticks_start(list_check_run_reconcile_repos(install_id), time.time())
+        # A deleted repo keeps its row, and asking GitHub for it is a 404 in every tick.
+        off = repos_off_on_purpose()
+        rows = [r for r in list_check_run_reconcile_repos(install_id) if r["id"] not in off]
+        repos = _from_this_ticks_start(rows, time.time())
     except Exception as e:  # noqa: BLE001 - isolate store failures by installation
         log.exception(
             "check_run_reconcile_install_failed",
