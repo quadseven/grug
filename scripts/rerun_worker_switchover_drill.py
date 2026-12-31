@@ -49,7 +49,8 @@ def _free_port() -> int:
 
 
 class Proxy:
-    """TCP forwarder that can switch target ports and cut live sockets."""
+    """TCP forwarder that can switch target ports, cut live sockets, or cut a
+    connection at its COMMIT packet for a requested mode."""
 
     def __init__(self, listen_port: int, target_port: int) -> None:
         self.listen_port = listen_port
@@ -57,6 +58,8 @@ class Proxy:
         self._lock = threading.Lock()
         self._socks: list[socket.socket] = []
         self._stop = threading.Event()
+        self._arm_mode: str | None = None
+        self.arm_log: list[str] = []
         self._listen = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._listen.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._listen.bind(("127.0.0.1", listen_port))
@@ -78,6 +81,30 @@ class Proxy:
                 target=self._serve, args=(client,), daemon=True,
             ).start()
 
+    def arm_commit_cut(self, mode: str) -> None:
+        with self._lock:
+            self._arm_mode = mode
+
+    def _consume_arm(self) -> str | None:
+        with self._lock:
+            mode = self._arm_mode
+            self._arm_mode = None
+            if mode:
+                self.arm_log.append(mode)
+            return mode
+
+    @staticmethod
+    def _close_pair(first: socket.socket, second: socket.socket) -> None:
+        for sock in (first, second):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
     def _serve(self, client: socket.socket) -> None:
         try:
             server = socket.create_connection(
@@ -87,24 +114,13 @@ class Proxy:
             return
         with self._lock:
             self._socks.extend([client, server])
-
-        def pipe(src: socket.socket, dst: socket.socket) -> None:
-            try:
-                while True:
-                    data = src.recv(65536)
-                    if not data:
-                        break
-                    dst.sendall(data)
-            except OSError:
-                pass
-            finally:
-                try:
-                    dst.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
-
-        first = threading.Thread(target=pipe, args=(client, server), daemon=True)
-        second = threading.Thread(target=pipe, args=(server, client), daemon=True)
+        drop_answers = {"drop": False}
+        first = threading.Thread(
+            target=self._pipe_to_server,
+            args=(client, server, drop_answers), daemon=True)
+        second = threading.Thread(
+            target=self._pipe_to_client,
+            args=(server, client, drop_answers), daemon=True)
         first.start()
         second.start()
         first.join()
@@ -112,6 +128,55 @@ class Proxy:
         for sock in (client, server):
             try:
                 sock.close()
+            except OSError:
+                pass
+
+    def _pipe_to_server(
+        self, client: socket.socket, server: socket.socket,
+        drop_answers: dict[str, bool],
+    ) -> None:
+        try:
+            while True:
+                data = client.recv(65536)
+                if not data:
+                    break
+                if b"COMMIT" in data:
+                    mode = self._consume_arm()
+                    if mode == "cut_before_commit":
+                        self._close_pair(client, server)
+                        return
+                    if mode == "commit_then_cut":
+                        drop_answers["drop"] = True
+                        server.sendall(data)
+                        time.sleep(0.15)
+                        self._close_pair(client, server)
+                        return
+                server.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                server.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _pipe_to_client(
+        server: socket.socket, client: socket.socket,
+        drop_answers: dict[str, bool],
+    ) -> None:
+        try:
+            while True:
+                data = server.recv(65536)
+                if not data:
+                    break
+                if not drop_answers["drop"]:
+                    client.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                client.shutdown(socket.SHUT_WR)
             except OSError:
                 pass
 
@@ -138,19 +203,15 @@ class Proxy:
         except OSError:
             pass
 
-
 class ReconnectLogs(logging.Handler):
     def __init__(self) -> None:
         super().__init__()
-        self.events: list[str] = []
+        self.events: list[tuple[str, str]] = []
 
     def emit(self, record: logging.LogRecord) -> None:
-        if record.getMessage() in {
-            "elder_rerun_pg_reconnecting",
-            "elder_rerun_pg_reset_pool_failed",
-            "elder_rerun_pg_lease_lost",
-        }:
-            self.events.append(record.getMessage())
+        message = record.getMessage()
+        if message == "elder_rerun_pg_reconnecting":
+            self.events.append((message, str(getattr(record, "kind", ""))))
 
 
 class Drill:
@@ -164,6 +225,8 @@ class Drill:
         self.proxy_port = _free_port()
         self.proxy: Proxy | None = None
         self.reconnect = ReconnectLogs()
+        self.switchover_reconnects = 0
+        self.switchover_reconnect_kinds: Counter[str] = Counter()
         logging.getLogger("grug.webhook.pg_rerun_worker").addHandler(self.reconnect)
         logging.getLogger("grug.webhook.pg_rerun_worker").setLevel(logging.WARNING)
 
@@ -288,24 +351,45 @@ class Drill:
             )) == expected_jobs,
             20.0, "switchover jobs done",
         )
+        reconnects = [kind for message, kind in self.reconnect.events
+                      if message == "elder_rerun_pg_reconnecting"]
+        self.switchover_reconnects = len(reconnects)
+        self.switchover_reconnect_kinds = Counter(reconnects)
+        if "ReadOnlySqlTransaction" not in self.switchover_reconnect_kinds:
+            raise SystemExit(
+                "switchover did not log elder_rerun_pg_reconnecting with "
+                f"kind ReadOnlySqlTransaction: {dict(self.switchover_reconnect_kinds)}"
+            )
         return cut_read_only, cut_new_primary
 
-    def _case_commit_lost(self, store, complete_modes: dict[str, str]) -> None:
-        self._enqueue(store, "commit-lost-1", 51)
+    def _case_commit_lost(
+        self, store, complete_modes: dict[str, str],
+        accepted: Counter[str],
+    ) -> None:
         complete_modes["commit-lost-1"] = "commit_then_cut"
+        self._enqueue(store, "commit-lost-1", 51)
         self._wait(
             lambda: self._sql(
                 self.standby_port,
-                "SELECT state FROM grug_rerun_job WHERE request_id = "
-                "'commit-lost-1'",
-            ) == [("done",)],
+                "SELECT state, attempts, lease_epoch FROM grug_rerun_job "
+                "WHERE request_id = 'commit-lost-1'",
+            ) == [("done", 1, 1)],
             10.0, "committed-then-cut row done",
         )
+        accepted["commit-lost-1"] = 1
         time.sleep(0.4)
 
     def _case_commit_cut(self, store, complete_modes: dict[str, str]) -> None:
-        self._enqueue(store, "commit-cut-1", 52)
         complete_modes["commit-cut-1"] = "cut_before_commit"
+        self._enqueue(store, "commit-cut-1", 52)
+        self._wait(
+            lambda: self._sql(
+                self.standby_port,
+                "SELECT state, attempts, lease_epoch FROM grug_rerun_job "
+                "WHERE request_id = 'commit-cut-1'",
+            ) == [("leased", 1, 1)],
+            10.0, "cut-before-commit first lease",
+        )
         self._wait(
             lambda: self._sql(
                 self.standby_port,
@@ -330,8 +414,9 @@ class Drill:
             "jobs_enqueued": 6,
             "cut_read_only_sockets": cut_read_only,
             "cut_new_primary_sockets": cut_new_primary,
-            "reconnect_events": len(self.reconnect.events),
-            "reconnect_log": dict(Counter(self.reconnect.events)),
+            "reconnect_events": self.switchover_reconnects,
+            "reconnect_log": dict(self.switchover_reconnect_kinds),
+            "arm_log": list(self.proxy.arm_log),
             "handler_runs": dict(handler_runs),
             "complete_attempts": dict(complete_attempts),
             "accepted_completions": dict(accepted),
@@ -352,6 +437,10 @@ class Drill:
     ) -> None:
         switch_jobs = [f"switch-{n}" for n in range(1, 5)]
         assert summary["reconnect_events"] >= 1, "no reconnect was logged"
+        assert "ReadOnlySqlTransaction" in summary["reconnect_log"]
+        assert sorted(summary["arm_log"]) == [
+            "commit_then_cut", "cut_before_commit",
+        ]
         for request_id in switch_jobs:
             assert rows[request_id] == ("done", 1)
             assert handler_runs[request_id] == 1
@@ -381,13 +470,11 @@ class Drill:
         def tracked_complete(request_id, **kwargs):
             complete_attempts[request_id] += 1
             mode = complete_modes.pop(request_id, "")
-            if mode == "cut_before_commit":
-                raise psycopg.OperationalError("connection lost before commit")
+            if mode:
+                self.proxy.arm_commit_cut(mode)
             ok = base_complete(request_id, **kwargs)
             if ok:
                 accepted[request_id] += 1
-            if mode == "commit_then_cut":
-                raise psycopg.OperationalError("connection lost before answer")
             return ok
 
         store.complete_rerun_job = tracked_complete
@@ -423,7 +510,7 @@ class Drill:
         assert claimed.wait(timeout=10), "worker never claimed switch-1"
 
         cut_read_only, cut_new_primary = self._switchover(release, len(switch_jobs))
-        self._case_commit_lost(store, complete_modes)
+        self._case_commit_lost(store, complete_modes, accepted)
         self._case_commit_cut(store, complete_modes)
         stop.set()
         worker_thread.join(timeout=10)
