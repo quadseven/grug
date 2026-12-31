@@ -85,6 +85,21 @@ def test_a_changed_baseline_is_committed_on_a_branch_and_opened_as_a_pull_reques
     assert body.count("\n- ") >= 3
 
 
+def test_the_generated_body_names_the_prompt_sha_test_as_still_to_run():
+    # Ticket box 2 / review requirement: the publish job does not run the
+    # prompt-sha test, so the body must not claim it passed.
+    body = publish_pr.pull_request_body(_BASELINE)
+    assert "passes the prompt-sha gate" not in body
+    assert "to run before the merge" in body
+
+
+def test_the_generated_body_says_no_check_starts_until_a_person_reopens_it():
+    # Requirement: the pull request the workflow token opens starts no workflow,
+    # so its body must say a person must close and reopen it before checks run.
+    body = publish_pr.pull_request_body(_BASELINE)
+    assert "No check starts on this pull request until a person closes and reopens it" in body
+
+
 def test_a_failed_push_is_reported_and_no_pull_request_is_opened():
     # A refused push must fail the record job loudly, not fall through to a
     # pull request for a branch that was never pushed.
@@ -98,8 +113,8 @@ def test_a_failed_push_is_reported_and_no_pull_request_is_opened():
 
 
 def test_a_failed_pull_request_opening_names_the_branch():
-    # merge-1 review point 4: when the opening fails after the push, the error
-    # must name the branch that holds the recorded baseline.
+    # Requirement: when the opening fails after the push, the error must name
+    # the branch that holds the recorded baseline.
     run, calls = _fake_run(changed=True, fail_on="pr")
     with pytest.raises(publish_pr.PublishError, match="elder-eval-baseline-7-1"):
         publish_pr.publish(
@@ -149,8 +164,8 @@ def _job_steps(name: str) -> list[dict]:
 
 
 def test_the_eval_job_has_no_write_right():
-    # merge-1 review point 1: the job that joins the tailnet, reaches LLM
-    # backends and reads foreign diffs must stay contents: read only.
+    # Requirement: the job that joins the tailnet, reaches LLM backends and
+    # reads foreign diffs must stay contents: read only.
     doc = _workflow()
     top = doc.get("permissions") or {}
     assert top.get("contents") == "read"
@@ -161,8 +176,8 @@ def test_the_eval_job_has_no_write_right():
 
 
 def test_the_publish_job_has_the_write_rights_and_no_secret_but_the_token():
-    # merge-1 review point 1: a second job, needs: eval, only on record, no
-    # tailnet, no uv, no backend secrets, carries the write rights and helper.
+    # Requirement: a second job, needs: eval, only on record, no tailnet, no
+    # uv, no backend secrets, carries the write rights and helper.
     job = _job("publish")
     assert job.get("needs") == "eval"
     condition = str(job.get("if", ""))
@@ -170,6 +185,7 @@ def test_the_publish_job_has_the_write_rights_and_no_secret_but_the_token():
     perms = job.get("permissions") or {}
     assert perms.get("contents") == "write"
     assert perms.get("pull-requests") == "write"
+    assert job.get("timeout-minutes") == 10
     text = yaml.safe_dump(job)
     assert "join-tailnet" not in text
     assert "uv run" not in text
@@ -183,8 +199,8 @@ def test_the_publish_job_has_the_write_rights_and_no_secret_but_the_token():
 
 
 def test_the_record_job_keeps_the_baseline_artifact_and_the_publish_job_downloads_it():
-    # merge-1 review point 4: the artifact stays on the eval job so a failed
-    # opening does not lose the 90-minute record; the publish job downloads it.
+    # Requirement: the artifact stays on the eval job so a failed opening does
+    # not lose the 90-minute record; the publish job downloads it.
     eval_upload = [
         step for step in _job_steps("eval")
         if "upload-artifact" in str(step.get("uses", ""))
@@ -200,8 +216,8 @@ def test_the_record_job_keeps_the_baseline_artifact_and_the_publish_job_download
 
 
 def test_the_publish_job_runs_the_publish_helper():
-    # Ticket box 2 and merge-1 review point 1: the publish job calls the helper
-    # on the downloaded baseline path.
+    # Ticket box 2 and the job-separation requirement: the publish job calls
+    # the helper on the downloaded baseline path.
     steps = _job_steps("publish")
     names = [step.get("name", "") for step in steps]
     assert "Open a pull request with the recorded baseline" in names

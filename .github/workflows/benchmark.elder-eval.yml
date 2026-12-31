@@ -172,6 +172,7 @@ jobs:
     needs: eval
     if: success() && inputs.mode == 'record'
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
