@@ -362,7 +362,18 @@ def _heal_one(body: str) -> None:
             extra={"repo": repo, "pr": pr_number, "reason": res.error},
         )
         return
-    result = res.result
+    publish_fallback_review(
+        install_id=install_id, repo=repo, pr_number=pr_number,
+        head_sha=head_sha, result=res.result,
+    )
+
+
+def publish_fallback_review(
+    *, install_id: int, repo: str, pr_number: int, head_sha: str, result: Any,
+) -> None:
+    """Publish the owned model's answer and heal the errored verdict. Both
+    lanes end here: the connector's results and the Postgres rows (#2260).
+    Raises on a malformed answer or a failed publish."""
     if not isinstance(result, dict) or not isinstance(result.get("findings"), list):
         raise ValueError("cave fallback result missing findings list")
     raw_findings = result["findings"]
@@ -375,6 +386,8 @@ def _heal_one(body: str) -> None:
     if not sep or not owner or not repo_name:
         raise ValueError(f"malformed repo in request_id: {repo!r}")
     title, summary = _summarize(findings)
+    if result.get("partial"):
+        summary += "\n\nGrug did not read every marking this time."
     # Publish + heal via the shared seam (#551, #549): the neutral-advisory
     # conclusion, the legacy persona key, and the grug-cr: external id
     # (persona_prefix="cr") are preserved. Elder is advisory-by-default;
@@ -383,7 +396,7 @@ def _heal_one(body: str) -> None:
     # publish still raises so the record counts as failed (the verdict
     # stays healable and re-triggers on the next push) instead of being
     # silently counted as healed.
-    result = publish_persona_check(
+    published = publish_persona_check(
         persona_key=_PERSONA_KEY,
         persona_prefix="cr",
         check_name=_CHECK_NAME,
@@ -401,7 +414,7 @@ def _heal_one(body: str) -> None:
         success_result="healed",
         publish_failed_log_name="elder_fallback_publish_failed",
     )
-    if result["result"] == PUBLISH_FAILED:
+    if published["result"] == PUBLISH_FAILED:
         raise RuntimeError("cave fallback check-run publish failed")
     log.info(
         "elder_fallback_healed",

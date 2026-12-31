@@ -35,6 +35,7 @@ import logging
 import math
 import os
 import signal
+import socket
 import threading
 import time
 from dataclasses import dataclass, field
@@ -1183,6 +1184,38 @@ def _consumer_threads(specs: list[QueueSpec]) -> list[threading.Thread]:
     return threads
 
 
+def _fallback_rows_thread() -> threading.Thread | None:
+    """The worker for fallback jobs stored as Postgres rows (#2260), or None
+    while no switch is configured for that lane.
+
+    It runs whatever the switch says, so a rollback to SQS leaves no row
+    behind. Daemon and outside the watchdog list: this lane is a backstop, and
+    its failure must not restart the pod that runs the reviews."""
+    if not os.getenv("GRUG_FALLBACK_POSTGRES_ENABLED_SSM", ""):
+        return None
+    return threading.Thread(target=_fallback_rows_loop, name="fallback-rows", daemon=True)
+
+
+def _fallback_rows_loop() -> None:
+    from fallback_review import review_fallback_job
+    from pg_fallback_worker import FallbackPgWorker
+
+    worker = FallbackPgWorker(
+        owner=f"{socket.gethostname()}:{os.getpid()}", handler=review_fallback_job,
+    )
+    log.info("consumer_fallback_rows_started")
+    while not _stop.is_set():
+        try:
+            worker.run_forever(_stop)
+        except Exception as e:  # noqa: BLE001 - say so, wait, and try again
+            log.error(
+                "consumer_fallback_rows_failed",
+                extra={"kind": type(e).__name__},
+                exc_info=True,
+            )
+            _stop.wait(_RECEIVE_ERROR_BACKOFF_S)
+
+
 def _warm_trace_writer() -> None:
     """Open a ddtrace span on the MAIN thread at startup (#406).
 
@@ -1349,6 +1382,9 @@ def main() -> None:
     threads = _consumer_threads(_specs())
     for t in threads:
         t.start()
+    fallback_rows = _fallback_rows_thread()
+    if fallback_rows is not None:
+        fallback_rows.start()
 
     # Owned queue-depth telemetry (#379). Daemon + OUTSIDE the watchdog
     # list: a telemetry failure surfaces as the telemetry-health monitor's
@@ -1418,7 +1454,7 @@ def main() -> None:
     # #607). A rollout or a node drain lets the running reviews finish; handing
     # them back after 15s threw away up to 13 minutes of each on every deploy.
     _finish_held_work(
-        threads,
+        threads if fallback_rows is None else [*threads, fallback_rows],
         _SHUTDOWN_DRAIN_S if terminated_by_signal.is_set() and not died
         else _SHUTDOWN_JOIN_S,
     )
