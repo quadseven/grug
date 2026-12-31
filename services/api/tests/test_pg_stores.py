@@ -1864,6 +1864,7 @@ def _mp_free_tier_worker(
     result = store.try_reserve_slot(
         name=name, minute_limit=limit, day_limit=1_000_000, now=_RL_FIXED_NOW,
     )
+    pg_base.close_pool()
     result_queue.put((worker_index, result.admitted))
 
 

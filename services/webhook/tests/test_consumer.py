@@ -1313,6 +1313,7 @@ def test_shutdown_checks_stuck_workers_when_cleanup_raises(monkeypatch):
     monkeypatch.setattr(consumer, "_startup_check", lambda: None)
     monkeypatch.setattr(consumer, "_consumer_threads", lambda _specs: [worker])
     monkeypatch.setattr(consumer, "_specs", lambda: [])
+    monkeypatch.setattr(consumer, "_SHUTDOWN_JOIN_S", 0.01)
     monkeypatch.setattr(consumer.signal, "signal", lambda *_args: None)
     monkeypatch.setattr(
         consumer,
