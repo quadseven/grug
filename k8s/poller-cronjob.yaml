@@ -67,7 +67,10 @@ spec:
                 # grug#818: open one alert issue per dead LLM backend per day here.
                 - {name: GRUG_OPERATOR_ALERT_REPO, value: quadseven/grug}
                 # #2362: ids of repos taken off the App on purpose, comma separated.
-                - {name: GRUG_REPOS_OFF_ON_PURPOSE, value: ""}
+                # #2448: the first moved to another account, the others are no longer in this account.
+                # Who hosts this alone starts with an empty value.
+                - name: GRUG_REPOS_OFF_ON_PURPOSE
+                  value: "1083327832,1258952603,1307698281,1312947411,1312985769,1315110957,1433316858,1433390646,1433390728,1433390815,1433390826,1433390846,1433390893,1433390927,1433390955,1433391002,1452099534"
                 # Chief's `open-box` row blocks in every repository of these owners,
                 # besides those whose own settings ask for it. The same in all three.
                 - {name: GRUG_OPEN_BOX_BLOCKING_OWNERS, value: quadseven}

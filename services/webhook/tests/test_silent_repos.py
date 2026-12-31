@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 import pytest
+import yaml
 
 import silent_repos as sr
 from tests.test_operator_alert import DAY, FakeStreaks, after, hub  # noqa: F401 - pytest fixture
@@ -106,6 +108,19 @@ def test_a_repo_taken_off_on_purpose_leaves_the_alarm(world, monkeypatch) -> Non
     monkeypatch.setenv(sr.OFF_ON_PURPOSE_ENV, " 20, oops,")
     assert run(25) == (0, 0)
     assert open_issues(world) == []
+
+
+def test_every_entry_of_the_deployed_list_is_read_as_an_id(monkeypatch) -> None:
+    """An entry that is no number is skipped without a word (#2448)."""
+    manifest = yaml.safe_load(
+        (Path(__file__).parents[3] / "k8s/poller-cronjob.yaml").read_text(encoding="utf-8")
+    )
+    pod = manifest["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+    env = {e["name"]: e.get("value") for e in pod["containers"][0]["env"]}
+    entries = env[sr.OFF_ON_PURPOSE_ENV].split(",")
+    monkeypatch.setenv(sr.OFF_ON_PURPOSE_ENV, env[sr.OFF_ON_PURPOSE_ENV])
+    assert 1083327832 in sr._off_on_purpose()
+    assert len(sr._off_on_purpose()) == len(entries)
 
 
 def test_a_repo_with_both_reviewers_off_is_not_expected_to_speak(world) -> None:
