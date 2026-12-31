@@ -14,15 +14,19 @@ is an outage of the owned model, and five attempts in a row would be spent
 within seconds of it.
 
 On a Postgres primary switchover or transient connection drop
-(`psycopg.OperationalError` / `psycopg.InterfaceError`), the worker closes the
-stale connection pool (`reset_pool`) so the next poll opens fresh connections
-to the new primary. Because completion is fenced by `(request_id, lease_epoch)`,
-a severed mid-lease connection never causes a lost or duplicated completion:
-either the row stays `leased` until its lease expires and is reclaimed under a
-higher epoch, or the commit succeeded on the old primary and the row is already
-`done`. Any other database error (e.g. `psycopg.DataError`, schema/query
-errors) is NOT caught and propagates out of `step()` / `run_forever()` so a
-broken worker fails loudly instead of looping forever.
+(`psycopg.OperationalError` / `psycopg.InterfaceError`), or a connection that
+lands on a read-only server (`psycopg.errors.ReadOnlySqlTransaction`, which a
+demoted primary returns), the worker closes the stale connection pool
+(`reset_pool`) so the next poll opens fresh connections to the writable
+primary. Completion is fenced by `(request_id, lease_epoch)`: a severed
+mid-lease connection leaves the row `leased` until its lease expires and is
+reclaimed under a higher epoch, or the commit succeeded on the old primary and
+had reached the new primary, where the row is already `done`. On a switchover
+without synchronous replication an accepted completion can be missing on the
+new primary; the job then runs again, so a handler must be idempotent. Any
+other database error (e.g. `psycopg.DataError`, schema/query errors) is NOT
+caught and propagates out of `step()` / `run_forever()` so a broken worker
+fails loudly instead of looping forever.
 """
 
 from __future__ import annotations
@@ -40,7 +44,11 @@ from adapters.pg_fallback_job_store import LEASE_SECONDS, ClaimedJob
 
 log = logging.getLogger("grug.webhook.pg_fallback_worker")
 
-_DB_DISCONNECT_ERRORS = (psycopg.OperationalError, psycopg.InterfaceError)
+_DB_DISCONNECT_ERRORS = (
+    psycopg.OperationalError,
+    psycopg.InterfaceError,
+    psycopg.errors.ReadOnlySqlTransaction,
+)
 DEFAULT_POLL_SECONDS = 10.0
 _FIRST_RETRY_SECONDS = 300
 _PURGE_EVERY_SECONDS = 3600.0
