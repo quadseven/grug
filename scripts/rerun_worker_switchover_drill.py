@@ -241,6 +241,129 @@ class Drill:
         self._stop_cluster(self.primary_dir)
         self._stop_cluster(self.standby_dir)
 
+    def _enqueue(self, store, request_id: str, pr_number: int) -> None:
+        assert store.enqueue_rerun_job(
+            dedup_key=request_id,
+            install_id=77,
+            repo="example/repo",
+            pr_number=pr_number,
+            kind="review",
+            persona="elder",
+            payload={"job": request_id},
+            snapshot_order=1,
+            coalesce_key="review:elder",
+        )
+
+    def _wait_replay(self) -> None:
+        lsn = self._sql(
+            self.primary_port, "SELECT pg_current_wal_lsn()::text")[0][0]
+        self._wait(
+            lambda: self._sql(
+                self.standby_port,
+                "SELECT pg_last_wal_replay_lsn() >= %s::pg_lsn", (lsn,),
+            )[0][0],
+            10.0, "standby replay",
+        )
+
+    def _switchover(self, release: threading.Event, expected_jobs: int) -> tuple[int, int]:
+        self._run("pg_ctl", "-D", str(self.standby_dir), "promote")
+        self._wait(
+            lambda: self._sql(
+                self.standby_port, "SELECT NOT pg_is_in_recovery()")[0][0],
+            15.0, "standby promotion",
+        )
+        self._stop_cluster(self.primary_dir)
+        self._start_cluster(
+            self.primary_dir, "-c", "default_transaction_read_only=on")
+        cut_read_only = self.proxy.switch(self.primary_port)
+        time.sleep(1.0)
+        cut_new_primary = self.proxy.switch(self.standby_port)
+        self._stop_cluster(self.primary_dir)
+        release.set()
+        self._wait(
+            lambda: len(self._sql(
+                self.standby_port,
+                "SELECT 1 FROM grug_rerun_job WHERE install_id = 77 "
+                "AND state = 'done'",
+            )) == expected_jobs,
+            20.0, "switchover jobs done",
+        )
+        return cut_read_only, cut_new_primary
+
+    def _case_commit_lost(self, store, complete_modes: dict[str, str]) -> None:
+        self._enqueue(store, "commit-lost-1", 51)
+        complete_modes["commit-lost-1"] = "commit_then_cut"
+        self._wait(
+            lambda: self._sql(
+                self.standby_port,
+                "SELECT state FROM grug_rerun_job WHERE request_id = "
+                "'commit-lost-1'",
+            ) == [("done",)],
+            10.0, "committed-then-cut row done",
+        )
+        time.sleep(0.4)
+
+    def _case_commit_cut(self, store, complete_modes: dict[str, str]) -> None:
+        self._enqueue(store, "commit-cut-1", 52)
+        complete_modes["commit-cut-1"] = "cut_before_commit"
+        self._wait(
+            lambda: self._sql(
+                self.standby_port,
+                "SELECT state, attempts, lease_epoch FROM grug_rerun_job "
+                "WHERE request_id = 'commit-cut-1'",
+            ) == [("done", 2, 2)],
+            20.0, "cut-before-commit row done on attempt 2",
+        )
+        time.sleep(0.4)
+
+    def _summary(
+        self,
+        *,
+        cut_read_only: int,
+        cut_new_primary: int,
+        handler_runs: Counter[str],
+        complete_attempts: Counter[str],
+        accepted: Counter[str],
+        rows: dict[str, tuple[str, int]],
+    ) -> dict:
+        summary = {
+            "jobs_enqueued": 6,
+            "cut_read_only_sockets": cut_read_only,
+            "cut_new_primary_sockets": cut_new_primary,
+            "reconnect_events": len(self.reconnect.events),
+            "reconnect_log": dict(Counter(self.reconnect.events)),
+            "handler_runs": dict(handler_runs),
+            "complete_attempts": dict(complete_attempts),
+            "accepted_completions": dict(accepted),
+            "rows": {rid: {"state": state, "attempts": attempts}
+                     for rid, (state, attempts) in rows.items()},
+        }
+        print(json.dumps(summary, indent=2))
+        return summary
+
+    def _verify(
+        self,
+        *,
+        summary: dict,
+        handler_runs: Counter[str],
+        complete_attempts: Counter[str],
+        accepted: Counter[str],
+        rows: dict[str, tuple[str, int]],
+    ) -> None:
+        switch_jobs = [f"switch-{n}" for n in range(1, 5)]
+        assert summary["reconnect_events"] >= 1, "no reconnect was logged"
+        for request_id in switch_jobs:
+            assert rows[request_id] == ("done", 1)
+            assert handler_runs[request_id] == 1
+            assert accepted[request_id] == 1
+        assert rows["commit-lost-1"] == ("done", 1)
+        assert handler_runs["commit-lost-1"] == 1
+        assert accepted["commit-lost-1"] == 1
+        assert complete_attempts["commit-lost-1"] == 1
+        assert rows["commit-cut-1"] == ("done", 2)
+        assert handler_runs["commit-cut-1"] == 2
+        assert accepted["commit-cut-1"] == 1
+
     def run(self) -> dict:
         self.start()
         self.proxy = Proxy(self.proxy_port, self.primary_port)
@@ -271,27 +394,8 @@ class Drill:
 
         switch_jobs = [f"switch-{n}" for n in range(1, 5)]
         for n, request_id in enumerate(switch_jobs, start=1):
-            assert store.enqueue_rerun_job(
-                dedup_key=request_id,
-                install_id=77,
-                repo="example/repo",
-                pr_number=40 + n,
-                kind="review",
-                persona="elder",
-                payload={"job": request_id},
-                snapshot_order=1,
-                coalesce_key="review:elder",
-            )
-
-        lsn = self._sql(
-            self.primary_port, "SELECT pg_current_wal_lsn()::text")[0][0]
-        self._wait(
-            lambda: self._sql(
-                self.standby_port,
-                "SELECT pg_last_wal_replay_lsn() >= %s::pg_lsn", (lsn,),
-            )[0][0],
-            10.0, "standby replay",
-        )
+            self._enqueue(store, request_id, 40 + n)
+        self._wait_replay()
 
         handler_runs: Counter[str] = Counter()
         claimed = threading.Event()
@@ -318,78 +422,9 @@ class Drill:
         worker_thread.start()
         assert claimed.wait(timeout=10), "worker never claimed switch-1"
 
-        # Promote the standby, restart the old primary read-only, point the
-        # proxy at the read-only server for a moment, then move to the new
-        # primary and stop the old one.
-        self._run("pg_ctl", "-D", str(self.standby_dir), "promote")
-        self._wait(
-            lambda: self._sql(
-                self.standby_port, "SELECT NOT pg_is_in_recovery()")[0][0],
-            15.0, "standby promotion",
-        )
-        self._stop_cluster(self.primary_dir)
-        self._start_cluster(
-            self.primary_dir, "-c", "default_transaction_read_only=on")
-        cut_read_only = self.proxy.switch(self.primary_port)
-        time.sleep(1.0)
-        cut_new_primary = self.proxy.switch(self.standby_port)
-        self._stop_cluster(self.primary_dir)
-        release.set()
-        self._wait(
-            lambda: len(self._sql(
-                self.standby_port,
-                "SELECT 1 FROM grug_rerun_job WHERE install_id = 77 "
-                "AND state = 'done'",
-            )) == len(switch_jobs),
-            20.0, "switchover jobs done",
-        )
-
-        # (a) Completion committed, connection cut before its answer arrives.
-        assert store.enqueue_rerun_job(
-            dedup_key="commit-lost-1",
-            install_id=77,
-            repo="example/repo",
-            pr_number=51,
-            kind="review",
-            persona="elder",
-            payload={"job": "commit-lost-1"},
-            snapshot_order=1,
-            coalesce_key="review:elder",
-        )
-        complete_modes["commit-lost-1"] = "commit_then_cut"
-        self._wait(
-            lambda: self._sql(
-                self.standby_port,
-                "SELECT state FROM grug_rerun_job WHERE request_id = "
-                "'commit-lost-1'",
-            ) == [("done",)],
-            10.0, "committed-then-cut row done",
-        )
-        time.sleep(0.4)
-
-        # (b) Completion cut before its commit; the lease expires and the job
-        # is claimed again under a higher epoch.
-        assert store.enqueue_rerun_job(
-            dedup_key="commit-cut-1",
-            install_id=77,
-            repo="example/repo",
-            pr_number=52,
-            kind="review",
-            persona="elder",
-            payload={"job": "commit-cut-1"},
-            snapshot_order=1,
-            coalesce_key="review:elder",
-        )
-        complete_modes["commit-cut-1"] = "cut_before_commit"
-        self._wait(
-            lambda: self._sql(
-                self.standby_port,
-                "SELECT state, attempts, lease_epoch FROM grug_rerun_job "
-                "WHERE request_id = 'commit-cut-1'",
-            ) == [("done", 2, 2)],
-            20.0, "cut-before-commit row done on attempt 2",
-        )
-        time.sleep(0.4)
+        cut_read_only, cut_new_primary = self._switchover(release, len(switch_jobs))
+        self._case_commit_lost(store, complete_modes)
+        self._case_commit_cut(store, complete_modes)
         stop.set()
         worker_thread.join(timeout=10)
         pg_base.reset_pool_for_tests()
@@ -400,32 +435,22 @@ class Drill:
             "WHERE install_id = 77 ORDER BY request_id",
         )
         rows = {rid: (state, attempts) for rid, state, attempts in row_state}
-        summary = {
-            "jobs_enqueued": len(switch_jobs) + 2,
-            "cut_read_only_sockets": cut_read_only,
-            "cut_new_primary_sockets": cut_new_primary,
-            "reconnect_events": len(self.reconnect.events),
-            "reconnect_log": dict(Counter(self.reconnect.events)),
-            "handler_runs": dict(handler_runs),
-            "complete_attempts": dict(complete_attempts),
-            "accepted_completions": dict(accepted),
-            "rows": {rid: {"state": state, "attempts": attempts}
-                     for rid, (state, attempts) in rows.items()},
-        }
-        print(json.dumps(summary, indent=2))
-        assert summary["reconnect_events"] >= 1, "no reconnect was logged"
-        assert all(rows[j] == ("done", 1) for j in switch_jobs)
-        assert all(handler_runs[j] == 1 for j in switch_jobs)
-        assert all(accepted[j] == 1 for j in switch_jobs)
-        assert rows["commit-lost-1"] == ("done", 1)
-        assert handler_runs["commit-lost-1"] == 1
-        assert accepted["commit-lost-1"] == 1
-        assert complete_attempts["commit-lost-1"] == 1
-        assert rows["commit-cut-1"] == ("done", 2)
-        assert handler_runs["commit-cut-1"] == 2
-        assert accepted["commit-cut-1"] == 1
+        summary = self._summary(
+            cut_read_only=cut_read_only,
+            cut_new_primary=cut_new_primary,
+            handler_runs=handler_runs,
+            complete_attempts=complete_attempts,
+            accepted=accepted,
+            rows=rows,
+        )
+        self._verify(
+            summary=summary,
+            handler_runs=handler_runs,
+            complete_attempts=complete_attempts,
+            accepted=accepted,
+            rows=rows,
+        )
         return summary
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
