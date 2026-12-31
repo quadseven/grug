@@ -246,6 +246,54 @@ def test_lost_lease_during_heartbeat_discards_result_and_returns_false():
     assert store.rows["req-lost"].result is None
 
 
+def test_claim_on_a_read_only_server_resets_pool_and_returns_false():
+    store = _SwitchoverStore()
+    store.claim_error = psycopg.errors.ReadOnlySqlTransaction(
+        "cannot execute UPDATE in a read-only transaction")
+    worker = RerunPgWorker(
+        owner="worker-1",
+        handler=lambda _job: {"ok": True},
+        store=store,
+        reset_pool=store.reset_pool,
+    )
+    assert worker.step() is False
+    assert store.resets == 1
+
+
+def test_heartbeat_on_a_read_only_server_resets_pool_and_keeps_job():
+    store = _SwitchoverStore()
+    store.add("req-ro", {"repo": "a/b", "pr_number": 16})
+    calls = 0
+    real_heartbeat = store.heartbeat_rerun_job
+
+    def _read_only_once(request_id: str, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise psycopg.errors.ReadOnlySqlTransaction(
+                "cannot execute UPDATE in a read-only transaction")
+        return real_heartbeat(request_id, **kwargs)
+
+    store.heartbeat_rerun_job = _read_only_once  # type: ignore[method-assign]
+
+    def _handler(_job: ClaimedJob) -> dict[str, Any]:
+        time.sleep(0.15)
+        return {"ok": True}
+
+    worker = RerunPgWorker(
+        owner="worker-1",
+        handler=_handler,
+        store=store,
+        reset_pool=store.reset_pool,
+        lease_seconds=5,
+        heartbeat_interval_seconds=0.03,
+    )
+    assert worker.step() is True
+    assert store.resets == 1
+    assert store.rows["req-ro"].state == "done"
+    assert store.rows["req-ro"].completions == 1
+
+
 def test_refused_complete_returns_false():
     store = _SwitchoverStore()
     store.add("req-stale", {"repo": "a/b", "pr_number": 12})
