@@ -389,7 +389,7 @@ _EXPECTED_HOSTED_FLEET_IDENTIFIERS = frozenset(
         "GRUG_SUBSCRIPTION_URL",
         "http://forward.subscription-lane.svc:8080/v1/chat/completions",
         "GRUG_APP_AUTHOR_FAMILIES",
-        "agent-anthropic-claude-code[bot]:claude;agent-openai-codex[bot]:gpt;agent-zai-glm[bot]:glm;agent-nvidia-spark[bot]:nemotron",
+        "agent-anthropic-claude-code[bot]:claude;agent-openai-codex[bot]:gpt;agent-zai-glm[bot]:glm;agent-nvidia-spark[bot]:nemotron;agent-google-gemini[bot]:gemini",
         "GRUG_APP_FOOTER_AUTHORS",
         "loom-lanes[bot],loom-brain[bot]",
         "GRUG_OPENROUTER_API_KEY_SSM",
