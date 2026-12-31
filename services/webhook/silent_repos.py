@@ -9,7 +9,8 @@ Each poller run compares the repos the store holds a row for with
 `UNSEEN_MIN_SECONDS` is reported in one operator alert issue, by numeric id
 because the alert repo may be public. The issue closes when every such repo
 is back on the list or named in `GRUG_REPOS_OFF_ON_PURPOSE`. A deleted repo
-keeps its row in the store, so its id belongs into that setting too.
+keeps its row in the store, so its id belongs into that setting too. The
+check-run reconciler leaves out the same ids.
 
 Only a list that was read counts. An installation whose list could not be
 read, or came back empty, neither starts nor ends anything.
@@ -38,7 +39,7 @@ UNSEEN_MIN_SECONDS = 24 * 3600
 UNSEEN_MIN_RUNS = 3
 
 
-def _off_on_purpose() -> set[int]:
+def repos_off_on_purpose() -> set[int]:
     """Repo ids an operator took off the App on purpose, comma separated."""
     parts = (p.strip() for p in os.getenv(OFF_ON_PURPOSE_ENV, "").split(","))
     return {int(p) for p in parts if p.isdecimal()}
@@ -93,7 +94,7 @@ def report_silent_repos(installs: list[int], *, now: datetime | None = None) -> 
     """Raise, refresh or close the alert. Never raises. Returns (repos
     reported as silent, installations that could not be checked)."""
     now = now or datetime.now(timezone.utc)
-    off = _off_on_purpose()
+    off = repos_off_on_purpose()
     unseen: list[dict[str, Any]] = []
     failed = 0
     for install_id in installs:
