@@ -21,7 +21,7 @@ PULUMI_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = PULUMI_ROOT.parents[1]
 MAIN = PULUMI_ROOT / "__main__.py"
 GUARD_WORKFLOWS = [
-    REPO_ROOT / ".github" / "workflows" / "guard.private-leaks.yml",
+    REPO_ROOT / ".github" / "workflows" / "check.leak-scan.yml",
     REPO_ROOT / ".github" / "workflows" / "guard.private-leaks-full-tree.yml",
 ]
 

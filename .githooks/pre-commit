@@ -12,7 +12,7 @@ set -eu
 
 REPO_ROOT=$(git rev-parse --show-toplevel)
 GUARD="$REPO_ROOT/scripts/check_private_leaks.py"
-WORKFLOW="$REPO_ROOT/.github/workflows/guard.private-leaks.yml"
+WORKFLOW="$REPO_ROOT/.github/workflows/check.leak-scan.yml"
 
 # The reusable job allows the caller and its comma-separated extra refs.
 refs=$(sed -n 's/^[[:space:]]*allowed-repo-refs:[[:space:]]*//p' "$WORKFLOW")

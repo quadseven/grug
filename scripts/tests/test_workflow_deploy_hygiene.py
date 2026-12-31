@@ -269,7 +269,7 @@ _NODE_WORKFLOWS = ("check.web.yml", "web.deploy.yml")
 # fleet; the drift report flags a pin that falls behind again.
 _LEAK_SCAN_REUSABLE = "quadseven/infra-public/.github/workflows/_reusable.leak-scan.yml"
 _LEAK_SCAN_PIN = "2c9a73b6d5e4af8f4c0fb9e0e9b8bbebc257daaf"
-_LEAK_SCAN_GUARDS = ("guard.private-leaks.yml", "guard.private-leaks-full-tree.yml")
+_LEAK_SCAN_GUARDS = ("check.leak-scan.yml", "guard.private-leaks-full-tree.yml")
 
 
 def test_the_web_gate_and_the_deploy_run_one_supported_node_major():

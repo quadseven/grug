@@ -1,7 +1,7 @@
 name: Guard · Private leaks (full tree)
 run-name: leak-scan
 
-# PURPOSE: the per-PR guard (guard.private-leaks.yml) scans only what a PR
+# PURPOSE: the per-PR guard (check.leak-scan.yml) scans only what a PR
 #   adds, so an identifier that was already in this PUBLIC tree when that
 #   guard went live is never flagged. infra#4639 found exactly that: private
 #   host names and repo names sitting in source, docs and tests. This sweeps
@@ -21,7 +21,9 @@ run-name: leak-scan
 #   new SHA to that role's allow-list in the private infra repo.
 #
 # ALLOWED REFS. Beyond this repo's own: `infra`/`infra-public` (bare refs are
-#   the documented citation form) and `zippie` (public). The ALL-CAPS names
+#   the documented citation form), `zippie` (public) and `quadseven/assay`
+#   (public, the eval repo grug#1122 moves the benchmarks to; written with its
+#   owner because a bare name covers `name#N` only). The ALL-CAPS names
 #   are sort-key prefixes in store tests (`USER#1`, `INST#42`, `REVIEW#7`,
 #   `CRCOMMENT#100`) and `PR#734`, not repositories.
 #
@@ -45,7 +47,7 @@ jobs:
       id-token: write
     with:
       mode: full-tree
-      allowed-repo-refs: infra, infra-public, zippie, USER, INST, REVIEW, CRCOMMENT, PR
+      allowed-repo-refs: infra, infra-public, zippie, quadseven/assay, USER, INST, REVIEW, CRCOMMENT, PR
       # Path, not a secret. The VALUES are the secret and live only in this
       # SecureString, never in this repo.
       deny-list-ssm-param: /infra/leak-scan/deny-list
