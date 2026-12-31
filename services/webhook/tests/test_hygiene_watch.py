@@ -538,3 +538,13 @@ def test_unconfigured_dead_ref_category_is_disclosed_in_a_filed_report(monkeypat
     assert "| `dead-ref` |" not in body  # no dead-ref finding row - it was never checked
     assert "UNCONFIGURED" in body
     assert "docs/SELF_HOST.md" in body
+
+
+def test_the_report_breaks_no_line_inside_a_sentence():
+    """GitHub shows a single line break in an issue as a break: each prose
+    line of the report must end its sentence."""
+    violation = hw.Violation(file="a.yml", line=1, category="job-timeout", detail="no limit")
+    body = hw._report_body([violation] * (hw._MAX_REPORT_ROWS + 1), dead_ref_configured=False)
+    prose = [ln for ln in body.splitlines() if ln and not ln.startswith(("|", "<!--"))]
+    assert len(prose) == 4
+    assert [ln for ln in prose if not ln.endswith(".")] == []

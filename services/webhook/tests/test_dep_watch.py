@@ -206,3 +206,14 @@ def test_sca_audit_strict_reraises(monkeypatch):
     import pytest
     with pytest.raises(httpx.ConnectTimeout):
         sca.audit_deps((dep,), strict=True)
+
+
+def test_the_report_breaks_no_line_inside_a_sentence():
+    """GitHub shows a single line break in an issue as a break:
+    each prose line of the report must end its sentence."""
+    row = {"file": "requirements.txt", "line": 1, "name": "requests",
+           "version": "2.19.0", "ids": ["GHSA-x"]}
+    body = dw._report_body([row] * (dw._MAX_REPORT_ROWS + 1))
+    prose = [ln for ln in body.splitlines() if ln and not ln.startswith(("|", "<!--"))]
+    assert len(prose) == 3
+    assert [ln for ln in prose if not ln.endswith(".")] == []

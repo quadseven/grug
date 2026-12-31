@@ -118,8 +118,8 @@ def _fetch_manifest(token: str, owner: str, repo: str, path: str) -> str | None:
 
 def _report_body(rows: list[dict[str, Any]]) -> str:
     lines = [
-        "Grug Guard walk the stores at night and smell sick meat. These",
-        "dependencies on the MAIN trail carry known evil. Quarantine or",
+        "Grug Guard walk the stores at night and smell sick meat. These "
+        "dependencies on the MAIN trail carry known evil. Quarantine or "
         "bump them before they bite the tribe.",
         "",
         "| Manifest | Line | Dependency | Pinned | Advisories |",
@@ -134,7 +134,7 @@ def _report_body(rows: list[dict[str, Any]]) -> str:
         lines.append(f"\n...and {len(rows) - _MAX_REPORT_ROWS} more (capped).")
     lines += [
         "",
-        "Advisory IDs are OSV (https://osv.dev/<id>). Re-checked weekly while",
+        "Advisory IDs are OSV (https://osv.dev/<id>). Re-checked weekly while "
         "dep_watch is enabled; this report refreshes rather than duplicates.",
         "",
         _REPORT_MARKER,
