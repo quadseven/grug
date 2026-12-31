@@ -59,7 +59,7 @@ jobs:
       # Same list as the full-tree sweep (guard.private-leaks-full-tree.yml,
       # which explains each entry), so a line the sweep accepts is not
       # blocked when a PR next touches it.
-      allowed-repo-refs: infra, infra-public, zippie, USER, INST, REVIEW, CRCOMMENT, PR
+      allowed-repo-refs: infra, infra-public, zippie, quadseven/assay, USER, INST, REVIEW, CRCOMMENT, PR
       # Path, not a secret. The VALUES are the secret and live only in this
       # SecureString, never in this repo.
       deny-list-ssm-param: /infra/leak-scan/deny-list

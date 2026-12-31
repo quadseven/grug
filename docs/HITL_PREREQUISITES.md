@@ -111,7 +111,7 @@ people, products, host codenames - and it is fetched at run time. **The literal
 terms cannot live in this repo: this repo is public, and a file listing them
 would BE the leak it prevents.**
 
-CI (`guard.private-leaks.yml`) reads the fleet's shared list,
+CI (`check.leak-scan.yml`) reads the fleet's shared list,
 `/infra/leak-scan/deny-list`, through the role in the `LEAK_SCAN_ROLE_ARN` repo
 secret, whose entire policy is "read that one parameter". That list is seeded
 and maintained in the operator's private infrastructure repo, not here - adding

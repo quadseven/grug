@@ -259,7 +259,7 @@ With Python 3.13 and uv:
 | `grug python tests` | `check.python.yml`, with Postgres and `opengrep` | Required by the ruleset. |
 | `Grug - Chief` | the review bot | Required by the ruleset. |
 | `Grug - Elder` | the review bot | Required by the ruleset. The merge gate also wants success on the head, not neutral. |
-| leak scan | `guard.private-leaks.yml` | Not in a ruleset. Must be green. |
+| leak scan | `check.leak-scan.yml` | Not in a ruleset. Must be green. |
 | `infra-test` | `iac.deploy.yml` | Not in a ruleset. Must be green. |
 | web, attesters, `grugthink`, image build, workflow hygiene | `check.*.yml` | Not in a ruleset. Each runs on its paths and must be green. |
 | ticket evidence | `ticket-evidence.yml` | Not a PR check. Ticks quoted boxes on merge. |
@@ -297,7 +297,7 @@ Deploys run from pushes to main. Markdown under `services/` and `k8s/` starts no
 The section `How work moves here` above is synced. These lines are where this repo differs.
 
 - Chief applies the Hunt Plan to App and human authors alike; attribution and lane footers are not exceptions.
-- Leak scan: `allowed-repo-refs` in `guard.private-leaks.yml` exempts only a bare `name#N`.
+- Leak scan: `allowed-repo-refs` in `check.leak-scan.yml` exempts only `name#N` for a bare name; write `owner/name` there to cover `owner/name#N` as well.
 - Trust gate: none here. No workflow runs on a self-hosted runner.
 
 ## Pitfalls

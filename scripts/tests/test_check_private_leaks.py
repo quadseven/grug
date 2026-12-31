@@ -279,7 +279,7 @@ def test_populated_deny_list_compiles_one_rule_per_term(monkeypatch):
 # --- the regression that started this: CI must PASS the flag --------------
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-GUARD_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "guard.private-leaks.yml"
+GUARD_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "check.leak-scan.yml"
 
 
 def test_ci_workflow_passes_the_deny_list_on_every_invocation():
@@ -335,6 +335,21 @@ def test_full_tree_sweep_is_scheduled_armed_and_enforced():
     assert "id-token: write" in live
     assert "enforce: false" not in live
 
+def test_both_scans_may_name_the_public_eval_repo():
+    """grug#1122 moves grug's benchmarks to quadseven/assay, a public repo, and
+    its CI is to call them there. The PR guard and the weekly sweep share one
+    list, so a line one accepts is not blocked by the other. The entry carries
+    the owner: a bare `assay` would not cover `quadseven/assay#<n>`."""
+    import yaml
+
+    lists = [
+        yaml.safe_load(wf.read_text(encoding="utf-8"))["jobs"]["leak-scan"]["with"]["allowed-repo-refs"]
+        for wf in (GUARD_WORKFLOW, FULL_TREE_WORKFLOW)
+    ]
+    assert lists[0] == lists[1]
+    assert "quadseven/assay" in [name.strip() for name in lists[0].split(",")]
+
+
 def test_cli_says_out_loud_when_layer_2_is_off(tmp_path):
     """A run with no deny-list must never print a bare 'clean'."""
     body = tmp_path / "body.md"
@@ -380,6 +395,7 @@ EXAMPLE_FIELD = "host=example"
     ("<!-- fleet:sig v1 " + EXAMPLE_FIELD + " -->", "private-provenance"),
     ("infra-public" + "#42", None),
     ("quadseven/grug" + "#42", None),
+    ("quadseven/assay" + "#42", None),
     ("ASIA" + "7Q4F", "aws-key-id-fragment"),
 ])
 def test_hook_scans_staged_lines(tmp_path, monkeypatch, line, rule):
