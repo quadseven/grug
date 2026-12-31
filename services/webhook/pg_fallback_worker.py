@@ -5,9 +5,13 @@ caller-supplied handler for each claimed job while renewing its lease in a
 background heartbeat thread, and completes or fails the row using the store's
 `lease_epoch` fencing.
 
-Nothing starts this worker yet: wiring the entrypoint is a separate slice.
-Switching `GRUG_FALLBACK_POSTGRES_ENABLED_SSM` on before the worker is started
-would park fallback jobs in `grug_fallback_job` without a consumer.
+`consumer.py` starts it when `GRUG_FALLBACK_POSTGRES_ENABLED_SSM` names the
+switch, whatever the switch says: after a rollback to SQS the rows that are
+already stored still have to be finished.
+
+A failed attempt waits before the next one, longer each time. The usual cause
+is an outage of the owned model, and five attempts in a row would be spent
+within seconds of it.
 
 On a Postgres primary switchover or transient connection drop
 (`psycopg.OperationalError` / `psycopg.InterfaceError`), the worker closes the
@@ -25,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -37,6 +42,13 @@ log = logging.getLogger("grug.webhook.pg_fallback_worker")
 
 _DB_DISCONNECT_ERRORS = (psycopg.OperationalError, psycopg.InterfaceError)
 DEFAULT_POLL_SECONDS = 10.0
+_FIRST_RETRY_SECONDS = 300
+_PURGE_EVERY_SECONDS = 3600.0
+
+
+def retry_delay_seconds(attempts: int) -> int:
+    """5, 10, 20 and 40 minutes: the last attempt comes 75 minutes in."""
+    return _FIRST_RETRY_SECONDS * 2 ** max(0, attempts - 1)
 
 
 class FallbackPgWorker:
@@ -64,6 +76,7 @@ class FallbackPgWorker:
             else max(1.0, lease_seconds / 3.0)
         )
         self.poll_interval_seconds = poll_interval_seconds
+        self._next_purge = 0.0
 
     def _handle_disconnect(
         self, phase: str, exc: Exception, request_id: str = "",
@@ -203,6 +216,7 @@ class FallbackPgWorker:
                     job.request_id,
                     lease_epoch=job.lease_epoch,
                     error=err_msg,
+                    retry_in_seconds=retry_delay_seconds(job.attempts),
                 )
             except _DB_DISCONNECT_ERRORS as db_exc:
                 self._handle_disconnect("fail", db_exc, job.request_id)
@@ -241,6 +255,17 @@ class FallbackPgWorker:
             return False
         return True
 
+    def _purge_when_due(self) -> None:
+        """Drop rows past their retention, about once an hour."""
+        now = time.monotonic()
+        if now < self._next_purge:
+            return
+        self._next_purge = now + _PURGE_EVERY_SECONDS
+        try:
+            self.store.purge_old_fallback_jobs()
+        except _DB_DISCONNECT_ERRORS as exc:
+            self._handle_disconnect("purge", exc)
+
     def run_forever(self, stop_event: threading.Event) -> None:
         """Poll until `stop_event` is set, sleeping when idle.
 
@@ -250,4 +275,5 @@ class FallbackPgWorker:
         while not stop_event.is_set():
             did_work = self.step()
             if not did_work:
+                self._purge_when_due()
                 stop_event.wait(self.poll_interval_seconds)

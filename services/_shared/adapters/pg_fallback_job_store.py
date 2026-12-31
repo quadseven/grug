@@ -1,8 +1,8 @@
 """Fallback review jobs as Postgres rows (#2260).
 
-One `grug_fallback_job` row per job. Nothing calls this module yet: the
-fallback lane still runs on its SQS queues, and the worker and the flag that
-switch it over are later slices of #2260.
+One `grug_fallback_job` row per job. `cave_fallback.enqueue_fallback` stores
+them when the lane's switch is on, and `pg_fallback_worker` works them off.
+The switch is off by default, so the lane still runs on its SQS queues.
 
 The table is its own (DDL in pg_base._SCHEMA), not a pk inside `grug_kv`, so
 that a worker's database role can be granted this table and nothing else.

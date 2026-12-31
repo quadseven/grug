@@ -2636,3 +2636,33 @@ def test_announce_terminal_failure_closes_check_for_elder_rerun_without_head_sha
     assert seen["conclusion"] == "failure"
 
 
+
+
+def test_the_fallback_rows_worker_starts_only_when_its_switch_is_configured(monkeypatch):
+    monkeypatch.delenv("GRUG_FALLBACK_POSTGRES_ENABLED_SSM", raising=False)
+    assert consumer._fallback_rows_thread() is None
+    monkeypatch.setenv("GRUG_FALLBACK_POSTGRES_ENABLED_SSM", "/grug/a-name")
+    thread = consumer._fallback_rows_thread()
+    assert thread is not None and thread.daemon
+
+
+def test_the_fallback_rows_worker_reviews_and_outlives_a_database_error(monkeypatch):
+    import fallback_review
+    import pg_fallback_worker
+
+    runs: list[object] = []
+
+    def run_forever(worker, stop):
+        runs.append(worker.handler)
+        if len(runs) == 1:
+            raise RuntimeError("bad query")
+        stop.set()
+
+    monkeypatch.setattr(pg_fallback_worker.FallbackPgWorker, "run_forever", run_forever)
+    monkeypatch.setattr(consumer, "_RECEIVE_ERROR_BACKOFF_S", 0.0)
+    consumer._stop.clear()
+    try:
+        consumer._fallback_rows_loop()
+    finally:
+        consumer._stop.clear()
+    assert runs == [fallback_review.review_fallback_job] * 2

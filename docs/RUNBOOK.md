@@ -8,8 +8,8 @@ Updated as patterns lock in.
 > SERVICE) builds the two images backing Deployments `grug-api`,
 > `grug-webhook`, `grug-consumer` and CronJob `grug-poller` (manifests in
 > `k8s/`; api runs its own image, the rest share the webhook image). The
-> app store is **Postgres** (table `grug_kv`; the empty `grug_fallback_job` table
-> is for a queue nothing uses yet, #2260); SQS FIFO queues carry async work;
+> app store is **Postgres** (table `grug_kv`; the `grug_fallback_job` table
+> stays empty until the fallback lane is switched to it, #2260); SQS FIFO queues carry async work;
 > SSM holds secrets. AWS Lambda / DynamoDB / ECR / Function URLs are gone.
 
 ## Deploy

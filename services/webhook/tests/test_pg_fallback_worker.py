@@ -361,3 +361,50 @@ def test_hung_heartbeat_join_timeout_resets_pool_and_discards_result():
         assert store.rows["req-hung-hb"].state != "done"
     finally:
         release_hb.set()
+
+
+def test_a_failed_attempt_waits_longer_each_time():
+    """An outage of the model must not spend all five attempts in seconds."""
+    waits: list[int] = []
+
+    class _Store(_SwitchoverStore):
+        def fail_fallback_job(self, request_id, *, retry_in_seconds=0, **kw):
+            waits.append(retry_in_seconds)
+            return super().fail_fallback_job(request_id, **kw)
+
+    def _down(_job: ClaimedJob) -> dict[str, Any]:
+        raise RuntimeError("model down")
+
+    store = _Store()
+    store.add("req-down", {})
+    worker = FallbackPgWorker(owner="w", handler=_down, store=store)
+    while worker.step():
+        pass
+    assert store.rows["req-down"].state == "dead"
+    assert waits[:4] == [300, 600, 1200, 2400]
+
+
+def test_an_idle_worker_purges_old_rows_once_an_hour_and_survives_a_disconnect():
+    stop = threading.Event()
+    purges: list[int] = []
+
+    class _Store(_SwitchoverStore):
+        claims = 0
+
+        def claim_fallback_job(self, **kw):
+            self.claims += 1
+            if self.claims == 5:
+                stop.set()
+            return super().claim_fallback_job(**kw)
+
+        def purge_old_fallback_jobs(self) -> int:
+            purges.append(1)
+            raise psycopg.OperationalError("gone")
+
+    store = _Store()
+    FallbackPgWorker(
+        owner="w", handler=lambda _job: {}, store=store,
+        reset_pool=store.reset_pool, poll_interval_seconds=0.001,
+    ).run_forever(stop)
+    assert store.claims == 5
+    assert (len(purges), store.resets) == (1, 1)
