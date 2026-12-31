@@ -54,8 +54,9 @@ _PURGE_INTERVAL_SECONDS = 3600
 # One arbitrary-but-fixed key for the schema-bootstrap advisory lock.
 _BOOTSTRAP_LOCK_KEY = 0x6772_7567  # "grug"
 
-# grug_fallback_job is the one table beside grug_kv: the fallback job queue of
-# pg_fallback_job_store.py (#2260), which explains why it is separate.
+# grug_fallback_job and grug_rerun_job are the two tables beside grug_kv: the
+# job queues of pg_fallback_job_store.py (#2260) and pg_rerun_job_store.py
+# (#2261), which explains why they are separate.
 #
 # Targeted indexes on grug_kv:
 # - grug_kv_inst_meta_pk: text_pattern_ops for list_all_install_ids (pk LIKE 'INST#%')
@@ -141,6 +142,41 @@ CREATE INDEX IF NOT EXISTS grug_fallback_job_due
     ON grug_fallback_job (available_at) WHERE state = 'pending';
 CREATE INDEX IF NOT EXISTS grug_fallback_job_retention
     ON grug_fallback_job (updated_at) WHERE state <> 'leased';
+CREATE TABLE IF NOT EXISTS grug_rerun_job (
+    request_id       text PRIMARY KEY,
+    install_id       bigint NOT NULL,
+    repo             text NOT NULL,
+    pr_number        integer NOT NULL,
+    kind             text NOT NULL,
+    persona          text NOT NULL,
+    lane             text NOT NULL,
+    coalesce_key     text NOT NULL DEFAULT '',
+    snapshot_order   bigint NOT NULL DEFAULT 0,
+    priority         integer NOT NULL,
+    payload          json NOT NULL,
+    result           json,
+    state            text NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'leased', 'done', 'dead', 'superseded')),
+    attempts         integer NOT NULL DEFAULT 0,
+    available_at     timestamptz NOT NULL DEFAULT now(),
+    not_before       timestamptz NOT NULL DEFAULT now(),
+    lease_epoch      bigint NOT NULL DEFAULT 0,
+    lease_owner      text NOT NULL DEFAULT '',
+    lease_expires_at timestamptz,
+    last_error       text NOT NULL DEFAULT '',
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    updated_at       timestamptz NOT NULL DEFAULT now(),
+    CHECK ((state = 'leased') = (lease_expires_at IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS grug_rerun_job_one_lease_per_pr_lane
+    ON grug_rerun_job (install_id, repo, pr_number, lane) WHERE state = 'leased';
+CREATE UNIQUE INDEX IF NOT EXISTS grug_rerun_job_one_pending_coalesce
+    ON grug_rerun_job (install_id, repo, pr_number, lane, coalesce_key)
+    WHERE state = 'pending' AND coalesce_key <> '';
+CREATE INDEX IF NOT EXISTS grug_rerun_job_due
+    ON grug_rerun_job (priority, available_at) WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS grug_rerun_job_retention
+    ON grug_rerun_job (updated_at) WHERE state <> 'leased';
 """
 
 # SQL fragment: row is live (not TTL-expired). Interpolated as a

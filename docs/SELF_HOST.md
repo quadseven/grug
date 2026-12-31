@@ -286,9 +286,12 @@ aws ssm put-parameter --name /grug/database-url \
 Schema (`pk`, `sk`, `data jsonb`, `gsi1pk`, `gsi1sk`, `ttl`) and the lazy
 pool live in `services/_shared/adapters/pg_base.py`. The app runs that schema
 on its first connection, so its database user needs `CREATE` on the schema.
-The same step creates `grug_fallback_job`, the fallback lane's job table. It
-stays empty unless `GRUG_FALLBACK_POSTGRES_ENABLED_SSM` names a parameter that
-says `true` (#2260). The consumer needs that name too: it starts the worker.
+The same step creates `grug_fallback_job`, the fallback lane's job table, and
+`grug_rerun_job`, the rerun lane's job table (#2261). The fallback table stays
+empty unless `GRUG_FALLBACK_POSTGRES_ENABLED_SSM` names a parameter that says
+`true` (#2260), and the consumer needs that name too: it starts the worker. The
+rerun table stays empty until the rerun lane's worker and flag land; the live
+rerun queue is unchanged.
 
 ### 5. Deploy the AWS infra (Pulumi)
 
