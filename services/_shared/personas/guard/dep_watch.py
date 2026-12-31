@@ -28,6 +28,7 @@ from adapters.install_store import (
     claim_dep_watch_report, get_repo_config, release_dep_watch_report,
 )
 from personas.code_reviewer.sca import ChangedDep, audit_deps, MANIFEST_RE, PINNED_DEP_RE
+from personas.guard.report_issue import find_open_report
 
 log = logging.getLogger(f"{os.getenv('DD_SERVICE', 'grug')}.persona.guard.dep_watch")
 
@@ -143,24 +144,7 @@ def _report_body(rows: list[dict[str, Any]]) -> str:
 
 
 def _existing_report(token: str, owner: str, repo: str) -> int | None:
-    """Open quarantine-report issue number, or None. Identified by the
-    BODY MARKER (codex PR #492: a title-substring match could overwrite
-    an unrelated user issue, and a bot report with an edited title would
-    duplicate). Title is not consulted at all - the marker is the
-    identity."""
-    resp = httpx.get(
-        f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/issues",
-        params={"state": "open", "per_page": 50},
-        headers={**_headers(token), "Accept": "application/vnd.github+json"},
-        timeout=_FETCH_TIMEOUT,
-    )
-    resp.raise_for_status()
-    for issue in resp.json() or []:
-        if issue.get("pull_request"):
-            continue
-        if _REPORT_MARKER in (issue.get("body") or ""):
-            return int(issue["number"])
-    return None
+    return find_open_report(token, owner, repo, _REPORT_MARKER)
 
 
 def run_dep_watch_for_install(
