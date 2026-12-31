@@ -246,7 +246,7 @@ def test_skips_oversized_line():
 def test_aggregate_scan_budget_stops():
     # Past _MAX_SCAN_BYTES of added text, scanning stops - a real token on a line
     # beyond the budget is not found (aggregate work bound, mirrors SAST).
-    filler = [f"comment line {i} " + "x" * 200 for i in range(secret_scan._MAX_SCAN_BYTES // 200 + 50)]
+    filler = ["~" * 200 for _ in range(secret_scan._MAX_SCAN_BYTES // 200 + 50)]
     added = [*filler, f"LEAK={_AWS_KEY}"]  # token is past the byte budget
     assert scan_secrets(_hunks(_diff("big.txt", *added))) == ()
 

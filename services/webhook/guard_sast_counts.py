@@ -32,12 +32,16 @@ from sast_candidate_counts import LANGUAGES, build_corpus
 
 
 def _scan_corpus(contents: dict[str, str], hunks: tuple, scan):
-    """Return candidates and full engine coverage, refusing a partial scan."""
+    """Return candidates, full engine coverage and reported engine version."""
     coverage: list[set[str]] = []
+    reported_versions: list[str] = []
 
     def scan_report(data: dict, prefix: str, staged: set[str]) -> None:
         if data.get("errors"):
             raise RuntimeError("opengrep reported file or rule errors")
+        reported_version = data.get("version")
+        if isinstance(reported_version, str) and reported_version.strip():
+            reported_versions.append(reported_version.strip())
         scanned = {
             str(path).removeprefix(prefix)
             for path in (data.get("paths") or {}).get("scanned") or ()
@@ -54,7 +58,7 @@ def _scan_corpus(contents: dict[str, str], hunks: tuple, scan):
         raise RuntimeError("opengrep produced no planted candidates")
     if any(candidate.file not in contents for candidate in candidates):
         raise RuntimeError("scanner returned a candidate outside the planted corpus")
-    return candidates, coverage[0]
+    return candidates, coverage[0], (reported_versions[0] if reported_versions else None)
 
 
 def _judge_corpus(
@@ -134,7 +138,7 @@ def measure(
             "no usable opengrep on PATH: a report without an engine version "
             "is not a measurement"
         )
-    candidates, scanned = _scan_corpus(
+    candidates, scanned, _ = _scan_corpus(
         contents, hunks, scan_candidates if scanner is None else scanner
     )
     findings = _judge_corpus(
@@ -231,22 +235,35 @@ def measure_scan_gate(
         raise ValueError("the planted corpus is empty")
     # Refuse BEFORE scanning: without the engine the scan degrades to a
     # silent zero-candidate () and the coverage refusal would name that
-    # instead of the missing engine.
-    version = engine_version if engine_version is not None else _engine_version()
+    # instead of the missing engine. A real scan reports its own version in
+    # the JSON, so one engine launch both checks and measures it.
+    if engine_version is not None:
+        version = engine_version
+    elif scanner is not None or shutil.which("opengrep") is None:
+        version = _engine_version()
+        if version is None:
+            raise RuntimeError(
+                "no usable opengrep on PATH: a scan-gate record without an engine "
+                "version is not a measurement"
+            )
+    else:
+        version = None
+    counter = _CoverageLogCounter()
+    sast_log = logging.getLogger(_sast.log.name)
+    sast_log.addHandler(counter)
+    try:
+        candidates, scanned, reported_version = _scan_corpus(
+            contents, hunks, scan_candidates if scanner is None else scanner
+        )
+    finally:
+        sast_log.removeHandler(counter)
+    if version is None:
+        version = reported_version
     if version is None:
         raise RuntimeError(
             "no usable opengrep on PATH: a scan-gate record without an engine "
             "version is not a measurement"
         )
-    counter = _CoverageLogCounter()
-    sast_log = logging.getLogger(_sast.log.name)
-    sast_log.addHandler(counter)
-    try:
-        candidates, scanned = _scan_corpus(
-            contents, hunks, scan_candidates if scanner is None else scanner
-        )
-    finally:
-        sast_log.removeHandler(counter)
     return {
         "mode": "scan-gate",
         "opengrep_version": version,

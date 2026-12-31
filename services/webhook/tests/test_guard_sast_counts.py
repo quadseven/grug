@@ -129,7 +129,7 @@ def test_scan_gate_reports_candidates_per_planted_file():
 def test_scan_gate_refuses_an_unscanned_swift_file():
     scanned = set(_paths()) - {"Sources/Files.swift"}
     with pytest.raises(RuntimeError, match="did not scan every planted file"):
-        measure_scan_gate(scanner=_scanner(scanned))
+        measure_scan_gate(scanner=_scanner(scanned), engine_version="1.27.1")
 
 
 def test_scan_gate_counts_the_silent_coverage_lines_during_a_scan():
