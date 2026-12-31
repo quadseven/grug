@@ -1,7 +1,9 @@
-"""Structured JSON logging configuration, plus the DogStatsD emitters.
+"""Structured JSON logging configuration, plus the two telemetry seams.
 
-The emitters (`emit_gauge`, `emit_count`, `emit_enforcement_metric`) are
-no-ops unless GRUG_DATADOG_ENABLED is on (`datadog_switch`, #1208).
+Metrics go through `MetricsBackend` (`emit_gauge`, `emit_count`,
+`emit_enforcement_metric`) and traces through `TracingBackend` (#1699). Both
+are no-ops unless a backend is installed or GRUG_DATADOG_ENABLED is on
+(`datadog_switch`, #1208). No other service module imports the vendor's tracer.
 
 DD Lambda extension layer (added in Slice 9 via Pulumi) auto-ships
 stdout/stderr to Datadog. This module configures Python's stdlib logging
@@ -21,8 +23,11 @@ import os
 import secrets
 import socket
 import sys
+from typing import Any
 
 from datadog_switch import datadog_enabled
+
+ENFORCEMENT_METRIC = "grug.enforcement.state"
 
 # Per-process random key for fingerprint(). Stable for the lifetime of a
 # warm Lambda container; rotated on every cold start. Identifiers logged
@@ -106,6 +111,14 @@ def _clean_tag(text: str) -> str:
     return text.replace("|", "_").replace(",", "_").replace("#", "_").replace("\n", "_")
 
 
+def _gauge_log(metric: str, tags: dict[str, str] | None) -> tuple[str, dict[str, object]]:
+    """The log-token prefix and the extra fields of one gauge. The enforcement
+    gauge keeps its own tokens and names the repo, as operators search them."""
+    if metric == ENFORCEMENT_METRIC:
+        return "enforcement_metric", {"metric": metric, "repo": (tags or {}).get("repo")}
+    return "gauge", {"metric": metric}
+
+
 def _dogstatsd_gauge(
     metric: str,
     value: float,
@@ -113,8 +126,7 @@ def _dogstatsd_gauge(
 ) -> None:
     """Generic DogStatsD gauge over UDP (#379 owned queue telemetry).
 
-    Same k8s emission path as emit_enforcement_metric (#460): datagram to
-    DD_AGENT_HOST:8125. The env tag is appended automatically (a caller
+    The k8s emission path (#460): datagram to DD_AGENT_HOST:8125. The env tag is appended automatically (a caller
     `env` key is reserved and dropped) so every owned gauge is env-scoped
     without each caller re-deriving it. Tag keys/values are sanitized
     against datagram-grammar corruption. Never raises: everything past
@@ -125,14 +137,13 @@ def _dogstatsd_gauge(
         return  # #1208: switch off = no datagram and no log line
     host = os.getenv("DD_AGENT_HOST", "")
     lg = logging.getLogger("grug.observability")
+    token, fields = _gauge_log(metric, tags)
     if not host:
-        lg.warning("gauge_skipped_no_agent_host", extra={"metric": metric})
+        lg.warning(f"{token}_skipped_no_agent_host", extra=fields)
         return
     try:
         if not math.isfinite(value):
-            lg.warning(
-                "gauge_skipped_non_finite", extra={"metric": metric},
-            )
+            lg.warning(f"{token}_skipped_non_finite", extra=fields)
             return
         env = os.getenv("DD_ENV") or os.getenv("GRUG_ENV", "prod")
         parts = [
@@ -144,8 +155,8 @@ def _dogstatsd_gauge(
         _send_dogstatsd(payload, host)
     except Exception as e:  # noqa: BLE001 - the never-raise contract is load-bearing
         lg.warning(
-            "gauge_emit_failed",
-            extra={"metric": metric, "kind": type(e).__name__},
+            f"{token}_emit_failed",
+            extra={**fields, "kind": type(e).__name__},
         )
 
 
@@ -214,6 +225,11 @@ class MetricsBackend:
 
     The base class is the no-op (the default): every method does nothing."""
 
+    def reachable(self) -> bool:
+        """False when every emit would be dropped, so a caller that must first
+        collect values (the queue-depth sweep) can skip the work."""
+        return True
+
     def gauge(self, metric: str, value: float, tags: dict[str, str] | None = None) -> None:
         return None
 
@@ -228,6 +244,9 @@ class NoopBackend(MetricsBackend):
 class DogStatsDBackend(MetricsBackend):
     """The existing DogStatsD-over-UDP client, unchanged in what it sends,
     as one implementation of the seam."""
+
+    def reachable(self) -> bool:
+        return bool(os.getenv("DD_AGENT_HOST", ""))
 
     def gauge(self, metric: str, value: float, tags: dict[str, str] | None = None) -> None:
         _dogstatsd_gauge(metric, value, tags)
@@ -256,6 +275,147 @@ def get_metrics_backend() -> MetricsBackend:
     return _DOGSTATSD if datadog_enabled() else _NOOP
 
 
+class NoopSpan:
+    """What `llm_span` opens when no tracer receives it."""
+
+    def __enter__(self) -> "NoopSpan":
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+
+class TracingBackend:
+    """The vendor-neutral tracing seam (#1699), beside `MetricsBackend`.
+
+    The base class is the no-op (the default). `llm_span` returns a context
+    manager; the other methods take what it opened. Unlike metrics these may
+    raise: the callers log a failure under their own tokens."""
+
+    def warmup(self, name: str) -> None:
+        """Start the exporter from the calling thread with one short span."""
+
+    def flush(self) -> None:
+        """Send the buffered spans now."""
+
+    def enable_agentless(self, *, ml_app: str, site: str, api_key: str) -> bool:
+        """Export model spans without a node agent. False = cannot."""
+        return False
+
+    def llm_span(self, **kwargs: Any) -> Any:
+        return NoopSpan()
+
+    def annotate(self, **kwargs: Any) -> None:
+        return None
+
+    def export_span(self, span: Any) -> dict[str, Any] | None:
+        return None
+
+    def submit_evaluation(self, **kwargs: Any) -> None:
+        return None
+
+    def flush_llm(self) -> None:
+        """Send the buffered model spans now."""
+
+
+class DatadogTracing(TracingBackend):
+    """ddtrace as one implementation. It is imported on first use, so a
+    process with the switch off never loads it."""
+
+    def __init__(self) -> None:
+        self._warned = False
+
+    def _missing(self) -> None:
+        if not self._warned:
+            self._warned = True
+            logging.getLogger("grug.observability").warning(
+                "llmobs_import_failed_falling_back_to_noop",
+            )
+
+    def _tracer(self) -> Any:
+        try:
+            import ddtrace
+        except ImportError:
+            self._missing()
+            return None
+        return ddtrace.tracer  # type: ignore[attr-defined]
+
+    def _llmobs(self) -> Any:
+        try:
+            from ddtrace.llmobs import LLMObs
+        except ImportError:
+            self._missing()
+            return None
+        return LLMObs
+
+    def warmup(self, name: str) -> None:
+        tracer = self._tracer()
+        if tracer is not None:
+            with tracer.trace(name):
+                pass
+
+    def flush(self) -> None:
+        tracer = self._tracer()
+        if tracer is not None:
+            tracer.flush()
+
+    def enable_agentless(self, *, ml_app: str, site: str, api_key: str) -> bool:
+        sdk = self._llmobs()
+        if sdk is None:
+            return False
+        sdk.enable(ml_app=ml_app, agentless_enabled=True, site=site, api_key=api_key)
+        return True
+
+    def llm_span(self, **kwargs: Any) -> Any:
+        sdk = self._llmobs()
+        return NoopSpan() if sdk is None else sdk.llm(**kwargs)
+
+    def annotate(self, **kwargs: Any) -> None:
+        sdk = self._llmobs()
+        if sdk is not None:
+            sdk.annotate(**kwargs)
+
+    def export_span(self, span: Any) -> dict[str, Any] | None:
+        sdk = self._llmobs()
+        if sdk is None or isinstance(span, NoopSpan):
+            return None
+        return sdk.export_span(span=span)
+
+    def submit_evaluation(self, **kwargs: Any) -> None:
+        # `submit_evaluation` (NOT the deprecated `submit_evaluation_for`,
+        # removed in ddtrace 4.0). The `span=` param takes the
+        # `{'span_id','trace_id'}` dict returned by `export_span` - the
+        # documented out-of-band attach: it lands the eval on the prior
+        # (closed) review span, no active-context requirement.
+        sdk = self._llmobs()
+        if sdk is not None:
+            sdk.submit_evaluation(**kwargs)
+
+    def flush_llm(self) -> None:
+        sdk = self._llmobs()
+        if sdk is not None:
+            sdk.flush()
+
+
+_NOOP_TRACING = TracingBackend()
+_DATADOG_TRACING = DatadogTracing()
+_tracing_override: TracingBackend | None = None
+
+
+def set_tracing_backend(backend: TracingBackend | None) -> None:
+    """Install a tracing backend explicitly (None restores the default)."""
+    global _tracing_override
+    _tracing_override = backend
+
+
+def get_tracing_backend() -> TracingBackend:
+    """Explicit override, else Datadog when its switch is on (#1208), else the
+    no-op. Read per call so the env is always current."""
+    if _tracing_override is not None:
+        return _tracing_override
+    return _DATADOG_TRACING if datadog_enabled() else _NOOP_TRACING
+
+
 def emit_gauge(
     metric: str,
     value: float,
@@ -280,14 +440,9 @@ def emit_enforcement_metric(
     *,
     persona: str = "tpm",
 ) -> None:
-    """Emit the grug.enforcement.state gauge via DogStatsD over UDP.
+    """Emit the grug.enforcement.state gauge through the active backend.
 
-    k8s emission path (grug#460): a plain DogStatsD datagram to
-    DD_AGENT_HOST:8125 - the node-local Datadog agent's hostPort, which the
-    NetworkPolicy already allows. The previous implementation called
-    datadog_lambda's lambda_metric, which only works inside the DD Lambda
-    Extension; after the Lambda-to-k8s migration every emit was silently
-    swallowed and the metric went dark.
+    It is no kept signal: it carries a `repo` tag on purpose (ADR-0022).
 
     Tags: repo, persona, enforcement_type (grug_managed|external|none|error|
     permission_denied),
@@ -316,20 +471,7 @@ def emit_enforcement_metric(
         "permission_denied": -2.0,
     }
     value = value_map.get(enforcement_type, 0.0)
-    if not datadog_enabled():
-        return  # #1208: switch off = no datagram and no log line
-    env = os.getenv("DD_ENV") or os.getenv("GRUG_ENV", "prod")
-    host = os.getenv("DD_AGENT_HOST", "")
-    if not host:
-        logging.getLogger("grug.observability").warning(
-            "enforcement_metric_skipped_no_agent_host", extra={"repo": repo},
-        )
-        return
-    tags = f"repo:{repo},persona:{persona},enforcement_type:{enforcement_type},env:{env}"
-    payload = f"grug.enforcement.state:{value}|g|#{tags}".encode()
-    try:
-        _send_dogstatsd(payload, host)
-    except Exception:
-        logging.getLogger("grug.observability").warning(
-            "enforcement_metric_emit_failed", extra={"repo": repo},
-        )
+    get_metrics_backend().gauge(
+        ENFORCEMENT_METRIC, value,
+        {"repo": repo, "persona": persona, "enforcement_type": enforcement_type},
+    )

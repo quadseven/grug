@@ -4136,32 +4136,26 @@ def test_summarize_pr_accepts_2xx_non_200() -> None:
 
 
 def test_annotate_failure_never_discards_a_valid_answer(monkeypatch) -> None:
-    """Observability is strictly additive: LLMObs.annotate raising must not
-    cost the already-parsed model result or trigger a spurious failover."""
-    class _NoopSpanCm:
-        def __enter__(self):
-            return self
+    """Observability is strictly additive: a tracing backend whose annotate
+    raises must not cost the already-parsed model result or trigger a spurious
+    failover."""
+    import observability as o
 
-        def __exit__(self, *a):
-            return False
+    reached = []
 
-    class _RaisingLLMObs:
-        @staticmethod
-        def llm(**kwargs):
-            return _NoopSpanCm()
-
-        @staticmethod
-        def annotate(**kwargs):
+    class _RaisingTracing(o.TracingBackend):
+        def annotate(self, **kwargs):
+            reached.append(kwargs["span"])
             raise TypeError("sdk validation drift")
 
-    # _llmobs_annotate resolves _LLMObs at call time from module globals;
-    # raising=False keeps the test valid in a no-ddtrace env (noop branch).
-    monkeypatch.setattr(lc, "_LLMObs", _RaisingLLMObs, raising=False)
+    monkeypatch.setattr(o, "_tracing_override", _RaisingTracing())
     payload = json.dumps({"answer": "It adds a retry loop."})
     response = httpx.Response(200, json=_openai_json_response(payload))
-    with patch.object(httpx, "post", return_value=response):
+    with patch.object(httpx, "post", return_value=response) as post:
         out = lc.answer_pr_question("q", "diff", installation_id=2)
     assert out == "It adds a retry loop."
+    assert len(reached) == 1
+    assert post.call_count == 1
 
 
 def test_render_learnings_block_sanitizes_scope() -> None:

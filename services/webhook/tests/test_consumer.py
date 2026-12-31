@@ -1756,6 +1756,33 @@ def test_emit_queue_depth_missing_attributes_key_is_probe_failure(
     assert sum(1 for r in caplog.records if r.msg == "queue_depth_probe_failed") == 6
 
 
+def test_emit_queue_depth_reaches_an_installed_backend_with_the_switch_off(monkeypatch):
+    """#1699: queue depth is a kept signal, so the sweep asks whether anything
+    receives it, not whether one vendor is switched on."""
+    import observability as o
+
+    monkeypatch.delenv("GRUG_DATADOG_ENABLED", raising=False)
+    monkeypatch.delenv("DD_AGENT_HOST", raising=False)
+    monkeypatch.setenv("GRUG_RERUN_QUEUE_URL", _RERUN_URL)
+    seen = set()
+
+    class Rec(o.MetricsBackend):
+        def gauge(self, metric, value, tags=None):
+            seen.add(metric)
+
+    o.set_metrics_backend(Rec())
+    try:
+        with patch.object(
+            consumer._sqs_telemetry, "get_queue_attributes",
+            return_value={"Attributes": dict.fromkeys(_BOTH_ATTRS, "1")},
+        ):
+            n = consumer._emit_queue_depth_once()
+    finally:
+        o.set_metrics_backend(None)
+    assert n == len(consumer._TELEMETRY_QUEUE_NAMES)
+    assert {"grug.sqs.messages_visible", "grug.sqs.stalled"} <= seen
+
+
 def test_emit_queue_depth_skips_sweep_without_agent_host(monkeypatch, caplog):
     """Sweep-level guard: no DD_AGENT_HOST -> one warning per sweep (not
     12 per-emit lines) and zero pointless SQS calls."""

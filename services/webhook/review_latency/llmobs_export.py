@@ -28,6 +28,7 @@ import sys
 from contextlib import contextmanager
 from typing import Any, Iterator, Optional, Sequence
 
+from observability import TracingBackend, get_tracing_backend
 from sast_benchmark.backends import BenchBackend
 
 from .scoring import TrialResult
@@ -74,17 +75,11 @@ def maybe_enable() -> bool:
     ml_app = (os.getenv("DD_LLMOBS_ML_APP") or _DEFAULT_ML_APP).strip() or _DEFAULT_ML_APP
     site = (os.getenv("DD_SITE") or "datadoghq.com").strip() or "datadoghq.com"
     try:
-        from ddtrace.llmobs import LLMObs
-    except ImportError:
-        log.warning("review_latency_llmobs_ddtrace_missing")
-        return False
-    try:
-        LLMObs.enable(
-            ml_app=ml_app,
-            agentless_enabled=True,
-            site=site,
-            api_key=api_key,
-        )
+        if not get_tracing_backend().enable_agentless(
+            ml_app=ml_app, site=site, api_key=api_key,
+        ):
+            log.warning("review_latency_llmobs_ddtrace_missing")
+            return False
     except Exception as e:  # noqa: BLE001 - bakeoff must not die on o11y
         log.warning(
             "review_latency_llmobs_enable_failed",
@@ -104,9 +99,7 @@ def flush() -> None:
     if not _enabled:
         return
     try:
-        from ddtrace.llmobs import LLMObs
-
-        LLMObs.flush()
+        get_tracing_backend().flush_llm()
     except Exception as e:  # noqa: BLE001
         log.warning(
             "review_latency_llmobs_flush_failed",
@@ -120,7 +113,7 @@ class _TrialSpan:
     def __init__(
         self,
         *,
-        llmobs: Any,
+        llmobs: TracingBackend,
         span: Any,
         backend: BenchBackend,
         fixture_messages: Sequence[dict[str, str]],
@@ -180,7 +173,7 @@ class _TrialSpan:
 
         span_context: Optional[dict[str, Any]] = None
         try:
-            span_context = self._llmobs.export_span(span=self._span)
+            span_context = self._llmobs.export_span(self._span)
         except Exception:  # noqa: BLE001
             span_context = None
         if not span_context:
@@ -230,11 +223,7 @@ def trial_span(
     if not _enabled and not maybe_enable():
         yield _NoopTrialSpan()
         return
-    try:
-        from ddtrace.llmobs import LLMObs
-    except ImportError:
-        yield _NoopTrialSpan()
-        return
+    tracing = get_tracing_backend()
 
     # Open the span WITHOUT wrapping the yield: a try/except around a
     # @contextmanager yield catches the CALLER's with-body exception and a
@@ -243,14 +232,14 @@ def trial_span(
     span_cm = None
     handle: _TrialSpan | _NoopTrialSpan
     try:
-        span_cm = LLMObs.llm(
+        span_cm = tracing.llm_span(
             model_name=backend.model,
             model_provider=backend.name,
             name=_LLMOBS_NAME,
         )
         span = span_cm.__enter__()
         handle = _TrialSpan(
-            llmobs=LLMObs,
+            llmobs=tracing,
             span=span,
             backend=backend,
             fixture_messages=fixture_messages,

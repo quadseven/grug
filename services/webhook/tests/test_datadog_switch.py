@@ -155,7 +155,7 @@ def test_emitters_do_not_warn_about_a_missing_agent_host_when_off(monkeypatch, c
 
 def test_llmobs_seams_never_touch_the_sdk_when_off(monkeypatch, caplog):
     sdk = MagicMock()
-    monkeypatch.setattr(lc, "_LLMObs", sdk)
+    monkeypatch.setattr("ddtrace.llmobs.LLMObs", sdk)
     with caplog.at_level(logging.DEBUG):
         with lc._llmobs_llm(model_name="m", model_provider="p", name="x") as span:
             lc._llmobs_annotate(span=span, metrics={"input_tokens": 1})
@@ -168,7 +168,7 @@ def test_llmobs_seams_never_touch_the_sdk_when_off(monkeypatch, caplog):
 def test_llmobs_seams_call_the_sdk_when_on(monkeypatch):
     monkeypatch.setenv("GRUG_DATADOG_ENABLED", "true")
     sdk = MagicMock()
-    monkeypatch.setattr(lc, "_LLMObs", sdk)
+    monkeypatch.setattr("ddtrace.llmobs.LLMObs", sdk)
     lc._llmobs_llm(model_name="m", model_provider="p", name="x")
     lc._llmobs_annotate(metrics={"input_tokens": 1})
     lc._llmobs_submit_evaluation(label="l", metric_type="score", value=1)
