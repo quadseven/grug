@@ -9,14 +9,26 @@ a worker's database role can be granted this table and nothing else.
 `grug_kv` also holds the sign-in tokens and every repo's settings.
 
 Life of a row: pending -> leased -> done, or back to pending after a failure
-or a lost lease, or dead once MAX_ATTEMPTS claims are spent.
+or a lost lease, dead once MAX_ATTEMPTS claims are spent, or superseded when
+a newer pending snapshot for the same pull request and coalescing group takes
+its place.
 
 - `dedup_key` is the request id. A second enqueue of the same key is a no-op
-  while its row exists, whatever state that row is in.
+  while its row exists, whatever state that row is in. A row is kept until
+  retention, also after superseding, so a repeated old key can never re-enter
+  as a new job. The live queue forgets a key after five minutes; this store
+  keeps it for RETENTION_DAYS. A plain rerun of the same head carries the
+  same key each time, so a second click after `done` would do nothing; the
+  producer has to make that key its own.
 - Pending rows coalesce per pull request and `coalesce_key`: a newer pending
-  snapshot deletes an older pending row in the same group. A leased row is
-  never touched by coalescing. A failed or lost lease that would return to
-  pending beside a newer pending row becomes `superseded` instead.
+  snapshot marks an older pending row in the same group `superseded` and keeps
+  it until retention. `snapshot_order`, an integer from the caller (the
+  snapshot's time or number), gives the order; an older snapshot that arrives
+  late is stored as `superseded` at once and never replaces a newer pending
+  row. A leased row is never touched by coalescing. A failed or lost lease
+  that would return to pending beside a newer pending row becomes `superseded`
+  instead; beside an older pending row it returns to pending and supersedes
+  the older row.
 - At most one job per PULL REQUEST is leased at a time, so one slow pull
   request holds back only its own jobs. The claim skips a pull request that
   has a leased job, and the unique index `grug_rerun_job_one_lease_per_pr`
@@ -83,25 +95,58 @@ _EXISTS_SQL = """
 SELECT 1 FROM grug_rerun_job WHERE request_id = %(request_id)s
 """
 
-_SUPERSEDE_SQL = """
-DELETE FROM grug_rerun_job
+_NEWER_PENDING_SQL = """
+SELECT 1 FROM grug_rerun_job
 WHERE state = 'pending'
   AND coalesce_key <> ''
   AND coalesce_key = %(coalesce_key)s
   AND install_id = %(install_id)s
   AND repo = %(repo)s
   AND pr_number = %(pr_number)s
+  AND snapshot_order > %(snapshot_order)s
+  AND request_id <> %(request_id)s
+LIMIT 1
+"""
+
+_SUPERSEDE_SQL = """
+UPDATE grug_rerun_job
+SET state = 'superseded',
+    last_error = 'superseded by a newer pending snapshot',
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+WHERE state = 'pending'
+  AND coalesce_key <> ''
+  AND coalesce_key = %(coalesce_key)s
+  AND install_id = %(install_id)s
+  AND repo = %(repo)s
+  AND pr_number = %(pr_number)s
+  AND snapshot_order <= %(snapshot_order)s
   AND request_id <> %(request_id)s
 """
 
 _ENQUEUE_SQL = """
 INSERT INTO grug_rerun_job
     (request_id, install_id, repo, pr_number, kind, persona, coalesce_key,
-     priority, payload, not_before)
+     snapshot_order, priority, payload, not_before)
 VALUES (%(request_id)s, %(install_id)s, %(repo)s, %(pr_number)s, %(kind)s,
-        %(persona)s, %(coalesce_key)s, %(priority)s, %(payload)s,
+        %(persona)s, %(coalesce_key)s, %(snapshot_order)s, %(priority)s,
+        %(payload)s,
         CASE WHEN %(not_before)s > 0 THEN to_timestamp(%(not_before)s)
              ELSE clock_timestamp() END)
+ON CONFLICT (request_id) DO NOTHING
+RETURNING request_id
+"""
+
+_ENQUEUE_SUPERSEDED_SQL = """
+INSERT INTO grug_rerun_job
+    (request_id, install_id, repo, pr_number, kind, persona, coalesce_key,
+     snapshot_order, priority, payload, not_before, state, last_error)
+VALUES (%(request_id)s, %(install_id)s, %(repo)s, %(pr_number)s, %(kind)s,
+        %(persona)s, %(coalesce_key)s, %(snapshot_order)s, %(priority)s,
+        %(payload)s,
+        CASE WHEN %(not_before)s > 0 THEN to_timestamp(%(not_before)s)
+             ELSE clock_timestamp() END,
+        'superseded', 'superseded by a newer pending snapshot')
 ON CONFLICT (request_id) DO NOTHING
 RETURNING request_id
 """
@@ -153,79 +198,56 @@ WHERE request_id = %(request_id)s AND state = 'leased'
 RETURNING request_id
 """
 
-_FAIL_SQL = """
-WITH target AS (
-    SELECT request_id, install_id, repo, pr_number, coalesce_key, attempts
-    FROM grug_rerun_job
-    WHERE request_id = %(request_id)s AND state = 'leased'
-      AND lease_epoch = %(lease_epoch)s AND lease_expires_at > clock_timestamp()
-    FOR UPDATE
-),
-decided AS (
-    SELECT target.request_id,
-           CASE
-               WHEN target.attempts >= %(max_attempts)s THEN 'dead'
-               WHEN target.coalesce_key <> '' AND EXISTS (
-                   SELECT 1 FROM grug_rerun_job AS newer
-                   WHERE newer.state = 'pending'
-                     AND newer.install_id = target.install_id
-                     AND newer.repo = target.repo
-                     AND newer.pr_number = target.pr_number
-                     AND newer.coalesce_key = target.coalesce_key
-               ) THEN 'superseded'
-               ELSE 'pending'
-           END AS next_state
-    FROM target
-)
-UPDATE grug_rerun_job AS job
-SET state = decided.next_state,
-    available_at = clock_timestamp() + make_interval(secs => %(retry_in_seconds)s),
-    last_error = CASE WHEN decided.next_state = 'superseded'
-                      THEN 'superseded by a newer pending snapshot'
-                      ELSE %(error)s END,
-    lease_expires_at = NULL,
-    updated_at = clock_timestamp()
-FROM decided
-WHERE job.request_id = decided.request_id
-RETURNING job.request_id, job.state, job.attempts
+_LOCK_LEASE_SQL = """
+SELECT request_id, install_id, repo, pr_number, coalesce_key, snapshot_order,
+       attempts
+FROM grug_rerun_job
+WHERE request_id = %(request_id)s AND state = 'leased'
+  AND lease_epoch = %(lease_epoch)s AND lease_expires_at > clock_timestamp()
+FOR UPDATE
 """
 
-_REAP_SQL = """
-WITH lost AS (
-    SELECT request_id, install_id, repo, pr_number, coalesce_key, attempts
-    FROM grug_rerun_job
-    WHERE state = 'leased' AND lease_expires_at <= clock_timestamp()
-    ORDER BY request_id
-    LIMIT %(limit)s
-    FOR UPDATE SKIP LOCKED
-),
-decided AS (
-    SELECT lost.request_id, lost.attempts,
-           CASE
-               WHEN lost.attempts >= %(max_attempts)s THEN 'dead'
-               WHEN lost.coalesce_key <> '' AND EXISTS (
-                   SELECT 1 FROM grug_rerun_job AS newer
-                   WHERE newer.state = 'pending'
-                     AND newer.install_id = lost.install_id
-                     AND newer.repo = lost.repo
-                     AND newer.pr_number = lost.pr_number
-                     AND newer.coalesce_key = lost.coalesce_key
-               ) THEN 'superseded'
-               ELSE 'pending'
-           END AS next_state
-    FROM lost
-)
-UPDATE grug_rerun_job AS job
-SET state = decided.next_state,
-    available_at = clock_timestamp(),
-    last_error = CASE WHEN decided.next_state = 'superseded'
-                      THEN 'superseded by a newer pending snapshot'
-                      ELSE 'lease expired' END,
+_REAP_CANDIDATES_SQL = """
+SELECT request_id, install_id, repo, pr_number, coalesce_key, snapshot_order,
+       attempts
+FROM grug_rerun_job
+WHERE state = 'leased' AND lease_expires_at <= clock_timestamp()
+ORDER BY request_id
+LIMIT %(limit)s
+FOR UPDATE SKIP LOCKED
+"""
+
+_PENDING_SIBLING_SQL = """
+SELECT request_id, snapshot_order FROM grug_rerun_job
+WHERE state = 'pending'
+  AND coalesce_key <> ''
+  AND coalesce_key = %(coalesce_key)s
+  AND install_id = %(install_id)s
+  AND repo = %(repo)s
+  AND pr_number = %(pr_number)s
+  AND request_id <> %(request_id)s
+FOR UPDATE
+"""
+
+_MARK_SUPERSEDED_SQL = """
+UPDATE grug_rerun_job
+SET state = 'superseded',
+    last_error = 'superseded by a newer pending snapshot',
     lease_expires_at = NULL,
     updated_at = clock_timestamp()
-FROM decided
-WHERE job.request_id = decided.request_id
-RETURNING job.request_id, job.state, job.attempts
+WHERE request_id = %(request_id)s AND state = 'pending'
+RETURNING request_id
+"""
+
+_RESOLVE_LEASE_SQL = """
+UPDATE grug_rerun_job
+SET state = %(state)s,
+    available_at = clock_timestamp() + make_interval(secs => %(retry_in_seconds)s),
+    last_error = %(error)s,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+WHERE request_id = %(request_id)s
+RETURNING request_id, state, attempts
 """
 
 _STATUS_SQL = """
@@ -285,21 +307,27 @@ def enqueue_rerun_job(
     pr_number: int,
     kind: str,
     payload: dict[str, Any],
+    snapshot_order: int,
     persona: str = "elder",
     not_before: float = 0.0,
     coalesce_key: str = "",
 ) -> bool:
     """Store one job. True = a new row; False = this dedup key already has one.
 
-    With a non-empty `coalesce_key`, a newer pending job replaces any older
-    pending job of the same pull request and group. A leased row is never
-    replaced; its row is left for its worker. The request id check runs first,
-    so a repeat of the same dedup key keeps the first job.
+    `snapshot_order` is the caller's order for the snapshot (its time or
+    number). With a non-empty `coalesce_key`, a newer pending job marks any
+    older pending job of the same pull request and group `superseded`; an
+    older incoming job is stored as `superseded` at once and does not replace
+    a newer pending job. A leased row is never replaced; its row is left for
+    its worker. The request id check runs first, so a repeat of the same dedup
+    key keeps the first row, whatever state it is in.
     """
     if not dedup_key:
         raise ValueError("dedup_key must be non-empty")
     if not repo:
         raise ValueError("repo must be non-empty")
+    if isinstance(snapshot_order, bool) or not isinstance(snapshot_order, int):
+        raise ValueError("snapshot_order must be an integer")
     priority = priority_for_kind(kind)
     params = {
         "request_id": dedup_key,
@@ -309,6 +337,7 @@ def enqueue_rerun_job(
         "kind": kind,
         "persona": persona,
         "coalesce_key": coalesce_key,
+        "snapshot_order": snapshot_order,
         "priority": priority,
         "payload": Json(payload),
         "not_before": float(not_before),
@@ -319,12 +348,15 @@ def enqueue_rerun_job(
                 if conn.execute(_EXISTS_SQL, params).fetchone() is not None:
                     return False
                 if coalesce_key:
+                    if conn.execute(_NEWER_PENDING_SQL, params).fetchone() is not None:
+                        row = conn.execute(_ENQUEUE_SUPERSEDED_SQL, params).fetchone()
+                        return row is not None
                     conn.execute(_SUPERSEDE_SQL, params)
                 row = conn.execute(_ENQUEUE_SQL, params).fetchone()
             return row is not None
         except UniqueViolation:
             # Another enqueue committed a pending row in this coalescing group
-            # between our delete and insert. Look again so the newer one wins.
+            # between our check and insert. Look again so the order decides.
             if attempt + 1 >= _ENQUEUE_TRIES:
                 raise
             log.info(
@@ -384,28 +416,78 @@ def complete_rerun_job(
     return row is not None
 
 
+def _resolve_requeue(
+    conn: Any,
+    row: tuple[Any, ...],
+    *,
+    retry_in_seconds: int,
+    error: str,
+) -> str:
+    """Resolve a locked leased row that failed or lost its lease.
+
+    Returns the state it received: dead at the attempts cap, superseded
+    beside a newer pending snapshot, or pending. Beside an older pending
+    snapshot the older row is superseded and this row becomes pending."""
+    (
+        request_id, install_id, repo, pr_number, coalesce_key, snapshot_order,
+        attempts,
+    ) = row
+    base = {
+        "request_id": request_id,
+        "retry_in_seconds": retry_in_seconds,
+    }
+    if attempts >= MAX_ATTEMPTS:
+        conn.execute(_RESOLVE_LEASE_SQL, {
+            **base, "state": "dead", "error": error,
+        })
+        return "dead"
+    if coalesce_key:
+        sibling = conn.execute(_PENDING_SIBLING_SQL, {
+            "request_id": request_id,
+            "install_id": install_id,
+            "repo": repo,
+            "pr_number": pr_number,
+            "coalesce_key": coalesce_key,
+        }).fetchone()
+        if sibling is not None:
+            sibling_id, sibling_order = sibling
+            if sibling_order >= snapshot_order:
+                conn.execute(_RESOLVE_LEASE_SQL, {
+                    **base, "state": "superseded",
+                    "error": "superseded by a newer pending snapshot",
+                })
+                return "superseded"
+            conn.execute(_MARK_SUPERSEDED_SQL, {"request_id": sibling_id})
+    resolved = conn.execute(_RESOLVE_LEASE_SQL, {
+        **base, "state": "pending", "error": error,
+    }).fetchone()
+    if resolved is None:
+        return "gone"
+    return str(resolved[1])
+
+
 def fail_rerun_job(
     request_id: str, *, lease_epoch: int, error: str, retry_in_seconds: int = 0,
 ) -> bool:
     """Give up this attempt: the job is due again after `retry_in_seconds`,
     dead when it was the last one, or superseded when a newer pending row for
-    the same pull request and coalescing group already waits. False = the
+    the same pull request and coalescing group already waits. Beside an older
+    pending row it becomes pending and supersedes that older row. False = the
     lease was lost."""
-    params = {
-        "request_id": request_id, "lease_epoch": lease_epoch, "error": error,
-        "retry_in_seconds": retry_in_seconds, "max_attempts": MAX_ATTEMPTS,
-    }
+    params = {"request_id": request_id, "lease_epoch": lease_epoch}
     for attempt in range(_CLAIM_TRIES):
         try:
             with get_pool().connection() as conn:
-                row = conn.execute(_FAIL_SQL, params).fetchone()
-            if row is None:
-                return False
-            _log_if_dead(*row)
+                row = conn.execute(_LOCK_LEASE_SQL, params).fetchone()
+                if row is None:
+                    return False
+                state = _resolve_requeue(
+                    conn, row, retry_in_seconds=retry_in_seconds, error=error)
+            _log_if_dead(row[0], state, row[6])
             return True
         except UniqueViolation:
             # A newer pending snapshot raced the requeue. Look again: the
-            # retry sees it and marks this row superseded.
+            # retry sees it and orders the two rows by snapshot_order.
             if attempt + 1 >= _CLAIM_TRIES:
                 raise
             log.info(
@@ -417,17 +499,23 @@ def fail_rerun_job(
 
 def reap_expired_rerun_leases() -> int:
     """Take back jobs whose worker stopped renewing: due again now, dead when
-    that was the last attempt, or superseded when a newer pending snapshot
-    already waits. Returns how many were handled."""
+    that was the last attempt, superseded beside a newer pending snapshot, or
+    pending beside an older one (which it supersedes). Returns how many were
+    handled."""
     for attempt in range(_CLAIM_TRIES):
         try:
             with get_pool().connection() as conn:
-                rows = conn.execute(_REAP_SQL, {
-                    "max_attempts": MAX_ATTEMPTS, "limit": _SWEEP_LIMIT,
-                }).fetchall()
-            for row in rows:
-                _log_if_dead(*row)
-            return len(rows)
+                rows = conn.execute(
+                    _REAP_CANDIDATES_SQL, {"limit": _SWEEP_LIMIT},
+                ).fetchall()
+                outcomes = []
+                for row in rows:
+                    state = _resolve_requeue(
+                        conn, row, retry_in_seconds=0, error="lease expired")
+                    outcomes.append((row[0], state, row[6]))
+            for outcome in outcomes:
+                _log_if_dead(*outcome)
+            return len(outcomes)
         except UniqueViolation:
             if attempt + 1 >= _CLAIM_TRIES:
                 raise

@@ -80,6 +80,7 @@ def _enqueue(
     payload=None,
     not_before=0.0,
     coalesce_key="review:elder",
+    snapshot_order=1,
 ):
     return store.enqueue_rerun_job(
         dedup_key=dedup,
@@ -91,6 +92,7 @@ def _enqueue(
         payload=payload if payload is not None else {"snapshot": dedup},
         not_before=not_before,
         coalesce_key=coalesce_key,
+        snapshot_order=snapshot_order,
     )
 
 
@@ -485,20 +487,50 @@ def test_retention_neither_waits_for_nor_blocks_other_work(store, rival):
 
 
 def test_newer_pending_snapshot_supersedes_the_older_pending_row(store):
-    assert _enqueue(store, dedup="old", pr=1, payload={"snapshot": "old"})
-    assert _enqueue(store, dedup="new", pr=1, payload={"snapshot": "new"})
+    assert _enqueue(store, dedup="old", pr=1, payload={"snapshot": "old"},
+                    snapshot_order=1)
+    assert _enqueue(store, dedup="new", pr=1, payload={"snapshot": "new"},
+                    snapshot_order=2)
 
-    rows = _sql("SELECT request_id FROM grug_rerun_job")
-    assert rows == [("new",)]
+    rows = dict(_sql("SELECT request_id, state FROM grug_rerun_job"))
+    assert rows == {"old": "superseded", "new": "pending"}
     job = store.claim_rerun_job(owner="w")
     assert (job.request_id, job.payload) == ("new", {"snapshot": "new"})
 
 
+def test_a_repeat_of_a_superseded_key_keeps_the_newer_pending_row(store):
+    # Merge-4 on the first head: a repeat of the old key must not delete the
+    # newer row or store the old snapshot again.
+    assert _enqueue(store, dedup="a", pr=1, snapshot_order=1)
+    assert _enqueue(store, dedup="b", pr=1, snapshot_order=2)
+    assert _enqueue(store, dedup="a", pr=1, snapshot_order=1) is False
+
+    rows = dict(_sql("SELECT request_id, state FROM grug_rerun_job"))
+    assert rows == {"a": "superseded", "b": "pending"}
+    job = store.claim_rerun_job(owner="w")
+    assert job.request_id == "b"
+
+
+def test_an_older_snapshot_does_not_replace_a_newer_pending_row(store):
+    # Merge-4 on the first head: an older snapshot stored again with a defer
+    # time is superseded at once and does not hold back the newer pending row.
+    assert _enqueue(store, dedup="b", pr=1, snapshot_order=2)
+    assert _enqueue(store, dedup="a", pr=1, snapshot_order=1,
+                    not_before=time.time() + 3600)
+
+    assert store.get_rerun_job("a").state == "superseded"
+    assert store.get_rerun_job("b").state == "pending"
+    job = store.claim_rerun_job(owner="w")
+    assert job.request_id == "b"
+
+
 def test_a_leased_row_is_never_superseded(store):
-    assert _enqueue(store, dedup="old", pr=1, payload={"snapshot": "old"})
+    assert _enqueue(store, dedup="old", pr=1, payload={"snapshot": "old"},
+                    snapshot_order=1)
     held = store.claim_rerun_job(owner="w1")
     assert held.request_id == "old"
-    assert _enqueue(store, dedup="new", pr=1, payload={"snapshot": "new"})
+    assert _enqueue(store, dedup="new", pr=1, payload={"snapshot": "new"},
+                    snapshot_order=2)
 
     assert store.get_rerun_job("old").state == "leased"
     assert store.get_rerun_job("new").state == "pending"
@@ -510,9 +542,11 @@ def test_a_leased_row_is_never_superseded(store):
 
 
 def test_an_expired_lease_superseded_by_a_newer_pending_row_is_not_retried(store):
-    assert _enqueue(store, dedup="old", pr=1, payload={"snapshot": "old"})
+    assert _enqueue(store, dedup="old", pr=1, payload={"snapshot": "old"},
+                    snapshot_order=1)
     held = store.claim_rerun_job(owner="w1")
-    assert _enqueue(store, dedup="new", pr=1, payload={"snapshot": "new"})
+    assert _enqueue(store, dedup="new", pr=1, payload={"snapshot": "new"},
+                    snapshot_order=2)
     _expire_lease("old")
 
     assert store.reap_expired_rerun_leases() == 1
@@ -522,16 +556,48 @@ def test_an_expired_lease_superseded_by_a_newer_pending_row_is_not_retried(store
     assert store.get_rerun_job("old").attempts == held.attempts
 
 
-def test_a_failed_lease_does_not_requeue_beside_a_newer_pending_row(store):
-    assert _enqueue(store, dedup="old", pr=1, payload={"snapshot": "old"})
+def test_a_reaped_lease_beside_an_older_pending_row_returns_to_pending(store):
+    assert _enqueue(store, dedup="new", pr=1, snapshot_order=2)
     held = store.claim_rerun_job(owner="w1")
-    assert _enqueue(store, dedup="new", pr=1, payload={"snapshot": "new"})
+    assert held.request_id == "new"
+    assert _enqueue(store, dedup="old", pr=1, snapshot_order=1)
+    assert store.get_rerun_job("old").state == "pending"
+    _expire_lease("new")
+
+    assert store.reap_expired_rerun_leases() == 1
+    assert store.get_rerun_job("new").state == "pending"
+    assert store.get_rerun_job("old").state == "superseded"
+    job = store.claim_rerun_job(owner="w2")
+    assert job.request_id == "new"
+
+
+def test_a_failed_lease_does_not_requeue_beside_a_newer_pending_row(store):
+    assert _enqueue(store, dedup="old", pr=1, payload={"snapshot": "old"},
+                    snapshot_order=1)
+    held = store.claim_rerun_job(owner="w1")
+    assert _enqueue(store, dedup="new", pr=1, payload={"snapshot": "new"},
+                    snapshot_order=2)
     assert store.fail_rerun_job(
         "old", lease_epoch=held.lease_epoch, error="GitHub 503")
 
     assert store.get_rerun_job("old").state == "superseded"
     job = store.claim_rerun_job(owner="w2")
     assert (job.request_id, job.payload) == ("new", {"snapshot": "new"})
+
+
+def test_a_failed_lease_beside_an_older_pending_row_returns_to_pending(store):
+    assert _enqueue(store, dedup="new", pr=1, snapshot_order=2)
+    held = store.claim_rerun_job(owner="w1")
+    assert held.request_id == "new"
+    assert _enqueue(store, dedup="old", pr=1, snapshot_order=1)
+    assert store.get_rerun_job("old").state == "pending"
+    assert store.fail_rerun_job(
+        "new", lease_epoch=held.lease_epoch, error="GitHub 503")
+
+    assert store.get_rerun_job("new").state == "pending"
+    assert store.get_rerun_job("old").state == "superseded"
+    job = store.claim_rerun_job(owner="w2")
+    assert job.request_id == "new"
 
 
 def test_coalescing_is_scoped_by_pr_and_group(store):
@@ -548,14 +614,18 @@ def test_coalescing_is_scoped_by_pr_and_group(store):
 def test_concurrent_newer_snapshots_leave_one_pending_row(store):
     created = _in_threads(
         *[lambda n=n: _enqueue(
-            store, dedup=f"snap-{n}", pr=1, payload={"snapshot": n})
+            store, dedup=f"snap-{n}", pr=1, payload={"snapshot": n},
+            snapshot_order=n)
           for n in range(4)])
 
     assert created == [True, True, True, True]
-    rows = _sql(
-        "SELECT request_id, state FROM grug_rerun_job WHERE pr_number = 1")
-    assert len(rows) == 1
-    assert rows[0][1] == "pending"
+    pending = _sql(
+        "SELECT request_id, state, snapshot_order FROM grug_rerun_job "
+        "WHERE pr_number = 1 AND state = 'pending'")
+    assert pending == [("snap-3", "pending", 3)]
+    assert _sql(
+        "SELECT count(*) FROM grug_rerun_job "
+        "WHERE pr_number = 1 AND state = 'superseded'") == [(3,)]
 
 
 def test_a_slow_pr_holds_back_only_itself(store):

@@ -150,6 +150,7 @@ CREATE TABLE IF NOT EXISTS grug_rerun_job (
     kind             text NOT NULL,
     persona          text NOT NULL,
     coalesce_key     text NOT NULL DEFAULT '',
+    snapshot_order   bigint NOT NULL DEFAULT 0,
     priority         integer NOT NULL,
     payload          json NOT NULL,
     result           json,
