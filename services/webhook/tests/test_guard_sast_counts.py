@@ -22,16 +22,15 @@ def _paths():
     return [path for path, _ in planted.values()]
 
 
-def _scanner(scanned=None):
+def _scanner(scanned=None, *, version=None):
     def scan(hunks, *, file_contents, engine, scan_report):
         assert engine == "opengrep"
         assert len(hunks) == len(file_contents)
         paths = set(file_contents) if scanned is None else set(scanned)
-        scan_report(
-            {"paths": {"scanned": [f"/scan/{path}" for path in paths]}},
-            "/scan/",
-            set(file_contents),
-        )
+        report = {"paths": {"scanned": [f"/scan/{path}" for path in paths]}}
+        if version is not None:
+            report["version"] = version
+        scan_report(report, "/scan/", set(file_contents))
         return tuple(
             sast.Candidate("sample", path, 1, "sample")
             for path in file_contents
@@ -129,7 +128,7 @@ def test_scan_gate_reports_candidates_per_planted_file():
 def test_scan_gate_refuses_an_unscanned_swift_file():
     scanned = set(_paths()) - {"Sources/Files.swift"}
     with pytest.raises(RuntimeError, match="did not scan every planted file"):
-        measure_scan_gate(scanner=_scanner(scanned))
+        measure_scan_gate(scanner=_scanner(scanned), engine_version="1.27.1")
 
 
 def test_scan_gate_counts_the_silent_coverage_lines_during_a_scan():
@@ -162,6 +161,25 @@ def test_scan_gate_refuses_a_record_without_an_engine_version(monkeypatch):
     monkeypatch.setattr(guard_sast_counts, "_engine_version", lambda: None)
     with pytest.raises(RuntimeError, match="engine version"):
         measure_scan_gate(scanner=_scanner())
+
+
+def test_scan_gate_refuses_a_real_scan_without_a_reported_engine_version(monkeypatch):
+    monkeypatch.setattr(guard_sast_counts.shutil, "which", lambda _name: "/fake/opengrep")
+    monkeypatch.setattr(guard_sast_counts, "scan_candidates", _scanner())
+    with pytest.raises(RuntimeError, match="engine version"):
+        measure_scan_gate()
+
+
+def test_scan_gate_real_scan_reads_the_engine_version_from_its_report(monkeypatch):
+    monkeypatch.setattr(guard_sast_counts.shutil, "which", lambda _name: "/fake/opengrep")
+    monkeypatch.setattr(guard_sast_counts, "scan_candidates", _scanner(version="9.9.9"))
+    report = measure_scan_gate()
+    assert report["opengrep_version"] == "9.9.9"
+    assert report["counts"] == {
+        "python": {"planted": 2, "candidates": 2},
+        "yaml": {"planted": 3, "candidates": 3},
+        "swift": {"planted": 6, "candidates": 6},
+    }
 
 
 @pytest.mark.skipif(shutil.which("opengrep") is None, reason="no opengrep on PATH")
