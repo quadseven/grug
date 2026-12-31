@@ -45,7 +45,7 @@ test: webhook-test api-test scripts-test
 # It ends with review-lint, so CI's scripts-test step and `make test` both
 # fail on an Elder lint finding before Elder sees the PR.
 scripts-test:
-	uv run --python 3.13 --with pytest --with boto3 --with moto --with httpx --with pyjwt --with cryptography --with pyyaml --with 'psycopg[binary,pool]' pytest scripts/tests/ tests/ -q
+	uv run --python 3.13 --with pytest --with boto3 --with moto --with httpx --with pyjwt --with cryptography --with pyyaml --with 'psycopg[binary,pool]' pytest scripts/tests/ tests/ -q --durations=20
 	$(MAKE) review-lint
 
 # Elder's own lint selection (ruff S, B, ASYNC from lint.py) on the lines
@@ -77,12 +77,12 @@ webhook-test:
 		echo "FATAL: store-backed tests would SKIP in CI (GRUG_TEST_DATABASE_URL unset) - a skipped gate is a silent pass (audit H4)"; exit 1; fi
 	@if [ -n "$$CI" ] && ! command -v opengrep >/dev/null 2>&1 && ! command -v semgrep >/dev/null 2>&1; then \
 		echo "FATAL: SAST engine-backed rule tests (test_sast_rules.py, test_sast.py) would SKIP in CI (no opengrep/semgrep on PATH) - a skipped gate is a silent pass, the same shape as the ruff evidence layer sitting dead for weeks (#859)"; exit 1; fi
-	cd services/webhook && uv run --python 3.13 --with pytest --with httpx --with pyjwt --with cryptography --with boto3 --with moto --with 'fastapi>=0.115,<0.120' --with 'psycopg[binary,pool]' --with 'ddtrace>=3.5,<4' --with 'datadog-lambda>=6.107,<7' --with 'ruff>=0.16,<0.17' pytest tests/ -q
+	cd services/webhook && uv run --python 3.13 --with pytest --with httpx --with pyjwt --with cryptography --with boto3 --with moto --with 'fastapi>=0.115,<0.120' --with 'psycopg[binary,pool]' --with 'ddtrace>=3.5,<4' --with 'datadog-lambda>=6.107,<7' --with 'ruff>=0.16,<0.17' pytest tests/ -q --durations=20
 
 api-test:
 	@if [ -n "$$CI" ] && [ -z "$$GRUG_TEST_DATABASE_URL" ]; then \
 		echo "FATAL: store-backed tests would SKIP in CI (GRUG_TEST_DATABASE_URL unset) - a skipped gate is a silent pass (audit H4)"; exit 1; fi
-	cd services/api && uv run --python 3.13 --with pytest --with httpx --with pyjwt --with cryptography --with boto3 --with moto --with pydantic --with 'fastapi>=0.115,<0.120' --with 'psycopg[binary,pool]' pytest tests/ -q
+	cd services/api && uv run --python 3.13 --with pytest --with httpx --with pyjwt --with cryptography --with boto3 --with moto --with pydantic --with 'fastapi>=0.115,<0.120' --with 'psycopg[binary,pool]' pytest tests/ -q --durations=20
 
 # Real-Postgres store tests (#354). REQUIRE a reachable Postgres via
 # GRUG_TEST_DATABASE_URL (CI: workflow service container) - they skip
@@ -90,7 +90,7 @@ api-test:
 pg-test:
 	@if [ -n "$$CI" ] && [ -z "$$GRUG_TEST_DATABASE_URL" ]; then \
 		echo "FATAL: pg tests would SKIP in CI (GRUG_TEST_DATABASE_URL unset) - a skipped gate is a silent pass (audit H4)"; exit 1; fi
-	cd services/api && uv run --python 3.13 --with pytest --with "psycopg[binary,pool]" --with boto3 --with cryptography pytest tests/test_pg_rerun_job_store.py tests/test_pg_fallback_job_store.py tests/test_pg_stores.py -q -rs
+	cd services/api && uv run --python 3.13 --with pytest --with "psycopg[binary,pool]" --with boto3 --with cryptography pytest tests/test_pg_rerun_job_store.py tests/test_pg_fallback_job_store.py tests/test_pg_stores.py -q -rs --durations=20
 
 pulumi-preview:
 	cd infra/pulumi && uv sync && pulumi preview --stack dev
