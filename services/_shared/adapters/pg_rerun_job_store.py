@@ -553,13 +553,13 @@ def get_rerun_job(request_id: str) -> JobStatus | None:
     return JobStatus(*row) if row is not None else None
 
 
-def purge_old_rerun_jobs() -> int:
-    """Delete rows untouched for RETENTION_DAYS, up to _SWEEP_LIMIT a call:
+def purge_old_rerun_jobs(*, limit: int = _SWEEP_LIMIT) -> int:
+    """Delete rows untouched for RETENTION_DAYS, up to `limit` a call:
     done, dead, superseded, and pending ones no worker took. A leased row is
     never deleted. Returns how many went."""
     with get_pool().connection() as conn:
         rows = conn.execute(
-            _PURGE_SQL, {"days": RETENTION_DAYS, "limit": _SWEEP_LIMIT},
+            _PURGE_SQL, {"days": RETENTION_DAYS, "limit": limit},
         ).fetchall()
     return len(rows)
 
