@@ -230,6 +230,22 @@ def test_quarantined_evidence_alone_keeps_the_batched_prompt():
     assert messages[0]["content"].startswith(_REFUTE_SYSTEM_PROMPT)
 
 
+def test_the_refute_gate_asks_for_its_reasons_before_its_verdict():
+    """#1143: a verdict written first is not changed by the reasons after it."""
+    from llm_client import _build_judge_messages
+
+    system = _build_judge_messages(
+        [{"rule_name": "r", "file": "src/db.py", "line": 2, "severity": "high",
+          "message": "m"}],
+        _evidence(),
+        refute=True,
+    )[0]["content"]
+
+    shape = system[system.index('{"verdicts": [{'):]
+    order = [shape.index(f'"{key}"') for key in ("reasoning", "is_real_bug", "confidence")]
+    assert order == sorted(order)
+
+
 def test_one_failed_ledger_write_keeps_the_other_rows(monkeypatch):
     import adapters.install_store as store
 
