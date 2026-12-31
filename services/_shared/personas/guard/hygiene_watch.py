@@ -62,6 +62,7 @@ import public_text
 from adapters.install_store import (
     claim_hygiene_watch_report, get_repo_config, release_hygiene_watch_report,
 )
+from personas.guard.report_issue import find_open_report
 
 log = logging.getLogger(
     f"{os.getenv('DD_SERVICE', 'grug')}.persona.guard.hygiene_watch"
@@ -419,23 +420,7 @@ def _report_body(violations: list[Violation], *, dead_ref_configured: bool) -> s
 
 
 def _existing_report(token: str, owner: str, repo: str) -> int | None:
-    """Open hygiene-report issue number, or None. Identified by the BODY
-    MARKER, never the title - a title-substring match could overwrite an
-    unrelated user issue, and a retitled bot report would duplicate
-    (the #492 lesson dep_watch already paid for)."""
-    resp = httpx.get(
-        f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/issues",
-        params={"state": "open", "per_page": 50},
-        headers=_api_headers(token),
-        timeout=_FETCH_TIMEOUT,
-    )
-    resp.raise_for_status()
-    for issue in resp.json() or []:
-        if issue.get("pull_request"):
-            continue
-        if _REPORT_MARKER in (issue.get("body") or ""):
-            return int(issue["number"])
-    return None
+    return find_open_report(token, owner, repo, _REPORT_MARKER)
 
 
 def _write_report(
