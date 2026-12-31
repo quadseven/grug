@@ -97,6 +97,18 @@ def test_a_failed_push_is_reported_and_no_pull_request_is_opened():
     assert not any(call[:3] == ["gh", "pr", "create"] for call in calls)
 
 
+def test_a_failed_pull_request_opening_names_the_branch():
+    # merge-1 review point 4: when the opening fails after the push, the error
+    # must name the branch that holds the recorded baseline.
+    run, calls = _fake_run(changed=True, fail_on="pr")
+    with pytest.raises(publish_pr.PublishError, match="elder-eval-baseline-7-1"):
+        publish_pr.publish(
+            _BASELINE, repo="quadseven/grug", branch="elder-eval-baseline-7-1",
+            title="Record the Elder eval baseline", run=run,
+        )
+    assert ["git", "push", "origin", "elder-eval-baseline-7-1"] in calls
+
+
 def test_a_missing_baseline_is_refused_before_any_git_command(tmp_path):
     # Rejected path: --record promises the file exists; a missing path must
     # fail rather than read as "unchanged" and report success.
@@ -128,33 +140,73 @@ def _workflow() -> dict:
     return result
 
 
-def _steps() -> list[dict]:
-    return _workflow()["jobs"]["eval"]["steps"]
+def _job(name: str) -> dict:
+    return _workflow()["jobs"][name]
 
 
-def test_the_record_job_has_the_permissions_to_push_a_branch_and_open_a_pull_request():
-    # Ticket box 2 requires the record run to publish itself; for that the job's
-    # GitHub token needs contents: write (branch push) and pull-requests: write.
+def _job_steps(name: str) -> list[dict]:
+    return _job(name)["steps"]
+
+
+def test_the_eval_job_has_no_write_right():
+    # merge-1 review point 1: the job that joins the tailnet, reaches LLM
+    # backends and reads foreign diffs must stay contents: read only.
     doc = _workflow()
-    perms = doc["jobs"]["eval"].get("permissions") or doc.get("permissions") or {}
+    top = doc.get("permissions") or {}
+    assert top.get("contents") == "read"
+    assert "write" not in (top.get("pull-requests") or "")
+    eval_perms = _job("eval").get("permissions") or {}
+    assert "write" not in (eval_perms.get("contents") or "")
+    assert "write" not in (eval_perms.get("pull-requests") or "")
+
+
+def test_the_publish_job_has_the_write_rights_and_no_secret_but_the_token():
+    # merge-1 review point 1: a second job, needs: eval, only on record, no
+    # tailnet, no uv, no backend secrets, carries the write rights and helper.
+    job = _job("publish")
+    assert job.get("needs") == "eval"
+    condition = str(job.get("if", ""))
+    assert "success()" in condition and "inputs.mode == 'record'" in condition
+    perms = job.get("permissions") or {}
     assert perms.get("contents") == "write"
     assert perms.get("pull-requests") == "write"
+    text = yaml.safe_dump(job)
+    assert "join-tailnet" not in text
+    assert "uv run" not in text
+    assert "secrets." not in text
+    assert "environment" not in job
+    token_envs = [
+        str(step.get("env", {}).get("GH_TOKEN", ""))
+        for step in job["steps"] if "GH_TOKEN" in (step.get("env") or {})
+    ]
+    assert token_envs == ["${{ github.token }}"]
 
 
-def test_the_record_job_runs_the_publish_helper_and_no_longer_uploads_the_baseline_artifact():
-    # Ticket box 2: the manual path was the elder-eval-baseline artifact; the
-    # record run now commits the file and opens the pull request in the job.
-    steps = _steps()
+def test_the_record_job_keeps_the_baseline_artifact_and_the_publish_job_downloads_it():
+    # merge-1 review point 4: the artifact stays on the eval job so a failed
+    # opening does not lose the 90-minute record; the publish job downloads it.
+    eval_upload = [
+        step for step in _job_steps("eval")
+        if "upload-artifact" in str(step.get("uses", ""))
+        and (step.get("with") or {}).get("name") == "elder-eval-baseline"
+    ]
+    assert len(eval_upload) == 1
+    publish_download = [
+        step for step in _job_steps("publish")
+        if "download-artifact" in str(step.get("uses", ""))
+        and (step.get("with") or {}).get("name") == "elder-eval-baseline"
+    ]
+    assert len(publish_download) == 1
+
+
+def test_the_publish_job_runs_the_publish_helper():
+    # Ticket box 2 and merge-1 review point 1: the publish job calls the helper
+    # on the downloaded baseline path.
+    steps = _job_steps("publish")
     names = [step.get("name", "") for step in steps]
-    assert "Run Elder eval" in names
     assert "Open a pull request with the recorded baseline" in names
-    assert "Upload recorded baseline" not in names
     publish = steps[names.index("Open a pull request with the recorded baseline")]
-    condition = str(publish.get("if", ""))
-    assert "success()" in condition and "inputs.mode == 'record'" in condition
     run = str(publish.get("run", ""))
     assert "gh auth setup-git" in run
     assert "scripts/elder_eval_baseline_pr.py" in run
     assert _BASELINE in run
-    assert "GH_TOKEN" in (publish.get("env") or {})
-    assert names.index("Open a pull request with the recorded baseline") > names.index("Run Elder eval")

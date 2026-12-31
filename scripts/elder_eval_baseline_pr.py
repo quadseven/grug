@@ -79,14 +79,20 @@ def publish(
     run(["git", "commit", "-m", title])
     run(["git", "push", "origin", branch])
     body = pull_request_body(baseline, run_url)
-    return run([
-        "gh", "pr", "create",
-        "--repo", repo,
-        "--base", base,
-        "--head", branch,
-        "--title", title,
-        "--body", body,
-    ]).strip()
+    try:
+        url = run([
+            "gh", "pr", "create",
+            "--repo", repo,
+            "--base", base,
+            "--head", branch,
+            "--title", title,
+            "--body", body,
+        ])
+    except PublishError as exc:
+        raise PublishError(
+            f"recorded baseline is on branch {branch}, but opening the pull request failed: {exc}"
+        ) from exc
+    return url.strip()
 
 
 def _file_exists(path: str) -> bool:
