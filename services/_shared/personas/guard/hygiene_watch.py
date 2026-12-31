@@ -382,8 +382,8 @@ def _fetch_file(token: str, owner: str, repo: str, path: str) -> str | None:
 
 def _report_body(violations: list[Violation], *, dead_ref_configured: bool) -> str:
     lines = [
-        "Grug Guard walk the OLD trails, not just the new ones. These",
-        "wounds already on the main path - nobody cut them today, so",
+        "Grug Guard walk the OLD trails, not just the new ones. These "
+        "wounds already on the main path - nobody cut them today, so "
         "nobody saw them. Bind them before they bleed the tribe.",
         "",
         "| File | Line | Category | What Grug see |",
@@ -397,10 +397,10 @@ def _report_body(violations: list[Violation], *, dead_ref_configured: bool) -> s
         )
     lines += [
         "",
-        "These are PRE-EXISTING violations on the default branch, not new",
-        "ones - the diff-time linter only sees lines a PR touches. Each rule",
-        "honours the same inline `# hygiene: allow-...` opt-out as the",
-        "diff-time check. Re-checked weekly while hygiene-watch is enabled;",
+        "These are PRE-EXISTING violations on the default branch, not new "
+        "ones - the diff-time linter only sees lines a PR touches. Each rule "
+        "honours the same inline `# hygiene: allow-...` opt-out as the "
+        "diff-time check. Re-checked weekly while hygiene-watch is enabled; "
         "this report refreshes rather than duplicates.",
     ]
     if not dead_ref_configured:
@@ -409,9 +409,9 @@ def _report_body(violations: list[Violation], *, dead_ref_configured: bool) -> s
         # unconfigured" instead (#778).
         lines += [
             "",
-            "`dead-ref` has NO patterns configured for this repo, so it is",
-            "UNCONFIGURED, not clean - no `dead-ref` row above means nothing",
-            "was checked, not that nothing was found. See docs/SELF_HOST.md",
+            "`dead-ref` has NO patterns configured for this repo, so it is "
+            "UNCONFIGURED, not clean - no `dead-ref` row above means nothing "
+            "was checked, not that nothing was found. See docs/SELF_HOST.md "
             "to set patterns.",
         ]
     lines += ["", _REPORT_MARKER]
