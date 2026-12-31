@@ -83,7 +83,8 @@ MARKER = "<!-- grug-sentinel:abandoned-review -->"
 # bot_identity.bot_login() (GRUG_BOT_SLUG, #1630).
 # The fleet's agent Apps, whose reply on a finding thread counts as handled
 # (grug#1559). The brains post through their own Apps, so with an empty list
-# every one of their answers read as no reply at all.
+# every one of their answers read as no reply at all. agent-google-gemini is
+# left out on purpose: others check that App, so its reply settles nothing.
 FLEET_AGENT_APP_LOGINS = frozenset((
     "loom-brain[bot]",
     "loom-station[bot]",
@@ -92,7 +93,6 @@ FLEET_AGENT_APP_LOGINS = frozenset((
     "agent-meta-muse[bot]",
     "agent-openai-dot[bot]",
     "agent-openai-codex[bot]",
-    "agent-google-gemini[bot]",
     "agent-xai-grok[bot]",
     "agent-zai-glm[bot]",
     "agent-nvidia-spark[bot]",

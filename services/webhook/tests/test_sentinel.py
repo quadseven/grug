@@ -747,6 +747,8 @@ def test_fleet_agent_apps_count_as_replies_by_default():
     ):
         assert login in default
     assert "some-unlisted-app[bot]" not in default
+    # The merge gate gives this App's answer no weight, so Haunt does not either.
+    assert "agent-google-gemini[bot]" not in default
     extended = sentinel._agent_reply_bots("extra-app[bot]  another[bot]")
     assert {"extra-app[bot]", "another[bot]"} <= extended
     assert default <= extended
