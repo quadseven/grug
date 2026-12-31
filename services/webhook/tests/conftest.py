@@ -46,6 +46,13 @@ def _no_engine_private_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_llm_retry_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    import llm_client
+
+    monkeypatch.setattr(llm_client, "_RETRY_SLEEP", lambda _seconds: None)
+
+
+@pytest.fixture(autouse=True)
 def _mock_command_label_setup(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep ordinary pull-request dispatch tests from making label API calls.
 
