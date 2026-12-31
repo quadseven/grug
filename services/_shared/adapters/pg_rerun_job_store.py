@@ -1,0 +1,462 @@
+"""Rerun jobs as Postgres rows (#2261).
+
+One `grug_rerun_job` row per job in the rerun lane, the second lane after the
+fallback store (#2260). The live SQS queue still carries every job: nothing
+calls this store in production until the rerun lane's worker and flag land.
+
+The table is its own (DDL in pg_base._SCHEMA), not a key inside `grug_kv`, so
+a worker's database role can be granted this table and nothing else.
+`grug_kv` also holds the sign-in tokens and every repo's settings.
+
+Life of a row: pending -> leased -> done, or back to pending after a failure
+or a lost lease, or dead once MAX_ATTEMPTS claims are spent.
+
+- `dedup_key` is the request id. A second enqueue of the same key is a no-op
+  while its row exists, whatever state that row is in.
+- Pending rows coalesce per pull request and `coalesce_key`: a newer pending
+  snapshot deletes an older pending row in the same group. A leased row is
+  never touched by coalescing. A failed or lost lease that would return to
+  pending beside a newer pending row becomes `superseded` instead.
+- At most one job per PULL REQUEST is leased at a time, so one slow pull
+  request holds back only its own jobs. The claim skips a pull request that
+  has a leased job, and the unique index `grug_rerun_job_one_lease_per_pr`
+  settles the race between two claims that cannot see each other.
+- `priority` orders due work: ask ahead of review ahead of learn. `not_before`
+  holds a deferred job until its epoch second, and `available_at` holds a
+  failed attempt until its retry time; both comparisons use the database clock.
+- Every claim raises `lease_epoch`. Complete, heartbeat and fail need the
+  current epoch and an unexpired lease, so a worker that lost its lease can
+  change nothing.
+
+`payload` and `result` are json, not jsonb: a diff or a model answer can hold
+U+0000, which jsonb rejects.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+import psycopg
+from psycopg.errors import UniqueViolation
+from psycopg.types.json import Json
+
+from adapters.pg_base import get_pool
+from rerun_queue import (
+    KIND_ACTION,
+    KIND_ASK,
+    KIND_LEARN,
+    KIND_REVIEW,
+    KIND_RERUN,
+)
+
+log = logging.getLogger("grug.adapters.pg_rerun_job_store")
+
+# The rerun queue's own limits today (infra/pulumi/__main__.py):
+# maxReceiveCount 5 on grug-rerun-jobs and 14 days of retention on its DLQ.
+MAX_ATTEMPTS = 5
+RETENTION_DAYS = 14
+# Short, because a worker renews it with heartbeat_rerun_job while it runs.
+LEASE_SECONDS = 120
+# Rows one reap or purge call touches, so neither holds many locks at once.
+_SWEEP_LIMIT = 100
+# Lost races for one pull request's lease or one pending coalescing group
+# before an operation gives up.
+_CLAIM_TRIES = 5
+_ENQUEUE_TRIES = 10
+
+# Lower runs first. Ticket #2261: "ask ahead of review ahead of learn".
+PRIORITY_ASK = 0
+PRIORITY_REVIEW = 1
+PRIORITY_LEARN = 2
+_PRIORITY_BY_KIND = {
+    KIND_ASK: PRIORITY_ASK,
+    KIND_REVIEW: PRIORITY_REVIEW,
+    KIND_RERUN: PRIORITY_REVIEW,
+    KIND_ACTION: PRIORITY_REVIEW,
+    KIND_LEARN: PRIORITY_LEARN,
+}
+JOB_KINDS = frozenset(_PRIORITY_BY_KIND)
+
+_EXISTS_SQL = """
+SELECT 1 FROM grug_rerun_job WHERE request_id = %(request_id)s
+"""
+
+_SUPERSEDE_SQL = """
+DELETE FROM grug_rerun_job
+WHERE state = 'pending'
+  AND coalesce_key <> ''
+  AND coalesce_key = %(coalesce_key)s
+  AND install_id = %(install_id)s
+  AND repo = %(repo)s
+  AND pr_number = %(pr_number)s
+  AND request_id <> %(request_id)s
+"""
+
+_ENQUEUE_SQL = """
+INSERT INTO grug_rerun_job
+    (request_id, install_id, repo, pr_number, kind, persona, coalesce_key,
+     priority, payload, not_before)
+VALUES (%(request_id)s, %(install_id)s, %(repo)s, %(pr_number)s, %(kind)s,
+        %(persona)s, %(coalesce_key)s, %(priority)s, %(payload)s,
+        CASE WHEN %(not_before)s > 0 THEN to_timestamp(%(not_before)s)
+             ELSE clock_timestamp() END)
+ON CONFLICT (request_id) DO NOTHING
+RETURNING request_id
+"""
+
+_CLAIM_SQL = """
+WITH next_job AS (
+    SELECT request_id FROM grug_rerun_job AS job
+    WHERE state = 'pending'
+      AND available_at <= clock_timestamp()
+      AND not_before <= clock_timestamp()
+      AND NOT EXISTS (
+          SELECT 1 FROM grug_rerun_job AS sibling
+          WHERE sibling.state = 'leased'
+            AND sibling.install_id = job.install_id
+            AND sibling.repo = job.repo
+            AND sibling.pr_number = job.pr_number)
+    ORDER BY priority, available_at, created_at, request_id
+    LIMIT 1
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE grug_rerun_job AS job
+SET state = 'leased',
+    attempts = job.attempts + 1,
+    lease_epoch = job.lease_epoch + 1,
+    lease_owner = %(owner)s,
+    lease_expires_at = clock_timestamp() + make_interval(secs => %(lease_seconds)s),
+    updated_at = clock_timestamp()
+FROM next_job
+WHERE job.request_id = next_job.request_id
+RETURNING job.request_id, job.lease_epoch, job.attempts, job.kind,
+          job.persona, job.payload
+"""
+
+_HEARTBEAT_SQL = """
+UPDATE grug_rerun_job
+SET lease_expires_at = clock_timestamp() + make_interval(secs => %(lease_seconds)s),
+    updated_at = clock_timestamp()
+WHERE request_id = %(request_id)s AND state = 'leased'
+  AND lease_epoch = %(lease_epoch)s AND lease_expires_at > clock_timestamp()
+RETURNING request_id
+"""
+
+_COMPLETE_SQL = """
+UPDATE grug_rerun_job
+SET state = 'done', result = %(result)s, last_error = '',
+    lease_expires_at = NULL, updated_at = clock_timestamp()
+WHERE request_id = %(request_id)s AND state = 'leased'
+  AND lease_epoch = %(lease_epoch)s AND lease_expires_at > clock_timestamp()
+RETURNING request_id
+"""
+
+_FAIL_SQL = """
+WITH target AS (
+    SELECT request_id, install_id, repo, pr_number, coalesce_key, attempts
+    FROM grug_rerun_job
+    WHERE request_id = %(request_id)s AND state = 'leased'
+      AND lease_epoch = %(lease_epoch)s AND lease_expires_at > clock_timestamp()
+    FOR UPDATE
+),
+decided AS (
+    SELECT target.request_id,
+           CASE
+               WHEN target.attempts >= %(max_attempts)s THEN 'dead'
+               WHEN target.coalesce_key <> '' AND EXISTS (
+                   SELECT 1 FROM grug_rerun_job AS newer
+                   WHERE newer.state = 'pending'
+                     AND newer.install_id = target.install_id
+                     AND newer.repo = target.repo
+                     AND newer.pr_number = target.pr_number
+                     AND newer.coalesce_key = target.coalesce_key
+               ) THEN 'superseded'
+               ELSE 'pending'
+           END AS next_state
+    FROM target
+)
+UPDATE grug_rerun_job AS job
+SET state = decided.next_state,
+    available_at = clock_timestamp() + make_interval(secs => %(retry_in_seconds)s),
+    last_error = CASE WHEN decided.next_state = 'superseded'
+                      THEN 'superseded by a newer pending snapshot'
+                      ELSE %(error)s END,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+FROM decided
+WHERE job.request_id = decided.request_id
+RETURNING job.request_id, job.state, job.attempts
+"""
+
+_REAP_SQL = """
+WITH lost AS (
+    SELECT request_id, install_id, repo, pr_number, coalesce_key, attempts
+    FROM grug_rerun_job
+    WHERE state = 'leased' AND lease_expires_at <= clock_timestamp()
+    ORDER BY request_id
+    LIMIT %(limit)s
+    FOR UPDATE SKIP LOCKED
+),
+decided AS (
+    SELECT lost.request_id, lost.attempts,
+           CASE
+               WHEN lost.attempts >= %(max_attempts)s THEN 'dead'
+               WHEN lost.coalesce_key <> '' AND EXISTS (
+                   SELECT 1 FROM grug_rerun_job AS newer
+                   WHERE newer.state = 'pending'
+                     AND newer.install_id = lost.install_id
+                     AND newer.repo = lost.repo
+                     AND newer.pr_number = lost.pr_number
+                     AND newer.coalesce_key = lost.coalesce_key
+               ) THEN 'superseded'
+               ELSE 'pending'
+           END AS next_state
+    FROM lost
+)
+UPDATE grug_rerun_job AS job
+SET state = decided.next_state,
+    available_at = clock_timestamp(),
+    last_error = CASE WHEN decided.next_state = 'superseded'
+                      THEN 'superseded by a newer pending snapshot'
+                      ELSE 'lease expired' END,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+FROM decided
+WHERE job.request_id = decided.request_id
+RETURNING job.request_id, job.state, job.attempts
+"""
+
+_STATUS_SQL = """
+SELECT request_id, state, attempts, result, last_error
+FROM grug_rerun_job WHERE request_id = %(request_id)s
+"""
+
+_PURGE_SQL = """
+WITH old AS (
+    SELECT request_id FROM grug_rerun_job
+    WHERE state <> 'leased'
+      AND updated_at < clock_timestamp() - make_interval(days => %(days)s)
+    LIMIT %(limit)s
+    FOR UPDATE SKIP LOCKED
+)
+DELETE FROM grug_rerun_job AS job USING old
+WHERE job.request_id = old.request_id
+RETURNING job.request_id
+"""
+
+
+@dataclass(frozen=True)
+class ClaimedJob:
+    """A leased job. Hand `lease_epoch` back with every later call."""
+
+    request_id: str
+    lease_epoch: int
+    attempts: int
+    kind: str
+    persona: str
+    payload: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class JobStatus:
+    """What a reader sees. `result` is None until `state` is "done"."""
+
+    request_id: str
+    state: str  # pending | leased | done | dead | superseded
+    attempts: int
+    result: dict[str, Any] | None
+    last_error: str
+
+
+def priority_for_kind(kind: str) -> int:
+    """Lower runs first: ask (0), review/rerun/action (1), learn (2)."""
+    if kind not in _PRIORITY_BY_KIND:
+        raise ValueError(f"kind {kind!r} is unknown")
+    return _PRIORITY_BY_KIND[kind]
+
+
+def enqueue_rerun_job(
+    *,
+    dedup_key: str,
+    install_id: int,
+    repo: str,
+    pr_number: int,
+    kind: str,
+    payload: dict[str, Any],
+    persona: str = "elder",
+    not_before: float = 0.0,
+    coalesce_key: str = "",
+) -> bool:
+    """Store one job. True = a new row; False = this dedup key already has one.
+
+    With a non-empty `coalesce_key`, a newer pending job replaces any older
+    pending job of the same pull request and group. A leased row is never
+    replaced; its row is left for its worker. The request id check runs first,
+    so a repeat of the same dedup key keeps the first job.
+    """
+    if not dedup_key:
+        raise ValueError("dedup_key must be non-empty")
+    if not repo:
+        raise ValueError("repo must be non-empty")
+    priority = priority_for_kind(kind)
+    params = {
+        "request_id": dedup_key,
+        "install_id": install_id,
+        "repo": repo,
+        "pr_number": pr_number,
+        "kind": kind,
+        "persona": persona,
+        "coalesce_key": coalesce_key,
+        "priority": priority,
+        "payload": Json(payload),
+        "not_before": float(not_before),
+    }
+    for attempt in range(_ENQUEUE_TRIES):
+        try:
+            with get_pool().connection() as conn:
+                if conn.execute(_EXISTS_SQL, params).fetchone() is not None:
+                    return False
+                if coalesce_key:
+                    conn.execute(_SUPERSEDE_SQL, params)
+                row = conn.execute(_ENQUEUE_SQL, params).fetchone()
+            return row is not None
+        except UniqueViolation:
+            # Another enqueue committed a pending row in this coalescing group
+            # between our delete and insert. Look again so the newer one wins.
+            if attempt + 1 >= _ENQUEUE_TRIES:
+                raise
+            log.info(
+                "elder_rerun_enqueue_race",
+                extra={"request_id": dedup_key, "repo": repo, "pr": pr_number},
+            )
+    return False
+
+
+def claim_rerun_job(
+    *, owner: str, lease_seconds: int = LEASE_SECONDS,
+) -> ClaimedJob | None:
+    """Lease the due job with the highest priority (lowest number), or None
+    when nothing is free.
+
+    Lost leases go back to the queue first, so workers recover each other's
+    jobs with no separate reaper running."""
+    reap_expired_rerun_leases()
+    for _ in range(_CLAIM_TRIES):
+        try:
+            with get_pool().connection() as conn:
+                row = conn.execute(
+                    _CLAIM_SQL, {"owner": owner, "lease_seconds": lease_seconds},
+                ).fetchone()
+        except UniqueViolation:
+            # Another worker leased a different job of this pull request after
+            # our snapshot. Look again: it is visible now.
+            log.info("elder_rerun_claim_lost_pr_race")
+            continue
+        return ClaimedJob(*row) if row is not None else None
+    return None
+
+
+def heartbeat_rerun_job(
+    request_id: str, *, lease_epoch: int, lease_seconds: int = LEASE_SECONDS,
+) -> bool:
+    """Renew the lease for `lease_seconds` from now. False = it was lost:
+    stop work, another worker may have the job."""
+    with get_pool().connection() as conn:
+        row = conn.execute(_HEARTBEAT_SQL, {
+            "request_id": request_id, "lease_epoch": lease_epoch,
+            "lease_seconds": lease_seconds,
+        }).fetchone()
+    return row is not None
+
+
+def complete_rerun_job(
+    request_id: str, *, lease_epoch: int, result: dict[str, Any],
+) -> bool:
+    """Store the result and finish the job. False = the lease was lost and
+    nothing was stored."""
+    with get_pool().connection() as conn:
+        row = conn.execute(_COMPLETE_SQL, {
+            "request_id": request_id, "lease_epoch": lease_epoch,
+            "result": Json(result),
+        }).fetchone()
+    return row is not None
+
+
+def fail_rerun_job(
+    request_id: str, *, lease_epoch: int, error: str, retry_in_seconds: int = 0,
+) -> bool:
+    """Give up this attempt: the job is due again after `retry_in_seconds`,
+    dead when it was the last one, or superseded when a newer pending row for
+    the same pull request and coalescing group already waits. False = the
+    lease was lost."""
+    params = {
+        "request_id": request_id, "lease_epoch": lease_epoch, "error": error,
+        "retry_in_seconds": retry_in_seconds, "max_attempts": MAX_ATTEMPTS,
+    }
+    for attempt in range(_CLAIM_TRIES):
+        try:
+            with get_pool().connection() as conn:
+                row = conn.execute(_FAIL_SQL, params).fetchone()
+            if row is None:
+                return False
+            _log_if_dead(*row)
+            return True
+        except UniqueViolation:
+            # A newer pending snapshot raced the requeue. Look again: the
+            # retry sees it and marks this row superseded.
+            if attempt + 1 >= _CLAIM_TRIES:
+                raise
+            log.info(
+                "elder_rerun_fail_requeue_race",
+                extra={"request_id": request_id},
+            )
+    return False
+
+
+def reap_expired_rerun_leases() -> int:
+    """Take back jobs whose worker stopped renewing: due again now, dead when
+    that was the last attempt, or superseded when a newer pending snapshot
+    already waits. Returns how many were handled."""
+    for attempt in range(_CLAIM_TRIES):
+        try:
+            with get_pool().connection() as conn:
+                rows = conn.execute(_REAP_SQL, {
+                    "max_attempts": MAX_ATTEMPTS, "limit": _SWEEP_LIMIT,
+                }).fetchall()
+            for row in rows:
+                _log_if_dead(*row)
+            return len(rows)
+        except UniqueViolation:
+            if attempt + 1 >= _CLAIM_TRIES:
+                raise
+            log.info("elder_rerun_reap_requeue_race")
+    return 0
+
+
+def get_rerun_job(request_id: str) -> JobStatus | None:
+    """One job's state and result, by primary key."""
+    with get_pool().connection() as conn:
+        row = conn.execute(_STATUS_SQL, {"request_id": request_id}).fetchone()
+    return JobStatus(*row) if row is not None else None
+
+
+def purge_old_rerun_jobs() -> int:
+    """Delete rows untouched for RETENTION_DAYS, up to _SWEEP_LIMIT a call:
+    done, dead, superseded, and pending ones no worker took. A leased row is
+    never deleted. Returns how many went."""
+    with get_pool().connection() as conn:
+        rows = conn.execute(
+            _PURGE_SQL, {"days": RETENTION_DAYS, "limit": _SWEEP_LIMIT},
+        ).fetchall()
+    return len(rows)
+
+
+def _log_if_dead(request_id: str, state: str, attempts: int) -> None:
+    """The event to alert on. The dead row itself stays until retention."""
+    if state == "dead":
+        log.error(
+            "elder_rerun_job_dead",
+            extra={"request_id": request_id, "attempts": attempts},
+        )
