@@ -5,7 +5,8 @@
 # LLM calls + real GitHub diff fetches, so it runs ONLY on manual dispatch.
 # The per-PR suite covers the pure corpus/scoring core AND the prompt-sha
 # gate (test_elder_eval.py): a change to code_review_prompt.py fails CI until
-# this job (or a local run) re-records baseline.json in the same PR.
+# baseline.json is re-recorded in the same PR. A record dispatch on main opens
+# a pull request carrying the refreshed baseline itself (grug#1027).
 #
 # `mode` below only ever runs the DEFAULT bench path (`elder_eval.runner`'s
 # ONE monolithic backend call via sast_benchmark.backends) - it does NOT run
@@ -32,7 +33,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "record (write baseline.json artifact), check (exit 1 on regression), or report (print only)"
+        description: "record (write baseline.json and open its pull request), check (exit 1 on regression), or report (print only)"
         type: choice
         options: [record, check, report]
         default: record
@@ -52,7 +53,8 @@ on:
         default: auto
 
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
 
 concurrency:
   group: benchmark-elder-eval
@@ -147,12 +149,11 @@ jobs:
             --with 'datadog-lambda>=6.107,<7' \
             python -m elder_eval $FLAG $AB $BACKEND | tee "$RUNNER_TEMP/eval-report.txt"
 
-      # The report uploads even on failure (it is the diagnostic); the
-      # baseline uploads ONLY on success - a failed record run would
-      # otherwise upload the stale checked-out baseline.json dressed as
-      # freshly recorded. Download + commit
-      # services/webhook/elder_eval/baseline.json to update the in-repo
-      # baseline + gate through normal review.
+      # The report uploads even on failure (it is the diagnostic). A
+      # successful record run publishes services/webhook/elder_eval/baseline.json
+      # itself: the next step commits it on a new branch and opens a pull
+      # request, so no one downloads an artifact or commits the file by hand
+      # (grug#1027). A failed record run never reaches that step.
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -161,10 +162,15 @@ jobs:
           path: ${{ runner.temp }}/eval-report.txt
           if-no-files-found: warn
 
-      - name: Upload recorded baseline
+      - name: Open a pull request with the recorded baseline
         if: success() && inputs.mode == 'record'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: elder-eval-baseline
-          path: services/webhook/elder_eval/baseline.json
-          if-no-files-found: error
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          python3 scripts/elder_eval_baseline_pr.py \
+            --baseline services/webhook/elder_eval/baseline.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --branch "elder-eval-baseline-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
