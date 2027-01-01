@@ -21,6 +21,7 @@ the historical published-neutral completion behavior.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import threading
@@ -33,7 +34,10 @@ from urllib.parse import quote
 import boto3
 import github_rest
 import httpx
+import psycopg
+from psycopg_pool import PoolTimeout
 
+from adapters import pg_base, pg_rerun_job_store
 from adapters.install_store import (
     get_repo_config,
     is_elder_paused,
@@ -146,6 +150,64 @@ _RERUN_QUEUE_URL = os.getenv("GRUG_RERUN_QUEUE_URL", "")
 def _now() -> float:
     """Wall clock, as a seam tests can pin."""
     return time.time()
+
+
+def _shadow_learn_to_pg(
+    encoded: Any,
+    *,
+    install_id: int,
+    repo: str,
+    pr_number: int,
+    comment_id: int,
+    not_before: float,
+) -> str:
+    """Copy an enabled learn enqueue to Postgres without changing the SQS path.
+
+    The opt-in is deliberately limited to `learn`; an empty or unknown value
+    makes no store call. SQS is sent first by `enqueue_learn`, so a database
+    outage here cannot prevent the live job from being queued.
+    """
+    if os.getenv("GRUG_RERUN_PG_SHADOW_KIND", "").strip() != "learn":
+        return "disabled"
+
+    try:
+        inserted = pg_rerun_job_store.enqueue_rerun_job(
+            dedup_key=encoded.dedup_id,
+            install_id=install_id,
+            repo=repo,
+            pr_number=pr_number,
+            kind=KIND_LEARN,
+            persona="",
+            payload=json.loads(encoded.body),
+            snapshot_order=comment_id,
+            not_before=not_before,
+        )
+    except (psycopg.Error, PoolTimeout, pg_base.DatabaseUrlMissingError):
+        log.exception(
+            "learn_pg_shadow_store_failed",
+            extra={
+                "install_id": install_id,
+                "repo": repo,
+                "pr": pr_number,
+                "comment_id": comment_id,
+                "kind": KIND_LEARN,
+            },
+        )
+        return "database_unavailable"
+
+    result = "inserted" if inserted else "duplicate"
+    log.info(
+        "learn_pg_shadow_result",
+        extra={
+            "install_id": install_id,
+            "repo": repo,
+            "pr": pr_number,
+            "comment_id": comment_id,
+            "kind": KIND_LEARN,
+            "result": result,
+        },
+    )
+    return result
 
 
 # Lease, heartbeat, staleness-watch cadence and redrive-cap constants live in
@@ -1064,6 +1126,24 @@ def enqueue_learn(
         requeue_of=requeue_of,
     )
     _sqs.send_message(QueueUrl=_RERUN_QUEUE_URL, **encoded.message_kwargs())
+    shadow_result = _shadow_learn_to_pg(
+        encoded,
+        install_id=install_id,
+        repo=repo,
+        pr_number=pr_number,
+        comment_id=comment_id,
+        not_before=not_before,
+    )
+    if shadow_result == "database_unavailable":
+        log.warning(
+            "learn_pg_shadow_unavailable_after_sqs_send",
+            extra={
+                "install_id": install_id,
+                "repo": repo,
+                "pr": pr_number,
+                "comment_id": comment_id,
+            },
+        )
     log.info("learn_enqueued", extra={"install_id": install_id, "repo": repo,
                                       "pr": pr_number, "comment_id": comment_id})
 
