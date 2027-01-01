@@ -8,10 +8,11 @@ directory, runs the lane's real worker and store through a local TCP proxy,
 and performs a switchover:
 
 1. A job is held in its handler while the standby is promoted.
-2. The old primary is restarted read-only and the proxy points at it for a
-   moment, so the worker meets ReadOnlySqlTransaction and resets its pool.
-3. The proxy moves to the promoted primary and cuts the live sockets; the
-   handler finishes and every job completes once on the new primary.
+2. The old primary is restarted read-only and the proxy points at it until the
+   worker has met ReadOnlySqlTransaction and gets itself fresh connections.
+3. The proxy moves to the promoted primary and cuts the live sockets; once the
+   held job's lease is renewed there, the handler finishes and every job
+   completes once on the new primary.
 4. A completion is committed and its connection cut before the answer arrives:
    the row is done, with one handler run, and no second one follows.
 5. A completion is cut before its commit: the lease expires, the job is
@@ -96,7 +97,8 @@ def _enqueue_fallback(store: Any, name: str, pr_number: int) -> bool:
 LANES = {
     "rerun": Lane(
         table="grug_rerun_job",
-        rows_sql="SELECT request_id, state, attempts, lease_epoch, result "
+        rows_sql="SELECT request_id, state, attempts, lease_epoch, result, "
+                 "lease_expires_at "
                  "FROM grug_rerun_job WHERE install_id = %s",
         worker_log="grug.webhook.pg_rerun_worker",
         reconnect_event="elder_rerun_pg_reconnecting",
@@ -107,7 +109,8 @@ LANES = {
     ),
     "fallback": Lane(
         table="grug_fallback_job",
-        rows_sql="SELECT request_id, state, attempts, lease_epoch, result "
+        rows_sql="SELECT request_id, state, attempts, lease_epoch, result, "
+                 "lease_expires_at "
                  "FROM grug_fallback_job WHERE install_id = %s",
         worker_log="grug.webhook.pg_fallback_worker",
         reconnect_event="elder_fallback_pg_reconnecting",
@@ -189,6 +192,8 @@ class Proxy:
         except OSError:
             client.close()
             return
+        # The timeout is for connecting only: kept, it cuts an idle connection.
+        server.settimeout(None)
         with self._lock:
             self._socks.extend([client, server])
         drop_answers = {"drop": False}
@@ -400,6 +405,10 @@ class Drill:
         """Every job's stored result on the new primary."""
         return {self.names[row[0]]: row[4] for row in self._stored()}
 
+    def _lease(self, name: str) -> Any:
+        """When the named job's lease ends, on the new primary."""
+        return {self.names[row[0]]: row[5] for row in self._stored()}[name]
+
     def _wait_replay(self) -> None:
         lsn = self._sql(
             self.primary_port, "SELECT pg_current_wal_lsn()::text")[0][0]
@@ -422,23 +431,30 @@ class Drill:
         self._start_cluster(
             self.primary_dir, "-c", "default_transaction_read_only=on")
         cut_read_only = self.proxy.switch(self.primary_port)
-        time.sleep(1.0)
+        self._wait(
+            lambda: any(kind == "ReadOnlySqlTransaction"
+                        for _message, kind in self.reconnect.events),
+            45.0, "worker met the read-only server",
+        )
+        lease_before = self._lease("switch-1")
         cut_new_primary = self.proxy.switch(self.standby_port)
         self._stop_cluster(self.primary_dir)
+        # The job is let go only when its lease was renewed over a fresh
+        # connection. The pool pauses a caller that was handed dead ones, for
+        # at most its timeout of 30 s.
+        self._wait(
+            lambda: self._lease("switch-1") > lease_before,
+            45.0, "held lease renewed on the new primary",
+        )
         release.set()
         self._wait(
             lambda: [state for state, _, _ in self._rows().values()]
             == ["done"] * expected_jobs,
-            20.0, "switchover jobs done",
+            45.0, "switchover jobs done",
         )
         reconnects = [kind for _message, kind in self.reconnect.events]
         self.switchover_reconnects = len(reconnects)
         self.switchover_reconnect_kinds = Counter(reconnects)
-        if "ReadOnlySqlTransaction" not in self.switchover_reconnect_kinds:
-            raise SystemExit(
-                f"switchover did not log {self.lane.reconnect_event} with "
-                f"kind ReadOnlySqlTransaction: {dict(self.switchover_reconnect_kinds)}"
-            )
         return cut_read_only, cut_new_primary
 
     def _case_commit_lost(
@@ -562,14 +578,14 @@ class Drill:
             handler_runs[name] += 1
             if name == "switch-1":
                 claimed.set()
-                release.wait(timeout=20)
+                release.wait(timeout=110)
             return {"job": name, "ran": handler_runs[name]}
 
         stop = threading.Event()
         worker = worker_class(
             owner="drill-worker",
             handler=handler,
-            lease_seconds=4,
+            lease_seconds=120,  # outlives the whole switchover
             heartbeat_interval_seconds=0.15,
             poll_interval_seconds=0.05,
             **worker_options,
@@ -578,8 +594,11 @@ class Drill:
             target=worker.run_forever, args=(stop,), daemon=True)
         worker_thread.start()
         assert claimed.wait(timeout=10), "worker never claimed switch-1"
+        # A claim the standby never saw would rightly run again there.
+        self._wait_replay()
 
         cut_read_only, cut_new_primary = self._switchover(release, len(switch_jobs))
+        worker.lease_seconds = 4  # the cut completion waits for it to end
         self._case_commit_lost(store, complete_modes)
         self._case_commit_cut(store, complete_modes)
         stop.set()
