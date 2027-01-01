@@ -239,6 +239,18 @@ def get_pool() -> ConnectionPool:
     return _pool
 
 
+def renew_connections() -> None:
+    """Replace every connection of the shared pool and keep the pool.
+
+    For a caller whose connection went bad while other threads use the same
+    pool: idle connections are closed now, borrowed ones when they come back,
+    and whoever waits for one still gets it. `close_pool` would fail them all.
+    """
+    pool = _pool
+    if pool is not None:
+        pool.drain()
+
+
 def close_pool() -> None:
     """Close and forget the shared pool."""
     global _pool, _last_purge

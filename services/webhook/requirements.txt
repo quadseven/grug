@@ -13,6 +13,8 @@ ddtrace>=3.5,<4
 # Postgres store (#306 epic store port) - pool included for the
 # long-lived k8s runtime (Lambda used per-invoke connections).
 psycopg[binary,pool]>=3.2,<4.0
+# 3.3 brought ConnectionPool.drain(), which pg_base.renew_connections calls.
+psycopg-pool>=3.3,<4.0
 # Semgrep OSS - the SAST detection engine (#401, ADR-0006). Invoked as a CLI
 # subprocess over the vendored offline rules (sast_rules/); NO registry network
 # at review time. Heavy dep, but a one-time image pull on the k8s pod (the
