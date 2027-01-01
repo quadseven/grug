@@ -9,6 +9,7 @@ from adapters.pg_base import get_pool
 RETENTION_DAYS = 14
 LIVE_DEDUP_SECONDS = 5 * 60
 _PURGE_LIMIT = 100
+_CONNECT_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -34,7 +35,8 @@ def record_learn(
         "repo": repo,
         "pr_number": pr_number,
     }
-    with get_pool().connection() as conn:
+    with get_pool().connection(timeout=_CONNECT_TIMEOUT_SECONDS) as conn:
+        conn.execute("SET LOCAL statement_timeout = '5s'")
         for _attempt in range(3):
             inserted = conn.execute(
                 "INSERT INTO grug_learn_shadow "

@@ -14,6 +14,7 @@ import types
 from unittest.mock import ANY, MagicMock, patch
 
 import httpx
+import psycopg
 import pytest
 
 import ask_job
@@ -2757,7 +2758,7 @@ def test_learn_pg_shadow_database_failure_does_not_change_live_send(
     monkeypatch.setattr(rerun._sqs, "send_message", lambda **kw: sent.append(kw))
 
     def unavailable(**_kwargs):
-        raise rerun.psycopg.OperationalError("database unavailable")
+        raise psycopg.OperationalError("database unavailable")
 
     monkeypatch.setattr(rerun.pg_learn_shadow_store, "record_learn", unavailable)
     monkeypatch.setattr(
@@ -2776,23 +2777,30 @@ def test_learn_pg_shadow_database_failure_does_not_change_live_send(
     )
 
     assert len(sent) == 1
-    assert any(r.message == "learn_pg_shadow_store_failed" for r in caplog.records)
+    failure_rows = [
+        r for r in caplog.records if r.message == "learn_pg_shadow_store_failed"
+    ]
+    assert len(failure_rows) == 1
+    assert failure_rows[0].exc_info[0] is psycopg.OperationalError
 
 
-def test_learn_pg_shadow_hung_store_does_not_hold_webhook(monkeypatch):
+def test_learn_pg_shadow_hung_store_does_not_hold_webhook(monkeypatch, caplog):
     monkeypatch.setenv("GRUG_RERUN_PG_SHADOW_KIND", "learn")
+    caplog.set_level(logging.WARNING, logger=rerun.log.name)
     monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/q.fifo")
     sent = []
     monkeypatch.setattr(rerun._sqs, "send_message", lambda **kw: sent.append(kw))
+    store_calls = []
     entered = threading.Event()
     release = threading.Event()
     finished = threading.Event()
 
     def hangs(**_kwargs):
+        store_calls.append(None)
         entered.set()
         release.wait(timeout=3)
         finished.set()
-        raise rerun.psycopg.OperationalError("database unavailable")
+        raise psycopg.OperationalError("database unavailable")
 
     monkeypatch.setattr(rerun.pg_learn_shadow_store, "record_learn", hangs)
     started = time.monotonic()
@@ -2809,8 +2817,74 @@ def test_learn_pg_shadow_hung_store_does_not_hold_webhook(monkeypatch):
     assert elapsed < 0.5
     assert len(sent) == 1
     assert entered.wait(timeout=1)
-    release.set()
+    try:
+        rerun.enqueue_learn(
+            install_id=11,
+            repo="o/r",
+            pr_number=7,
+            comment_id=5002,
+            parent_comment_id=4000,
+            reply_text="another rule",
+            author="reviewer",
+        )
+        assert len(sent) == 2
+        assert len(store_calls) == 1
+        assert [r.message for r in caplog.records].count("learn_pg_shadow_dropped") == 1
+    finally:
+        release.set()
     assert finished.wait(timeout=1)
+
+
+def test_learn_pg_shadow_store_uses_bounded_connection_and_statement_timeout(
+    monkeypatch,
+):
+    class Cursor:
+        def __init__(self, statement):
+            self.statement = statement
+
+        def fetchone(self):
+            if self.statement.startswith("INSERT INTO grug_learn_shadow"):
+                return ("inserted",)
+            return None
+
+    class Connection:
+        def __init__(self):
+            self.statements = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def execute(self, statement, _params=None):
+            self.statements.append(statement)
+            return Cursor(statement)
+
+    class Pool:
+        def __init__(self):
+            self.connection_timeouts = []
+            self.conn = Connection()
+
+        def connection(self, *, timeout):
+            self.connection_timeouts.append(timeout)
+            return self.conn
+
+    pool = Pool()
+    monkeypatch.setattr(rerun.pg_learn_shadow_store, "get_pool", lambda: pool)
+
+    decision = rerun.pg_learn_shadow_store.record_learn(
+        dedup_key="bounded-shadow-key",
+        install_id=11,
+        repo="o/r",
+        pr_number=7,
+    )
+
+    # Source: pg_cohort_store uses a five-second connection bound; this
+    # best-effort shadow must not wait on pool capacity or hold a query.
+    assert pool.connection_timeouts == [5]
+    assert pool.conn.statements[0] == "SET LOCAL statement_timeout = '5s'"
+    assert decision.decision == "new"
 
 
 def test_run_learn_ack_failure_keeps_learning_and_does_not_raise(monkeypatch):

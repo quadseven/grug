@@ -139,7 +139,7 @@ _sqs = boto3.client("sqs")
 # Queue URL injected by Pulumi (same env the consumer reads). Unset in
 # local/dev/tests -> enqueue raises, surfaced as best-effort by the caller.
 _RERUN_QUEUE_URL = os.getenv("GRUG_RERUN_QUEUE_URL", "")
-_LEARN_SHADOW_SLOTS = threading.BoundedSemaphore(4)
+_LEARN_SHADOW_SLOTS = threading.BoundedSemaphore(1)
 # The review job's decisions (redrive, fail open, hold pending, the skip
 # reason sets and the delivery bound) live in `review_lifecycle` (#1592).
 
