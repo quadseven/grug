@@ -27,6 +27,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+
 from sast_candidate_counts import build_corpus
 from sast_planted_corpus import PLANTED
 
@@ -225,10 +226,17 @@ def _scan(
         if data.get("errors"):
             pytest.fail(f"engine reported errors: {data['errors']}")
     matches: dict[str, list[str]] = {rel: [] for rel in files}
+    unknown_paths = set()
     for result in data.get("results", []):
         path = str(result.get("path", "")).replace(f"{tmp}/", "", 1)
-        if path in matches:
-            matches[path].append(result["check_id"].rsplit(".", 1)[-1])
+        if path not in matches:
+            unknown_paths.add(path)
+            continue
+        matches[path].append(result["check_id"].rsplit(".", 1)[-1])
+    if unknown_paths:
+        pytest.fail(
+            f"engine returned findings for unrecognized paths: {sorted(unknown_paths)}"
+        )
     if by_file:
         return matches
     return [rule_id for rules in matches.values() for rule_id in rules]
@@ -310,7 +318,7 @@ def test_clean_files_produce_no_findings(sast_engine_cache: Path):
 
 @pytest.mark.skipif(ENGINE is None, reason="no opengrep/semgrep on PATH")
 def test_shared_engine_cache_does_not_hide_a_broken_rule_copy(
-    tmp_path: Path, sast_engine_cache: Path,
+    planted_matches: dict[str, list[str]], tmp_path: Path, sast_engine_cache: Path,
 ):
     # The module-scoped planted_matches fixture is shared by every case above.
     assert _PLANTED_BATCH_SCANS == 1
