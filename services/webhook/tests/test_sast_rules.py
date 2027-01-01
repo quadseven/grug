@@ -22,10 +22,12 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 import yaml
+
 from sast_candidate_counts import build_corpus
 from sast_planted_corpus import PLANTED
 
@@ -164,22 +166,29 @@ def test_harness_corpus_matches_the_rules_test_fixtures():
 
 # --- engine-backed: the checks that would have caught the real gap --------
 
-def _scan(files: dict[str, str]) -> list[str]:
-    """Run the real engine over the real rules; return matched rule ids."""
+def _scan(
+    files: dict[str, str], *, rules_dir: Path = RULES_DIR,
+    by_file: bool = False,
+) -> list[str] | dict[str, list[str]]:
+    """Run the real engine and return matched rule ids, optionally by file."""
     with tempfile.TemporaryDirectory() as tmp:
         for rel, body in files.items():
             p = Path(tmp) / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(body, encoding="utf-8")
         proc = subprocess.run(
-            [ENGINE, "scan", "--config", str(RULES_DIR), "--json", "--quiet",
+            [ENGINE, "scan", "--config", str(rules_dir), "--json", "--quiet",
              "--disable-version-check", "--no-rewrite-rule-ids", tmp],
             capture_output=True, text=True, check=False,
             # LAYER onto os.environ rather than replacing it, matching
             # sast.scan_opengrep. A hardcoded PATH here would fail to find an
             # engine installed anywhere else - and the failure mode would be
             # "tests skip", i.e. silently green.
-            env={**os.environ, "HOME": tmp, "XDG_CACHE_HOME": f"{tmp}/.cache",
+            env={**os.environ,
+                 "HOME": os.getenv("GRUG_SAST_CACHE_DIR", "").strip() or tmp,
+                 "XDG_CACHE_HOME": os.path.join(
+                     os.getenv("GRUG_SAST_CACHE_DIR", "").strip() or tmp, ".cache",
+                 ),
                  "PYTHONUTF8": "1", "LANG": "C.UTF-8"},
         )
         if proc.returncode != 0:
@@ -216,19 +225,56 @@ def _scan(files: dict[str, str]) -> list[str]:
         # files it tried and could not handle, which it does report.
         if data.get("errors"):
             pytest.fail(f"engine reported errors: {data['errors']}")
-    return [r["check_id"].rsplit(".", 1)[-1] for r in data.get("results", [])]
+    matches: dict[str, list[str]] = {rel: [] for rel in files}
+    unknown_paths = set()
+    for result in data.get("results", []):
+        path = str(result.get("path", "")).replace(f"{tmp}/", "", 1)
+        if path not in matches:
+            unknown_paths.add(path)
+            continue
+        matches[path].append(result["check_id"].rsplit(".", 1)[-1])
+    if unknown_paths:
+        pytest.fail(
+            f"engine returned findings for unrecognized paths: {sorted(unknown_paths)}"
+        )
+    if by_file:
+        return matches
+    return [rule_id for rules in matches.values() for rule_id in rules]
+
+
+@pytest.fixture(scope="module")
+def sast_engine_cache(tmp_path_factory) -> Iterator[Path]:
+    """Share the extracted engine runtime across this file's real scans."""
+    cache_dir = tmp_path_factory.mktemp("sast-engine-cache")
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setenv("GRUG_SAST_CACHE_DIR", str(cache_dir))
+        yield cache_dir
+
+
+_PLANTED_BATCH_SCANS = 0
+
+
+@pytest.fixture(scope="module")
+def planted_matches(sast_engine_cache: Path) -> dict[str, list[str]]:
+    """Scan every planted file once, then keep each per-file assertion."""
+    global _PLANTED_BATCH_SCANS
+    _PLANTED_BATCH_SCANS += 1
+    files = {rel: body for rel, body in PLANTED.values()}
+    return _scan(files, by_file=True)
 
 
 @pytest.mark.skipif(ENGINE is None, reason="no opengrep/semgrep on PATH")
 @pytest.mark.parametrize("name", sorted(PLANTED))
-def test_planted_vulnerability_is_caught(name: str):
-    rel, body = PLANTED[name]
-    matched = _scan({rel: body})
+def test_planted_vulnerability_is_caught(
+    name: str, planted_matches: dict[str, list[str]],
+):
+    rel, _ = PLANTED[name]
+    matched = planted_matches[rel]
     assert matched, f"planted {name} in {rel} matched NO rule"
 
 
 @pytest.mark.skipif(ENGINE is None, reason="no opengrep/semgrep on PATH")
-def test_clean_files_produce_no_findings():
+def test_clean_files_produce_no_findings(sast_engine_cache: Path):
     """Precision guard. A ruleset that flags everything gets switched off.
 
     The safe form of each rule, which must NOT fire: a workflow that routes the
@@ -268,3 +314,22 @@ def test_clean_files_produce_no_findings():
             "}\n",
     }
     assert _scan(clean) == []
+
+
+@pytest.mark.skipif(ENGINE is None, reason="no opengrep/semgrep on PATH")
+def test_shared_engine_cache_does_not_hide_a_broken_rule_copy(
+    planted_matches: dict[str, list[str]], tmp_path: Path, sast_engine_cache: Path,
+):
+    # The module-scoped planted_matches fixture is shared by every case above.
+    assert _PLANTED_BATCH_SCANS == 1
+    broken_rules = tmp_path / "broken-rules"
+    shutil.copytree(RULES_DIR, broken_rules)
+    (broken_rules / "swift.yml").unlink()
+    rel, body = PLANTED["swift-hardcoded-credential"]
+
+    # The fixture constructs this copy without the only Swift rules file, so
+    # the planted Swift credential has no rule that can report it.
+    # The helper's coverage guard must reject the scan: without any Swift
+    # rules, this fixture cannot appear in the engine's scanned paths.
+    with pytest.raises(pytest.fail.Exception, match="engine never scanned"):
+        _scan({rel: body}, rules_dir=broken_rules)

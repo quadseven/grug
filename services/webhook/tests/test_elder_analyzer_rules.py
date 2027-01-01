@@ -12,10 +12,9 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
+import personas.code_reviewer.analyzers as an
 import pytest
 import yaml
-
-import personas.code_reviewer.analyzers as an
 from personas.code_reviewer.analyzers import RepoAnalyzerConfig, run_analyzers
 from personas.code_reviewer.diff_parser import DiffHunk
 from personas.code_reviewer.suppression_scope import PR_ADDED_NOTE
@@ -77,11 +76,20 @@ def _all_added(path: str, text: str) -> DiffHunk:
 
 
 @pytest.fixture
-def engine(monkeypatch, tmp_path):
+def engine(monkeypatch, engine_cache: Path):
     if ENGINE is None:
         pytest.skip("opengrep not on PATH")
     monkeypatch.setattr(an, "_ELDER_RULES_DIR", str(RULES_DIR))
-    monkeypatch.setenv("GRUG_SAST_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("GRUG_SAST_CACHE_DIR", str(engine_cache))
+
+
+@pytest.fixture(scope="module")
+def engine_cache(tmp_path_factory) -> Path:
+    """Share the extracted engine runtime across this file's real scans."""
+    return tmp_path_factory.mktemp("elder-engine-cache")
+
+
+_COMBINED_ENGINE_RUNS = 0
 
 
 def _run(files: dict[str, str], ignore: str | None = None):
@@ -90,11 +98,43 @@ def _run(files: dict[str, str], ignore: str | None = None):
                          RepoAnalyzerConfig(semgrepignore=ignore))
 
 
-def test_planted_js_and_tsx_cases_match_and_literals_do_not(engine):
-    run = _run({"web/a.js": _JS, "web/b.tsx": _TSX})
+@pytest.fixture(scope="module")
+def combined_engine_run(engine_cache: Path):
+    """Share one real scan for the positive and base-suppression cases."""
+    global _COMBINED_ENGINE_RUNS
+    if ENGINE is None:
+        pytest.skip("opengrep not on PATH")
+    c_text = "// nosemgrep: elder-js-dynamic-eval\neval(code);\neval(other);\n"
+    c_hunk = DiffHunk(
+        file_path="web/c.js", new_start=1, new_lines=frozenset(),
+        body="@@ -1,1 +1,3 @@\n // nosemgrep: elder-js-dynamic-eval\n"
+             "+eval(code);\n+eval(other);\n",
+    )
+    files = {
+        "web/a.js": _JS,
+        "web/b.tsx": _TSX,
+        "web/ignored.tsx": _TSX,
+        "web/c.js": c_text,
+    }
+    hunks = (
+        _all_added("web/a.js", _JS), _all_added("web/b.tsx", _TSX),
+        _all_added("web/ignored.tsx", _TSX), c_hunk,
+    )
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(an, "_ELDER_RULES_DIR", str(RULES_DIR))
+        patcher.setenv("GRUG_SAST_CACHE_DIR", str(engine_cache))
+        _COMBINED_ENGINE_RUNS += 1
+        return run_analyzers(
+            hunks, files, ("opengrep",),
+            RepoAnalyzerConfig(semgrepignore="web/ignored.tsx\n"),
+        )
+
+
+def test_planted_js_and_tsx_cases_match_and_literals_do_not(combined_engine_run):
+    run = combined_engine_run
     assert run.skipped == () and run.ran == ("opengrep",)
     got = sorted((f.file, f.line, f.rule_name) for f in run.findings)
-    assert got == [
+    assert [item for item in got if item[0] in {"web/a.js", "web/b.tsx"}] == [
         ("web/a.js", 2, "elder-js-unescaped-html-sink"),
         ("web/a.js", 4, "elder-js-unescaped-html-sink"),
         ("web/a.js", 5, "elder-js-unescaped-html-sink"),
@@ -112,22 +152,42 @@ def test_planted_js_and_tsx_cases_match_and_literals_do_not(engine):
     assert all(f.message.startswith("opengrep `elder-js-") for f in run.findings)
 
 
-def test_base_nosemgrep_still_wins_with_the_engine_reading_none(engine):
+def test_base_nosemgrep_still_wins_with_the_engine_reading_none(combined_engine_run):
     """The engine runs with --disable-nosem; a `nosemgrep` on an unchanged
     base line above the match still hides it (#1579)."""
-    text = "// nosemgrep: elder-js-dynamic-eval\neval(code);\neval(other);\n"
-    hunk = DiffHunk(file_path="web/c.js", new_start=1, new_lines=frozenset(),
-                    body="@@ -1,1 +1,3 @@\n // nosemgrep: elder-js-dynamic-eval\n"
-                         "+eval(code);\n+eval(other);\n")
-    run = run_analyzers((hunk,), {"web/c.js": text}, ("opengrep",),
-                        RepoAnalyzerConfig())
+    run = combined_engine_run
     assert run.ran == ("opengrep",)
-    assert [(f.line, f.rule_name) for f in run.findings] == [
+    assert [(f.line, f.rule_name) for f in run.findings if f.file == "web/c.js"] == [
         (3, "elder-js-dynamic-eval"),
     ]
 
 
-def test_repo_semgrepignore_wins(engine):
-    run = _run({"web/a.js": _JS, "web/b.tsx": _TSX}, ignore="web/b.tsx\n")
+def test_repo_semgrepignore_wins(combined_engine_run):
+    run = combined_engine_run
     assert run.ran == ("opengrep",)
-    assert {f.file for f in run.findings} == {"web/a.js"}
+    # The combined fixture includes one ignored TSX file; the other three
+    # paths produce findings and remain visible.
+    assert {f.file for f in run.findings} == {"web/a.js", "web/b.tsx", "web/c.js"}
+
+
+def test_shared_engine_cache_does_not_hide_a_broken_rule_copy(
+    engine, engine_cache: Path, combined_engine_run, monkeypatch, tmp_path: Path,
+):
+    # The positive, suppression, and ignore assertions share one module run.
+    assert _COMBINED_ENGINE_RUNS == 1
+    broken_rules = tmp_path / "broken-rules"
+    shutil.copytree(RULES_DIR, broken_rules)
+    rules_file = broken_rules / "javascript.yml"
+    document = yaml.safe_load(rules_file.read_text(encoding="utf-8"))
+    document["rules"] = [
+        rule for rule in document["rules"]
+        if rule["id"] != "elder-js-dynamic-eval"
+    ]
+    rules_file.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    monkeypatch.setattr(an, "_ELDER_RULES_DIR", str(broken_rules))
+
+    # The copied rules omit the dynamic-eval rule, and this input has no other
+    # matching pattern, so the real engine must return no analyzer findings.
+    run = _run({"web/a.js": "eval(code);\n"})
+    assert run.ran == ("opengrep",)
+    assert run.findings == ()
