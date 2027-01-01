@@ -35,9 +35,7 @@ import boto3
 import github_rest
 import httpx
 import psycopg
-from psycopg_pool import PoolTimeout
-
-from adapters import pg_base, pg_rerun_job_store
+from adapters import pg_learn_shadow_store
 from adapters.install_store import (
     get_repo_config,
     is_elder_paused,
@@ -143,6 +141,7 @@ _sqs = boto3.client("sqs")
 # Queue URL injected by Pulumi (same env the consumer reads). Unset in
 # local/dev/tests -> enqueue raises, surfaced as best-effort by the caller.
 _RERUN_QUEUE_URL = os.getenv("GRUG_RERUN_QUEUE_URL", "")
+_LEARN_SHADOW_SLOTS = threading.BoundedSemaphore(4)
 # The review job's decisions (redrive, fail open, hold pending, the skip
 # reason sets and the delivery bound) live in `review_lifecycle` (#1592).
 
@@ -152,37 +151,24 @@ def _now() -> float:
     return time.time()
 
 
-def _shadow_learn_to_pg(
-    encoded: Any,
+def _write_learn_shadow(
+    dedup_key: str,
     *,
     install_id: int,
     repo: str,
     pr_number: int,
     comment_id: int,
-    not_before: float,
-) -> str:
-    """Copy an enabled learn enqueue to Postgres without changing the SQS path.
-
-    The opt-in is deliberately limited to `learn`; an empty or unknown value
-    makes no store call. SQS is sent first by `enqueue_learn`, so a database
-    outage here cannot prevent the live job from being queued.
-    """
-    if os.getenv("GRUG_RERUN_PG_SHADOW_KIND", "").strip() != "learn":
-        return "disabled"
-
+) -> None:
+    """Write an enabled, payload-free observation away from the webhook path."""
     try:
-        inserted = pg_rerun_job_store.enqueue_rerun_job(
-            dedup_key=encoded.dedup_id,
+        decision = pg_learn_shadow_store.record_learn(
+            dedup_key=dedup_key,
             install_id=install_id,
             repo=repo,
             pr_number=pr_number,
-            kind=KIND_LEARN,
-            persona="",
-            payload=json.loads(encoded.body),
             snapshot_order=comment_id,
-            not_before=not_before,
         )
-    except (psycopg.Error, PoolTimeout, pg_base.DatabaseUrlMissingError):
+    except Exception:  # noqa: BLE001 - observation must never affect the live send
         log.exception(
             "learn_pg_shadow_store_failed",
             extra={
@@ -193,21 +179,48 @@ def _shadow_learn_to_pg(
                 "kind": KIND_LEARN,
             },
         )
-        return "database_unavailable"
-
-    result = "inserted" if inserted else "duplicate"
+        return
     log.info(
         "learn_pg_shadow_result",
         extra={
-            "install_id": install_id,
             "repo": repo,
-            "pr": pr_number,
-            "comment_id": comment_id,
             "kind": KIND_LEARN,
-            "result": result,
+            "decision": decision.decision,
+            "live_send": "accepted",
+            "live_dedup_window_seconds": pg_learn_shadow_store.LIVE_DEDUP_SECONDS,
+            "shadow_age_seconds": decision.age_seconds,
+            "live_window_expired": decision.live_window_expired,
         },
     )
-    return result
+
+
+def _launch_learn_shadow(
+    dedup_key: str, *, install_id: int, repo: str, pr_number: int, comment_id: int
+) -> bool:
+    """Start a bounded daemon observation; never wait for Postgres in a webhook."""
+    if not _LEARN_SHADOW_SLOTS.acquire(blocking=False):
+        log.warning("learn_pg_shadow_dropped", extra={"repo": repo, "kind": KIND_LEARN})
+        return False
+
+    def run() -> None:
+        try:
+            _write_learn_shadow(
+                dedup_key,
+                install_id=install_id,
+                repo=repo,
+                pr_number=pr_number,
+                comment_id=comment_id,
+            )
+        finally:
+            _LEARN_SHADOW_SLOTS.release()
+
+    try:
+        threading.Thread(target=run, name="learn-pg-shadow", daemon=True).start()
+    except RuntimeError:
+        _LEARN_SHADOW_SLOTS.release()
+        log.exception("learn_pg_shadow_thread_start_failed", extra={"repo": repo})
+        return False
+    return True
 
 
 # Lease, heartbeat, staleness-watch cadence and redrive-cap constants live in
@@ -1126,23 +1139,13 @@ def enqueue_learn(
         requeue_of=requeue_of,
     )
     _sqs.send_message(QueueUrl=_RERUN_QUEUE_URL, **encoded.message_kwargs())
-    shadow_result = _shadow_learn_to_pg(
-        encoded,
-        install_id=install_id,
-        repo=repo,
-        pr_number=pr_number,
-        comment_id=comment_id,
-        not_before=not_before,
-    )
-    if shadow_result == "database_unavailable":
-        log.warning(
-            "learn_pg_shadow_unavailable_after_sqs_send",
-            extra={
-                "install_id": install_id,
-                "repo": repo,
-                "pr": pr_number,
-                "comment_id": comment_id,
-            },
+    if os.getenv("GRUG_RERUN_PG_SHADOW_KIND", "").strip() == "learn":
+        _launch_learn_shadow(
+            encoded.dedup_id,
+            install_id=install_id,
+            repo=repo,
+            pr_number=pr_number,
+            comment_id=comment_id,
         )
     log.info("learn_enqueued", extra={"install_id": install_id, "repo": repo,
                                       "pr": pr_number, "comment_id": comment_id})

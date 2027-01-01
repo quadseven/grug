@@ -54,9 +54,9 @@ _PURGE_INTERVAL_SECONDS = 3600
 # One arbitrary-but-fixed key for the schema-bootstrap advisory lock.
 _BOOTSTRAP_LOCK_KEY = 0x6772_7567  # "grug"
 
-# grug_fallback_job and grug_rerun_job are the two tables beside grug_kv: the
-# job queues of pg_fallback_job_store.py (#2260) and pg_rerun_job_store.py
-# (#2261), which explains why they are separate.
+# grug_fallback_job and grug_rerun_job are job queues beside grug_kv. The
+# payload-free grug_learn_shadow is separate from both queues so the worker's
+# claim SQL can never run a comparison copy.
 #
 # Targeted indexes on grug_kv:
 # - grug_kv_inst_meta_pk: text_pattern_ops for list_all_install_ids (pk LIKE 'INST#%')
@@ -177,6 +177,21 @@ CREATE INDEX IF NOT EXISTS grug_rerun_job_due
     ON grug_rerun_job (priority, available_at) WHERE state = 'pending';
 CREATE INDEX IF NOT EXISTS grug_rerun_job_retention
     ON grug_rerun_job (updated_at) WHERE state <> 'leased';
+CREATE TABLE IF NOT EXISTS grug_learn_shadow (
+    dedup_key        text PRIMARY KEY,
+    install_id       bigint NOT NULL,
+    repo             text NOT NULL,
+    pr_number        integer NOT NULL,
+    kind             text NOT NULL CHECK (kind = 'learn'),
+    snapshot_order   bigint NOT NULL,
+    first_seen_at    timestamptz NOT NULL DEFAULT clock_timestamp(),
+    superseded_at    timestamptz
+);
+CREATE INDEX IF NOT EXISTS grug_learn_shadow_order
+    ON grug_learn_shadow (install_id, repo, pr_number, snapshot_order)
+    WHERE superseded_at IS NULL;
+CREATE INDEX IF NOT EXISTS grug_learn_shadow_retention
+    ON grug_learn_shadow (first_seen_at);
 """
 
 # SQL fragment: row is live (not TTL-expired). Interpolated as a

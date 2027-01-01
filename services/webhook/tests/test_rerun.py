@@ -2633,10 +2633,10 @@ def test_learn_pg_shadow_is_off_when_setting_is_empty(monkeypatch):
     monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/q.fifo")
     monkeypatch.setattr(rerun._sqs, "send_message", lambda **kw: sent.append(kw))
     monkeypatch.setattr(
-        rerun.pg_rerun_job_store,
-        "enqueue_rerun_job",
-        lambda **_kw: (_ for _ in ()).throw(
-            AssertionError("shadow store called while off")
+        rerun,
+        "_launch_learn_shadow",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("shadow launched while off")
         ),
     )
 
@@ -2660,10 +2660,10 @@ def test_learn_pg_shadow_refuses_a_different_kind_setting(monkeypatch):
     monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/q.fifo")
     monkeypatch.setattr(rerun._sqs, "send_message", lambda **kw: sent.append(kw))
     monkeypatch.setattr(
-        rerun.pg_rerun_job_store,
-        "enqueue_rerun_job",
-        lambda **_kw: (_ for _ in ()).throw(
-            AssertionError("wrong kind reached shadow store")
+        rerun,
+        "_launch_learn_shadow",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("wrong kind launched shadow")
         ),
     )
 
@@ -2681,7 +2681,7 @@ def test_learn_pg_shadow_refuses_a_different_kind_setting(monkeypatch):
 
 
 def test_learn_pg_shadow_stores_the_same_dedup_key_once(monkeypatch, caplog):
-    # The SQS encoder owns the request id, and the Postgres store deduplicates it.
+    # The SQS encoder owns the opaque key; only metadata reaches the shadow.
     monkeypatch.setenv("GRUG_RERUN_PG_SHADOW_KIND", "learn")
     caplog.set_level(logging.INFO, logger=rerun.log.name)
     sent = []
@@ -2690,14 +2690,19 @@ def test_learn_pg_shadow_stores_the_same_dedup_key_once(monkeypatch, caplog):
     monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/q.fifo")
     monkeypatch.setattr(rerun._sqs, "send_message", lambda **kw: sent.append(kw))
 
-    def store(**kwargs):
+    def record(**kwargs):
         store_calls.append(kwargs)
         if kwargs["dedup_key"] in stored_keys:
-            return False
+            return rerun.pg_learn_shadow_store.ShadowDecision("duplicate", 10.0)
         stored_keys.add(kwargs["dedup_key"])
-        return True
+        return rerun.pg_learn_shadow_store.ShadowDecision("new", 0.0)
 
-    monkeypatch.setattr(rerun.pg_rerun_job_store, "enqueue_rerun_job", store)
+    monkeypatch.setattr(rerun.pg_learn_shadow_store, "record_learn", record)
+    monkeypatch.setattr(
+        rerun,
+        "_launch_learn_shadow",
+        lambda encoded, **kw: rerun._write_learn_shadow(encoded, **kw) or True,
+    )
     for _ in range(2):
         rerun.enqueue_learn(
             install_id=11,
@@ -2711,23 +2716,26 @@ def test_learn_pg_shadow_stores_the_same_dedup_key_once(monkeypatch, caplog):
 
     assert len(sent) == len(store_calls) == 2
     assert store_calls[0]["dedup_key"] == store_calls[1]["dedup_key"]
-    assert store_calls[0]["payload"] == json.loads(sent[0]["MessageBody"])
-    assert store_calls[0]["kind"] == "learn"
+    assert "payload" not in store_calls[0]
+    assert "reply_text" not in store_calls[0]
+    assert "author" not in store_calls[0]
     assert store_calls[0]["snapshot_order"] == 5001
     assert len(stored_keys) == 1
     shadow_results = [
         r for r in caplog.records if r.getMessage() == "learn_pg_shadow_result"
     ]
-    assert [r.result for r in shadow_results] == [
-        "inserted",
+    assert [r.decision for r in shadow_results] == [
+        "new",
         "duplicate",
     ]
+    assert "rule" not in caplog.text
+    assert "reviewer" not in caplog.text
 
 
 def test_learn_pg_shadow_database_failure_does_not_change_live_send(
     monkeypatch, caplog
 ):
-    # The SQS enqueue succeeds before shadow storage; shadow failure is observable and isolated.
+    # A delayed failure runs after the SQS send and is isolated from its result.
     monkeypatch.setenv("GRUG_RERUN_PG_SHADOW_KIND", "learn")
     sent = []
     monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/q.fifo")
@@ -2736,7 +2744,12 @@ def test_learn_pg_shadow_database_failure_does_not_change_live_send(
     def unavailable(**_kwargs):
         raise rerun.psycopg.OperationalError("database unavailable")
 
-    monkeypatch.setattr(rerun.pg_rerun_job_store, "enqueue_rerun_job", unavailable)
+    monkeypatch.setattr(rerun.pg_learn_shadow_store, "record_learn", unavailable)
+    monkeypatch.setattr(
+        rerun,
+        "_launch_learn_shadow",
+        lambda encoded, **kw: rerun._write_learn_shadow(encoded, **kw) or True,
+    )
     rerun.enqueue_learn(
         install_id=11,
         repo="o/r",
@@ -2749,10 +2762,40 @@ def test_learn_pg_shadow_database_failure_does_not_change_live_send(
 
     assert len(sent) == 1
     assert any(r.message == "learn_pg_shadow_store_failed" for r in caplog.records)
-    assert any(
-        r.message == "learn_pg_shadow_unavailable_after_sqs_send"
-        for r in caplog.records
+
+
+def test_learn_pg_shadow_hung_store_does_not_hold_webhook(monkeypatch):
+    monkeypatch.setenv("GRUG_RERUN_PG_SHADOW_KIND", "learn")
+    monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/q.fifo")
+    sent = []
+    monkeypatch.setattr(rerun._sqs, "send_message", lambda **kw: sent.append(kw))
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def hangs(**_kwargs):
+        entered.set()
+        release.wait(timeout=3)
+        finished.set()
+        raise rerun.psycopg.OperationalError("database unavailable")
+
+    monkeypatch.setattr(rerun.pg_learn_shadow_store, "record_learn", hangs)
+    started = time.monotonic()
+    rerun.enqueue_learn(
+        install_id=11,
+        repo="o/r",
+        pr_number=7,
+        comment_id=5001,
+        parent_comment_id=4000,
+        reply_text="private text",
+        author="private author",
     )
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5
+    assert len(sent) == 1
+    assert entered.wait(timeout=1)
+    release.set()
+    assert finished.wait(timeout=1)
 
 
 def test_run_learn_ack_failure_keeps_learning_and_does_not_raise(monkeypatch):
