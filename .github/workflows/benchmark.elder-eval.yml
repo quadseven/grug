@@ -5,7 +5,8 @@
 # LLM calls + real GitHub diff fetches, so it runs ONLY on manual dispatch.
 # The per-PR suite covers the pure corpus/scoring core AND the prompt-sha
 # gate (test_elder_eval.py): a change to code_review_prompt.py fails CI until
-# this job (or a local run) re-records baseline.json in the same PR.
+# baseline.json is re-recorded in the same PR. A record dispatch on main opens
+# a pull request carrying the refreshed baseline itself (grug#1027).
 #
 # `mode` below only ever runs the DEFAULT bench path (`elder_eval.runner`'s
 # ONE monolithic backend call via sast_benchmark.backends) - it does NOT run
@@ -32,7 +33,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "record (write baseline.json artifact), check (exit 1 on regression), or report (print only)"
+        description: "record (write baseline.json and open its pull request), check (exit 1 on regression), or report (print only)"
         type: choice
         options: [record, check, report]
         default: record
@@ -147,12 +148,10 @@ jobs:
             --with 'datadog-lambda>=6.107,<7' \
             python -m elder_eval $FLAG $AB $BACKEND | tee "$RUNNER_TEMP/eval-report.txt"
 
-      # The report uploads even on failure (it is the diagnostic); the
-      # baseline uploads ONLY on success - a failed record run would
-      # otherwise upload the stale checked-out baseline.json dressed as
-      # freshly recorded. Download + commit
-      # services/webhook/elder_eval/baseline.json to update the in-repo
-      # baseline + gate through normal review.
+      # The report uploads even on failure (it is the diagnostic). The
+      # baseline artifact uploads only on a successful record run: the publish
+      # job downloads it and opens the pull request itself (grug#1027), and
+      # the artifact stays here so a failed opening does not lose a long run.
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -168,3 +167,35 @@ jobs:
           name: elder-eval-baseline
           path: services/webhook/elder_eval/baseline.json
           if-no-files-found: error
+
+  publish:
+    needs: eval
+    if: success() && inputs.mode == 'record'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Download recorded baseline
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: elder-eval-baseline
+          path: services/webhook/elder_eval
+
+      - name: Open a pull request with the recorded baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          python3 scripts/elder_eval_baseline_pr.py \
+            --baseline services/webhook/elder_eval/baseline.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --branch "elder-eval-baseline-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
