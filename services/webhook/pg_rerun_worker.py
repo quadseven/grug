@@ -12,9 +12,10 @@ fifth failure leaves a dead row, as the queue's maxReceiveCount 5 does today.
 On a Postgres primary switchover or transient connection drop
 (`psycopg.OperationalError` / `psycopg.InterfaceError`), or a connection that
 lands on a read-only server (`psycopg.errors.ReadOnlySqlTransaction`, which a
-demoted primary returns), the worker closes the stale connection pool
-(`reset_pool`) so the next poll opens fresh connections to the writable
-primary. Completion is fenced by `(request_id, lease_epoch)`: a severed
+demoted primary returns), the worker renews the connections of the pool
+(`reset_pool`) so the next poll uses fresh ones to the writable primary. The
+pool itself stays: the reviews in the same process wait on it too. A full pool
+(`PoolTimeout`) says nothing about the server and renews nothing. Completion is fenced by `(request_id, lease_epoch)`: a severed
 mid-lease connection leaves the row `leased` until its lease expires and is
 reclaimed under a higher epoch, or the commit succeeded on the old primary and
 had reached the new primary, where the row is already `done`. On a switchover
@@ -41,6 +42,7 @@ from collections.abc import Callable
 from typing import Any
 
 import psycopg
+from psycopg_pool import PoolTimeout
 
 from adapters import pg_base, pg_rerun_job_store
 from adapters.pg_rerun_job_store import LEASE_SECONDS, ClaimedJob
@@ -68,7 +70,7 @@ class RerunPgWorker:
         owner: str,
         handler: Callable[[ClaimedJob], dict[str, Any]],
         store: Any = pg_rerun_job_store,
-        reset_pool: Callable[[], None] = pg_base.close_pool,
+        reset_pool: Callable[[], None] = pg_base.renew_connections,
         lease_seconds: float = LEASE_SECONDS,
         heartbeat_interval_seconds: float | None = None,
         poll_interval_seconds: float = DEFAULT_POLL_SECONDS,
@@ -100,6 +102,8 @@ class RerunPgWorker:
                 "kind": type(exc).__name__,
             },
         )
+        if isinstance(exc, PoolTimeout):
+            return
         try:
             self.reset_pool()
         except Exception as reset_exc:  # noqa: BLE001 — never crash worker on pool reset
@@ -177,7 +181,7 @@ class RerunPgWorker:
                 )
                 # Intentionally no shared lock with _beat(): _beat() is hung
                 # inside heartbeat_rerun_job(), so locking here would
-                # deadlock recovery. pg_base.close_pool() uses _pool_lock.
+                # deadlock recovery. The pool has its own lock.
                 self._handle_disconnect(
                     "heartbeat_join",
                     TimeoutError("heartbeat thread still alive after join timeout"),
