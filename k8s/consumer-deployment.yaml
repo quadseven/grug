@@ -357,6 +357,9 @@ spec:
             # calls = today's review.
             - {name: GRUG_OMEN_SERVICE_MAP_SSM, value: /grug/omen-service-map}
             - {name: GRUG_FALLBACK_ENABLED_SSM, value: /grug/elder-fallback-enabled}
+            # #2260: where that lane's jobs go, rows or queue. Naming it also starts
+            # the worker for stored rows here, whatever the switch says.
+            - {name: GRUG_FALLBACK_POSTGRES_ENABLED_SSM, value: /grug/elder-fallback-postgres-enabled}
             # SAST detection engine (#401, engine swapped #858): Opengrep - the
             # LGPL-2.1 community fork of Semgrep CE - over the vendored offline
             # rules. The consumer runs full Elder re-runs, so it needs the same

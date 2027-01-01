@@ -182,6 +182,18 @@ _fallback_enabled = aws.ssm.Parameter(
     opts=pulumi.ResourceOptions(ignore_changes=["value"]),
 )
 
+# Where that lane's jobs go (#2260): "true" stores them as Postgres rows that
+# the consumer works off, anything else sends them to the SQS airlock below.
+# Read at every job, so setting it back to "false" needs no redeploy.
+_fallback_postgres_enabled = aws.ssm.Parameter(
+    "grug-elder-fallback-postgres-enabled",
+    name="/grug/elder-fallback-postgres-enabled",
+    type="String",
+    value="false",
+    description="Store Elder's fallback jobs as Postgres rows instead of SQS messages (#2260).",
+    opts=pulumi.ResourceOptions(ignore_changes=["value"]),
+)
+
 # --- Smasher Trial global master switch (ADR-0013, #469) ---
 # Pulumi OWNS the param + "false" default (all-Pulumi rule); `ignore_changes`
 # hands the toggle to the operator (no redeploy). The webhook + consumer read it
