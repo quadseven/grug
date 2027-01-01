@@ -21,7 +21,6 @@ the historical published-neutral completion behavior.
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import os
 import threading
@@ -34,7 +33,6 @@ from urllib.parse import quote
 import boto3
 import github_rest
 import httpx
-import psycopg
 from adapters import pg_learn_shadow_store
 from adapters.install_store import (
     get_repo_config,
@@ -158,6 +156,8 @@ def _write_learn_shadow(
     repo: str,
     pr_number: int,
     comment_id: int,
+    defer_count: int,
+    is_requeue: bool,
 ) -> None:
     """Write an enabled, payload-free observation away from the webhook path."""
     try:
@@ -166,7 +166,6 @@ def _write_learn_shadow(
             install_id=install_id,
             repo=repo,
             pr_number=pr_number,
-            snapshot_order=comment_id,
         )
     except Exception:  # noqa: BLE001 - observation must never affect the live send
         log.exception(
@@ -176,6 +175,8 @@ def _write_learn_shadow(
                 "repo": repo,
                 "pr": pr_number,
                 "comment_id": comment_id,
+                "defer_count": defer_count,
+                "requeue": is_requeue,
                 "kind": KIND_LEARN,
             },
         )
@@ -184,18 +185,23 @@ def _write_learn_shadow(
         "learn_pg_shadow_result",
         extra={
             "repo": repo,
+            "pr": pr_number,
+            "comment_id": comment_id,
             "kind": KIND_LEARN,
             "decision": decision.decision,
-            "live_send": "accepted",
             "live_dedup_window_seconds": pg_learn_shadow_store.LIVE_DEDUP_SECONDS,
             "shadow_age_seconds": decision.age_seconds,
             "live_window_expired": decision.live_window_expired,
+            "defer_count": defer_count,
+            "requeue": is_requeue,
+            "stage": "requeue" if is_requeue else "deferral" if defer_count else "first",
         },
     )
 
 
 def _launch_learn_shadow(
-    dedup_key: str, *, install_id: int, repo: str, pr_number: int, comment_id: int
+    dedup_key: str, *, install_id: int, repo: str, pr_number: int, comment_id: int,
+    defer_count: int, is_requeue: bool,
 ) -> bool:
     """Start a bounded daemon observation; never wait for Postgres in a webhook."""
     if not _LEARN_SHADOW_SLOTS.acquire(blocking=False):
@@ -210,6 +216,8 @@ def _launch_learn_shadow(
                 repo=repo,
                 pr_number=pr_number,
                 comment_id=comment_id,
+                defer_count=defer_count,
+                is_requeue=is_requeue,
             )
         finally:
             _LEARN_SHADOW_SLOTS.release()
@@ -1146,6 +1154,8 @@ def enqueue_learn(
             repo=repo,
             pr_number=pr_number,
             comment_id=comment_id,
+            defer_count=defer_count,
+            is_requeue=bool(requeue_of),
         )
     log.info("learn_enqueued", extra={"install_id": install_id, "repo": repo,
                                       "pr": pr_number, "comment_id": comment_id})

@@ -6,7 +6,6 @@ import os
 import sys
 from pathlib import Path
 
-import psycopg
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -35,11 +34,12 @@ def stores(monkeypatch):
     pg_base.reset_pool_for_tests()
 
 
-def test_shadow_decisions_match_real_store_and_never_become_claimable(stores):
+def test_shadow_decisions_match_real_learn_keys_and_never_become_claimable(stores):
     _base, shadow, store = stores
     install_id, repo, pr_number = 914, "quadseven/test-public", 51
-    coalesce_key = f"learn:{install_id}:{repo}:{pr_number}"
-    jobs = [("key-1", 10), ("key-2", 20), ("key-2", 20), ("key-3", 15)]
+    # Source: encode_learn keys a reply by comment_id; the live learn enqueue
+    # does not pass a per-PR coalesce_key to the Postgres store.
+    jobs = [("key-1", 10), ("key-2", 20), ("key-1", 10), ("key-3", 15)]
     expected = []
 
     for key, order in jobs:
@@ -48,7 +48,6 @@ def test_shadow_decisions_match_real_store_and_never_become_claimable(stores):
             install_id=install_id,
             repo=repo,
             pr_number=pr_number,
-            snapshot_order=order,
         )
         inserted = store.enqueue_rerun_job(
             dedup_key=key,
@@ -59,30 +58,12 @@ def test_shadow_decisions_match_real_store_and_never_become_claimable(stores):
             persona="",
             payload={},
             snapshot_order=order,
-            coalesce_key=coalesce_key,
         )
-        if not inserted:
-            store_decision = "duplicate"
-        else:
-            with psycopg.connect(_TEST_DB) as conn:
-                state = conn.execute(
-                    "SELECT state FROM grug_rerun_job WHERE request_id = %s", (key,)
-                ).fetchone()[0]
-                superseded_count = conn.execute(
-                    "SELECT count(*) FROM grug_rerun_job WHERE coalesce_key = %s "
-                    "AND state = 'superseded'",
-                    (coalesce_key,),
-                ).fetchone()[0]
-            if state == "superseded":
-                store_decision = "superseded_by_newer"
-            elif superseded_count:
-                store_decision = "replaced_by_newer"
-            else:
-                store_decision = "new"
+        store_decision = "new" if inserted else "duplicate"
         assert decision.decision == store_decision
         expected.append(store_decision)
 
-    assert expected == ["new", "replaced_by_newer", "duplicate", "superseded_by_newer"]
+    assert expected == ["new", "new", "duplicate", "new"]
 
 
 def test_shadow_rows_are_invisible_to_worker_claim(stores):
@@ -92,7 +73,6 @@ def test_shadow_rows_are_invisible_to_worker_claim(stores):
         install_id=914,
         repo="quadseven/test-public",
         pr_number=52,
-        snapshot_order=5001,
     )
     assert store.claim_rerun_job(owner="shadow-test") is None
 
@@ -104,7 +84,6 @@ def test_shadow_duplicate_names_the_live_five_minute_gap(stores):
         install_id=914,
         repo="quadseven/test-public",
         pr_number=53,
-        snapshot_order=5001,
     )
     assert first.decision == "new"
     with base.get_pool().connection() as conn:
@@ -118,7 +97,6 @@ def test_shadow_duplicate_names_the_live_five_minute_gap(stores):
         install_id=914,
         repo="quadseven/test-public",
         pr_number=53,
-        snapshot_order=5001,
     )
     assert repeated.decision == "duplicate"
     assert repeated.live_window_expired

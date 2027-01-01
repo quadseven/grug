@@ -183,13 +183,8 @@ CREATE TABLE IF NOT EXISTS grug_learn_shadow (
     repo             text NOT NULL,
     pr_number        integer NOT NULL,
     kind             text NOT NULL CHECK (kind = 'learn'),
-    snapshot_order   bigint NOT NULL,
-    first_seen_at    timestamptz NOT NULL DEFAULT clock_timestamp(),
-    superseded_at    timestamptz
+    first_seen_at    timestamptz NOT NULL DEFAULT clock_timestamp()
 );
-CREATE INDEX IF NOT EXISTS grug_learn_shadow_order
-    ON grug_learn_shadow (install_id, repo, pr_number, snapshot_order)
-    WHERE superseded_at IS NULL;
 CREATE INDEX IF NOT EXISTS grug_learn_shadow_retention
     ON grug_learn_shadow (first_seen_at);
 """

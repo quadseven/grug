@@ -2680,7 +2680,7 @@ def test_learn_pg_shadow_refuses_a_different_kind_setting(monkeypatch):
     assert len(sent) == 1
 
 
-def test_learn_pg_shadow_stores_the_same_dedup_key_once(monkeypatch, caplog):
+def test_learn_pg_shadow_logs_job_identity_and_retry_stage(monkeypatch, caplog):
     # The SQS encoder owns the opaque key; only metadata reaches the shadow.
     monkeypatch.setenv("GRUG_RERUN_PG_SHADOW_KIND", "learn")
     caplog.set_level(logging.INFO, logger=rerun.log.name)
@@ -2703,30 +2703,45 @@ def test_learn_pg_shadow_stores_the_same_dedup_key_once(monkeypatch, caplog):
         "_launch_learn_shadow",
         lambda encoded, **kw: rerun._write_learn_shadow(encoded, **kw) or True,
     )
-    for _ in range(2):
+    jobs = [
+        {"comment_id": 5001, "defer_count": 0, "requeue_of": ""},
+        {"comment_id": 5002, "defer_count": 1, "requeue_of": ""},
+        {"comment_id": 5003, "defer_count": 1, "requeue_of": "message-1"},
+    ]
+    for job in jobs:
         rerun.enqueue_learn(
             install_id=11,
             repo="o/r",
             pr_number=7,
-            comment_id=5001,
+            comment_id=job["comment_id"],
             parent_comment_id=4000,
             reply_text="rule",
             author="reviewer",
+            defer_count=job["defer_count"],
+            requeue_of=job["requeue_of"],
         )
 
-    assert len(sent) == len(store_calls) == 2
-    assert store_calls[0]["dedup_key"] == store_calls[1]["dedup_key"]
+    assert len(sent) == len(store_calls) == 3
     assert "payload" not in store_calls[0]
     assert "reply_text" not in store_calls[0]
     assert "author" not in store_calls[0]
-    assert store_calls[0]["snapshot_order"] == 5001
-    assert len(stored_keys) == 1
+    assert "snapshot_order" not in store_calls[0]
+    assert len(stored_keys) == 3
     shadow_results = [
         r for r in caplog.records if r.getMessage() == "learn_pg_shadow_result"
     ]
     assert [r.decision for r in shadow_results] == [
         "new",
-        "duplicate",
+        "new",
+        "new",
+    ]
+    assert [(r.pr, r.comment_id) for r in shadow_results] == [
+        (7, 5001), (7, 5002), (7, 5003),
+    ]
+    assert [(r.stage, r.defer_count, r.requeue) for r in shadow_results] == [
+        ("first", 0, False),
+        ("deferral", 1, False),
+        ("requeue", 1, True),
     ]
     assert "rule" not in caplog.text
     assert "reviewer" not in caplog.text
