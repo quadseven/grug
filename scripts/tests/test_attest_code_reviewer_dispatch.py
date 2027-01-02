@@ -3,6 +3,7 @@
 import ast
 import runpy
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -66,3 +67,29 @@ def test_dispatch_attestation_rejects_a_broken_stage(original, replacement, expe
     failures = _failures(source.replace(original, replacement))
     assert failures, "mutation was not detected"
     assert any(expected in failure for failure in failures), failures
+
+
+def test_the_funcdef_index_is_reused_and_a_broken_copy_still_fails():
+    """Function lookups share one name index per tree: a second check of the
+    same tree walks less than the first, and a freshly parsed broken copy is
+    still rejected. The mutation and its expected failure text are the
+    `return _review_pass` case of the parametrized list above, whose source
+    is the staged-pass contract the attester documents."""
+    source = DISPATCH.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    real_walk = ast.walk
+    calls = []
+
+    def counting_walk(node):
+        calls.append(1)
+        return real_walk(node)
+
+    with patch.object(ast, "walk", counting_walk):
+        assert CHECK_DISPATCH(tree, DISPATCH) == []
+        first = len(calls)
+        assert CHECK_DISPATCH(tree, DISPATCH) == []
+        second = len(calls) - first
+    assert second < first, (first, second)
+    broken = ast.parse(source.replace("return _review_pass(", "return _other_pass("))
+    failures = CHECK_DISPATCH(broken, DISPATCH)
+    assert any("return _review_pass" in failure for failure in failures), failures

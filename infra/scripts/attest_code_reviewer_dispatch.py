@@ -81,11 +81,23 @@ ALLOWED_WIRE_EXC: frozenset[str] = frozenset({
 NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 
 
+def _funcdef_index(tree: ast.AST) -> dict[str, list[ast.FunctionDef]]:
+    """Every function definition by name, in walk order, built once per tree.
+    The index rides on the tree it was built from and dies with it: a freshly
+    parsed broken copy always gets its own, and no caller mutates a tree after
+    parsing, so a cached index can never hide a changed definition."""
+    index = getattr(tree, "_funcdef_index", None)
+    if index is None:
+        index = {}
+        for n in ast.walk(tree):
+            if isinstance(n, ast.FunctionDef):
+                index.setdefault(n.name, []).append(n)
+        tree._funcdef_index = index
+    return index
+
+
 def _find_funcdef(tree: ast.AST, name: str) -> ast.FunctionDef | None:
-    defs = [
-        n for n in ast.walk(tree)
-        if isinstance(n, ast.FunctionDef) and n.name == name
-    ]
+    defs = _funcdef_index(tree).get(name, [])
     return defs[0] if len(defs) == 1 else None
 
 
