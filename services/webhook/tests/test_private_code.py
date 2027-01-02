@@ -8,6 +8,7 @@ and a public review must still be able to.
 from __future__ import annotations
 
 import ast
+import functools
 import http.server
 import json
 import logging
@@ -509,10 +510,19 @@ class _Reader(ast.NodeVisitor):
 _SERVICES = Path(lc.__file__).resolve().parent.parent
 
 
+@functools.lru_cache(maxsize=2048)
+def _reader_for(file: str, text: str) -> _Reader:
+    """One parsed file, cached by its relative name and its text: an unchanged
+    tree is never parsed twice, and a changed text is a new key, so a broken
+    copy cannot hide behind a cached clean one. Readers are read-only after
+    construction; the bound evicts the least recently used entry."""
+    return _Reader(file, ast.parse(text))
+
+
 def _readers(root: Path) -> dict[str, _Reader]:
     paths = (p for part in ("_shared", "webhook", "api") for p in (root / part).rglob("*.py"))
     files = {str(p.relative_to(root)): p for p in paths if "tests" not in p.parts}
-    return {file: _Reader(file, ast.parse(p.read_text(encoding="utf-8"))) for file, p in files.items()}
+    return {file: _reader_for(file, p.read_text(encoding="utf-8")) for file, p in files.items()}
 
 
 def _reaches(use: _Use, door: tuple[str, str], readers: dict[str, _Reader]) -> bool:
@@ -599,6 +609,23 @@ def test_the_guard_finds_a_planted_way(tmp_path, source, function) -> None:
 def test_the_guard_passes_a_call_inside_a_scope(tmp_path) -> None:
     source = "import llm_client as lc\ndef look():\n    with lc._spark_job_scope({}):\n        lc._call_backend()\n"
     assert _ways_without_a_scope(_planted(tmp_path, source)) == set()
+
+
+def test_the_reader_cache_does_not_hide_a_broken_copy(tmp_path) -> None:
+    """Parsed files are cached by their text, never by name alone: the second
+    read of an unchanged tree is served from the cache, and a rewritten copy
+    with an unscoped model call is still found. The clean and broken sources
+    are the planted ones above; the expected way is the guard's contract in
+    `_ways_without_a_scope`, the same one the planted-case tests assert."""
+    clean = "import llm_client as lc\ndef look():\n    with lc._spark_job_scope({}):\n        lc._call_backend()\n"
+    root = _planted(tmp_path, clean)
+    assert _ways_without_a_scope(root) == set()
+    hits = _reader_for.cache_info().hits
+    assert _ways_without_a_scope(root) == set()
+    assert _reader_for.cache_info().hits > hits
+    broken = "import llm_client\ndef look():\n    llm_client._call_backend()\n"
+    (root / "webhook" / "new.py").write_text(broken, encoding="utf-8")
+    assert ("webhook/new.py", "look") in _ways_without_a_scope(root) - _INNER - _OWN_MODELS_ONLY
 
 
 @pytest.mark.parametrize("source", [
@@ -850,7 +877,12 @@ class _Server:
 
         self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
         self.base = f"http://127.0.0.1:{self.server.server_port}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        # shutdown() waits for the next serve_forever poll; the 0.5 s default
+        # was paid once per server at exit, a second per redirect test. A
+        # short poll keeps the real server and drops only that wait.
+        threading.Thread(
+            target=lambda: self.server.serve_forever(poll_interval=0.01), daemon=True,
+        ).start()
 
     def __enter__(self):
         return self
