@@ -881,7 +881,9 @@ _OUTPUT_CONTRACT = (
     "triages on: correctness (wrong behavior), security, stability (crashes, "
     "availability, concurrency), data-integrity (data loss, integration "
     "contracts), maintainability (clarity, tests, types); omit it when "
-    "none fits - it is then recorded as general. No prose, no markdown, "
+    "none fits - it is then recorded as general. "
+    "Write every double quote inside a JSON string as \\\". "
+    "No prose, no markdown, "
     "no text "
     "outside the JSON object."
 )

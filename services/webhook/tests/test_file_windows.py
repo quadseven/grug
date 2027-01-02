@@ -161,4 +161,14 @@ def test_every_real_fixture_prompt_is_smaller_unless_all_its_files_are_short():
         if long_file:
             assert f.prompt_chars < _BEFORE[name], name
         else:
-            assert f.prompt_chars == _BEFORE[name], name
+            #2086 added one sentence to the shared output contract.
+            # A short-file fixture has no window, so its prompt grows by
+            # that sentence and nothing else. The length is this sentence,
+            # not a size copied from a measured prompt.
+            added = len(
+                "Write every double quote inside a JSON string as "
+                + "\\"
+                + '"'
+                + ". "
+            )
+            assert f.prompt_chars == _BEFORE[name] + added, name

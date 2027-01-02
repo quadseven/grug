@@ -528,3 +528,16 @@ def test_prompt_lets_the_model_offer_a_multi_line_statement_replacement():
         assert "ONLY the flagged line" in prompt
         assert "whole statement that holds the flagged line" in prompt
         assert "2 to 6 lines" in prompt
+
+
+def test_output_contract_tells_the_model_to_escape_double_quotes():
+    """#2086 acceptance: the output contract tells the model to write every
+    double quote inside a JSON string as a backslash followed by a quote.
+
+    The oracle is that ticket line, not a value taken from this module.
+    A raw quote inside a finding string ends the JSON early."""
+    escape = "\\" + '"'
+    sentence = "Write every double quote inside a JSON string as " + escape + "."
+    assert sentence in crp._OUTPUT_CONTRACT
+    for variant in ("v1", "v2"):
+        assert sentence in crp.build_system_prompt(variant)
