@@ -17,6 +17,7 @@ pure module imports) rather than hardcoded oracles, and verifies that:
 from __future__ import annotations
 
 import ast
+import functools
 import re
 import runpy
 import sys
@@ -59,8 +60,16 @@ _TROUBLESHOOTING_GH_URL = (
 )
 
 
+@functools.lru_cache(maxsize=256)
+def _parse_text(filename: str, text: str) -> ast.Module:
+    """One parsed source file, cached by its path and its text: every drift
+    validator re-reads the same live files for each mutation case, and a
+    changed file (different text) always parses fresh."""
+    return ast.parse(text, filename=filename)
+
+
 def _parse_ast(path: Path) -> ast.Module:
-    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    return _parse_text(str(path), path.read_text(encoding="utf-8"))
 
 
 def _module_assign_value(tree: ast.Module, name: str) -> ast.expr:
@@ -514,3 +523,32 @@ def test_expanded_section_validators_catch_mutations() -> None:
     for validator, old, new in cases:
         assert old in baseline, f"mutation target {old!r} not in baseline doc"
         assert validator(baseline.replace(old, new)), f"{validator.__name__} missed mutation of {old!r}"
+
+
+def test_the_parse_cache_does_not_hide_a_broken_copy(tmp_path, monkeypatch) -> None:
+    """The shared parse cache reuses a tree for unchanged text, and a changed
+    file under the same path must still parse fresh and fail the drift check."""
+    # Expected values sourced from live code: dor_checks.py defines
+    # OPERATOR_STEPS_HEADING = "Operator steps before merge", and
+    # _check_chief_dor_doc looks for f"## {heading}" in the doc. The clean
+    # expectation [] is what test_troubleshooting_doc_matches_live_code proves
+    # for every validator on the in-sync doc.
+    baseline = _TROUBLESHOOTING_DOC.read_text(encoding="utf-8")
+    original = _DOR_CHECKS_PY.read_text(encoding="utf-8")
+    copy = tmp_path / "dor_checks.py"
+    copy.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "_DOR_CHECKS_PY", copy)
+
+    assert _check_chief_dor_doc(baseline) == []
+    hits = _parse_text.cache_info().hits
+    assert _check_chief_dor_doc(baseline) == []
+    assert _parse_text.cache_info().hits > hits, "second check re-parsed unchanged text"
+
+    broken = original.replace(
+        'OPERATOR_STEPS_HEADING = "Operator steps before merge"',
+        'OPERATOR_STEPS_HEADING = "Manual steps before merge"',
+    )
+    assert broken != original, "mutation target moved in dor_checks.py"
+    copy.write_text(broken, encoding="utf-8")
+    errors = _check_chief_dor_doc(baseline)
+    assert any("## Manual steps before merge" in e for e in errors), errors
