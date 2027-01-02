@@ -14,6 +14,7 @@ import types
 from unittest.mock import ANY, MagicMock, patch
 
 import httpx
+import psycopg
 import pytest
 
 import ask_job
@@ -2624,6 +2625,266 @@ def test_enqueue_learn_dedup_id_is_bounded(monkeypatch):
     )
     assert len(sent["MessageDeduplicationId"]) <= 128
     assert len(sent["MessageGroupId"]) <= 128
+
+
+def test_learn_pg_shadow_is_off_when_setting_is_empty(monkeypatch):
+    # Ticket #2261 stages observation before any per-kind cutover; unset is off.
+    monkeypatch.delenv("GRUG_RERUN_PG_SHADOW_KIND", raising=False)
+    sent = []
+    monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/q.fifo")
+    monkeypatch.setattr(rerun._sqs, "send_message", lambda **kw: sent.append(kw))
+    monkeypatch.setattr(
+        rerun,
+        "_launch_learn_shadow",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("shadow launched while off")
+        ),
+    )
+
+    rerun.enqueue_learn(
+        install_id=11,
+        repo="o/r",
+        pr_number=7,
+        comment_id=5001,
+        parent_comment_id=4000,
+        reply_text="rule",
+        author="reviewer",
+    )
+
+    assert len(sent) == 1
+
+
+def test_learn_pg_shadow_refuses_a_different_kind_setting(monkeypatch):
+    # Only the ticket's named `learn` kind may write to the shadow store.
+    monkeypatch.setenv("GRUG_RERUN_PG_SHADOW_KIND", "review")
+    sent = []
+    monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/q.fifo")
+    monkeypatch.setattr(rerun._sqs, "send_message", lambda **kw: sent.append(kw))
+    monkeypatch.setattr(
+        rerun,
+        "_launch_learn_shadow",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("wrong kind launched shadow")
+        ),
+    )
+
+    rerun.enqueue_learn(
+        install_id=11,
+        repo="o/r",
+        pr_number=7,
+        comment_id=5001,
+        parent_comment_id=4000,
+        reply_text="rule",
+        author="reviewer",
+    )
+
+    assert len(sent) == 1
+
+
+def test_learn_pg_shadow_logs_job_identity_and_retry_stage(monkeypatch, caplog):
+    # The SQS encoder owns the opaque key; only metadata reaches the shadow.
+    monkeypatch.setenv("GRUG_RERUN_PG_SHADOW_KIND", "learn")
+    caplog.set_level(logging.INFO, logger=rerun.log.name)
+    sent = []
+    stored_keys = set()
+    store_calls = []
+    monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/q.fifo")
+    monkeypatch.setattr(rerun._sqs, "send_message", lambda **kw: sent.append(kw))
+
+    def record(**kwargs):
+        store_calls.append(kwargs)
+        if kwargs["dedup_key"] in stored_keys:
+            return rerun.pg_learn_shadow_store.ShadowDecision("duplicate", 10.0)
+        stored_keys.add(kwargs["dedup_key"])
+        return rerun.pg_learn_shadow_store.ShadowDecision("new", 0.0)
+
+    monkeypatch.setattr(rerun.pg_learn_shadow_store, "record_learn", record)
+    monkeypatch.setattr(
+        rerun,
+        "_launch_learn_shadow",
+        lambda encoded, **kw: rerun._write_learn_shadow(encoded, **kw) or True,
+    )
+    jobs = [
+        {"comment_id": 5001, "defer_count": 0, "requeue_of": ""},
+        {"comment_id": 5002, "defer_count": 1, "requeue_of": ""},
+        {"comment_id": 5003, "defer_count": 1, "requeue_of": "message-1"},
+    ]
+    for job in jobs:
+        rerun.enqueue_learn(
+            install_id=11,
+            repo="o/r",
+            pr_number=7,
+            comment_id=job["comment_id"],
+            parent_comment_id=4000,
+            reply_text="rule",
+            author="reviewer",
+            defer_count=job["defer_count"],
+            requeue_of=job["requeue_of"],
+        )
+
+    assert len(sent) == len(store_calls) == 3
+    assert "payload" not in store_calls[0]
+    assert "reply_text" not in store_calls[0]
+    assert "author" not in store_calls[0]
+    assert "snapshot_order" not in store_calls[0]
+    assert len(stored_keys) == 3
+    shadow_results = [
+        r for r in caplog.records if r.getMessage() == "learn_pg_shadow_result"
+    ]
+    assert [r.decision for r in shadow_results] == [
+        "new",
+        "new",
+        "new",
+    ]
+    assert [(r.pr, r.comment_id) for r in shadow_results] == [
+        (7, 5001), (7, 5002), (7, 5003),
+    ]
+    assert [(r.stage, r.defer_count, r.requeue) for r in shadow_results] == [
+        ("first", 0, False),
+        ("deferral", 1, False),
+        ("requeue", 1, True),
+    ]
+    assert "rule" not in caplog.text
+    assert "reviewer" not in caplog.text
+
+
+def test_learn_pg_shadow_database_failure_does_not_change_live_send(
+    monkeypatch, caplog
+):
+    # A delayed failure runs after the SQS send and is isolated from its result.
+    monkeypatch.setenv("GRUG_RERUN_PG_SHADOW_KIND", "learn")
+    sent = []
+    monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/q.fifo")
+    monkeypatch.setattr(rerun._sqs, "send_message", lambda **kw: sent.append(kw))
+
+    def unavailable(**_kwargs):
+        raise psycopg.OperationalError("database unavailable")
+
+    monkeypatch.setattr(rerun.pg_learn_shadow_store, "record_learn", unavailable)
+    monkeypatch.setattr(
+        rerun,
+        "_launch_learn_shadow",
+        lambda encoded, **kw: rerun._write_learn_shadow(encoded, **kw) or True,
+    )
+    rerun.enqueue_learn(
+        install_id=11,
+        repo="o/r",
+        pr_number=7,
+        comment_id=5001,
+        parent_comment_id=4000,
+        reply_text="rule",
+        author="reviewer",
+    )
+
+    assert len(sent) == 1
+    failure_rows = [
+        r for r in caplog.records if r.message == "learn_pg_shadow_store_failed"
+    ]
+    assert len(failure_rows) == 1
+    assert failure_rows[0].exc_info[0] is psycopg.OperationalError
+
+
+def test_learn_pg_shadow_hung_store_does_not_hold_webhook(monkeypatch, caplog):
+    monkeypatch.setenv("GRUG_RERUN_PG_SHADOW_KIND", "learn")
+    caplog.set_level(logging.WARNING, logger=rerun.log.name)
+    monkeypatch.setattr(rerun, "_RERUN_QUEUE_URL", "https://sqs.example/q.fifo")
+    sent = []
+    monkeypatch.setattr(rerun._sqs, "send_message", lambda **kw: sent.append(kw))
+    store_calls = []
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def hangs(**_kwargs):
+        store_calls.append(None)
+        entered.set()
+        release.wait(timeout=3)
+        finished.set()
+        raise psycopg.OperationalError("database unavailable")
+
+    monkeypatch.setattr(rerun.pg_learn_shadow_store, "record_learn", hangs)
+    started = time.monotonic()
+    rerun.enqueue_learn(
+        install_id=11,
+        repo="o/r",
+        pr_number=7,
+        comment_id=5001,
+        parent_comment_id=4000,
+        reply_text="private text",
+        author="private author",
+    )
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5
+    assert len(sent) == 1
+    assert entered.wait(timeout=1)
+    try:
+        rerun.enqueue_learn(
+            install_id=11,
+            repo="o/r",
+            pr_number=7,
+            comment_id=5002,
+            parent_comment_id=4000,
+            reply_text="another rule",
+            author="reviewer",
+        )
+        assert len(sent) == 2
+        assert len(store_calls) == 1
+        assert [r.message for r in caplog.records].count("learn_pg_shadow_dropped") == 1
+    finally:
+        release.set()
+    assert finished.wait(timeout=1)
+
+
+def test_learn_pg_shadow_store_uses_bounded_connection_and_statement_timeout(
+    monkeypatch,
+):
+    class Cursor:
+        def __init__(self, statement):
+            self.statement = statement
+
+        def fetchone(self):
+            if self.statement.startswith("INSERT INTO grug_learn_shadow"):
+                return ("inserted",)
+            return None
+
+    class Connection:
+        def __init__(self):
+            self.statements = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def execute(self, statement, _params=None):
+            self.statements.append(statement)
+            return Cursor(statement)
+
+    class Pool:
+        def __init__(self):
+            self.connection_timeouts = []
+            self.conn = Connection()
+
+        def connection(self, *, timeout):
+            self.connection_timeouts.append(timeout)
+            return self.conn
+
+    pool = Pool()
+    monkeypatch.setattr(rerun.pg_learn_shadow_store, "get_pool", lambda: pool)
+
+    decision = rerun.pg_learn_shadow_store.record_learn(
+        dedup_key="bounded-shadow-key",
+        install_id=11,
+        repo="o/r",
+        pr_number=7,
+    )
+
+    # Source: pg_cohort_store uses a five-second connection bound; this
+    # best-effort shadow must not wait on pool capacity or hold a query.
+    assert pool.connection_timeouts == [5]
+    assert pool.conn.statements[0] == "SET LOCAL statement_timeout = '5s'"
+    assert decision.decision == "new"
 
 
 def test_run_learn_ack_failure_keeps_learning_and_does_not_raise(monkeypatch):

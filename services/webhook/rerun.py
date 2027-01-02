@@ -33,7 +33,7 @@ from urllib.parse import quote
 import boto3
 import github_rest
 import httpx
-
+from adapters import pg_learn_shadow_store
 from adapters.install_store import (
     get_repo_config,
     is_elder_paused,
@@ -139,6 +139,7 @@ _sqs = boto3.client("sqs")
 # Queue URL injected by Pulumi (same env the consumer reads). Unset in
 # local/dev/tests -> enqueue raises, surfaced as best-effort by the caller.
 _RERUN_QUEUE_URL = os.getenv("GRUG_RERUN_QUEUE_URL", "")
+_LEARN_SHADOW_SLOTS = threading.BoundedSemaphore(1)
 # The review job's decisions (redrive, fail open, hold pending, the skip
 # reason sets and the delivery bound) live in `review_lifecycle` (#1592).
 
@@ -146,6 +147,88 @@ _RERUN_QUEUE_URL = os.getenv("GRUG_RERUN_QUEUE_URL", "")
 def _now() -> float:
     """Wall clock, as a seam tests can pin."""
     return time.time()
+
+
+def _write_learn_shadow(
+    dedup_key: str,
+    *,
+    install_id: int,
+    repo: str,
+    pr_number: int,
+    comment_id: int,
+    defer_count: int,
+    is_requeue: bool,
+) -> None:
+    """Write an enabled, payload-free observation away from the webhook path."""
+    try:
+        decision = pg_learn_shadow_store.record_learn(
+            dedup_key=dedup_key,
+            install_id=install_id,
+            repo=repo,
+            pr_number=pr_number,
+        )
+    except Exception:  # noqa: BLE001 - observation must never affect the live send
+        log.exception(
+            "learn_pg_shadow_store_failed",
+            extra={
+                "install_id": install_id,
+                "repo": repo,
+                "pr": pr_number,
+                "comment_id": comment_id,
+                "defer_count": defer_count,
+                "requeue": is_requeue,
+                "kind": KIND_LEARN,
+            },
+        )
+        return
+    log.info(
+        "learn_pg_shadow_result",
+        extra={
+            "repo": repo,
+            "pr": pr_number,
+            "comment_id": comment_id,
+            "kind": KIND_LEARN,
+            "decision": decision.decision,
+            "live_dedup_window_seconds": pg_learn_shadow_store.LIVE_DEDUP_SECONDS,
+            "shadow_age_seconds": decision.age_seconds,
+            "live_window_expired": decision.live_window_expired,
+            "defer_count": defer_count,
+            "requeue": is_requeue,
+            "stage": "requeue" if is_requeue else "deferral" if defer_count else "first",
+        },
+    )
+
+
+def _launch_learn_shadow(
+    dedup_key: str, *, install_id: int, repo: str, pr_number: int, comment_id: int,
+    defer_count: int, is_requeue: bool,
+) -> bool:
+    """Start a bounded daemon observation; never wait for Postgres in a webhook."""
+    if not _LEARN_SHADOW_SLOTS.acquire(blocking=False):
+        log.warning("learn_pg_shadow_dropped", extra={"repo": repo, "kind": KIND_LEARN})
+        return False
+
+    def run() -> None:
+        try:
+            _write_learn_shadow(
+                dedup_key,
+                install_id=install_id,
+                repo=repo,
+                pr_number=pr_number,
+                comment_id=comment_id,
+                defer_count=defer_count,
+                is_requeue=is_requeue,
+            )
+        finally:
+            _LEARN_SHADOW_SLOTS.release()
+
+    try:
+        threading.Thread(target=run, name="learn-pg-shadow", daemon=True).start()
+    except RuntimeError:
+        _LEARN_SHADOW_SLOTS.release()
+        log.exception("learn_pg_shadow_thread_start_failed", extra={"repo": repo})
+        return False
+    return True
 
 
 # Lease, heartbeat, staleness-watch cadence and redrive-cap constants live in
@@ -1064,6 +1147,16 @@ def enqueue_learn(
         requeue_of=requeue_of,
     )
     _sqs.send_message(QueueUrl=_RERUN_QUEUE_URL, **encoded.message_kwargs())
+    if os.getenv("GRUG_RERUN_PG_SHADOW_KIND", "").strip() == "learn":
+        _launch_learn_shadow(
+            encoded.dedup_id,
+            install_id=install_id,
+            repo=repo,
+            pr_number=pr_number,
+            comment_id=comment_id,
+            defer_count=defer_count,
+            is_requeue=bool(requeue_of),
+        )
     log.info("learn_enqueued", extra={"install_id": install_id, "repo": repo,
                                       "pr": pr_number, "comment_id": comment_id})
 
