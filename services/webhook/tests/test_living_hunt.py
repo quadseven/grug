@@ -15,6 +15,36 @@ from personas.code_reviewer.diff_parser import DiffHunk
 from personas.code_reviewer.persona import _changed_line_text
 
 
+@pytest.fixture(autouse=True)
+def _github_reads_answer_401_offline(monkeypatch):
+    """The delta-scope assertions read what the model saw and what was
+    published, never the best-effort GitHub reads around them. Unmocked,
+    those reads (list_reviews, get_review_comments, repo file reads, prior
+    review comments, code search) make real api.github.com round-trips per
+    test and get a 401 with the fake token, which the best-effort paths
+    swallow: dead time, and a flake offline. This answers the same 401 at
+    httpx.Client.send, the one seam every request passes through — the
+    module-level httpx.get helpers, the shared pooled client and
+    cross_file's own client alike — so each path takes exactly the branch
+    it takes today, with no DNS, TLS or request. A test that exercises a
+    seam itself patches it innermost and wins (the fetch_pr_diff fakes on
+    httpx.get, _lane_work_on_delta's fetch_file_contents spy, the steering
+    test's _load_repo_docs / _load_repo_ruff_policy)."""
+    def _offline_send(self, request, **_k):
+        # The body GitHub answers a bad token with, so a path that reads the
+        # refusal's message sees what it sees today.
+        return httpx.Response(
+            401,
+            json={
+                "message": "Bad credentials",
+                "documentation_url": "https://docs.github.com/rest",
+            },
+            request=request,
+        )
+
+    monkeypatch.setattr(httpx.Client, "send", _offline_send)
+
+
 def test_summary_markdown_includes_living_range():
     ev = CodeReviewEvaluation(
         findings=(
@@ -1048,3 +1078,30 @@ def test_metadata_fallback_retries_a_failed_carry_diff_fetch(monkeypatch):
     assert seen["reviewed"] == [{"x.py"}]
     assert seen["review_heads"] == ["abcd1234efgh"]
     assert seen["checks"][-1].conclusion == "success"
+
+
+def test_the_delta_review_path_makes_no_real_github_request(monkeypatch):
+    """Tripwire for the offline fixture: the whole synchronize path these
+    tests run must stay off the network. The fixture answers every request
+    at httpx.Client.send with an offline 401; this pin guards the layer
+    BELOW it — DNS and the socket connect every real request needs — so a
+    read that escapes the seam (a new transport, a forgotten path) still
+    turns red. Calls are counted as well as refused, so a best-effort path
+    that swallows the refusal still fails the final assertion."""
+    import socket
+
+    calls: list = []
+
+    def _refuse(*a, **_k):
+        calls.append(a)
+        raise AssertionError("a living-hunt dispatch test opened a real network connection")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _refuse)
+    monkeypatch.setattr(socket.socket, "connect", _refuse)
+    delta = _added("tests/test_planner.py", ["assert plan() == expected"])
+    seen = _review_after_push(monkeypatch, delta=delta, full=delta + _ONE_HUNK)
+    # Same scoped-review expectation as
+    # test_fixture_delta_retains_both_incremental_and_correctness_scope:
+    # a tests-only delta reviews exactly its own hunk.
+    assert seen["reviewed"] == [{"tests/test_planner.py"}]
+    assert calls == [], f"real network connections: {calls}"
