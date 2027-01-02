@@ -339,6 +339,41 @@ def test_negative_fixture_flags_nothing_in_recorded_baseline():
         )
 
 
+def test_weak_assertion_negative_fixture_present_beside_positive():
+    fixture = _fixture("weak_assertion_fixed_attester_negative")
+    assert fixture.is_negative is True
+    assert fixture.path == mc.ATTESTER_PATH
+    assert fixture.finding_class == "weak-assertion"
+    assert fixture.reachability == mc.PROMPT_RULE
+    assert fixture.defect_lines == ((191, 204),)
+
+
+def test_weak_assertion_negative_fixture_flags_nothing_on_clean_findings():
+    fixture = _fixture("weak_assertion_fixed_attester_negative")
+    # Clean findings or unrelated findings on the fixed attester lines do not trigger
+    clean_findings = [
+        _F(mc.ATTESTER_PATH, 195, "Clean forwarding check: every value asserted"),
+        _F(mc.ATTESTER_PATH, 140, "high complexity"),
+    ]
+    assert not mc.caught(fixture, clean_findings)
+
+    # But an erroneous finding alleging keyword-only forwarding on the clean
+    # lines is detected
+    erroneous_finding = [
+        _F(mc.ATTESTER_PATH, 200, "records only keyword names; body.guard_enabled would pass"),
+    ]
+    assert mc.caught(fixture, erroneous_finding)
+
+
+def test_weak_assertion_negative_fixture_flags_nothing_in_recorded_baseline():
+    baseline = json.loads(mc.BASELINE_PATH.read_text())
+    for name, measurement in baseline["measurements"].items():
+        # A measurement of one other fixture never ran this one.
+        assert measurement["caught"].get("weak_assertion_fixed_attester_negative") is not True, (
+            f"measurement {name!r} flagged the negative fixture"
+        )
+
+
 def test_cave_baseline_catches_stale_ui_mapping():
     baseline = json.loads(mc.BASELINE_PATH.read_text())
     assert "cave" in baseline["measurements"]

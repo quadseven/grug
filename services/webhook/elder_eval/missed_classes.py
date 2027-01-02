@@ -150,6 +150,24 @@ _FIXTURES: tuple[MissedClassFixture, ...] = (
         reachability=PROMPT_RULE,
     ),
     MissedClassFixture(
+        name="weak_assertion_fixed_attester_negative",
+        finding_class="weak-assertion",
+        path=ATTESTER_PATH,
+        # Forwarding-check lines in the fixed attester (PR #751 as merged):
+        # each keyword's forwarded VALUE is recorded and asserted to match
+        # its flag name, must emit nothing.
+        defect_lines=((191, 204),),
+        signal_terms=("keyword", "body.", "constant"),
+        reference_finding=(
+            "Clean forwarding check: records each keyword's `body.<field>` "
+            "value and fails when it does not match the flag name, so a "
+            "wrong-field or constant forward cannot pass. Must emit nothing."
+        ),
+        counterexample="",
+        reachability=PROMPT_RULE,
+        is_negative=True,
+    ),
+    MissedClassFixture(
         name="reverse_direction_stale_ui_mapping",
         finding_class="reverse-direction-completeness",
         path=ATTESTER_PATH,

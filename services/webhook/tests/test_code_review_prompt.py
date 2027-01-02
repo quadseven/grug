@@ -528,3 +528,52 @@ def test_prompt_lets_the_model_offer_a_multi_line_statement_replacement():
         assert "ONLY the flagged line" in prompt
         assert "whole statement that holds the flagged line" in prompt
         assert "2 to 6 lines" in prompt
+
+
+def test_insufficient_assertion_rule_contract():
+    """#1420 AC: RULES gains exactly one rule, `insufficient-assertion`,
+    a test-fidelity rule at high severity whose description renders
+    verbatim into BOTH prompt variants."""
+    rule = next(
+        (r for r in crp.RULES if r.name == "insufficient-assertion"),
+        None,
+    )
+    assert rule is not None, "insufficient-assertion missing from RULES"
+    assert rule.severity == "high"
+    assert rule.bug_class == "test fidelity"
+    for variant in ("v1", "v2"):
+        prompt = crp.build_system_prompt(variant)
+        assert "insufficient-assertion" in prompt
+        assert rule.description in prompt, f"variant {variant} lost the rule text"
+
+
+def test_insufficient_assertion_description_unique_and_demands_counterexample():
+    """#1420 AC: the rule's description differs from every other rule's
+    (the closed first attempt shipped four rules sharing one description)
+    and mandates that a finding name ONE concrete input that passes the
+    assertion while breaking the claim, forbidding emission otherwise."""
+    rule = next(
+        (r for r in crp.RULES if r.name == "insufficient-assertion"),
+        None,
+    )
+    assert rule is not None
+    other_descriptions = [
+        r.description for r in crp.RULES if r.name != "insufficient-assertion"
+    ]
+    assert rule.description not in other_descriptions, (
+        "insufficient-assertion's description is not unique among RULES"
+    )
+    assert (
+        "MUST name one concrete input that passes the assertion "
+        "while breaking the claim" in rule.description
+    )
+    assert (
+        "If you cannot name a concrete input that passes the assertion "
+        "while breaking the claim, do not emit the finding" in rule.description
+    )
+    for variant in ("v1", "v2"):
+        prompt = crp.build_system_prompt(variant)
+        assert (
+            "MUST name one concrete input that passes the assertion "
+            "while breaking the claim" in prompt
+        )
